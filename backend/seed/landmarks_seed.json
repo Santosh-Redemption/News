@@ -273,6 +273,7 @@
       "হযরত শাহজালাল আন্তর্জাতিক বিমানবন্দর",
       "শাহজালাল আন্তর্জাতিক বিমানবন্দর",
       "শাহজালাল বিমানবন্দর",
+      "শাহজালালে",
       "ঢাকা বিমানবন্দর"
     ],
     "coordinates": [90.3978, 23.8433],
@@ -1044,6 +1045,44 @@
       "জয়নুল আবেদিন সংগ্রহশালা"
     ],
     "coordinates": [90.3991, 24.7568],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000059",
+    "osm_id": "way/770123059",
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "landmark_type": "commercial",
+    "name_en": "Al-Hamra Shopping City",
+    "name_bn": "আল-হামরা শপিং সিটি",
+    "aliases_norm": [
+      "al-hamra",
+      "al hamra",
+      "al-hamra shopping city",
+      "al-hamra shopping mall",
+      "আল-হামরা",
+      "আল হামরা",
+      "আল-হামরা শপিং সিটি",
+      "আল-হামরা শপিং মল",
+      "আল-হামরা শপিংমল"
+    ],
+    "coordinates": [91.8712, 24.8968],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000060",
+    "osm_id": "node/441298060",
+    "district_id": "BD2003",
+    "upazila_id": "BD20030095",
+    "landmark_type": "locality",
+    "name_en": "Remakri",
+    "name_bn": "রেমাক্রী",
+    "aliases_norm": [
+      "remakri",
+      "রেমাক্রী",
+      "রেমাক্রি"
+    ],
+    "coordinates": [92.5170, 21.7870],
     "license": "ODbL-1.0"
   }
 ]

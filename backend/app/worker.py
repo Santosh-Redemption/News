@@ -21,7 +21,9 @@ from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.classifier import (
     NEWS_CATEGORIES,
     ClassificationResult,
+    EmbeddingCategoryClassifier,
     classify_article,
+    fuse_lexical_and_embedding,
     resolve_cluster_classification,
 )
 from app.pipeline.dedup_cluster import (
@@ -241,6 +243,25 @@ def _upgrade_cluster_location(
         cluster.locality_name_bn = geo_res.locality_name_bn
 
 
+def _maybe_fuse_embedding_cls(
+    lex: ClassificationResult,
+    vec: list[float] | object | None,
+    emb_classifier: EmbeddingCategoryClassifier | None,
+) -> ClassificationResult:
+    """Fuse lexical/URL classification with calibrated embedding probs when available."""
+    if emb_classifier is None or not emb_classifier.is_fitted or vec is None:
+        return lex
+    if len(vec) != emb_classifier._dim:  # type: ignore[arg-type]
+        return lex
+    emb_probs = emb_classifier.predict_proba(vec)  # type: ignore[arg-type]
+    return fuse_lexical_and_embedding(
+        lex,
+        emb_probs,
+        min_emb_conf=emb_classifier.min_emb_conf,
+        override_high_lex_conf=emb_classifier.override_high_lex_conf,
+    )
+
+
 async def _process_single_article(
     session: AsyncSession,
     article: NewsArticle,
@@ -254,6 +275,7 @@ async def _process_single_article(
     lsh_index: WireDedupIndex | None = None,
     ner: LocationNerProtocol | None = None,
     outlet_tier: int | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
 ) -> None:
     """Run dedup, geo/time/category extraction, clustering, consensus, and summarization."""
     cls_res: ClassificationResult = precomputed_cls or await asyncio.to_thread(
@@ -379,6 +401,11 @@ async def _process_single_article(
         raw_vecs = await asyncio.to_thread(embedder.encode, [emb_text])
         vec = [float(x) for x in raw_vecs[0]]
 
+    if emb_classifier is not None:
+        cls_res = _maybe_fuse_embedding_cls(cls_res, vec, emb_classifier)
+        article.content_type = cls_res.content_type
+        article.subcategory = cls_res.subcategory
+
     article.extracted_district_ids = geo_res.extracted_district_ids
     article.primary_district_id = geo_res.district_id
     article.primary_upazila_id = geo_res.upazila_id
@@ -473,6 +500,10 @@ async def _process_single_article(
                     url=art.url,
                     rss_categories=art.rss_categories,
                 )
+                if emb_classifier is not None and art.dense_embedding is not None:
+                    art_cls = _maybe_fuse_embedding_cls(
+                        art_cls, [float(x) for x in art.dense_embedding], emb_classifier
+                    )
             cls_votes.append(
                 (
                     art_cls.category,
@@ -598,11 +629,21 @@ async def run_pipeline_once(
     target_date: date | None = None,
     embedder: EmbedderProtocol | None = None,
     ner: LocationNerProtocol | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> batch-embed -> cluster -> summarize pass."""
     stats = {"ingested": 0, "processed": 0, "failed": 0}
     active_embedder: EmbedderProtocol = embedder or BgeM3Embedder()
     active_ner: LocationNerProtocol = ner if ner is not None else LazyTransformerLocationNer()
+    active_emb_cls = (
+        emb_classifier
+        if emb_classifier is not None
+        else (
+            EmbeddingCategoryClassifier.load_default()
+            if isinstance(active_embedder, BgeM3Embedder)
+            else None
+        )
+    )
 
     async with AsyncSessionLocal() as session:
         try:
@@ -724,6 +765,7 @@ async def run_pipeline_once(
                         lsh_index=lsh_index,
                         ner=active_ner,
                         outlet_tier=tier_by_id.get(article_id),
+                        emb_classifier=active_emb_cls,
                     )
                 await session.commit()
                 stats["processed"] += 1

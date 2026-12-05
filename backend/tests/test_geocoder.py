@@ -522,3 +522,48 @@ def test_real_data_geocoder_calibration(gazetteer: GeoGazetteer) -> None:
         language="en",
     )
     assert res_du.district_id == "BD3026"
+
+
+def test_batch2_geocoder_calibration_regressions(gazetteer: GeoGazetteer) -> None:
+    """Verify Ctg exonym, Al-Hamra landmark, foreign inflections, & hospital guards."""
+    res_ctg = gazetteer.geocode(
+        "Fugitive convict arrested in Ctg", "Arrested in Ctg.", language="en"
+    )
+    assert res_ctg.district_id == "BD2015"
+
+    res_bil = gazetteer.geocode(
+        "Search in Bilaichhari", "Joint forces searched Bilaichhari area.", language="en"
+    )
+    assert res_bil.district_id == "BD2084"
+    assert res_bil.upazila_id == "BD20840029"
+
+    res_alhamra = gazetteer.geocode(
+        "আল-হামরা শপিং সিটির আগুন লাগা ভবন থেকে একজনের মরদেহ উদ্ধার",
+        "শপিং মলে অগ্নিকাণ্ডে হতাহতের ঘটনা ঘটেছে।",
+    )
+    assert res_alhamra.location_precision == "Exact"
+    assert res_alhamra.district_id == "BD6091"
+    assert res_alhamra.upazila_id == "BD60915000"
+
+    res_foreign = gazetteer.geocode(
+        "যুক্তরাষ্ট্রের একাধিক মসজিদে বোমা হামলার হুমকি",
+        "ক্যারোলাইনা এলাকার মসজিদে সতর্কতা জারি করা হয়েছে।",
+    )
+    assert res_foreign.location_precision == "National"
+    assert res_foreign.district_id is None
+
+    res_multi = gazetteer.geocode(
+        "BGB deploys 116 platoons across eight districts",
+        "BGB personnel were deployed in Dhaka, Gazipur, Savar, and Narayanganj.",
+        language="en",
+    )
+    assert res_multi.location_precision == "National"
+    assert res_multi.district_id is None
+
+    # Hospital transfer in body (DMCH) must not hijack an incident that occurred in Bandarban.
+    res_hosp = gazetteer.geocode(
+        "বান্দরবানে কেএনএফের সাথে গোলাগুলিতে নিহত ৩ বিজিবি সদস্যের লাশ ঢামেকে",
+        "বান্দরবান সীমান্তে হামলার পর আহতদের ঢাকা মেডিকেল কলেজ হাসপাতালে (ঢামেক) নেওয়া হয়।",
+    )
+    assert res_hosp.district_id == "BD2003"
+

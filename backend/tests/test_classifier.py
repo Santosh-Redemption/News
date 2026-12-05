@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -19,6 +21,7 @@ from app.pipeline.classifier import (
     classify_from_url_and_sections,
     detect_content_type,
     detect_travel_alert,
+    fuse_lexical_and_embedding,
     resolve_cluster_classification,
 )
 from app.pipeline.normalize import normalize_bangla
@@ -374,6 +377,45 @@ class TestEmbeddingCategoryClassifier:
         with pytest.raises(ValueError):
             clf.predict(np.ones(4))
 
+    def test_save_load_roundtrip_with_bias_and_fusion(self, tmp_path: Path) -> None:
+        """Saved .npz classifier preserves weights, bias, thresholds, and fuses with lexical."""
+        rng = np.random.default_rng(11)
+        dim = 16
+        proto = np.eye(3, dim)
+        vecs = np.vstack([proto[i % 3] + 0.05 * rng.normal(size=dim) for i in range(18)])
+        labels = [("politics", "crime", "economy")[i % 3] for i in range(18)]
+
+        clf = EmbeddingCategoryClassifier(
+            alpha=2.0,
+            temperature=0.15,
+            sample_weight_mode="sqrt",
+            include_bias=True,
+            min_emb_conf=0.45,
+            override_high_lex_conf=0.72,
+        ).fit(vecs, labels)
+
+        model_path = tmp_path / "clf.npz"
+        clf.save(model_path)
+        loaded = EmbeddingCategoryClassifier.load(model_path)
+
+        assert loaded.include_bias is True
+        assert loaded.sample_weight_mode == "sqrt"
+        assert loaded.min_emb_conf == pytest.approx(0.45)
+        assert loaded.override_high_lex_conf == pytest.approx(0.72)
+        assert loaded.predict(proto[0]) == clf.predict(proto[0])
+
+        # Lexical 'other' upgrades cleanly via embedding
+        lex_other = ClassificationResult("other", False, None, "news", 0.0, "default")
+        fused = fuse_lexical_and_embedding(lex_other, loaded.predict_proba(proto[1]))
+        assert fused.category == "crime"
+        assert fused.source == "embedding"
+
+        # High-confidence URL section stays authoritative
+        lex_url = ClassificationResult("other", False, "sports", "news", 0.92, "url_section")
+        fused_url = fuse_lexical_and_embedding(lex_url, loaded.predict_proba(proto[1]))
+        assert fused_url.category == "other"
+        assert fused_url.subcategory == "sports"
+
 
 class TestResolveClusterClassification:
     """§4.5: tier- and confidence-weighted cluster majority vote."""
@@ -475,3 +517,31 @@ class TestRealDataCalibration:
             "Stronger early warning systems are urgently needed.",
         )
         assert res_ed.content_type == "editorial"
+
+    def test_batch2_classifier_regressions(self) -> None:
+        """Verify gold-price economy, /world/ keyword override, cocktail arson, & feature URLs."""
+        res_gold = classify_article(
+            "সকালে বাড়িয়ে দুপুরে সোনার দাম কমালো বাজুস",
+            "বাজুস জানায় ভরিপ্রতি স্বর্ণের দাম কমানো হয়েছে।",
+        )
+        assert res_gold.category == "economy"
+
+        res_world_crime = classify_article(
+            "At least 62 killed in Indonesia's Papua riots since Tuesday, police say",
+            "Security forces clashed with rioters after violent attacks.",
+            url="https://bdnews24.com/world/south-east-asia/nypcwbsesy",
+        )
+        assert res_world_crime.category == "crime"
+
+        res_bus_arson = classify_article(
+            "Parked bus set ablaze in Rajbari’s Goalanda",
+            "Miscreants torched the parked bus at night before fleeing.",
+        )
+        assert res_bus_arson.category == "crime"
+
+        res_photo = classify_article(
+            "একঝলক (৪ ডিসেম্বর ২০২৬)",
+            "দিনের সেরা ছবির সংকলন।",
+            url="https://www.prothomalo.com/photo/glimpse/mg1d37iu5d",
+        )
+        assert res_photo.content_type == "feature"

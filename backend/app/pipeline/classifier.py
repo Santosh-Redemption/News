@@ -6,6 +6,7 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import numpy as np
@@ -221,14 +222,16 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "জিম্মি",
         "স্বর্ণ উদ্ধার",
         "সোনা উদ্ধার",
-        "স্বর্ণ",
-        "সোনা",
+        "স্বর্ণ চোরাচালান",
+        "স্বর্ণের বার",
+        "স্বর্ণ জব্দ",
         "চোরাচালান",
         "শুল্ক",
         "কাস্টমস",
         "রিমান্ড",
         "কারাবন্দি",
         "কারাগার",
+        "কারাগারে",
         "কারাদণ্ড",
         "সাজা",
         "জামিন",
@@ -243,6 +246,19 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "চুরি",
         "চুরি হওয়া",
         "বিস্ফোরণ",
+        "ককটেল",
+        "ককটেল নিক্ষেপ",
+        "বোমা",
+        "বোমা হামলা",
+        "গোলাগুলি",
+        "গুলিতে",
+        "কুপিয়ে",
+        "মারধর",
+        "ভাঙচুর",
+        "পাইপগান",
+        "মব",
+        "কেএনএফ",
+        "জুয়া",
         "জব্দ",
         "মুক্তিপণ",
         "প্রাণ",
@@ -276,7 +292,18 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "militant",
         "militants",
         "ambush",
+        "gunfight",
+        "knf",
+        "riots",
+        "bomb",
+        "set ablaze",
+        "torched",
+        "arson",
+        "vandalised",
+        "vandalism",
+        "thefts",
         "remand",
+        "jail",
         "prison",
         "jailed",
         "sentenced",
@@ -291,6 +318,8 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "bullet injuries",
         "mugger",
         "attack",
+        "assault",
+        "hacked",
         "critically injures",
     ),
     "economy": (
@@ -298,8 +327,10 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "ব্যাংক",
         "মুদ্রানীতি",
         "মূল্যস্ফীতি",
+        "মূল্যবৃদ্ধি",
         "রপ্তানি",
         "আমদানি",
+        "শুল্ক",
         "রেমিট্যান্স",
         "রিজার্ভ",
         "শেয়ারবাজার",
@@ -311,6 +342,12 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "সুদের হার",
         "ডলার",
         "টাকা",
+        "স্বর্ণের দাম",
+        "সোনার দাম",
+        "বাজুস",
+        "ভরি",
+        "তেলের দাম",
+        "সবজি বাজার",
         "বিনিয়োগ",
         "বিনিয়োগ",
         "গার্মেন্টস",
@@ -369,6 +406,11 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "rmg",
         "tariff",
         "price hike",
+        "gold price",
+        "bhori",
+        "bajus",
+        "oil price",
+        "oil rises",
         "business",
         "finance",
         "mobile finance",
@@ -452,6 +494,22 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "রোহিঙ্গা",
         "বিচ্ছিন্নতাবাদী",
         "কেএনএফ",
+        "ক্ষমতাসীন দল",
+        "বিরোধী দল",
+        "সরকার গঠন",
+        "বিল পাস",
+        "হাইকমিশন",
+        "সামরিক শক্তি",
+        "সীমান্ত সম্মেলন",
+        "জুলাই সনদ",
+        "সংবিধান সংস্কার",
+        "উপনির্বাচন",
+        "মনোনয়ন",
+        "সংলাপ",
+        "বহিষ্কার",
+        "শোক ও ক্ষোভ",
+        "প্রবেশে নিষেধাজ্ঞা",
+        "হামলার প্রতিবাদে",
         "election",
         "parliament",
         "cabinet",
@@ -487,7 +545,18 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "bgb",
         "bsf",
         "opposition",
+        "opposition leader",
         "ruling party",
+        "nominates",
+        "by-election",
+        "expels",
+        "july charter",
+        "constitutional reform",
+        "nato",
+        "summit",
+        "sanctions",
+        "dialogue",
+        "condoles",
         "hegemonic",
         "destabilise",
     ),
@@ -535,6 +604,9 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "পাঠ্যবই",
         "শিক্ষার্থী",
         "শিক্ষক",
+        "মাদ্রাসা",
+        "অলিম্পিয়াড",
+        "বৃত্তি",
         "শিক্ষা বোর্ড",
         "education",
         "school",
@@ -547,6 +619,9 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "student",
         "teacher",
         "campus",
+        "olympiad",
+        "scholarship",
+        "curriculum",
         "education board",
     ),
 }
@@ -665,13 +740,33 @@ _RAW_KEYWORD_WEIGHTS: dict[str, float] = {
     # High-specificity action/event keywords
     "স্বর্ণ উদ্ধার": 2.0,
     "সোনা উদ্ধার": 2.0,
+    "স্বর্ণ চোরাচালান": 2.0,
+    "স্বর্ণের বার": 2.0,
+    "স্বর্ণ জব্দ": 2.0,
     "চোরাচালান": 2.0,
-    "স্বর্ণ": 1.8,
-    "সোনা": 1.8,
+    "স্বর্ণের দাম": 2.2,
+    "সোনার দাম": 2.2,
+    "বাজুস": 2.0,
+    "ভরি": 1.6,
+    "gold price": 2.2,
+    "bajus": 2.0,
+    "bhori": 1.6,
+    "oil rises": 2.0,
+    "oil price": 2.0,
     "গুলিবিদ্ধ": 2.0,
+    "গোলাগুলি": 1.8,
     "ছুরিকাঘাত": 2.0,
+    "কুপিয়ে": 1.8,
+    "ককটেল": 2.0,
+    "ককটেল নিক্ষেপ": 2.2,
+    "বোমা": 1.8,
+    "বোমা হামলা": 2.0,
     "হত্যা": 1.8,
     "খুন": 1.8,
+    "ধর্ষণ": 2.0,
+    "অপহরণ": 1.8,
+    "চাঁদাবাজি": 1.8,
+    "ডাকাতি": 1.8,
     "মরদেহ": 1.6,
     "লাশ": 1.6,
     "জিম্মি": 2.0,
@@ -691,12 +786,17 @@ _RAW_KEYWORD_WEIGHTS: dict[str, float] = {
     "hostage": 2.0,
     "hostages": 2.0,
     "ambush": 1.8,
+    "gunfight": 1.8,
+    "riots": 1.8,
+    "set ablaze": 2.0,
+    "torched": 2.0,
+    "arson": 2.0,
     "fire": 2.0,
     "blaze": 2.0,
     "tunnel fire": 2.0,
     "boat capsize": 2.0,
     "cargo plane": 1.8,
-    # Generic venue/context words that frequently appear incidentally in other stories
+    # Generic venue/party/context words that appear incidentally across stories
     "বিমানবন্দর": 0.6,
     "airport": 0.6,
     "বিমান": 0.6,
@@ -708,8 +808,18 @@ _RAW_KEYWORD_WEIGHTS: dict[str, float] = {
     "police": 0.6,
     "গ্যাস": 0.6,
     "শিক্ষার্থী": 0.6,
+    "শিক্ষা": 0.55,
+    "ছাত্র": 0.55,
+    "মাদ্রাসা": 0.55,
     "student": 0.6,
     "টাকা": 0.5,
+    "বিএনপি": 0.85,
+    "আওয়ামী লীগ": 0.85,
+    "আ.লীগ": 0.85,
+    "জামায়াত": 0.85,
+    "bnp": 0.85,
+    "awami league": 0.85,
+    "jamaat": 0.85,
 }
 _KEYWORD_WEIGHTS: dict[str, float] = {
     normalize_bangla(k).lower(): v for k, v in _RAW_KEYWORD_WEIGHTS.items()
@@ -831,7 +941,7 @@ _ANALYSIS_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(normalize_bangla(pat), re.IGNORECASE)
     for pat in (
         r"(?:^\s*(?:\[\s*)?(?:বিশ্লেষণ|analysis|explainer|in-depth)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:বিশ্লেষণ|analysis|explainer)\s*$)",
-        r"(?:কী\s+পরিস্থিতি\?|কাজ\s+করবে\?|হঠাৎ\s+.+\s+কেন|^(?:why|how)\s+.+\?$|\b(?:window\s+of\s+opportunity|back\s+in\s+spotlight|perspective)\b)",
+        r"(?:কী\s+পরিস্থিতি\?|কাজ\s+করবে\?|হঠাৎ\s+.+\s+কেন|এলেই\s+.+\?$|বাস্তবতা\s+কী\?|নেপথ্যে\s+কী|^(?:why|how)\s+.+\?$|^who\s+(?:are|is)\s+.+\bwhat\s+is\s+behind|\bfaces\s+.+\s+key\s+questions\b|\bbuilding\s+blocks\s+vs\b|\b(?:window\s+of\s+opportunity|back\s+in\s+spotlight|perspective)\b)",
     )
 )
 
@@ -839,8 +949,16 @@ _FEATURE_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(normalize_bangla(pat), re.IGNORECASE)
     for pat in (
         r"(?:^\s*(?:\[\s*)?(?:ফিচার|বিশেষ\s+প্রতিবেদন|feature|special\s+report)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:ফিচার|feature)\s*$)",
-        r"(?:সরেজমিনে|হারিয়ে\s+যাচ্ছে|স্বপ্ন\s+দেখছেন|উপাখ্যান|সংসার\s+চালাচ্ছেন|সংগ্রহশালা|দুর্দশার\s+জীবন|কীভাবে\s+ছড়ায়|অর্থ\s+ও\s+দাবি|\bbuzzes\s+with\b)",
+        r"(?:সরেজমিনে|হারিয়ে\s+যাচ্ছে|স্বপ্ন\s+দেখছেন|উপাখ্যান|সংসার\s+চালাচ্ছেন|সংগ্রহশালা|দুর্দশার\s+জীবন|কীভাবে\s+ছড়ায়|অর্থ\s+ও\s+দাবি|একঝলক|যেভাবে\s+.+\s+থাকবেন|সতর্ক\s+থাকবেন\s+যেভাবে|জেনে\s+নিন|হেলথ\s+প্লাস|ট্রেনভ্রমণ!|কীভাবে\s+.+\s+করবেন|\bbuzzes\s+with\b|\bstories\s+from\b|\bvs\s+.+:\s+which\b)",
     )
+)
+
+_SPORTS_TITLE_RE = re.compile(
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:ম্যাচ|বোলিং|ব্যাটিং|উইকেট|বিশ্বকাপ|ক্রিকেট|ফুটবল|গোলরক্ষক|সেঞ্চুরি|টুর্নামেন্ট)(?![\u0980-\u09FF])"
+        r"|\b(?:cricket|football|fifa|world\s+cup|match|wicket|tournament|pochettino|premier\s+league)\b"
+    ),
+    re.IGNORECASE | re.UNICODE,
 )
 
 _EDITORIAL_HEURISTIC_TITLE_RE = re.compile(
@@ -1038,6 +1156,15 @@ _RAW_SECTION_CONTENT_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "special-report": ("feature", None),
     "weekend": ("feature", None),
     "long-read": ("feature", None),
+    "media_bn": ("feature", None),
+    "media-en": ("feature", None),
+    "photo": ("feature", None),
+    "glimpse": ("feature", None),
+    "lifestyle": ("feature", None),
+    "life-style": ("feature", None),
+    "tube": ("feature", None),
+    "special": ("feature", None),
+    "specials": ("feature", None),
     "ফিচার": ("feature", None),
     "বিশেষ প্রতিবেদন": ("feature", None),
 }
@@ -1376,14 +1503,15 @@ def classify_article(
 
     content_type = sec_ct
     if content_type == "news":
-        content_type = detect_content_type(title, body)
+        content_type = detect_content_type(title, body, url=url, rss_categories=rss_categories)
 
     subcategory = sec_sub
     if content_type in ("opinion", "editorial") and subcategory is None:
         subcategory = "opinion"
 
-    # High-precision outlet URL/RSS topic section takes precedence over keyword heuristics.
-    if sec_cat is not None:
+    # High-precision outlet URL/RSS topic section takes precedence over keyword heuristics,
+    # except /world/ / /international/ sections which can still belong to politics/crime/economy.
+    if sec_cat is not None and not (sec_cat == "other" and sec_sub == "international"):
         source = sec_source or "url_section"
         confidence = 0.92 if source == "url_section" else 0.85
         return ClassificationResult(
@@ -1396,6 +1524,15 @@ def classify_article(
         )
 
     title_norm = normalize_bangla(title).lower()
+    if _SPORTS_TITLE_RE.search(title_norm) and sec_sub is None:
+        return ClassificationResult(
+            category="other",
+            is_travel_alert=is_travel,
+            subcategory="sports",
+            content_type=content_type,
+            confidence=0.75,
+            source="keywords",
+        )
     body_norm = normalize_bangla(strip_article_boilerplate(body)).lower()
     title_tokens = _TOKEN_STREAM_RE.findall(title_norm)
     body_tokens = _TOKEN_STREAM_RE.findall(body_norm)
@@ -1434,7 +1571,7 @@ def classify_article(
         return ClassificationResult(
             category=best_cat,
             is_travel_alert=is_travel,
-            subcategory=subcategory,
+            subcategory=None if sec_sub == "international" else subcategory,
             content_type=content_type,
             confidence=confidence,
             source="keywords",
@@ -1482,13 +1619,32 @@ def classify_article(
 class EmbeddingCategoryClassifier:
     """Zero-extra-dependency (numpy-only) L2-normalized ridge classifier over embeddings."""
 
-    def __init__(self, alpha: float = 1.0, temperature: float = 0.2) -> None:
+    DEFAULT_MODEL_PATH: Path = (
+        Path(__file__).resolve().parents[2] / "seed" / "category_classifier_bge_m3.npz"
+    )
+
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        temperature: float = 0.2,
+        *,
+        sample_weight_mode: str = "balanced",
+        include_bias: bool = False,
+        min_emb_conf: float = 0.45,
+        override_high_lex_conf: float = 0.72,
+    ) -> None:
         if alpha <= 0.0:
             raise ValueError("alpha must be > 0")
         if temperature <= 0.0:
             raise ValueError("temperature must be > 0")
+        if sample_weight_mode not in ("balanced", "sqrt", "none"):
+            raise ValueError(f"Unsupported sample_weight_mode: {sample_weight_mode}")
         self.alpha = float(alpha)
         self.temperature = float(temperature)
+        self.sample_weight_mode = sample_weight_mode
+        self.include_bias = bool(include_bias)
+        self.min_emb_conf = float(min_emb_conf)
+        self.override_high_lex_conf = float(override_high_lex_conf)
         self.classes_: tuple[str, ...] = ()
         self._weights: np.ndarray | None = None
         self._dim: int = 0
@@ -1504,12 +1660,17 @@ class EmbeddingCategoryClassifier:
         safe_norms = np.where(norms > 1e-12, norms, 1.0)
         return matrix / safe_norms
 
+    def _augment_features(self, matrix: np.ndarray) -> np.ndarray:
+        if not self.include_bias:
+            return matrix
+        return np.hstack([matrix, np.ones((matrix.shape[0], 1), dtype=matrix.dtype)])
+
     def fit(
         self,
         vectors: Sequence[Sequence[float]] | np.ndarray,
         labels: Sequence[str],
     ) -> EmbeddingCategoryClassifier:
-        """Fit a class-balanced L2-normalized ridge classifier on (N, D) embeddings."""
+        """Fit a class-weighted L2-normalized ridge classifier on (N, D) embeddings."""
         x = np.asarray(vectors, dtype=np.float64)
         if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] == 0:
             raise ValueError("vectors must be a non-empty 2D array of shape (n_samples, dim)")
@@ -1523,7 +1684,8 @@ class EmbeddingCategoryClassifier:
         class_to_idx = {cls: idx for idx, cls in enumerate(classes)}
         n_classes = len(classes)
 
-        x_norm = self._l2_normalize_rows(x)
+        x_norm = self._augment_features(self._l2_normalize_rows(x))
+        feat_dim = x_norm.shape[1]
 
         y = np.zeros((n_samples, n_classes), dtype=np.float64)
         counts = np.zeros(n_classes, dtype=np.float64)
@@ -1532,19 +1694,22 @@ class EmbeddingCategoryClassifier:
             y[i, c_idx] = 1.0
             counts[c_idx] += 1.0
 
-        # Inverse-frequency class balancing so majority sections don't drown minority ones.
-        sample_weights = np.array(
-            [n_samples / (n_classes * counts[class_to_idx[lbl]]) for lbl in labels],
-            dtype=np.float64,
-        )
+        if self.sample_weight_mode == "none":
+            sample_weights = np.ones(n_samples, dtype=np.float64)
+        else:
+            raw_w = np.array(
+                [n_samples / (n_classes * counts[class_to_idx[lbl]]) for lbl in labels],
+                dtype=np.float64,
+            )
+            sample_weights = np.sqrt(raw_w) if self.sample_weight_mode == "sqrt" else raw_w
         sqrt_w = np.sqrt(sample_weights)[:, np.newaxis]
         xw = x_norm * sqrt_w
         yw = y * sqrt_w
 
-        # Solve primal when N >= D and Woodbury dual when N < D (fast for 1024-dim embeddings).
-        if n_samples >= dim:
+        # Solve primal when N >= feat_dim and Woodbury dual when N < feat_dim.
+        if n_samples >= feat_dim:
             gram = xw.T @ xw
-            gram[np.diag_indices(dim)] += self.alpha
+            gram[np.diag_indices(feat_dim)] += self.alpha
             weights = np.linalg.solve(gram, xw.T @ yw)
         else:
             kernel = xw @ xw.T
@@ -1571,7 +1736,11 @@ class EmbeddingCategoryClassifier:
             return {cls: 0.0 for cls in self.classes_}
 
         q_norm = q / norm
-        scores = q_norm @ self._weights
+        if self.include_bias:
+            q_feat = np.concatenate([q_norm, np.array([1.0], dtype=np.float64)])
+        else:
+            q_feat = q_norm
+        scores = q_feat @ self._weights
 
         if len(self.classes_) == 1:
             conf = float(np.clip(scores[0], 0.0, 1.0))
@@ -1598,6 +1767,127 @@ class EmbeddingCategoryClassifier:
         probs = self.predict_proba(q)
         best_label = max(probs, key=lambda lbl: (probs[lbl], lbl != "other"))
         return (best_label, round(probs[best_label], 4))
+
+    def save(self, path: Path) -> None:
+        """Persist fitted ridge weights and calibrated fusion thresholds cleanly as .npz."""
+        if not self.is_fitted or self._weights is None:
+            raise RuntimeError("Cannot save an unfitted EmbeddingCategoryClassifier")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            path,
+            weights=self._weights,
+            classes=np.array(self.classes_, dtype=str),
+            alpha=np.array([self.alpha], dtype=np.float64),
+            temperature=np.array([self.temperature], dtype=np.float64),
+            include_bias=np.array([1 if self.include_bias else 0], dtype=np.int64),
+            dim=np.array([self._dim], dtype=np.int64),
+            min_emb_conf=np.array([self.min_emb_conf], dtype=np.float64),
+            override_high_lex_conf=np.array([self.override_high_lex_conf], dtype=np.float64),
+            sample_weight_mode=np.array([self.sample_weight_mode], dtype=str),
+        )
+
+    @classmethod
+    def load(cls, path: Path) -> EmbeddingCategoryClassifier:
+        """Load a saved .npz classifier without pickle execution."""
+        with np.load(path, allow_pickle=False) as data:
+            weights = np.asarray(data["weights"], dtype=np.float64)
+            classes = tuple(str(c) for c in data["classes"].tolist())
+            alpha = float(data["alpha"][0])
+            temperature = float(data["temperature"][0])
+            include_bias = bool(int(data["include_bias"][0]))
+            dim = int(data["dim"][0])
+            min_emb_conf = (
+                float(data["min_emb_conf"][0]) if "min_emb_conf" in data else 0.45
+            )
+            override_high_lex_conf = (
+                float(data["override_high_lex_conf"][0])
+                if "override_high_lex_conf" in data
+                else 0.72
+            )
+            sample_weight_mode = (
+                str(data["sample_weight_mode"][0])
+                if "sample_weight_mode" in data
+                else "balanced"
+            )
+        inst = cls(
+            alpha=alpha,
+            temperature=temperature,
+            sample_weight_mode=sample_weight_mode,
+            include_bias=include_bias,
+            min_emb_conf=min_emb_conf,
+            override_high_lex_conf=override_high_lex_conf,
+        )
+        inst.classes_ = classes
+        inst._weights = weights
+        inst._dim = dim
+        return inst
+
+    @classmethod
+    def load_default(cls) -> EmbeddingCategoryClassifier | None:
+        """Load the default calibrated classifier if present on disk, else None."""
+        if cls.DEFAULT_MODEL_PATH.exists():
+            return cls.load(cls.DEFAULT_MODEL_PATH)
+        return None
+
+
+def fuse_lexical_and_embedding(
+    lex: ClassificationResult,
+    emb_probs: dict[str, float],
+    *,
+    min_emb_conf: float = 0.45,
+    override_high_lex_conf: float = 0.72,
+) -> ClassificationResult:
+    """Fuse deterministic lexical/URL rules with calibrated embedding class probabilities."""
+    if not emb_probs:
+        return lex
+    if lex.source == "url_section" and (
+        lex.category != "other" or lex.subcategory in ("sports", "entertainment")
+    ):
+        return lex
+
+    emb_cat = max(emb_probs, key=lambda lbl: (emb_probs[lbl], lbl != "other"))
+    emb_conf = round(float(emb_probs[emb_cat]), 4)
+
+    def _upgraded(cat: str, conf: float) -> ClassificationResult:
+        sub = lex.subcategory
+        if lex.content_type not in ("opinion", "editorial"):
+            if cat == "other":
+                sub = lex.subcategory
+            elif cat == "economy" and sub == "business":
+                sub = "business"
+            else:
+                sub = None
+        return ClassificationResult(
+            category=cat if cat in _NEWS_CATEGORY_SET else "other",
+            is_travel_alert=lex.is_travel_alert,
+            subcategory=sub,
+            content_type=lex.content_type,
+            confidence=conf,
+            source="embedding",
+        )
+
+    if lex.category == "other" and emb_cat != "other" and emb_conf >= min_emb_conf:
+        return _upgraded(emb_cat, emb_conf)
+
+    if (
+        lex.category != "other"
+        and lex.confidence < override_high_lex_conf
+        and emb_cat != lex.category
+        and emb_conf >= max(min_emb_conf + 0.12, lex.confidence + 0.08)
+    ):
+        return _upgraded(emb_cat, emb_conf)
+
+    if lex.category != "other" and emb_cat == lex.category:
+        return ClassificationResult(
+            category=lex.category,
+            is_travel_alert=lex.is_travel_alert,
+            subcategory=lex.subcategory,
+            content_type=lex.content_type,
+            confidence=max(lex.confidence, emb_conf),
+            source=lex.source,
+        )
+
+    return lex
 
 
 def resolve_cluster_classification(

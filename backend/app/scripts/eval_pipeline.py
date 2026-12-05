@@ -20,13 +20,20 @@ import json
 import random
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.pipeline.classifier import NEWS_CATEGORIES, classify_article
+from app.pipeline.classifier import (
+    NEWS_CATEGORIES,
+    ClassificationResult,
+    EmbeddingCategoryClassifier,
+    classify_article,
+    fuse_lexical_and_embedding,
+)
 from app.pipeline.event_time import extract_event_time_detailed
 from app.pipeline.geocoder import GeoGazetteer
 from app.pipeline.normalize import is_junk_section_page
@@ -81,7 +88,12 @@ def _run_event_time(
     return res.event_time, res.confidence, res.evidence
 
 
-def _run_classifier(record: dict[str, Any]) -> tuple[str, str | None, str]:
+def _run_classifier(
+    record: dict[str, Any],
+    *,
+    embedding: Sequence[float] | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
+) -> tuple[str, str | None, str]:
     """Call classify_article compatibly across v2.0 and v2.1 signatures."""
     sig = inspect.signature(classify_article)
     kwargs: dict[str, Any] = {}
@@ -97,13 +109,32 @@ def _run_classifier(record: dict[str, Any]) -> tuple[str, str | None, str]:
         str(record.get("body", "")),
         **kwargs,
     )
+    if (
+        isinstance(res, ClassificationResult)
+        and emb_classifier is not None
+        and emb_classifier.is_fitted
+        and embedding is not None
+        and len(embedding) == emb_classifier._dim
+    ):
+        res = fuse_lexical_and_embedding(
+            res,
+            emb_classifier.predict_proba(embedding),
+            min_emb_conf=emb_classifier.min_emb_conf,
+            override_high_lex_conf=emb_classifier.override_high_lex_conf,
+        )
     category = str(getattr(res, "category", "other"))
     subcategory = getattr(res, "subcategory", None)
     content_type = str(getattr(res, "content_type", "news"))
     return category, subcategory, content_type
 
 
-def predict_record(record: dict[str, Any], gazetteer: GeoGazetteer) -> EvalPrediction:
+def predict_record(
+    record: dict[str, Any],
+    gazetteer: GeoGazetteer,
+    *,
+    embedding: Sequence[float] | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
+) -> EvalPrediction:
     """Run event_time, geocoder, and classifier on a single gold/fixture record."""
     pub_raw = record.get("published_time") or "2026-11-26T10:00:00+06:00"
     published_dt = _parse_iso_bst(str(pub_raw))
@@ -114,7 +145,9 @@ def predict_record(record: dict[str, Any], gazetteer: GeoGazetteer) -> EvalPredi
         str(record.get("body", "")),
         language=str(record.get("language", "bn")),
     )
-    cat, subcat, ctype = _run_classifier(record)
+    cat, subcat, ctype = _run_classifier(
+        record, embedding=embedding, emb_classifier=emb_classifier
+    )
     return EvalPrediction(
         event_time=evt_dt.astimezone(BST) if evt_dt.tzinfo else evt_dt.replace(tzinfo=BST),
         event_time_confidence=evt_conf,
@@ -142,6 +175,9 @@ def _compute_binary_prf(tp: int, fp: int, fn: int) -> tuple[float, float, float]
 def evaluate_records(
     records: list[dict[str, Any]],
     gazetteer: GeoGazetteer | None = None,
+    *,
+    embeddings: Sequence[Sequence[float]] | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
 ) -> dict[str, Any]:
     """Run pipeline modules over records and compute per-field metrics & confusion matrix."""
     gz = gazetteer or GeoGazetteer.from_json()
@@ -173,8 +209,9 @@ def evaluate_records(
     ct_correct = 0
     ct_news_tp = ct_news_fp = ct_news_fn = 0
 
-    for rec in records:
-        pred = predict_record(rec, gz)
+    for idx, rec in enumerate(records):
+        vec = embeddings[idx] if embeddings is not None and idx < len(embeddings) else None
+        pred = predict_record(rec, gz, embedding=vec, emb_classifier=emb_classifier)
 
         # 1. Event time
         gold_et_raw = _normalize_optional_label(rec.get("gold_event_time"))
@@ -812,7 +849,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="all",
         help="Evaluate only records matching this split in --eval mode (default: all).",
     )
+    parser.add_argument(
+        "--use-embeddings",
+        action="store_true",
+        help="Fuse lexical classification with local bge-m3 ridge classifier in --eval mode.",
+    )
     return parser
+
+
+def _encode_for_eval(records: list[dict[str, Any]]) -> Any:
+    """Resolve embeddings from DB cache first, encoding only missing rows with bge-m3."""
+    from app.scripts.train_category_classifier import encode_records
+
+    return encode_records(records)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -845,7 +894,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.split != "all":
             records = [r for r in records if r.get("split") == args.split]
 
-    metrics = evaluate_records(records)
+    embeddings = None
+    emb_clf: EmbeddingCategoryClassifier | None = None
+    if args.use_embeddings and not args.smoke:
+        emb_clf = EmbeddingCategoryClassifier.load_default()
+        if emb_clf is not None and records:
+            embeddings = _encode_for_eval(records)
+
+    metrics = evaluate_records(records, embeddings=embeddings, emb_classifier=emb_clf)
     print(format_report(metrics))
     return 0
 

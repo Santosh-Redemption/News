@@ -40,6 +40,8 @@ ENGLISH_EXONYM_MAP: dict[str, str] = {
     "coxs bazar": "cox's bazar",
     "cox’s bazar": "cox's bazar",
     "dacca": "dhaka",
+    "ctg": "chattogram",
+    "bilaichhari": "belaichhari",
 }
 
 # Positional and explicit admin-cue weighting constants (§3.2).
@@ -549,11 +551,17 @@ _CAMPUS_EVENT_CUE_RE = re.compile(
             "সমাবেশ",
             "সংঘর্ষ",
             "উপাচার্য",
+            "উপাচার্যের",
             "প্রকৌশলী সমিতি",
             "রাজু ভাস্কর্য",
+            "বিএনসিসি",
+            "অলিম্পিয়াড",
+            "অলিম্পিয়াডের",
+            "পুরস্কার",
+            "ফেস্ট",
         )
     )
-    + r"|\b(?:campus|admission|hall|demonstration|protest|iba|"
+    + r"|\b(?:campus|admission|hall|demonstration|protest|iba|bncc|olympiad|fest|"
     r"migratory\s+birds|raju\s+sculpture)\b)",
     re.IGNORECASE | re.UNICODE,
 )
@@ -580,33 +588,64 @@ _FOREIGN_TITLE_RE = re.compile(
         re.escape(_bn_relaxed_key(normalize_bangla(w)))
         for w in (
             "পাকিস্তান",
-            "পাকিস্তানে",
             "পাকিস্তানেই",
             "ইরান",
-            "ইরানে",
             "আমেরিকা",
             "যুক্তরাষ্ট্র",
+            "ক্যারোলাইনা",
             "চীন",
-            "চীনে",
             "ভূমধ্যসাগর",
-            "ভূমধ্যসাগরে",
             "ইতালি",
-            "ইতালির",
             "তালেবান",
             "আফগানিস্তান",
             "ইউক্রেন",
             "রাশিয়া",
             "ইসরায়েল",
+            "ইসরাইল",
             "গাজা",
             "মস্কো",
             "ওয়াশিংটন",
             "তেহরান",
             "লন্ডন",
+            "ভারত",
+            "নয়াদিল্লি",
+            "দিল্লি",
+            "মুম্বাই",
+            "আসাম",
+            "তেলেঙ্গানা",
+            "দক্ষিণ কোরিয়া",
+            "উত্তর কোরিয়া",
+            "ফ্রান্স",
+            "নরওয়ে",
+            "ভেনেজুয়েলা",
+            "ইন্দোনেশিয়া",
+            "পাপুয়া",
+            "শ্রীলঙ্কা",
+            "কলম্বো",
+            "মঙ্গোলিয়া",
+            "ফিনল্যান্ড",
+            "জাপান",
+            "লিবিয়া",
+            "সৌদি",
+            "গঙ্গা",
+            "মালয়েশিয়া",
+            "সংযুক্ত আরব আমিরাত",
+            "কাতার",
+            "মিশর",
+            "নেপাল",
+            "ভুটান",
+            "মিয়ানমার",
+            "থাইল্যান্ড",
         )
     )
-    + r")(?![\u0980-\u09FF])|\b(?:iran|texas|pakistan|china|israel|ukraine|russia|"
-    r"us\s+forces|united\s+states|california|new\s+york|london|moscow|tehran|"
-    r"gaza|karachi|mediterranean)\b)",
+    + r")(?:"
+    + _bn_relaxed_key(normalize_bangla("ের|ে|র|য়|তে|কে"))
+    + r")?(?![\u0980-\u09FF])|\b(?:iran|texas|pakistan|china|israel|ukraine|russia|"
+    r"us\s+forces|united\s+states|california|new\s+york|north\s+carolina|"
+    r"south\s+korea|indonesia|papua|venezuela|norway|france|colombo|sri\s+lanka|"
+    r"assam|telangana|new\s+delhi|mumbai|libya|mongolia|finland|japan|saudi|"
+    r"ganges|nato|europe|india|myanmar|nepal|malaysia|qatar|dubai|egypt|"
+    r"london|moscow|tehran|gaza|karachi|mediterranean)\b)",
     re.IGNORECASE | re.UNICODE,
 )
 
@@ -1621,16 +1660,50 @@ class GeoGazetteer:
                     _record_ambiguous(self.thanas[t_indices[0]].name_en)
 
         # Aggregate landmark scores and add their weighted contributions to district_scores.
+        # Medical landmarks (hospitals) frequently act as secondary referral destinations for
+        # incidents in another district; suppress them when a competing outside district
+        # already appears in title/lead (base_score >= 2) or outweighs the hospital's district.
+        max_base_dist_score = max(base_district_scores.values(), default=0)
         landmark_scores: Counter[int] = Counter()
         landmark_max_alias_len: dict[int, int] = {}
         landmark_first_order: dict[int, int] = {}
         for lm_idx, weight, plen, order in landmark_hits:
+            lm = self.landmarks[lm_idx]
+            is_hospital = (
+                "hospital" in lm.name_en.lower()
+                or normalize_bangla("মেডিকেল") in normalize_bangla(lm.name_bn)
+            )
+            if is_hospital and base_district_scores:
+                other_dist_score = max(
+                    (sc for d_id, sc in base_district_scores.items() if d_id != lm.district_id),
+                    default=0,
+                )
+                own_dist_score = base_district_scores.get(lm.district_id, 0)
+                if other_dist_score >= 2 and other_dist_score >= own_dist_score:
+                    continue
+                if other_dist_score > 0 and max_base_dist_score > own_dist_score:
+                    continue
             landmark_scores[lm_idx] += weight
             if plen > landmark_max_alias_len.get(lm_idx, 0):
                 landmark_max_alias_len[lm_idx] = plen
             if lm_idx not in landmark_first_order:
                 landmark_first_order[lm_idx] = order
-            district_scores[self.landmarks[lm_idx].district_id] += weight
+            district_scores[lm.district_id] += weight
+
+        # Multi-district nationwide guard before sub-district localization when title has no BD hit.
+        if not title_had_bd_hit and len(base_district_scores) >= 3:
+            sorted_base = base_district_scores.most_common()
+            if sorted_base[0][1] < sorted_base[1][1] * 2:
+                return GeocodeResult(
+                    location_precision="National",
+                    district_id=None,
+                    upazila_id=None,
+                    landmark_id=None,
+                    resolved_landmark=None,
+                    coordinates=None,
+                    extracted_district_ids=[d for d, _ in sorted_base],
+                    ambiguous_upazilas=ambiguous_upazilas,
+                )
 
         all_district_ids = [d_id for d_id, _ in district_scores.most_common()]
         top_dist_score = district_scores[all_district_ids[0]] if all_district_ids else 0

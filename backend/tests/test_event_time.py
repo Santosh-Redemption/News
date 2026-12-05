@@ -551,3 +551,50 @@ def test_bangla_pm_and_bare_weekday_suppression_and_same_day_rollover() -> None:
     )
     assert res_sat.confidence == "high"
     assert res_sat.event_time == datetime(2026, 12, 5, 9, 0, tzinfo=BST)
+
+
+def test_batch2_event_time_calibration_regressions() -> None:
+    """Guard against bare header timestamps, 10:00ta substring, midnight rollback, & forecasts."""
+    pub = datetime(2026, 12, 4, 17, 45, tzinfo=BST)
+
+    # Bare leading English timestamp in body header must be masked.
+    res_hdr = extract_event_time_detailed(
+        "দ্রুত ফিরলেন তানভির",
+        "05 Dec 2026, 12:55 AM\nস্পোর্টস ডেস্ক প্রতিবেদক ম্যাচের গল্প লিখেছেন।",
+        datetime(2026, 12, 5, 1, 0, tzinfo=BST),
+    )
+    assert res_hdr.confidence == "fallback"
+
+    # "১০:০০টা থেকে" must not match trailing "০০টা থেকে" as 00:00.
+    res_zero = extract_event_time_detailed(
+        "কিআ মিটিং",
+        "১০:০০টা থেকে অনুষ্ঠান শুরু হবে।",
+        pub,
+    )
+    assert res_zero.confidence == "fallback"
+
+    # "গত রাত সাড়ে ১২টার দিকে" published at 5:45 PM Dec 4 -> 00:30 on Dec 4 (same date!).
+    res_mid = extract_event_time_detailed(
+        "পাবনায় জরিমানা",
+        "গত রাত সাড়ে ১২টার দিকে অভিযান চালিয়ে জরিমানা করা হয়।",
+        pub,
+    )
+    assert res_mid.confidence == "high"
+    assert res_mid.event_time == datetime(2026, 12, 4, 0, 30, tzinfo=BST)
+
+    # Bare weekday even with incident verb elsewhere -> fallback (keep for anchoring clocks only).
+    res_wd = extract_event_time_detailed(
+        "At least 62 killed in Indonesia's Papua riots since Tuesday, police say",
+        "Violent clashes continued in the province since Tuesday according to police.",
+        pub,
+    )
+    assert res_wd.confidence == "fallback"
+
+    # Weather forecast bulletin timestamp -> fallback.
+    res_bmd = extract_event_time_detailed(
+        "BMD predicts rains across Bangladesh",
+        "Met office forecast valid for 24 hours from 9:00am today predicts light rain.",
+        pub,
+    )
+    assert res_bmd.confidence == "fallback"
+

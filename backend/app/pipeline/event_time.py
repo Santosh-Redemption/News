@@ -262,7 +262,7 @@ _BN_CLOCK_RE = re.compile(
 # Negative lookahead (?![\u0980-\u09FF]) prevents matching "২০ টাকা", "১০ টার্মিনাল", etc.,
 # and requiring inflected টার/টায়, minutes, or a time cue prevents numeric counters ("৫টা বাস").
 _BN_BARE_CLOCK_RE = re.compile(
-    r"(?<![\u0980-\u09FF\d])(\d{1,2})[ \t]*"
+    r"(?<![\u0980-\u09FF\d:])(\d{1,2})[ \t]*"
     + r"(?:"
     + _norm(r"টা(?:র|য়)")
     + r"(?![\u0980-\u09FF])(?:[ \t]*(\d{1,2})[ \t]*"
@@ -282,6 +282,11 @@ _BN_BARE_CLOCK_RE = re.compile(
     + r"(?:[ \t]*(?:"
     + _norm(r"দিকে|নাগাদ")
     + r")(?![\u0980-\u09FF]))?",
+    re.UNICODE,
+)
+
+_PRECEDING_PERIOD_RE = re.compile(
+    rf"{_PERIOD_PATTERN}[^\n।!?]{{0,25}}$",
     re.UNICODE,
 )
 
@@ -614,6 +619,8 @@ _INCIDENT_VERBS_BN: tuple[str, ...] = tuple(
         "হামলা",
         "গুলিবিদ্ধ",
         "ছুরিকাঘাত",
+        "কুপিয়ে",
+        "গোলাগুলি",
         "খুন",
         "হত্যাকাণ্ড",
         "অপহরণ",
@@ -788,10 +795,64 @@ _STATEMENT_OR_CEREMONY_RE = re.compile(
             "প্রকাশ করেছে",
             "কারাদণ্ড",
             "সফর",
+            "হুঁশিয়ারি",
+            "শোক",
+            "আহ্বান",
+            "প্রতিবাদ",
+            "দাফন",
+            "জানাজা",
+            "মামলা",
+            "বিবৃতি",
+            "নির্বাচিত",
+            "নির্বাচন",
+            "সংলাপ",
+            "মোতায়েন",
+            "র‍্যালি",
         )
     )
     + r")(?![\u0980-\u09FF])|\b(?:said|told|stated|assured|remember|inaugurates|"
-    r"inaugurated|addressed|spoke|claimed|admits|defends)\b",
+    r"inaugurated|addressed|spoke|claimed|admits|defends|elected|condoles|"
+    r"warned|warns|urged|urges|stressed|deploys|deployed|recommends|"
+    r"dialogue|rally|funeral|buried)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_FORECAST_CUE_RE = re.compile(
+    r"(?<![\u0980-\u09FF])(?:"
+    + "|".join(
+        re.escape(_norm(c))
+        for c in ("আবহাওয়া অধিদপ্তর", "অধিদপ্তর", "থেকে আগামী", "থেকে পরবর্তী", "পূর্বাভাস")
+    )
+    + r")(?![\u0980-\u09FF])|\b(?:24 hours from|next 24 hours|predicts)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_SOCIAL_POST_CUE_RE = re.compile(
+    r"(?<![\u0980-\u09FF])(?:"
+    + "|".join(re.escape(_norm(c)) for c in ("ফেসবুক পোস্ট", "স্ট্যাটাস"))
+    + r")(?![\u0980-\u09FF])|\b(?:facebook post|posted on|wrote on facebook)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_SCHEDULE_PROGRAM_CUE_RE = re.compile(
+    r"(?<![\u0980-\u09FF])(?:"
+    + "|".join(
+        re.escape(_norm(c))
+        for c in (
+            "ভর্তি পরীক্ষা",
+            "শুরু শনিবার",
+            "শুরু রবিবার",
+            "শুরু সোমবার",
+            "শুরু মঙ্গলবার",
+            "শুরু বুধবার",
+            "শুরু বৃহস্পতিবার",
+            "শুরু শুক্রবার",
+            "মিটিং",
+        )
+    )
+    + r"|"
+    + _norm(r"থেকে[^\n।!?]{1,30}পর্যন্ত")
+    + r")(?![\u0980-\u09FF])|\b(?:admission test|free specialist consultations)\b",
     re.IGNORECASE | re.UNICODE,
 )
 
@@ -801,6 +862,12 @@ _BOILERPLATE_EN_PUB_RE = re.compile(
     r"\b(?:Published|Updated|Last\s+Updated)\s*:\s*"
     r"(?:\d{1,2}[ \t]+[A-Za-z]{3,9}[ \t]+\d{4}|\d{4}-\d{2}-\d{2})"
     r"(?:[ \t]*,?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?)?",
+    re.IGNORECASE,
+)
+_BOILERPLATE_EN_BARE_PUB_RE = re.compile(
+    r"(?:\b\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[A-Za-z]*[ \t]+\d{4}"
+    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[A-Za-z]*[ \t]+\d{1,2},?[ \t]+\d{4})"
+    r"[ \t]*,?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?",
     re.IGNORECASE,
 )
 _BOILERPLATE_BN_PUB_RE = re.compile(
@@ -950,11 +1017,16 @@ def _mask_boilerplate(text: str) -> str:
     if m_tail and m_tail.start() > max(80, int(len(masked) * 0.4)):
         masked = masked[: m_tail.start()] + _spaces(m_tail)
     masked = _BOILERPLATE_EN_PUB_RE.sub(_spaces, masked)
+    nl_pos = masked.find("\n")
+    if nl_pos != -1:
+        head_slice = masked[nl_pos + 1 : nl_pos + 121]
+        masked_head = _BOILERPLATE_EN_BARE_PUB_RE.sub(_spaces, head_slice)
+        if masked_head != head_slice:
+            masked = masked[: nl_pos + 1] + masked_head + masked[nl_pos + 121 :]
     masked = _BOILERPLATE_BN_PUB_RE.sub(_spaces, masked)
     masked = _BOILERPLATE_EPAPER_RE.sub(_spaces, masked)
     masked = _BOILERPLATE_BBC_READ_RE.sub(_spaces, masked)
     # Mask New Age style leading '●' breaking-news ticker segments.
-    nl_pos = masked.find("\n")
     if nl_pos != -1 and "●" in masked[nl_pos : nl_pos + 900]:
         first_bullet = masked.find("●", nl_pos)
         last_bullet = masked.rfind("●", nl_pos, nl_pos + 900)
@@ -1583,18 +1655,38 @@ def _score_candidate(
     elif has_incident_in_sent:
         score += 4.0
 
+    # Forecast / weather bulletin penalty
+    if _FORECAST_CUE_RE.search(sentence):
+        score -= 45.0
+
+    # Social media post timestamp penalty
+    if _SOCIAL_POST_CUE_RE.search(clause):
+        score -= 35.0
+
+    # Schedule / exam / medical camp / date-range program penalty when no incident verb
+    if not has_incident_in_clause and _SCHEDULE_PROGRAM_CUE_RE.search(sentence):
+        score -= 30.0
+
+    # Deep-body background story penalty
+    if sent_idx >= 5 or start > 900:
+        score -= 18.0
+    if start > 1150 and not has_incident_in_clause:
+        score -= 15.0
+
     # Mild penalty for press-briefing / reporting context when no incident verb is present.
     if not has_incident_in_clause and _REPORTING_CUE_RE.search(clause):
         score -= 5.0
 
-    # Suppress anchor-only (medium) candidates on speech/statement/ceremony sentences
-    # that contain no incident verb.
-    if (
-        confidence == "medium"
-        and not has_incident_in_sent
-        and _STATEMENT_OR_CEREMONY_RE.search(sentence)
-    ):
-        score -= 30.0
+    # Suppress anchor-only (medium) candidates on background/non-incident clauses.
+    if confidence == "medium":
+        if not has_incident_in_sent and _STATEMENT_OR_CEREMONY_RE.search(sentence):
+            score -= 30.0
+        if sent_idx >= 2:
+            score -= 25.0
+        if len(scan_text) > 160 and not has_incident_in_clause:
+            score -= 25.0
+        if has_paired_date and sent_idx >= 1 and _STATEMENT_OR_CEREMONY_RE.search(sentence):
+            score -= 35.0
 
     # Strong penalty for future/scheduling cues in the same clause or future dates.
     if is_future_date or _FUTURE_CUE_RE.search(clause):
@@ -1629,6 +1721,8 @@ def _build_datetime_with_date(
             )
             return base_dt, assoc_date.is_future or base_dt > published_bst + timedelta(minutes=5)
         candidate = published_bst.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if 0 <= hour < 4 and published_bst.hour >= 5:
+            return candidate, False
         return _apply_future_rollback(candidate, published_bst, force_previous_day=True), False
 
     if assoc_date is not None:
@@ -1844,6 +1938,10 @@ def _collect_all_candidates(
         if parsed is None:
             continue
         hour, minute, has_ampm = parsed
+        if not has_ampm:
+            s_start, s_end, s_idx = _locate_sentence(m.start(), sentences)
+            if s_idx >= 3 or (hour < 13 and not _INCIDENT_CUE_RE.search(scan_text[s_start:s_end])):
+                continue
         _register_time(
             m.start(),
             m.end(),
@@ -1858,11 +1956,30 @@ def _collect_all_candidates(
         if _overlaps_time(m.start(), m.end()):
             continue
         raw_hour = int(m.group(1))
+        if raw_hour == 0:
+            continue
         min_str = m.group(2) if m.group(2) is not None else m.group(3)
         minute = int(min_str) if min_str is not None else 0
-        if not (0 <= raw_hour <= 23 and 0 <= minute <= 59):
+        if not (1 <= raw_hour <= 23 and 0 <= minute <= 59):
             continue
-        _register_time(m.start(), m.end(), raw_hour, minute, "high", 36.0)
+        prefix_ctx = scan_text[max(0, m.start() - 25) : m.start()]
+        m_pre = _PRECEDING_PERIOD_RE.search(prefix_ctx)
+        if m_pre is not None:
+            anchor = _canonical_anchor(m_pre.group(1))
+            adj_hour = _apply_period_anchor(raw_hour, anchor)
+            force_prev = _norm("গত") in m_pre.group(1)
+        else:
+            adj_hour = raw_hour
+            force_prev = False
+        _register_time(
+            m.start(),
+            m.end(),
+            adj_hour,
+            minute,
+            "high",
+            36.0,
+            force_previous_day=force_prev,
+        )
 
     # 6. Period-of-day anchors (Bangla & English) -> medium confidence
     for m in _BN_ANCHOR_ONLY_RE.finditer(scan_text):
@@ -1903,7 +2020,7 @@ def _collect_all_candidates(
     # 7. Standalone date / relative-day / relative-hour candidates -> medium confidence
     pub_date = published_bst.date()
     for dm in date_matches:
-        if dm.is_today_only:
+        if dm.is_today_only or dm.is_weekday_without_modifier:
             continue
         if (dm.start, dm.end) in consumed_date_spans or _overlaps_time(dm.start, dm.end):
             continue
