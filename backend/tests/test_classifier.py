@@ -420,3 +420,58 @@ class TestResolveClusterClassification:
             ("economy", None, "news", 3, 0.50),
         ]
         assert resolve_cluster_classification(votes) == ("economy", "opinion", "opinion")
+
+
+class TestRealDataCalibration:
+    """Real-data calibration regression tests for keyword collisions and content_type."""
+
+    def test_airport_gold_seizure_is_crime_not_transport(self) -> None:
+        res_bn = classify_article(
+            "বিমানবন্দরে ফ্লাইটের ওয়াশরুম থেকে প্রায় ১০ কোটি টাকার স্বর্ণ উদ্ধার",
+            "শুল্ক গোয়েন্দারা অভিযান চালিয়ে স্বর্ণ উদ্ধার করেন।",
+        )
+        assert res_bn.category == "crime"
+
+        res_en = classify_article(
+            "Customs seize 47 gold bars at Dhaka airport",
+            "Airport customs officers seized smuggled gold bars from a flight.",
+        )
+        assert res_en.category == "crime"
+
+    def test_fire_and_gas_revenue_avoid_venue_collisions(self) -> None:
+        res_fire = classify_article(
+            "সিলেটে শপিংমলে আগুন: বুশরা সংকটাপন্ন",
+            "অগ্নিকাণ্ডে দগ্ধ রোগীকে মেডিকেল কলেজ হাসপাতালে চিকিৎসা দেওয়া হচ্ছে।",
+        )
+        assert res_fire.category == "weather_disaster"
+
+        res_gas = classify_article(
+            "সিলেট গ্যাস ফিল্ডসের আয় ২৭২৫ কোটি, সরকারি কোষাগারে জমা ৯০৬ কোটি",
+            "চলতি অর্থবছরে গ্যাস ফিল্ড কোম্পানিটি মুনাফা অর্জন করেছে।",
+        )
+        assert res_gas.category == "economy"
+
+    def test_expanded_politics_and_content_types(self) -> None:
+        res_pol = classify_article(
+            "BD, India discuss border management, pillar maintenance",
+            "BGB and BSF officials held bilateral border talks.",
+        )
+        assert res_pol.category == "politics"
+
+        res_analysis = classify_article(
+            "শেখ হাসিনার ফেরার ঘোষণা ঘিরে বাংলাদেশ-ভারত সীমান্তে কী পরিস্থিতি?",
+            "- পড়ার সময়: ৬ মিনিট\nসীমান্ত পরিস্থিতি নিয়ে বিস্তারিত বিশ্লেষণ।",
+        )
+        assert res_analysis.content_type == "analysis"
+
+        res_feature = classify_article(
+            "আরব দুনিয়ায় এআই যেভাবে ধর্মীয় দিকনির্দেশনায় ব্যবহার করা হচ্ছে",
+            "- পড়ার সময়: ৬ মিনিট\nবিস্তারিত ফিচার প্রতিবেদন।",
+        )
+        assert res_feature.content_type == "feature"
+
+        res_ed = classify_article(
+            "Govt must mend landslide preparedness gaps",
+            "Stronger early warning systems are urgently needed.",
+        )
+        assert res_ed.content_type == "editorial"

@@ -303,13 +303,17 @@ _BN_ANCHOR_ONLY_RE = re.compile(
     re.UNICODE,
 )
 
-# Explicit English clock time: "8:30 AM", "10:15 p.m.", "14:30", "8 pm"
+# Explicit English/Bangla-AM/PM clock time: "8:30 AM", "10:15 p.m.", "14:30", "8 pm", "৩:২২ পিএম"
 _EN_TIME_RE = re.compile(
     r"(?<!\d)(?:"
-    r"(\d{1,2}):(\d{2})(?!\d)(?:[ \t]*(a\.?m\.?|p\.?m\.?)(?![a-z]))?"
-    r"|(\d{1,2})[ \t]*(a\.?m\.?|p\.?m\.?)(?![a-z])"
+    r"(\d{1,2}):(\d{2})(?!\d)(?:[ \t]*(a\.?m\.?|p\.?m\.?|"
+    + _norm("এএম|পিএম")
+    + r")(?![a-z\u0980-\u09FF]))?"
+    r"|(\d{1,2})[ \t]*(a\.?m\.?|p\.?m\.?|"
+    + _norm("এএম|পিএম")
+    + r")(?![a-z\u0980-\u09FF])"
     r")",
-    re.IGNORECASE,
+    re.IGNORECASE | re.UNICODE,
 )
 
 _EN_ANCHOR_DEFAULTS: dict[str, tuple[int, int]] = {
@@ -758,6 +762,86 @@ _REPORTING_CUE_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
+# Speech, statement, or ceremonial verbs that indicate an anchor-only mention is not
+# a breaking-incident timestamp when no explicit clock time or incident verb is present.
+_STATEMENT_OR_CEREMONY_RE = re.compile(
+    r"(?<![\u0980-\u09FF])(?:"
+    + "|".join(
+        re.escape(_norm(c))
+        for c in (
+            "বলেন",
+            "বলেছেন",
+            "বলেছিলেন",
+            "জানান",
+            "জানিয়েছেন",
+            "আশ্বস্ত",
+            "সূচনা",
+            "উদ্বোধন",
+            "মন্তব্য",
+            "বক্তব্য",
+            "দাবি",
+            "বৈঠক",
+            "সাক্ষাৎ",
+            "সম্মেলন",
+            "সেমিনার",
+            "নির্দেশনা",
+            "প্রকাশ করেছে",
+            "কারাদণ্ড",
+            "সফর",
+        )
+    )
+    + r")(?![\u0980-\u09FF])|\b(?:said|told|stated|assured|remember|inaugurates|"
+    r"inaugurated|addressed|spoke|claimed|admits|defends)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+# Equal-length boilerplate masking regexes (applied strictly to scan_text after
+# normalize_bangla + digit translation so offsets into `combined` stay exact).
+_BOILERPLATE_EN_PUB_RE = re.compile(
+    r"\b(?:Published|Updated|Last\s+Updated)\s*:\s*"
+    r"(?:\d{1,2}[ \t]+[A-Za-z]{3,9}[ \t]+\d{4}|\d{4}-\d{2}-\d{2})"
+    r"(?:[ \t]*,?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?)?",
+    re.IGNORECASE,
+)
+_BOILERPLATE_BN_PUB_RE = re.compile(
+    r"(?<![\u0980-\u09FF])"
+    + _norm(r"(?:প্রকাশিত|আপডেট(?:েড)?)")
+    + r"\s*:\s*\d{1,2}[ \t]+(?:"
+    + _BN_GREG_MONTH_ALT
+    + r")[ \t]+\d{4}(?:[ \t]*\|[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:"
+    + _norm("পিএম|এএম")
+    + r"|a\.?m\.?|p\.?m\.?))?)?",
+    re.UNICODE | re.IGNORECASE,
+)
+_BOILERPLATE_JAGO_TAIL_RE = re.compile(
+    _norm(
+        r"(?:পাঠকপ্রিয়\s+অনলাইন\s+নিউজ\s+পোর্টাল\s+জাগোনিউজ২৪|"
+        r"জাগোনিউজ২৪\.কমে\s+লিখতে\s+পারেন)"
+    )
+    + r"[\s\S]*$",
+    re.UNICODE,
+)
+_BOILERPLATE_FOOTER_PUB_TAIL_RE = re.compile(
+    r"(?<![\u0980-\u09FF])"
+    + _norm(r"(?:প্রকাশিত|আপডেট(?:েড)?)")
+    + r"\s*:[\s\S]{0,360}$",
+    re.UNICODE,
+)
+_BOILERPLATE_EPAPER_RE = re.compile(
+    r"(?<=\n)[^\n]*(?:"
+    + _norm(r"ইপেপার|প্রথম\s+সংস্করণ")
+    + r"|e-?paper|Page\s*:\s*\d+)[^\n]*",
+    re.IGNORECASE | re.UNICODE,
+)
+_BOILERPLATE_BBC_READ_RE = re.compile(
+    _norm(r"(?:-\s*)?পড়ার\s*সময়\s*:\s*\d+\s*মিনিট"),
+    re.UNICODE,
+)
+_BOILERPLATE_TICKER_BULLET_RE = re.compile(
+    r"●[^●\n]{0,220}",
+    re.UNICODE,
+)
+
 # Sentence & clause splitters for positional scoring and localized cue windows.
 _SENT_SPLIT_RE = re.compile(
     r"(?:[।!?]+|\.(?!\d|m\b|p\b|a\b))(?:\s+|$)",
@@ -852,6 +936,35 @@ def _mask_outlet_names(text: str) -> str:
     """Replace Bangladeshi outlet names with equal-length spaces to preserve offsets."""
     masked = _BN_OUTLET_RE.sub(lambda m: " " * (m.end() - m.start()), text)
     masked = _EN_OUTLET_RE.sub(lambda m: " " * (m.end() - m.start()), masked)
+    return masked
+
+
+def _mask_boilerplate(text: str) -> str:
+    """Replace scraper publish headers, footers, and tickers with equal-length spaces."""
+    def _spaces(m: re.Match[str]) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
+
+    masked = _BOILERPLATE_JAGO_TAIL_RE.sub(_spaces, text)
+    # If a trailing প্রকাশিত: footer sits near the end of an article (>40% in), mask the tail.
+    m_tail = _BOILERPLATE_FOOTER_PUB_TAIL_RE.search(masked)
+    if m_tail and m_tail.start() > max(80, int(len(masked) * 0.4)):
+        masked = masked[: m_tail.start()] + _spaces(m_tail)
+    masked = _BOILERPLATE_EN_PUB_RE.sub(_spaces, masked)
+    masked = _BOILERPLATE_BN_PUB_RE.sub(_spaces, masked)
+    masked = _BOILERPLATE_EPAPER_RE.sub(_spaces, masked)
+    masked = _BOILERPLATE_BBC_READ_RE.sub(_spaces, masked)
+    # Mask New Age style leading '●' breaking-news ticker segments.
+    nl_pos = masked.find("\n")
+    if nl_pos != -1 and "●" in masked[nl_pos : nl_pos + 900]:
+        first_bullet = masked.find("●", nl_pos)
+        last_bullet = masked.rfind("●", nl_pos, nl_pos + 900)
+        if first_bullet != -1 and last_bullet != -1:
+            # Mask from after '\n' up through the last leading bullet item.
+            masked = (
+                masked[: nl_pos + 1]
+                + " " * (first_bullet - (nl_pos + 1))
+                + _BOILERPLATE_TICKER_BULLET_RE.sub(_spaces, masked[first_bullet:])
+            )
     return masked
 
 
@@ -1439,6 +1552,7 @@ def _score_candidate(
     sent_end: int,
     scan_text: str,
     *,
+    confidence: str = "high",
     is_future_date: bool = False,
     has_paired_date: bool = False,
 ) -> float:
@@ -1463,14 +1577,24 @@ def _score_candidate(
 
     # Boost nearness to incident verbs.
     has_incident_in_clause = bool(_INCIDENT_CUE_RE.search(clause))
+    has_incident_in_sent = bool(_INCIDENT_CUE_RE.search(sentence))
     if has_incident_in_clause:
         score += 10.0
-    elif _INCIDENT_CUE_RE.search(sentence):
+    elif has_incident_in_sent:
         score += 4.0
 
     # Mild penalty for press-briefing / reporting context when no incident verb is present.
     if not has_incident_in_clause and _REPORTING_CUE_RE.search(clause):
         score -= 5.0
+
+    # Suppress anchor-only (medium) candidates on speech/statement/ceremony sentences
+    # that contain no incident verb.
+    if (
+        confidence == "medium"
+        and not has_incident_in_sent
+        and _STATEMENT_OR_CEREMONY_RE.search(sentence)
+    ):
+        score -= 30.0
 
     # Strong penalty for future/scheduling cues in the same clause or future dates.
     if is_future_date or _FUTURE_CUE_RE.search(clause):
@@ -1520,7 +1644,12 @@ def _build_datetime_with_date(
             return base_dt, True
         if base_dt > published_bst + timedelta(minutes=5):
             if assoc_date.is_weekday_without_modifier:
-                # Weekday matched today, but clock time is still ahead -> previous week.
+                if (
+                    base_dt.date() == published_bst.date()
+                    and (base_dt - published_bst) <= timedelta(hours=18)
+                ):
+                    return base_dt, False
+                # Weekday matched today, but clock time is >18h ahead -> previous week.
                 return base_dt - timedelta(days=7), False
             return base_dt, True
         return base_dt, False
@@ -1559,6 +1688,10 @@ def _parse_en_clock(m: re.Match[str]) -> tuple[int, int, bool] | None:
 
     if ampm:
         norm_ampm = ampm.lower().replace(".", "")
+        if norm_ampm == _norm("এএম"):
+            norm_ampm = "am"
+        elif norm_ampm == _norm("পিএম"):
+            norm_ampm = "pm"
         if not (1 <= raw_hour <= 12):
             return None
         if norm_ampm == "am":
@@ -1620,6 +1753,7 @@ def _collect_all_candidates(
             s_start,
             s_end,
             scan_text,
+            confidence=confidence,
             is_future_date=is_future,
             has_paired_date=(
                 assoc_date is not None and not assoc_date.is_today_only and not assoc_date.is_future
@@ -1774,6 +1908,9 @@ def _collect_all_candidates(
         if (dm.start, dm.end) in consumed_date_spans or _overlaps_time(dm.start, dm.end):
             continue
         s_start, s_end, s_idx = _locate_sentence(dm.start, sentences)
+        sentence = scan_text[s_start:s_end]
+        if dm.relative_dt is None and not _INCIDENT_CUE_RE.search(sentence):
+            continue
         if dm.relative_dt is not None:
             dt = dm.relative_dt
             base_score = 24.0
@@ -1810,6 +1947,7 @@ def _collect_all_candidates(
             s_start,
             s_end,
             scan_text,
+            confidence="medium",
             is_future_date=dm.is_future,
         )
         candidates.append(_Candidate(dt, "medium", dm.start, dm.end, score))
@@ -1841,8 +1979,10 @@ def extract_event_time_detailed(
             span=None,
         )
 
-    # 1-to-1 digit translation + equal-length outlet masking preserves all offsets.
-    scan_text = _mask_outlet_names(combined.translate(_BN_DIGIT_TRANS))
+    # 1-to-1 digit translation + equal-length boilerplate & outlet masking preserves all offsets.
+    scan_text = _mask_outlet_names(
+        _mask_boilerplate(combined.translate(_BN_DIGIT_TRANS))
+    )
     candidates = _collect_all_candidates(scan_text, sentences, published_bst)
 
     valid = [c for c in candidates if c.score > _MIN_ACCEPT_SCORE]

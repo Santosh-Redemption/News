@@ -975,5 +975,75 @@
     ],
     "coordinates": [90.4214, 23.8203],
     "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000055",
+    "osm_id": "node/441298055",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "monument",
+    "name_en": "Raju Sculpture (Dhaka University)",
+    "name_bn": "রাজু ভাস্কর্য (ঢাকা বিশ্ববিদ্যালয়)",
+    "aliases_norm": [
+      "raju sculpture",
+      "raju memorial sculpture",
+      "tsc raju sculpture",
+      "রাজু ভাস্কর্য",
+      "টিএসসি রাজু ভাস্কর্য"
+    ],
+    "coordinates": [90.3953, 23.7336],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000056",
+    "osm_id": "way/550123056",
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "landmark_type": "university",
+    "name_en": "Rajshahi University Campus",
+    "name_bn": "রাজশাহী বিশ্ববিদ্যালয় ক্যাম্পাস",
+    "aliases_norm": [
+      "ru campus",
+      "rajshahi university campus",
+      "রাজশাহী বিশ্ববিদ্যালয় ক্যাম্পাস",
+      "রাবি ক্যাম্পাস"
+    ],
+    "coordinates": [88.6369, 24.3694],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000057",
+    "osm_id": "way/550123057",
+    "district_id": "BD2015",
+    "upazila_id": "BD20150037",
+    "landmark_type": "university",
+    "name_en": "Chattogram University Campus",
+    "name_bn": "চট্টগ্রাম বিশ্ববিদ্যালয় ক্যাম্পাস",
+    "aliases_norm": [
+      "cu campus",
+      "chattogram university campus",
+      "চবি ক্যাম্পাস",
+      "চবি",
+      "চট্টগ্রাম বিশ্ববিদ্যালয় ক্যাম্পাস"
+    ],
+    "coordinates": [91.7878, 22.4706],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000058",
+    "osm_id": "node/441298058",
+    "district_id": "BD4561",
+    "upazila_id": "BD45614000",
+    "landmark_type": "museum",
+    "name_en": "Zainul Abedin Sangrahashala (Mymensingh)",
+    "name_bn": "জয়নুল আবেদিন সংগ্রহশালা (ময়মনসিংহ)",
+    "aliases_norm": [
+      "zainul abedin museum",
+      "zainul abedin sangrahashala",
+      "জয়নুল সংগ্রহশালা",
+      "জয়নুল আবেদিন সংগ্রহশালা"
+    ],
+    "coordinates": [90.3991, 24.7568],
+    "license": "ODbL-1.0"
   }
 ]

@@ -32,7 +32,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import NewsArticle, Outlet
-from app.pipeline.normalize import normalize_bangla
+from app.pipeline.normalize import (
+    is_junk_section_page,
+    normalize_bangla,
+    strip_article_boilerplate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -759,7 +763,7 @@ async def _fetch_and_build_article(
     if extracted_title and (not cand.title or outlet.feed_type == "sitemap"):
         title = extracted_title.strip()
 
-    body = (extracted_body or "").strip()
+    body = strip_article_boilerplate(extracted_body or "")
 
     # Clean RSS/Google News snippet fallback when direct HTML is blocked/JS-gated/too short.
     if (blocked_or_failed or len(body) < 80) and outlet.feed_type in ("rss", "gnews_rss"):
@@ -772,7 +776,7 @@ async def _fetch_and_build_article(
         if blocked_or_failed:
             html_bytes = None
 
-    if not title or not body or len(body) < 20:
+    if not title or not body or len(body) < 20 or is_junk_section_page(title, body):
         return None
 
     published_time = cand.published_time

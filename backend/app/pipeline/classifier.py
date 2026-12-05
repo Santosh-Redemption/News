@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 
 import numpy as np
 
-from app.pipeline.normalize import normalize_bangla
+from app.pipeline.normalize import normalize_bangla, strip_article_boilerplate
 
 NEWS_CATEGORIES: tuple[str, ...] = (
     "transport",
@@ -98,6 +98,21 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "flight",
         "airport",
         "expressway",
+        "নৌকাডুবি",
+        "ফ্লাইওভার",
+        "উড়ালসড়ক",
+        "বিআরটিসি",
+        "ড্রাইভিং",
+        "মোটরসাইকেল",
+        "অটোরিকশা",
+        "যানবাহন",
+        "flyover",
+        "brtc",
+        "boat capsize",
+        "capsized",
+        "cargo plane",
+        "crash",
+        "driving",
     ),
     "weather_disaster": (
         "বন্যা",
@@ -120,6 +135,10 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "দুর্যোগ",
         "অগ্নিকাণ্ড",
         "আগুন",
+        "অগ্নিদগ্ধ",
+        "পুড়ে ছাই",
+        "দগ্ধ",
+        "জলবায়ু",
         "flood",
         "cyclone",
         "storm",
@@ -137,6 +156,12 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "disaster",
         "fire",
         "blaze",
+        "tunnel fire",
+        "climate",
+        "climate threats",
+        "wildfire",
+        "burnt",
+        "gutted",
     ),
     "civic": (
         "পানি সংকট",
@@ -189,6 +214,38 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "ইয়াবা",
         "অস্ত্র",
         "সংঘর্ষ",
+        "হামলা",
+        "গুলি",
+        "গুলিবিদ্ধ",
+        "ছুরিকাঘাত",
+        "জিম্মি",
+        "স্বর্ণ উদ্ধার",
+        "সোনা উদ্ধার",
+        "স্বর্ণ",
+        "সোনা",
+        "চোরাচালান",
+        "শুল্ক",
+        "কাস্টমস",
+        "রিমান্ড",
+        "কারাবন্দি",
+        "কারাগার",
+        "কারাদণ্ড",
+        "সাজা",
+        "জামিন",
+        "দুর্নীতি",
+        "দুদক",
+        "প্রতারণা",
+        "অপহরণ",
+        "নিখোঁজ",
+        "সন্ত্রাসী",
+        "জঙ্গি",
+        "সশস্ত্র",
+        "চুরি",
+        "চুরি হওয়া",
+        "বিস্ফোরণ",
+        "জব্দ",
+        "মুক্তিপণ",
+        "প্রাণ",
         "murder",
         "killed",
         "body recovered",
@@ -205,6 +262,36 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "clash",
         "fraud",
         "crime",
+        "seize",
+        "seized",
+        "smuggling",
+        "gold bars",
+        "customs",
+        "shooting",
+        "shot",
+        "stabbed",
+        "knife attack",
+        "hostage",
+        "hostages",
+        "militant",
+        "militants",
+        "ambush",
+        "remand",
+        "prison",
+        "jailed",
+        "sentenced",
+        "bail",
+        "corruption",
+        "kidnapped",
+        "abducted",
+        "theft",
+        "stolen",
+        "gunshot",
+        "bullet",
+        "bullet injuries",
+        "mugger",
+        "attack",
+        "critically injures",
     ),
     "economy": (
         "বাংলাদেশ ব্যাংক",
@@ -230,11 +317,40 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "পোশাক",
         "বাজারদর",
         "দ্রব্যমূল্য",
+        "আয়",
+        "সরকারি কোষাগার",
+        "কোষাগার",
+        "খনি",
+        "কয়লা",
+        "কৃষক",
+        "কৃষি",
+        "আলুবীজ",
+        "ফসল",
+        "বস্ত্র",
+        "শিল্প",
+        "ব্যবসা",
+        "বাণিজ্য",
+        "বাণিজ্যমন্ত্রী",
+        "মুনাফা",
+        "লোকসান",
+        "ভর্তুকি",
+        "জ্বালানি",
+        "বিদ্যুতের দাম",
+        "ক্রেতা",
+        "উৎপাদন",
+        "অবকাঠামো",
+        "পঞ্চবার্ষিক",
+        "মোবাইল ব্যাংকিং",
+        "গ্যাস ফিল্ড",
+        "ব্যাংকিং",
+        "স্বল্পোন্নত",
+        "এলডিসি",
         "bangladesh bank",
         "central bank",
         "monetary policy",
         "inflation",
         "export",
+        "exports",
         "import",
         "remittance",
         "forex",
@@ -249,9 +365,34 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "economic",
         "gdp",
         "garment",
+        "garments",
         "rmg",
         "tariff",
         "price hike",
+        "business",
+        "finance",
+        "mobile finance",
+        "ldc",
+        "ldc graduation",
+        "infrastructure",
+        "five-year plan",
+        "farmer",
+        "farmers",
+        "agriculture",
+        "crop",
+        "corporate",
+        "country director",
+        "market",
+        "trade",
+        "investment",
+        "fuel price",
+        "electricity price",
+        "textile",
+        "industry",
+        "profit",
+        "mining",
+        "coal",
+        "supply chain",
     ),
     "politics": (
         "নির্বাচন",
@@ -274,6 +415,43 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "মন্ত্রণালয়",
         "মন্ত্রণালয়",
         "নির্বাচনী",
+        "মন্ত্রী",
+        "প্রতিমন্ত্রী",
+        "স্বরাষ্ট্রমন্ত্রী",
+        "পররাষ্ট্রমন্ত্রী",
+        "তথ্যমন্ত্রী",
+        "আইনমন্ত্রী",
+        "অর্থমন্ত্রী",
+        "পরিবেশমন্ত্রী",
+        "রাষ্ট্রপতি",
+        "ডেপুটি স্পিকার",
+        "স্পিকার",
+        "সংসদ সদস্য",
+        "এমপি",
+        "সরকার",
+        "শেখ হাসিনা",
+        "হাসিনা",
+        "তারেক রহমান",
+        "তারেক",
+        "খালেদা জিয়া",
+        "আ.লীগ",
+        "ছাত্রলীগ",
+        "যুবলীগ",
+        "স্বেচ্ছাসেবক দল",
+        "ছাত্রদল",
+        "শিবির",
+        "ছাত্রশিবির",
+        "স্বৈরাচার",
+        "গণতন্ত্র",
+        "সীমান্ত",
+        "বিজিবি",
+        "কূটনীতি",
+        "রাষ্ট্রদূত",
+        "হোয়াইট হাউস",
+        "জাতিসংঘ",
+        "রোহিঙ্গা",
+        "বিচ্ছিন্নতাবাদী",
+        "কেএনএফ",
         "election",
         "parliament",
         "cabinet",
@@ -289,6 +467,29 @@ _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "hartal",
         "diplomat",
         "bilateral",
+        "minister",
+        "state minister",
+        "home minister",
+        "foreign minister",
+        "agriculture minister",
+        "defence adviser",
+        "pm",
+        "mp",
+        "government",
+        "govt",
+        "president",
+        "speaker",
+        "white house",
+        "united nations",
+        "human rights council",
+        "rohingya",
+        "border",
+        "bgb",
+        "bsf",
+        "opposition",
+        "ruling party",
+        "hegemonic",
+        "destabilise",
     ),
     "health": (
         "ডেঙ্গু",
@@ -459,6 +660,62 @@ _SUBCATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 _BUSINESS_CUES: tuple[str, ...] = _normalize_dedup_keywords(_RAW_BUSINESS_CUES)
 
 
+# Specificity weights for colliding action vs generic venue keywords (default = 1.0).
+_RAW_KEYWORD_WEIGHTS: dict[str, float] = {
+    # High-specificity action/event keywords
+    "স্বর্ণ উদ্ধার": 2.0,
+    "সোনা উদ্ধার": 2.0,
+    "চোরাচালান": 2.0,
+    "স্বর্ণ": 1.8,
+    "সোনা": 1.8,
+    "গুলিবিদ্ধ": 2.0,
+    "ছুরিকাঘাত": 2.0,
+    "হত্যা": 1.8,
+    "খুন": 1.8,
+    "মরদেহ": 1.6,
+    "লাশ": 1.6,
+    "জিম্মি": 2.0,
+    "অগ্নিকাণ্ড": 2.0,
+    "আগুন": 2.0,
+    "অগ্নিদগ্ধ": 1.8,
+    "সড়ক দুর্ঘটনা": 2.0,
+    "নৌকাডুবি": 2.0,
+    "gold bars": 2.0,
+    "customs": 1.8,
+    "seized": 1.8,
+    "seize": 1.8,
+    "smuggling": 2.0,
+    "murder": 1.8,
+    "shooting": 2.0,
+    "knife attack": 2.0,
+    "hostage": 2.0,
+    "hostages": 2.0,
+    "ambush": 1.8,
+    "fire": 2.0,
+    "blaze": 2.0,
+    "tunnel fire": 2.0,
+    "boat capsize": 2.0,
+    "cargo plane": 1.8,
+    # Generic venue/context words that frequently appear incidentally in other stories
+    "বিমানবন্দর": 0.6,
+    "airport": 0.6,
+    "বিমান": 0.6,
+    "ফ্লাইট": 0.6,
+    "flight": 0.6,
+    "হাসপাতাল": 0.6,
+    "hospital": 0.6,
+    "পুলিশ": 0.6,
+    "police": 0.6,
+    "গ্যাস": 0.6,
+    "শিক্ষার্থী": 0.6,
+    "student": 0.6,
+    "টাকা": 0.5,
+}
+_KEYWORD_WEIGHTS: dict[str, float] = {
+    normalize_bangla(k).lower(): v for k, v in _RAW_KEYWORD_WEIGHTS.items()
+}
+
+
 @dataclass(frozen=True, slots=True)
 class _KeywordIndex:
     """Pre-indexed O(T) lookup tables for single tokens and multi-word phrases."""
@@ -574,6 +831,7 @@ _ANALYSIS_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(normalize_bangla(pat), re.IGNORECASE)
     for pat in (
         r"(?:^\s*(?:\[\s*)?(?:বিশ্লেষণ|analysis|explainer|in-depth)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:বিশ্লেষণ|analysis|explainer)\s*$)",
+        r"(?:কী\s+পরিস্থিতি\?|কাজ\s+করবে\?|হঠাৎ\s+.+\s+কেন|^(?:why|how)\s+.+\?$|\b(?:window\s+of\s+opportunity|back\s+in\s+spotlight|perspective)\b)",
     )
 )
 
@@ -581,7 +839,29 @@ _FEATURE_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(normalize_bangla(pat), re.IGNORECASE)
     for pat in (
         r"(?:^\s*(?:\[\s*)?(?:ফিচার|বিশেষ\s+প্রতিবেদন|feature|special\s+report)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:ফিচার|feature)\s*$)",
+        r"(?:সরেজমিনে|হারিয়ে\s+যাচ্ছে|স্বপ্ন\s+দেখছেন|উপাখ্যান|সংসার\s+চালাচ্ছেন|সংগ্রহশালা|দুর্দশার\s+জীবন|কীভাবে\s+ছড়ায়|অর্থ\s+ও\s+দাবি|\bbuzzes\s+with\b)",
     )
+)
+
+_EDITORIAL_HEURISTIC_TITLE_RE = re.compile(
+    normalize_bangla(
+        r"(?:জরুরি(?:\|\d+)?\s*$|\bmust\s+(?:mend|ensure|act|stop|curb)\b|^protecting\s+trust\s+in\b)"
+    ),
+    re.IGNORECASE,
+)
+_BBC_READ_TIME_RE = re.compile(
+    normalize_bangla(r"পড়ার\s*সময়\s*:\s*\d+\s*মিনিট"),
+    re.UNICODE,
+)
+_QUOTED_ATTRIBUTION_RE = re.compile(
+    normalize_bangla(r"(?:বলেন|জানান|জানিয়েছেন|বলেছেন|\bsaid\b|\btold\b)"),
+    re.IGNORECASE | re.UNICODE,
+)
+_BREAKING_INCIDENT_TITLE_RE = re.compile(
+    normalize_bangla(
+        r"(?:নিহত|আহত|গ্রেপ্তার|গ্রেফতার|অগ্নিকাণ্ড|আগুন|উদ্ধার|সংঘর্ষ|\bkilled\b|\barrested\b|\bfire\b)"
+    ),
+    re.IGNORECASE | re.UNICODE,
 )
 
 # URL path segment & RSS category mappings for major Bangladesh outlets.
@@ -825,6 +1105,27 @@ def _score_index_tokens(
     index: _KeywordIndex,
 ) -> dict[str, int]:
     """Count distinct keyword hits per label in a single O(T) pass over tokens."""
+    matched = _collect_index_matches(tokens, index)
+    return {label: len(kws) for label, kws in matched.items()}
+
+
+def _score_index_tokens_weighted(
+    tokens: Sequence[str],
+    index: _KeywordIndex,
+) -> dict[str, float]:
+    """Sum specificity-weighted distinct keyword hits per label in one O(T) pass."""
+    matched = _collect_index_matches(tokens, index)
+    return {
+        label: sum(_KEYWORD_WEIGHTS.get(kw, 1.0) for kw in kws)
+        for label, kws in matched.items()
+    }
+
+
+def _collect_index_matches(
+    tokens: Sequence[str],
+    index: _KeywordIndex,
+) -> dict[str, set[str]]:
+    """Collect distinct matched keywords per label in a single O(T) pass over tokens."""
     matched: dict[str, set[str]] = defaultdict(set)
     n_tokens = len(tokens)
 
@@ -863,7 +1164,7 @@ def _score_index_tokens(
                                 for label, kw in phrase_hits:
                                     matched[label].add(kw)
 
-    return {label: len(kws) for label, kws in matched.items()}
+    return matched
 
 
 def _extract_url_section_tokens(url: str) -> list[str]:
@@ -1000,11 +1301,20 @@ def detect_content_type(
     if section_ct != "news":
         return section_ct
 
+    raw_body_norm = normalize_bangla(body)
+    has_bbc_read_time = bool(_BBC_READ_TIME_RE.search(raw_body_norm))
+
     title_norm = normalize_bangla(title)
-    body_norm = normalize_bangla(body)
+    body_norm = normalize_bangla(strip_article_boilerplate(body))
 
     if any(p.search(title_norm) for p in _EDITORIAL_TITLE_PATTERNS) or any(
         p.search(body_norm) for p in _EDITORIAL_BODY_PATTERNS
+    ):
+        return "editorial"
+
+    if (
+        _EDITORIAL_HEURISTIC_TITLE_RE.search(title_norm)
+        and not _QUOTED_ATTRIBUTION_RE.search(body_norm)
     ):
         return "editorial"
 
@@ -1016,7 +1326,17 @@ def detect_content_type(
     if any(p.search(title_norm) for p in _ANALYSIS_TITLE_PATTERNS):
         return "analysis"
 
+    if (
+        has_bbc_read_time
+        and "?" in title_norm
+        and not _BREAKING_INCIDENT_TITLE_RE.search(title_norm)
+    ):
+        return "analysis"
+
     if any(p.search(title_norm) for p in _FEATURE_TITLE_PATTERNS):
+        return "feature"
+
+    if has_bbc_read_time and not _BREAKING_INCIDENT_TITLE_RE.search(title_norm):
         return "feature"
 
     return "news"
@@ -1024,7 +1344,8 @@ def detect_content_type(
 
 def detect_travel_alert(title: str, body: str) -> bool:
     """Return True if title/body describes a roadblock, transit disruption, or closure."""
-    combined = normalize_bangla(f"{title}\n{body}")
+    clean_body = strip_article_boilerplate(body)
+    combined = normalize_bangla(f"{title}\n{clean_body}")
     return any(pattern.search(combined) for pattern in _TRAVEL_ALERT_PATTERNS)
 
 
@@ -1075,12 +1396,12 @@ def classify_article(
         )
 
     title_norm = normalize_bangla(title).lower()
-    body_norm = normalize_bangla(body).lower()
+    body_norm = normalize_bangla(strip_article_boilerplate(body)).lower()
     title_tokens = _TOKEN_STREAM_RE.findall(title_norm)
     body_tokens = _TOKEN_STREAM_RE.findall(body_norm)
 
-    title_counts = _score_index_tokens(title_tokens, _CATEGORY_INDEX)
-    body_counts = _score_index_tokens(body_tokens, _CATEGORY_INDEX)
+    title_counts = _score_index_tokens_weighted(title_tokens, _CATEGORY_INDEX)
+    body_counts = _score_index_tokens_weighted(body_tokens, _CATEGORY_INDEX)
 
     best_cat = "other"
     best_score = 0.0

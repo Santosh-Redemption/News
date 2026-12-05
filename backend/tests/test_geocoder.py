@@ -467,3 +467,58 @@ async def test_from_db_loads_thanas_seed_fallback() -> None:
     assert res.upazila_id == "BD30262500"
     assert res.locality_name_en == "Gulshan"
     assert res.locality_name_bn == "গুলশান"
+
+
+def test_real_data_geocoder_calibration(gazetteer: GeoGazetteer) -> None:
+    """Verify boilerplate stripping, common-noun upazila guard, রাজধানী, and foreign-title guard."""
+    # 1. New Age leading '●' ticker must be stripped so body in Iran resolves to National.
+    res_iran = gazetteer.geocode(
+        "US forces say struck over 80 targets in Iran",
+        (
+            "BGB, locals foil another BSF push-in bid in Chapainawabganj\n"
+            "● Gold prices rise after 4 consecutive reductions\n"
+            "US forces struck Iranian defense systems in the Strait of Hormuz."
+        ),
+        language="en",
+    )
+    assert res_iran.location_precision == "National"
+    assert res_iran.district_id is None
+
+    # 2. Common-noun upazilas ('বন্দর', 'বেড়া', 'বিরল', 'হাতিয়ার') must not false-trigger.
+    res_common = gazetteer.geocode(
+        "পোশাক সরবরাহে বিঘ্ন হবে না",
+        "বন্দর ব্যবহার ও শেয়ারবাজারে বিনিয়োগের বিরল হাতিয়ার হিসেবে বেড়া সুরক্ষা কাজ করবে।",
+    )
+    assert res_common.location_precision == "National"
+    assert res_common.upazila_id is None
+
+    # With explicit admin cue or parent district, common-noun upazilas still resolve cleanly.
+    res_bandar = gazetteer.geocode(
+        "নারায়ণগঞ্জের বন্দর উপজেলায় অগ্নিকাণ্ড",
+        "বন্দর এলাকায় একটি গুদামে আগুন লেগেছে।",
+    )
+    assert res_bandar.location_precision == "Upazila"
+    assert res_bandar.district_id == "BD3067"
+    assert res_bandar.upazila_id == "BD30670006"
+
+    # 3. 'রাজধানীতে' maps to Dhaka (BD3026), except when preceded by a foreign country.
+    res_rajdhani = gazetteer.geocode(
+        "রাজধানীতে ২৪ ঘণ্টায় গ্রেফতার ৪৭৪, মামলা ৪৮",
+        "রাজধানীর বিভিন্ন এলাকায় অভিযান চালিয়ে পুলিশ এদের গ্রেফতার করে।",
+    )
+    assert res_rajdhani.district_id == "BD3026"
+
+    res_foreign_cap = gazetteer.geocode(
+        "বিদেশি সংবাদ",
+        "ভারতের রাজধানী দিল্লিতে তাপপ্রবাহ চলছে।",
+    )
+    assert res_foreign_cap.location_precision == "National"
+    assert res_foreign_cap.district_id is None
+
+    # 4. Campus event in title keeps district while expert affiliation in body is scrubbed.
+    res_du = gazetteer.geocode(
+        "Dhaka University IBA admission test for 2026-27 academic year held",
+        "The Dhaka University IBA admission test was held across campus centers.",
+        language="en",
+    )
+    assert res_du.district_id == "BD3026"

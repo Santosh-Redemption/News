@@ -21,7 +21,7 @@ from app.db.repositories import (
     list_landmarks,
     list_upazilas,
 )
-from app.pipeline.normalize import normalize_bangla
+from app.pipeline.normalize import normalize_bangla, strip_article_boilerplate
 
 # Legacy English exonyms mapped to canonical geo_codes.json spellings.
 ENGLISH_EXONYM_MAP: dict[str, str] = {
@@ -87,29 +87,9 @@ _DATELINE_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Institutional, media, financial, and organizational stop-phrases scrubbed before
-# location scanning (§3.1) so they do not falsely inflate Dhaka/Chattogram counts.
-INSTITUTIONAL_STOP_PHRASES: tuple[str, ...] = (
-    # Universities & colleges containing district names
-    "university of dhaka",
-    "dhaka university",
-    "ঢাকা বিশ্ববিদ্যালয়",
-    "ঢাবি",
-    "dhaka college",
-    "ঢাকা কলেজ",
-    "chattogram university",
-    "university of chattogram",
-    "চট্টগ্রাম বিশ্ববিদ্যালয়",
-    "rajshahi university",
-    "university of rajshahi",
-    "রাজশাহী বিশ্ববিদ্যালয়",
-    "khulna university",
-    "খুলনা বিশ্ববিদ্যালয়",
-    "cumilla university",
-    "কুমিল্লা বিশ্ববিদ্যালয়",
-    "barishal university",
-    "বরিশাল বিশ্ববিদ্যালয়",
-    # Stock exchanges, banks, chambers
+# Always-scrubbed institutional, financial, and media phrases (§3.1).
+_ALWAYS_STOP_PHRASES: tuple[str, ...] = (
+    # Stock exchanges, banks, chambers, national agencies
     "dhaka stock exchange",
     "ঢাকা স্টক এক্সচেঞ্জ",
     "chattogram stock exchange",
@@ -126,41 +106,15 @@ INSTITUTIONAL_STOP_PHRASES: tuple[str, ...] = (
     "পদ্মা ব্যাংক",
     "meghna bank",
     "মেঘনা ব্যাংক",
+    "sylhet gas fields",
+    "সিলেট গ্যাস ফিল্ডস",
+    "সিলেট গ্যাস ফিল্ড",
     "dhaka chamber of commerce",
     "ঢাকা চেম্বার অব কমার্স",
     "ঢাকা চেম্বার",
     "chattogram chamber of commerce",
     "চট্টগ্রাম চেম্বার অব কমার্স",
     "চট্টগ্রাম চেম্বার",
-    # Police & utility agencies
-    "dhaka metropolitan police",
-    "ঢাকা মেট্রোপলিটন পুলিশ",
-    "ডিএমপি",
-    "dmp",
-    "chattogram metropolitan police",
-    "চট্টগ্রাম মেট্রোপলিটন পুলিশ",
-    "সিএমপি",
-    "cmp",
-    "rajshahi metropolitan police",
-    "রাজশাহী মেট্রোপলিটন পুলিশ",
-    "khulna metropolitan police",
-    "খুলনা মেট্রোপলিটন পুলিশ",
-    "sylhet metropolitan police",
-    "সিলেট মেট্রোপলিটন পুলিশ",
-    "barishal metropolitan police",
-    "বরিশাল মেট্রোপলিটন পুলিশ",
-    "rangpur metropolitan police",
-    "রংপুর মেট্রোপলিটন পুলিশ",
-    "gazipur metropolitan police",
-    "গাজীপুর মেট্রোপলিটন পুলিশ",
-    "dhaka wasa",
-    "ঢাকা ওয়াসা",
-    "chattogram wasa",
-    "চট্টগ্রাম ওয়াসা",
-    "khulna wasa",
-    "খুলনা ওয়াসা",
-    "rajshahi wasa",
-    "রাজশাহী ওয়াসা",
     "dhaka reporters unity",
     "ঢাকা রিপোর্টার্স ইউনিটি",
     "dhaka bar association",
@@ -170,27 +124,6 @@ INSTITUTIONAL_STOP_PHRASES: tuple[str, ...] = (
     "chattogram port",
     "চট্টগ্রাম বন্দর কর্তৃপক্ষ",
     "চট্টগ্রাম বন্দর",
-    # Education boards
-    "dhaka education board",
-    "dhaka board",
-    "ঢাকা শিক্ষা বোর্ড",
-    "ঢাকা বোর্ড",
-    "chattogram education board",
-    "চট্টগ্রাম শিক্ষা বোর্ড",
-    "rajshahi education board",
-    "রাজশাহী শিক্ষা বোর্ড",
-    "sylhet education board",
-    "সিলেট শিক্ষা বোর্ড",
-    "cumilla education board",
-    "কুমিল্লা শিক্ষা বোর্ড",
-    "barishal education board",
-    "বরিশাল শিক্ষা বোর্ড",
-    "jashore education board",
-    "যশোর শিক্ষা বোর্ড",
-    "dinajpur education board",
-    "দিনাজপুর শিক্ষা বোর্ড",
-    "mymensingh education board",
-    "ময়মনসিংহ শিক্ষা বোর্ড",
     # Media & news outlets containing place names
     "dhaka tribune",
     "ঢাকা ট্রিবিউন",
@@ -201,6 +134,8 @@ INSTITUTIONAL_STOP_PHRASES: tuple[str, ...] = (
     "dhaka times",
     "ঢাকা টাইমস",
     "dhaka courier",
+    "dhaka correspondent",
+    "ঢাকা প্রতিনিধি",
     "chattogram pratidin",
     "চট্টগ্রাম প্রতিদিন",
     "sylhet view",
@@ -243,6 +178,83 @@ INSTITUTIONAL_STOP_PHRASES: tuple[str, ...] = (
     "ফরচুন বরিশাল",
     "কুমিল্লা ভিক্টোরিয়ান্স",
     "দুর্বার রাজশাহী",
+)
+
+# Institutional affiliation phrases (universities, metropolitan police, utilities, boards).
+# Scrubbed when used as speaker/organizational affiliation, but preserved when an
+# explicit campus/local event cue appears (e.g., "Dhaka University IBA admission test").
+_AFFILIATION_STOP_PHRASES: tuple[str, ...] = (
+    "university of dhaka",
+    "dhaka university",
+    "ঢাকা বিশ্ববিদ্যালয়",
+    "ঢাবি",
+    "dhaka college",
+    "ঢাকা কলেজ",
+    "chattogram university",
+    "university of chattogram",
+    "চট্টগ্রাম বিশ্ববিদ্যালয়",
+    "rajshahi university",
+    "university of rajshahi",
+    "রাজশাহী বিশ্ববিদ্যালয়",
+    "khulna university",
+    "খুলনা বিশ্ববিদ্যালয়",
+    "cumilla university",
+    "কুমিল্লা বিশ্ববিদ্যালয়",
+    "barishal university",
+    "বরিশাল বিশ্ববিদ্যালয়",
+    "dhaka metropolitan police",
+    "ঢাকা মেট্রোপলিটন পুলিশ",
+    "ডিএমপি",
+    "dmp",
+    "chattogram metropolitan police",
+    "চট্টগ্রাম মেট্রোপলিটন পুলিশ",
+    "সিএমপি",
+    "cmp",
+    "rajshahi metropolitan police",
+    "রাজশাহী মেট্রোপলিটন পুলিশ",
+    "khulna metropolitan police",
+    "খুলনা মেট্রোপলিটন পুলিশ",
+    "sylhet metropolitan police",
+    "সিলেট মেট্রোপলিটন পুলিশ",
+    "barishal metropolitan police",
+    "বরিশাল মেট্রোপলিটন পুলিশ",
+    "rangpur metropolitan police",
+    "রংপুর মেট্রোপলিটন পুলিশ",
+    "gazipur metropolitan police",
+    "গাজীপুর মেট্রোপলিটন পুলিশ",
+    "dhaka wasa",
+    "ঢাকা ওয়াসা",
+    "chattogram wasa",
+    "চট্টগ্রাম ওয়াসা",
+    "khulna wasa",
+    "খুলনা ওয়াসা",
+    "rajshahi wasa",
+    "রাজশাহী ওয়াসা",
+    "dhaka education board",
+    "dhaka board",
+    "ঢাকা শিক্ষা বোর্ড",
+    "ঢাকা বোর্ড",
+    "chattogram education board",
+    "চট্টগ্রাম শিক্ষা বোর্ড",
+    "rajshahi education board",
+    "রাজশাহী শিক্ষা বোর্ড",
+    "sylhet education board",
+    "সিলেট শিক্ষা বোর্ড",
+    "cumilla education board",
+    "কুমিল্লা শিক্ষা বোর্ড",
+    "barishal education board",
+    "বরিশাল শিক্ষা বোর্ড",
+    "jashore education board",
+    "যশোর শিক্ষা বোর্ড",
+    "dinajpur education board",
+    "দিনাজপুর শিক্ষা বোর্ড",
+    "mymensingh education board",
+    "ময়মনসিংহ শিক্ষা বোর্ড",
+)
+
+INSTITUTIONAL_STOP_PHRASES: tuple[str, ...] = (
+    *_ALWAYS_STOP_PHRASES,
+    *_AFFILIATION_STOP_PHRASES,
 )
 
 # Sentence boundary regex and common abbreviations for splitting lead from rest of body.
@@ -429,11 +441,13 @@ def _validate_match_span(
     return None
 
 
-def _build_stop_phrase_automaton() -> _AhoCorasickAutomaton[bool]:
+def _build_stop_phrase_automaton(
+    phrases: tuple[str, ...],
+) -> _AhoCorasickAutomaton[bool]:
     """Build single-pass Aho-Corasick automaton for institutional stop-phrases."""
     ac: _AhoCorasickAutomaton[bool] = _AhoCorasickAutomaton()
     seen: set[str] = set()
-    for phrase in INSTITUTIONAL_STOP_PHRASES:
+    for phrase in phrases:
         norm = _bn_relaxed_key(normalize_bangla(phrase).lower())
         if norm and norm not in seen:
             seen.add(norm)
@@ -442,7 +456,159 @@ def _build_stop_phrase_automaton() -> _AhoCorasickAutomaton[bool]:
     return ac
 
 
-_STOP_PHRASE_AC = _build_stop_phrase_automaton()
+_ALWAYS_STOP_AC = _build_stop_phrase_automaton(_ALWAYS_STOP_PHRASES)
+_STOP_PHRASE_AC = _build_stop_phrase_automaton(INSTITUTIONAL_STOP_PHRASES)
+
+# Common-word upazila names that collide with everyday Bangla/English nouns unless
+# explicitly qualified by an admin cue ("উপজেলা"/"থানা") or parent district.
+_COMMON_WORD_UPAZILAS: frozenset[str] = frozenset(
+    _bn_relaxed_key(normalize_bangla(w)).lower()
+    for w in (
+        "বন্দর",
+        "bandar",
+        "বেড়া",
+        "bera",
+        "বিরল",
+        "birol",
+        "তালা",
+        "tala",
+        "লামা",
+        "lama",
+        "পলাশ",
+        "palash",
+        "জুরি",
+        "juri",
+        "সদর",
+        "sadar",
+        "হাতিয়া",
+        "hatiya",
+        "মেঘনা",
+        "meghna",
+        "তিতাস",
+        "titas",
+        "মদন",
+        "madan",
+        "বাঘা",
+        "bagha",
+    )
+)
+
+_RAJDHANI_KEY = _bn_relaxed_key(normalize_bangla("রাজধানী"))
+_FOREIGN_COUNTRY_PREFIX_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        re.escape(_bn_relaxed_key(normalize_bangla(c)))
+        for c in (
+            "ভারতের",
+            "ভারত",
+            "পাকিস্তানের",
+            "পাকিস্তান",
+            "ইরানের",
+            "ইরান",
+            "রাশিয়ার",
+            "রাশিয়া",
+            "চীনের",
+            "চীন",
+            "যুক্তরাষ্ট্রের",
+            "যুক্তরাষ্ট্র",
+            "আমেরিকার",
+            "ইউক্রেনের",
+            "ইসরায়েলের",
+            "আফগানিস্তানের",
+            "মিয়ানমারের",
+            "নেপালের",
+            "শ্রীলঙ্কার",
+            "ভুটানের",
+            "মালদ্বীপের",
+            "সৌদি",
+            "তুরস্কের",
+            "ফ্রান্সের",
+            "যুক্তরাজ্যের",
+            "জার্মানির",
+            "জাপানের",
+            "কোরিয়ার",
+            "থাইল্যান্ডের",
+            "মালয়েশিয়ার",
+            "ইন্দোনেশিয়ার",
+            "ইতালির",
+        )
+    )
+    + r")\s+$",
+    re.UNICODE,
+)
+
+_CAMPUS_EVENT_CUE_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        re.escape(_bn_relaxed_key(normalize_bangla(w)))
+        for w in (
+            "ক্যাম্পাস",
+            "ভর্তি পরীক্ষা",
+            "হল",
+            "বিক্ষোভ",
+            "সমাবেশ",
+            "সংঘর্ষ",
+            "উপাচার্য",
+            "প্রকৌশলী সমিতি",
+            "রাজু ভাস্কর্য",
+        )
+    )
+    + r"|\b(?:campus|admission|hall|demonstration|protest|iba|"
+    r"migratory\s+birds|raju\s+sculpture)\b)",
+    re.IGNORECASE | re.UNICODE,
+)
+_EXPERT_AFFIL_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        re.escape(_bn_relaxed_key(normalize_bangla(w)))
+        for w in (
+            "অধ্যাপক",
+            "শিক্ষক",
+            "গবেষক",
+            "সাবেক",
+            "প্রাক্তন",
+            "সেমিনার",
+            "সাক্ষাৎকার",
+        )
+    )
+    + r"|\b(?:professor|teacher|lecturer|researcher|economist|analyst|seminar)\b)",
+    re.IGNORECASE | re.UNICODE,
+)
+_FOREIGN_TITLE_RE = re.compile(
+    r"(?:(?<![\u0980-\u09FF])(?:"
+    + "|".join(
+        re.escape(_bn_relaxed_key(normalize_bangla(w)))
+        for w in (
+            "পাকিস্তান",
+            "পাকিস্তানে",
+            "পাকিস্তানেই",
+            "ইরান",
+            "ইরানে",
+            "আমেরিকা",
+            "যুক্তরাষ্ট্র",
+            "চীন",
+            "চীনে",
+            "ভূমধ্যসাগর",
+            "ভূমধ্যসাগরে",
+            "ইতালি",
+            "ইতালির",
+            "তালেবান",
+            "আফগানিস্তান",
+            "ইউক্রেন",
+            "রাশিয়া",
+            "ইসরায়েল",
+            "গাজা",
+            "মস্কো",
+            "ওয়াশিংটন",
+            "তেহরান",
+            "লন্ডন",
+        )
+    )
+    + r")(?![\u0980-\u09FF])|\b(?:iran|texas|pakistan|china|israel|ukraine|russia|"
+    r"us\s+forces|united\s+states|california|new\s+york|london|moscow|tehran|"
+    r"gaza|karachi|mediterranean)\b)",
+    re.IGNORECASE | re.UNICODE,
+)
 
 
 def _strip_bn_suffixes(token: str) -> list[str]:
@@ -478,19 +644,21 @@ def apply_english_exonyms(text_lower: str) -> str:
     return out
 
 
-def strip_institutional_phrases(text_norm_lower: str) -> str:
-    """Scrub institutional, media, and organization stop-phrases in a single AC pass."""
+def _scrub_with_automaton(
+    text_norm_lower: str,
+    ac: _AhoCorasickAutomaton[bool],
+) -> str:
+    """Scrub stop-phrases matched by `ac` in a single pass."""
     if not text_norm_lower:
         return text_norm_lower
     text_relaxed = _bn_relaxed_key(text_norm_lower)
     spans: list[tuple[int, int]] = []
-    for start, end, _pat, is_ascii in _STOP_PHRASE_AC.iter_matches(text_relaxed):
+    for start, end, _pat, is_ascii in ac.iter_matches(text_relaxed):
         valid_end = _validate_match_span(text_relaxed, start, end, is_ascii)
         if valid_end is not None:
             spans.append((start, valid_end))
     if not spans:
         return text_norm_lower
-    # Merge overlapping spans and replace with spaces to preserve boundaries.
     spans.sort()
     merged: list[tuple[int, int]] = [spans[0]]
     for s, e in spans[1:]:
@@ -509,6 +677,21 @@ def strip_institutional_phrases(text_norm_lower: str) -> str:
     if cursor < len(text_norm_lower):
         parts.append(text_norm_lower[cursor:])
     return "".join(parts)
+
+
+def strip_institutional_phrases(text_norm_lower: str) -> str:
+    """Scrub institutional, media, and organization stop-phrases in a single AC pass."""
+    return _scrub_with_automaton(text_norm_lower, _STOP_PHRASE_AC)
+
+
+def _strip_zone_stop_phrases(text_norm_lower: str, _zone_idx: int) -> str:
+    """Scrub always-stop phrases everywhere; scrub affiliation phrases unless local campus cue."""
+    if not text_norm_lower:
+        return text_norm_lower
+    relaxed = _bn_relaxed_key(text_norm_lower)
+    if _CAMPUS_EVENT_CUE_RE.search(relaxed) and not _EXPERT_AFFIL_RE.search(relaxed):
+        return _scrub_with_automaton(text_norm_lower, _ALWAYS_STOP_AC)
+    return _scrub_with_automaton(text_norm_lower, _STOP_PHRASE_AC)
 
 
 def _normalize_multiline(text: str) -> str:
@@ -725,15 +908,16 @@ class _AcPayload:
     value: Any
     pattern_len: int
     also_district: bool = False
+    is_common_word: bool = False
 
 
 @dataclass(slots=True)
 class _ZoneScanResult:
     division_scores: Counter[str] = field(default_factory=Counter)
     district_scores: Counter[str] = field(default_factory=Counter)
-    upazila_hits: list[tuple[list[UpazilaEntry], int, str | None, tuple[int, int, int]]] = (
-        field(default_factory=list)
-    )
+    upazila_hits: list[
+        tuple[list[UpazilaEntry], int, str | None, tuple[int, int, int], bool]
+    ] = field(default_factory=list)
     thana_hits: list[tuple[list[int], int, str | None, tuple[int, int, int]]] = field(
         default_factory=list
     )
@@ -741,9 +925,9 @@ class _ZoneScanResult:
 
 
 def _select_non_overlapping(
-    matches: list[tuple[int, int, int, Any, str | None]],
-) -> list[tuple[int, int, int, Any, str | None]]:
-    """Keep longest-span-first non-overlapping matches (start, end, pat_len, val, cue)."""
+    matches: list[tuple[Any, ...]],
+) -> list[tuple[Any, ...]]:
+    """Keep longest-span-first non-overlapping matches (start, end, pat_len, ...)."""
     if len(matches) <= 1:
         return matches
     ordered = sorted(
@@ -751,7 +935,7 @@ def _select_non_overlapping(
         key=lambda item: (item[1] - item[0], item[2], -item[0]),
         reverse=True,
     )
-    selected: list[tuple[int, int, int, Any, str | None]] = []
+    selected: list[tuple[Any, ...]] = []
     occupied: list[tuple[int, int]] = []
     for item in ordered:
         s, e = item[0], item[1]
@@ -897,6 +1081,9 @@ class GeoGazetteer:
             dist_patterns[name_en] = dist_id
         for name_bn, dist_id in self._dist_bn.items():
             dist_patterns[_bn_relaxed_key(name_bn)] = dist_id
+        # Map Bangla "রাজধানী" ("the capital") to Dhaka unless preceded by a foreign country.
+        if "BD3026" in self.districts:
+            dist_patterns[_RAJDHANI_KEY] = "BD3026"
         for pat, dist_id in dist_patterns.items():
             ac.add(pat, _AcPayload("district", pat.isascii(), dist_id, len(pat)))
 
@@ -915,7 +1102,14 @@ class GeoGazetteer:
             also_dist = pat in dist_patterns
             ac.add(
                 pat,
-                _AcPayload("upazila", pat.isascii(), entries, len(pat), also_dist),
+                _AcPayload(
+                    "upazila",
+                    pat.isascii(),
+                    entries,
+                    len(pat),
+                    also_dist,
+                    pat in _COMMON_WORD_UPAZILAS,
+                ),
             )
 
         # 4. Metro thanas / localities
@@ -1096,7 +1290,7 @@ class GeoGazetteer:
             return res
 
         text_relaxed = _bn_relaxed_key(text_norm_lower)
-        by_kind: dict[str, list[tuple[int, int, int, Any, str | None]]] = {
+        by_kind: dict[str, list[tuple[Any, ...]]] = {
             "division": [],
             "district": [],
             "upazila": [],
@@ -1108,35 +1302,68 @@ class GeoGazetteer:
             valid_end = _validate_match_span(text_relaxed, start, end, payload.is_ascii)
             if valid_end is None:
                 continue
+            if payload.kind == "district" and pat == _RAJDHANI_KEY:
+                prefix = text_relaxed[max(0, start - 32) : start]
+                if _FOREIGN_COUNTRY_PREFIX_RE.search(prefix):
+                    continue
             cue = _detect_admin_cue(text_relaxed, start, valid_end, pat)
             if payload.kind == "upazila" and payload.also_district and cue != "upazila":
                 # Skip bare upazila names identical to a district (e.g. Sherpur, Faridpur,
                 # Kishoreganj) unless explicitly qualified with an upazila admin cue.
                 continue
+            if payload.kind == "landmark" and zone_idx > 0:
+                lm = self.landmarks[payload.value]
+                lm_low = lm.name_en.lower()
+                if (
+                    "university" in lm_low
+                    or "buet" in lm_low
+                    or "বিশ্ববিদ্যালয়" in lm.name_bn
+                ):
+                    after_win = text_relaxed[valid_end : valid_end + 48]
+                    if _EXPERT_AFFIL_RE.search(after_win) and not _CAMPUS_EVENT_CUE_RE.search(
+                        after_win
+                    ):
+                        continue
             by_kind[payload.kind].append(
-                (start, valid_end, payload.pattern_len, payload.value, cue)
+                (
+                    start,
+                    valid_end,
+                    payload.pattern_len,
+                    payload.value,
+                    cue,
+                    payload.is_common_word,
+                )
             )
 
-        for _start, _end, _plen, div_id, _cue in _select_non_overlapping(by_kind["division"]):
+        for _start, _end, _plen, div_id, _cue, _cw in _select_non_overlapping(
+            by_kind["division"]
+        ):
             res.division_scores[div_id] += zone_weight
 
-        for _start, _end, _plen, dist_id, cue in _select_non_overlapping(by_kind["district"]):
+        for _start, _end, _plen, dist_id, cue, _cw in _select_non_overlapping(
+            by_kind["district"]
+        ):
             mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "district") else 1
             res.district_scores[dist_id] += zone_weight * mult
 
-        for start, end, _plen, entries, cue in _select_non_overlapping(by_kind["upazila"]):
+        for start, end, _plen, entries, cue, is_cw in _select_non_overlapping(
+            by_kind["upazila"]
+        ):
             mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "upazila") else 1
+            requires_parent = is_cw and cue not in ("upazila", "thana", "subadmin")
             res.upazila_hits.append(
-                (entries, zone_weight * mult, cue, (zone_idx, start, end))
+                (entries, zone_weight * mult, cue, (zone_idx, start, end), requires_parent)
             )
 
-        for start, end, _plen, thana_indices, cue in _select_non_overlapping(by_kind["thana"]):
+        for start, end, _plen, thana_indices, cue, _cw in _select_non_overlapping(
+            by_kind["thana"]
+        ):
             mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "thana") else 1
             res.thana_hits.append(
                 (thana_indices, zone_weight * mult, cue, (zone_idx, start, end))
             )
 
-        for idx, (_start, _end, plen, lm_idx, cue) in enumerate(
+        for idx, (_start, _end, plen, lm_idx, cue, _cw) in enumerate(
             _select_non_overlapping(by_kind["landmark"])
         ):
             mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "landmark") else 1
@@ -1175,7 +1402,7 @@ class GeoGazetteer:
     ) -> GeocodeResult:
         """Resolve article text to Exact, Upazila, District-wide, or National."""
         title_clean = strip_leading_dateline(normalize_bangla(title))
-        body_clean = strip_leading_dateline(_normalize_multiline(body))
+        body_clean = strip_leading_dateline(_normalize_multiline(strip_article_boilerplate(body)))
         lead_clean, rest_clean = _split_lead_and_rest(body_clean)
 
         zones: tuple[tuple[int, str, int], ...] = (
@@ -1187,29 +1414,58 @@ class GeoGazetteer:
         division_scores: Counter[str] = Counter()
         base_district_scores: Counter[str] = Counter()
         upazila_hits: list[
-            tuple[list[UpazilaEntry], int, str | None, tuple[int, int, int]]
+            tuple[list[UpazilaEntry], int, str | None, tuple[int, int, int], bool]
         ] = []
         thana_hits: list[tuple[list[int], int, str | None, tuple[int, int, int]]] = []
         landmark_hits: list[tuple[int, int, int, int]] = []
 
         order_offset = 0
+        title_had_bd_hit = False
         for zone_idx, zone_text, zone_weight in zones:
             if not zone_text:
                 continue
             z_lower = apply_english_exonyms(zone_text.lower())
-            z_scrubbed = strip_institutional_phrases(z_lower)
+            z_scrubbed = _strip_zone_stop_phrases(z_lower, zone_idx)
             scan = self._scan_zone(
                 z_scrubbed,
                 zone_idx=zone_idx,
                 zone_weight=zone_weight,
                 order_offset=order_offset,
             )
+            if zone_idx == 0:
+                title_had_bd_hit = bool(
+                    scan.division_scores
+                    or scan.district_scores
+                    or scan.upazila_hits
+                    or scan.thana_hits
+                    or scan.landmark_hits
+                )
             division_scores.update(scan.division_scores)
             base_district_scores.update(scan.district_scores)
             upazila_hits.extend(scan.upazila_hits)
             thana_hits.extend(scan.thana_hits)
             landmark_hits.extend(scan.landmark_hits)
             order_offset += len(scan.landmark_hits) + 1
+
+        # Foreign-title guard: international headline with zero Bangladesh places in title
+        # must resolve to National instead of latching onto passing body mentions.
+        if (
+            title_clean
+            and not title_had_bd_hit
+            and _FOREIGN_TITLE_RE.search(
+                _bn_relaxed_key(apply_english_exonyms(title_clean.lower()))
+            )
+        ):
+            return GeocodeResult(
+                location_precision="National",
+                district_id=None,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=None,
+                extracted_district_ids=[],
+                ambiguous_upazilas=[],
+            )
 
         # Optional lazy NER fallback only if rules matched nothing
         if (
@@ -1251,7 +1507,7 @@ class GeoGazetteer:
         drop_thana_spans: set[tuple[int, int, int]] = set()
 
         for span_key in shared_spans:
-            u_entries, _uw, u_cue, _ = upz_by_span[span_key]
+            u_entries, _uw, u_cue, _, _u_cw = upz_by_span[span_key]
             t_indices, _tw, t_cue, _ = thana_by_span[span_key]
             cue = u_cue or t_cue
             u_dist_best = max(
@@ -1297,7 +1553,16 @@ class GeoGazetteer:
 
         # Disambiguate upazila hits and track unresolved duplicates (§3.6).
         resolved_upazilas: Counter[str] = Counter()
-        for entries, weight, _cue, _span_key in filtered_upazila_hits:
+        for entries, weight, _cue, _span_key, requires_parent in filtered_upazila_hits:
+            if requires_parent:
+                # Common-noun upazilas (e.g. বন্দর/বেড়া/বিরল/হাতিয়া) require co-occurring
+                # parent district when no explicit admin cue was given.
+                valid_entries = [
+                    u for u in entries if base_district_scores.get(u.district_id, 0) > 0
+                ]
+                if not valid_entries:
+                    continue
+                entries = valid_entries
             if len(entries) == 1:
                 u = entries[0]
                 resolved_upazilas[u.id] += weight

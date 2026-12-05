@@ -485,3 +485,69 @@ def test_resolve_cluster_event_time_empty_raises() -> None:
     """Empty candidate sequence raises ValueError."""
     with pytest.raises(ValueError):
         resolve_cluster_event_time([])
+
+
+# --- Real-data calibration regression tests ---
+
+
+def test_boilerplate_publish_header_and_footer_masked() -> None:
+    """Published header & jagonews24 footer timestamps must not cause FPs."""
+    pub = datetime(2026, 12, 5, 16, 0, tzinfo=BST)
+
+    # bdnews24-en style header must not override the real 1:30 pm event time.
+    res_en = extract_event_time_detailed(
+        "PM inaugurates flyover",
+        "Published : 05 Dec 2026, 03:49 PM\nThe flyover collapse occurred at 1:30 pm.",
+        pub,
+    )
+    assert res_en.confidence == "high"
+    assert res_en.event_time == datetime(2026, 12, 5, 13, 30, tzinfo=BST)
+
+    # Pure policy story with Published header -> fallback (not high FP).
+    res_fp = extract_event_time_detailed(
+        "Policy statement",
+        "Published : 05 Dec 2026, 03:12 PM\nOfficial comments on national security.",
+        pub,
+    )
+    assert res_fp.confidence == "fallback"
+
+    # jagonews24 footer promo + timestamp must be masked completely.
+    res_jago = extract_event_time_detailed(
+        "ভূমি রেকর্ড নিয়ে প্রতিমন্ত্রীর বক্তব্য",
+        (
+            "প্রতিমন্ত্রী বলেন, নির্ভুল ভূমি রেকর্ড প্রয়োজন।\n"
+            "পাঠকপ্রিয় অনলাইন নিউজ পোর্টাল জাগোনিউজ২৪.কমে লিখতে পারেন আপনিও।\n"
+            "প্রকাশিত: ৫ ডিসেম্বর ২০২৬ | ৩:২২ পিএম\n"
+            "অন্য একটি ঘটনার খবর।"
+        ),
+        pub,
+    )
+    assert res_jago.confidence == "fallback"
+
+
+def test_bangla_pm_and_bare_weekday_suppression_and_same_day_rollover() -> None:
+    """Test Bangla পিএম, bare weekday without incident verb -> fallback, and same-day Sat 9am."""
+    pub = datetime(2026, 12, 5, 16, 0, tzinfo=BST)
+    res_pm = extract_event_time_detailed(
+        "অগ্নিকাণ্ড", "বিকেল ৩:২২ পিএম আগুন লাগে।", pub
+    )
+    assert res_pm.confidence == "high"
+    assert res_pm.event_time == datetime(2026, 12, 5, 15, 22, tzinfo=BST)
+
+    # Bare weekday in speech/statement without incident verb -> fallback.
+    res_speech = extract_event_time_detailed(
+        "পোশাক সরবরাহে বিঘ্ন হবে না, ক্রেতাদের আশ্বস্ত করলেন বাণিজ্যমন্ত্রী",
+        "শনিবার এক অনুষ্ঠানে বাণিজ্যমন্ত্রী এ কথা বলেন।",
+        pub,
+    )
+    assert res_speech.confidence == "fallback"
+
+    # Early morning Saturday article mentioning "শনিবার সকাল ৯টা" -> same day, not 7d prior.
+    pub_early_sat = datetime(2026, 12, 5, 0, 26, tzinfo=BST)
+    res_sat = extract_event_time_detailed(
+        "শনিবার ৪ ঘণ্টা বিদ্যুৎ থাকবে না যেসব এলাকায়",
+        "শনিবার সকাল ৯টা থেকে দুপুর ১টা পর্যন্ত বিদ্যুৎ সরবরাহ বন্ধ থাকবে।",
+        pub_early_sat,
+    )
+    assert res_sat.confidence == "high"
+    assert res_sat.event_time == datetime(2026, 12, 5, 9, 0, tzinfo=BST)
