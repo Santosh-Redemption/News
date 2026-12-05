@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import inspect
 import json
+import random
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -28,9 +29,13 @@ from zoneinfo import ZoneInfo
 from app.pipeline.classifier import NEWS_CATEGORIES, classify_article
 from app.pipeline.event_time import extract_event_time_detailed
 from app.pipeline.geocoder import GeoGazetteer
+from app.pipeline.normalize import is_junk_section_page
 
 BST = ZoneInfo("Asia/Dhaka")
 EVENT_TIME_TOLERANCE_MINUTES = 30
+_RARE_CATEGORIES = frozenset(
+    {"civic", "education", "health", "transport", "weather_disaster", "economy"}
+)
 
 
 @dataclass(slots=True)
@@ -488,29 +493,33 @@ def _smoke_fixture_records() -> list[dict[str, Any]]:
     ]
 
 
-async def export_stratified_sample(out_path: Path, limit: int) -> int:
-    """Export a stratified sample of real articles from PostgreSQL into a gold template JSONL."""
-    from sqlalchemy import select
+def _infer_body_quality(body_quality: str, url: str, body: str) -> str:
+    """Infer whether an exported record is a full article or short RSS/GNews snippet."""
+    if body_quality != "full":
+        return body_quality
+    if url.startswith("https://news.google.com/rss/articles/") or len(body.strip()) < 120:
+        return "snippet"
+    return "full"
 
-    from app.db.models import NewsArticle
-    from app.db.session import AsyncSessionLocal, engine
 
-    try:
-        async with AsyncSessionLocal() as session:
-            stmt = select(NewsArticle).order_by(NewsArticle.published_time.desc()).limit(
-                max(limit * 10, 3000)
-            )
-            rows = list((await session.execute(stmt)).scalars().all())
-    finally:
-        await engine.dispose()
+def _round_robin_stratified(
+    records: list[dict[str, Any]],
+    limit: int,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    """Sample round-robin across (language, outlet_id) buckets with deterministic shuffling."""
+    if limit <= 0 or not records:
+        return []
 
-    # Stratify round-robin by (language, outlet_id) so both languages and all outlets are covered.
-    buckets: dict[tuple[str, str], list[Any]] = defaultdict(list)
-    for art in rows:
-        buckets[(art.language, art.outlet_id)].append(art)
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        buckets[(str(rec.get("language", "")), str(rec.get("outlet_id", "")))].append(rec)
 
-    selected: list[Any] = []
     bucket_keys = sorted(buckets.keys())
+    for key in bucket_keys:
+        rng.shuffle(buckets[key])
+
+    selected: list[dict[str, Any]] = []
     idx = 0
     while len(selected) < limit and bucket_keys:
         next_keys: list[tuple[str, str]] = []
@@ -524,24 +533,168 @@ async def export_stratified_sample(out_path: Path, limit: int) -> int:
                     next_keys.append(key)
         bucket_keys = next_keys
         idx += 1
+    return selected
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as fh:
-        for art in selected:
-            pub_bst = (
-                art.published_time.astimezone(BST)
-                if art.published_time.tzinfo
-                else art.published_time.replace(tzinfo=BST)
+
+def select_targeted_records(
+    records: list[dict[str, Any]],
+    *,
+    limit: int,
+    holdout: int = 0,
+    seed: int = 42,
+    gazetteer: GeoGazetteer | None = None,
+) -> list[dict[str, Any]]:
+    """Select an unbiased blind `test` holdout plus a targeted `dev` calibration set."""
+    clean = [
+        rec
+        for rec in records
+        if not is_junk_section_page(str(rec.get("title", "")), str(rec.get("body", "")))
+    ]
+    if not clean or limit <= 0:
+        return []
+
+    rng = random.Random(seed)
+    gz = gazetteer or GeoGazetteer.from_json()
+
+    selected_ids: set[str] = set()
+    test_records: list[dict[str, Any]] = []
+    if holdout > 0:
+        test_limit = min(holdout, limit, len(clean))
+        for rec in _round_robin_stratified(clean, test_limit, rng):
+            aid = str(rec["article_id"])
+            if aid in selected_ids:
+                continue
+            selected_ids.add(aid)
+            tagged = dict(rec)
+            tagged["split"] = "test"
+            test_records.append(tagged)
+
+    dev_limit = min(max(0, limit - len(test_records)), len(clean) - len(test_records))
+    remaining = [rec for rec in clean if str(rec["article_id"]) not in selected_ids]
+
+    rare_or_non_news: list[dict[str, Any]] = []
+    full_body_rest: list[dict[str, Any]] = []
+    time_or_upazila_rest: list[dict[str, Any]] = []
+    fallback_rest: list[dict[str, Any]] = []
+
+    for rec in remaining:
+        pred = predict_record(rec, gz)
+        if pred.category in _RARE_CATEGORIES or pred.content_type != "news":
+            rare_or_non_news.append(rec)
+        elif rec.get("body_quality") == "full":
+            full_body_rest.append(rec)
+        elif pred.event_time_confidence != "fallback" or pred.upazila_id is not None:
+            time_or_upazila_rest.append(rec)
+        else:
+            fallback_rest.append(rec)
+
+    def _shuffle_full_first(bucket: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        full = [r for r in bucket if r.get("body_quality") == "full"]
+        snip = [r for r in bucket if r.get("body_quality") != "full"]
+        rng.shuffle(full)
+        rng.shuffle(snip)
+        return full + snip
+
+    dev_records: list[dict[str, Any]] = []
+
+    def _take_from(items: list[dict[str, Any]]) -> None:
+        for rec in items:
+            if len(dev_records) >= dev_limit:
+                break
+            aid = str(rec["article_id"])
+            if aid in selected_ids:
+                continue
+            selected_ids.add(aid)
+            tagged = dict(rec)
+            tagged["split"] = "dev"
+            dev_records.append(tagged)
+
+    for bucket in (rare_or_non_news, full_body_rest, time_or_upazila_rest):
+        _take_from(_shuffle_full_first(bucket))
+
+    if len(dev_records) < dev_limit:
+        leftovers = [r for r in fallback_rest if str(r["article_id"]) not in selected_ids]
+        need = dev_limit - len(dev_records)
+        _take_from(_round_robin_stratified(leftovers, need, rng))
+
+    combined = dev_records + test_records
+    rng.shuffle(combined)
+    return combined
+
+
+def _load_excluded_ids(exclude_paths: list[Path] | None) -> set[str]:
+    excluded: set[str] = set()
+    for path in exclude_paths or []:
+        if not path.exists():
+            continue
+        for rec in load_jsonl(path):
+            aid = rec.get("article_id")
+            if aid:
+                excluded.add(str(aid))
+    return excluded
+
+
+async def export_stratified_sample(
+    out_path: Path,
+    limit: int,
+    *,
+    exclude_paths: list[Path] | None = None,
+    targeted: bool = False,
+    holdout: int = 0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Export a stratified (or targeted + holdout) real-article sample to a gold template JSONL."""
+    from sqlalchemy import select
+
+    from app.db.models import NewsArticle, NewsCluster
+    from app.db.session import AsyncSessionLocal, engine
+
+    excluded_ids = _load_excluded_ids(exclude_paths)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            mock_cids = set(
+                (
+                    await session.execute(
+                        select(NewsCluster.id).where(NewsCluster.is_seeded_mock.is_(True))
+                    )
+                )
+                .scalars()
+                .all()
             )
-            record = {
-                "article_id": str(art.id),
+            stmt = select(NewsArticle).order_by(NewsArticle.published_time.desc())
+            if not exclude_paths and not targeted:
+                stmt = stmt.limit(max(limit * 10, 3000))
+            rows = list((await session.execute(stmt)).scalars().all())
+    finally:
+        await engine.dispose()
+
+    candidates: list[dict[str, Any]] = []
+    for art in rows:
+        aid = str(art.id)
+        if aid in excluded_ids:
+            continue
+        if art.cluster_id is not None and art.cluster_id in mock_cids:
+            continue
+        body_text = art.body or ""
+        if is_junk_section_page(art.title, body_text):
+            continue
+        pub_bst = (
+            art.published_time.astimezone(BST)
+            if art.published_time.tzinfo
+            else art.published_time.replace(tzinfo=BST)
+        )
+        raw_bq = str(getattr(art, "body_quality", "full") or "full")
+        candidates.append(
+            {
+                "article_id": aid,
                 "outlet_id": art.outlet_id,
                 "language": art.language,
                 "url": art.url,
                 "title": art.title,
-                "body": art.body,
+                "body": body_text,
                 "published_time": pub_bst.isoformat(),
-                "body_quality": getattr(art, "body_quality", "full"),
+                "body_quality": _infer_body_quality(raw_bq, art.url, body_text),
                 "rss_categories": list(getattr(art, "rss_categories", []) or []),
                 "gold_event_time": None,
                 "gold_district_id": None,
@@ -549,9 +702,44 @@ async def export_stratified_sample(out_path: Path, limit: int) -> int:
                 "gold_category": None,
                 "gold_content_type": None,
             }
+        )
+
+    rng = random.Random(seed)
+    if targeted:
+        selected = select_targeted_records(candidates, limit=limit, holdout=holdout, seed=seed)
+    else:
+        selected = _round_robin_stratified(candidates, limit, rng)
+        if holdout > 0:
+            test_count = min(holdout, len(selected))
+            tagged_selected: list[dict[str, Any]] = []
+            for idx, rec in enumerate(selected):
+                tagged = dict(rec)
+                tagged["split"] = "test" if idx < test_count else "dev"
+                tagged_selected.append(tagged)
+            rng.shuffle(tagged_selected)
+            selected = tagged_selected
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as fh:
+        for record in selected:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    return len(selected)
+    lang_counts = Counter(str(r.get("language", "")) for r in selected)
+    full_count = sum(1 for r in selected if r.get("body_quality") == "full")
+    snip_count = len(selected) - full_count
+    dev_count = sum(1 for r in selected if r.get("split") == "dev")
+    test_count = sum(1 for r in selected if r.get("split") == "test")
+    outlet_count = len({str(r.get("outlet_id", "")) for r in selected})
+
+    return {
+        "count": len(selected),
+        "dev": dev_count,
+        "test": test_count,
+        "full_body": full_count,
+        "snippet": snip_count,
+        "languages": dict(lang_counts),
+        "outlets": outlet_count,
+    }
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -593,6 +781,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=300,
         help="Maximum articles to export in --export mode (default: 300).",
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        type=Path,
+        default=None,
+        metavar="JSONL",
+        help="Exclude article_ids already present in an existing JSONL (repeatable).",
+    )
+    parser.add_argument(
+        "--targeted",
+        action="store_true",
+        help="Prioritize rare categories, full bodies, and non-fallback times/upazilas in dev.",
+    )
+    parser.add_argument(
+        "--holdout",
+        type=int,
+        default=0,
+        help="Reserve N unbiased stratified articles tagged with split='test' (default: 0).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic sampling and split interleaving (default: 42).",
+    )
+    parser.add_argument(
+        "--split",
+        choices=["all", "dev", "test"],
+        default="all",
+        help="Evaluate only records matching this split in --eval mode (default: all).",
+    )
     return parser
 
 
@@ -601,14 +820,30 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.export is not None:
-        count = asyncio.run(export_stratified_sample(args.export, limit=max(1, args.limit)))
-        print(f"Exported {count} stratified articles to {args.export}")
+        summary = asyncio.run(
+            export_stratified_sample(
+                args.export,
+                limit=max(1, args.limit),
+                exclude_paths=args.exclude,
+                targeted=args.targeted,
+                holdout=max(0, args.holdout),
+                seed=args.seed,
+            )
+        )
+        print(
+            f"Exported {summary['count']} articles to {args.export} "
+            f"(dev={summary['dev']}, test={summary['test']}, "
+            f"full={summary['full_body']}, snippet={summary['snippet']}, "
+            f"languages={summary['languages']}, outlets={summary['outlets']})"
+        )
         return 0
 
     if args.smoke:
         records = _smoke_fixture_records()
     else:
         records = load_jsonl(args.eval)
+        if args.split != "all":
+            records = [r for r in records if r.get("split") == args.split]
 
     metrics = evaluate_records(records)
     print(format_report(metrics))
