@@ -1,0 +1,389 @@
+"""SQLAlchemy 2.0 + GeoAlchemy2 + pgvector ORM models for Aparajeyo News."""
+
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+from geoalchemy2 import Geometry
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    LargeBinary,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    """Declarative base for all news database models."""
+
+
+class Division(Base):
+    """Bangladesh ADM1 division from HDX COD-AB geo_codes.json."""
+
+    __tablename__ = "divisions"
+
+    id: Mapped[str] = mapped_column(String(4), primary_key=True)
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    centroid: Mapped[Any] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=False
+    )
+
+
+class District(Base):
+    """Bangladesh ADM2 district from HDX COD-AB geo_codes.json."""
+
+    __tablename__ = "districts"
+
+    id: Mapped[str] = mapped_column(String(6), primary_key=True)
+    division_id: Mapped[str] = mapped_column(
+        String(4), ForeignKey("divisions.id"), nullable=False
+    )
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    centroid: Mapped[Any] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=False
+    )
+    dc_office_geom: Mapped[Any] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=False
+    )
+    area_sqkm: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+
+
+class Upazila(Base):
+    """Bangladesh ADM3 upazila or city corporation from HDX COD-AB geo_codes.json."""
+
+    __tablename__ = "upazilas"
+    __table_args__ = (
+        CheckConstraint(
+            "type IN ('upazila','city_corporation')",
+            name="ck_upazilas_type",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(10), primary_key=True)
+    district_id: Mapped[str] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=False
+    )
+    division_id: Mapped[str] = mapped_column(
+        String(4), ForeignKey("divisions.id"), nullable=False
+    )
+    type: Mapped[str] = mapped_column(String(20), nullable=False)
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    centroid: Mapped[Any] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=False
+    )
+    area_sqkm: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+
+
+class GazetteerLandmark(Base):
+    """ODbL-1.0 / CC-BY-4.0 attributed landmarks for Exact-precision geocoding."""
+
+    __tablename__ = "gazetteer_landmarks"
+    __table_args__ = (
+        CheckConstraint(
+            "license IN ('ODbL-1.0','CC-BY-4.0')",
+            name="ck_gazetteer_landmarks_license",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    osm_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    district_id: Mapped[str] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=False
+    )
+    upazila_id: Mapped[str | None] = mapped_column(
+        String(10), ForeignKey("upazilas.id"), nullable=True
+    )
+    landmark_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    aliases_norm: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
+    geom: Mapped[Any] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=False
+    )
+    license: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default="ODbL-1.0"
+    )
+
+
+class Outlet(Base):
+    """Bangladeshi news outlet metadata and poller state."""
+
+    __tablename__ = "outlets"
+    __table_args__ = (
+        CheckConstraint(
+            "feed_type IN ('rss','sitemap','gnews_rss')",
+            name="ck_outlets_feed_type",
+        ),
+        CheckConstraint("tier IN (1,2,3)", name="ck_outlets_tier"),
+        CheckConstraint("language IN ('bn','en')", name="ck_outlets_language"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    domain: Mapped[str] = mapped_column(Text, nullable=False)
+    feed_url: Mapped[str] = mapped_column(Text, nullable=False)
+    feed_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    tier: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    language: Mapped[str] = mapped_column(String(2), nullable=False)
+    poll_interval_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="15"
+    )
+    rate_limit_rpm: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="10"
+    )
+    last_polled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_etag: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(Text, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="true"
+    )
+
+
+class NewsCluster(Base):
+    """Clustered bilingual news event with deterministic Trust Score and provenance."""
+
+    __tablename__ = "news_clusters"
+    __table_args__ = (
+        CheckConstraint(
+            "location_precision IN ('Exact','Upazila','District-wide','National')",
+            name="ck_news_clusters_location_precision",
+        ),
+        CheckConstraint(
+            "category IN ('transport','weather_disaster','civic','crime',"
+            "'economy','politics','health','education','other')",
+            name="ck_news_clusters_category",
+        ),
+        CheckConstraint(
+            "event_time_confidence IN ('high','medium','fallback')",
+            name="ck_news_clusters_event_time_confidence",
+        ),
+        CheckConstraint(
+            "(location_precision = 'National' AND district_id IS NULL "
+            "AND upazila_id IS NULL AND resolved_landmark IS NULL AND geom IS NULL) "
+            "OR (location_precision != 'National' AND district_id IS NOT NULL "
+            "AND geom IS NOT NULL)",
+            name="ck_news_clusters_national_vs_localized",
+        ),
+        CheckConstraint(
+            "(location_precision = 'Exact') = (resolved_landmark IS NOT NULL)",
+            name="ck_news_clusters_exact_landmark",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    parent_cluster_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("news_clusters.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    district_id: Mapped[str | None] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=True
+    )
+    upazila_id: Mapped[str | None] = mapped_column(
+        String(10), ForeignKey("upazilas.id"), nullable=True
+    )
+    location_precision: Mapped[str] = mapped_column(String(20), nullable=False)
+    resolved_landmark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    geom: Mapped[Any | None] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=True
+    )
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    is_travel_alert: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    event_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    event_time_confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    published_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    headline_en: Mapped[str] = mapped_column(Text, nullable=False)
+    headline_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_en: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    trust_score: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    centroid_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    is_seeded_mock: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    current_revision_no: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="1"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class NewsArticle(Base):
+    """Ingested raw article with zstd HTML archive, MinHash signature, and embedding."""
+
+    __tablename__ = "news_articles"
+    __table_args__ = (
+        CheckConstraint(
+            "pipeline_status IN ('ingested','embedded','completed','failed')",
+            name="ck_news_articles_pipeline_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    outlet_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("outlets.id"), nullable=False
+    )
+    url: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    title_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    body_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_html_zstd: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    language: Mapped[str] = mapped_column(String(2), nullable=False)
+    published_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    minhash_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    dense_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    extracted_district_ids: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, server_default="{}"
+    )
+    primary_district_id: Mapped[str | None] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=True
+    )
+    primary_upazila_id: Mapped[str | None] = mapped_column(
+        String(10), ForeignKey("upazilas.id"), nullable=True
+    )
+    primary_landmark_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("gazetteer_landmarks.id"), nullable=True
+    )
+    extracted_event_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    extracted_time_conf: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    cluster_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("news_clusters.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    is_wire_duplicate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    duplicate_of_article_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("news_articles.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    pipeline_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="ingested"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ClusterRevision(Base):
+    """Append-only event traceback ledger recording how cluster facts evolved."""
+
+    __tablename__ = "cluster_revisions"
+    __table_args__ = (
+        UniqueConstraint("cluster_id", "revision_no", name="uq_cluster_revisions_cluster_rev"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    cluster_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("news_clusters.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    trigger_article_ids: Mapped[list[uuid.UUID]] = mapped_column(
+        ARRAY(UUID(as_uuid=True)), nullable=False
+    )
+    what_changed_en: Mapped[str] = mapped_column(Text, nullable=False)
+    what_changed_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    headline_en: Mapped[str] = mapped_column(Text, nullable=False)
+    headline_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_en: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    trust_score: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class RealtimeOutbox(Base):
+    """Transactional outbox table triggering pg_notify('news_events', seq)."""
+
+    __tablename__ = "realtime_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('cluster_upserted','national_cluster_upserted','cluster_removed')",
+            name="ck_realtime_outbox_event_type",
+        ),
+    )
+
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    district_id: Mapped[str | None] = mapped_column(String(6), nullable=True)
+    affected_dates: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class LlmUsageLedger(Base):
+    """Daily Asia/Dhaka LLM spend cap ledger."""
+
+    __tablename__ = "llm_usage_ledger"
+
+    usage_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    calls: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0"
+    )
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(8, 4), nullable=False, server_default="0"
+    )

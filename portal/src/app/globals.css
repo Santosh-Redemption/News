@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #111214;
+  --bg-sidebar: #151619;
+  --bg-topbar: #141518;
+  --bg-card: #1b1c20;
+  --bg-card-elevated: #222429;
+  --ink-primary: #f5f6f8;
+  --ink-secondary: #9aa0aa;
+  --border-hairline: #26282e;
+  --tier-3: #e2573c;
+  --tier-2: #5e6470;
+  --tier-1: #2f8be6;
+  --tier-track: #2a2d35;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  color-scheme: dark;
+  font-family:
+    "Noto Sans Bengali",
+    "Hind Siliguri",
+    "SolaimanLipi",
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-editorial {
+  font-family:
+    "Noto Serif Bengali",
+    "Georgia",
+    "Cambria",
+    "Times New Roman",
+    serif;
+}
+
+.halftone-grid {
+  background-image: radial-gradient(rgba(245, 246, 248, 0.14) 1px, transparent 1px);
+  background-size: 10px 10px;
+}
+
+.topo-grid {
+  background-image:
+    linear-gradient(to right, rgba(47, 139, 230, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(47, 139, 230, 0.08) 1px, transparent 1px);
+  background-size: 20px 20px;
+}

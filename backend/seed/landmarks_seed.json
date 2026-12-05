@@ -1,0 +1,260 @@
+[
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000001",
+    "osm_id": "node/124578001",
+    "district_id": "BD3093",
+    "upazila_id": "BD30930047",
+    "landmark_type": "bridge_approach",
+    "name_en": "Jamuna Bridge East Approach (Elenga–Bridge Highway)",
+    "name_bn": "যমুনা সেতুর পূর্ব প্রান্ত (এলেঙ্গা-সেতু মহাসড়ক)",
+    "aliases_norm": [
+      "jamuna bridge east approach",
+      "jamuna bridge",
+      "bangabandhu bridge",
+      "elenga",
+      "যমুনা সেতু",
+      "যমুনা সেতুর পূর্ব প্রান্ত",
+      "বঙ্গবন্ধু সেতু",
+      "এলেঙ্গা"
+    ],
+    "coordinates": [89.7985, 24.3988],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000002",
+    "osm_id": "node/889412002",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "metro_station",
+    "name_en": "Farmgate Metro Station",
+    "name_bn": "ফার্মগেট মেট্রোরেল স্টেশন",
+    "aliases_norm": [
+      "farmgate",
+      "farmgate metro station",
+      "ফার্মগেট",
+      "ফার্মগেট মেট্রো স্টেশন",
+      "ফার্মগেট মেট্রোরেল স্টেশন"
+    ],
+    "coordinates": [90.3895, 23.7561],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000003",
+    "osm_id": "node/773412003",
+    "district_id": "BD2019",
+    "upazila_id": "BD20190067",
+    "landmark_type": "bazar_junction",
+    "name_en": "Cumilla Paduar Bazar",
+    "name_bn": "কুমিল্লা পদুয়ার বাজার",
+    "aliases_norm": [
+      "paduar bazar",
+      "cumilla paduar bazar",
+      "paduar bazar biswa road",
+      "পদুয়ার বাজার",
+      "পদুয়া বাজার",
+      "কুমিল্লা পদুয়ার বাজার"
+    ],
+    "coordinates": [91.1809, 23.4607],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000004",
+    "osm_id": "way/550123004",
+    "district_id": "BD3059",
+    "upazila_id": "BD30590044",
+    "landmark_type": "bridge_approach",
+    "name_en": "Padma Bridge Mawa Toll Plaza",
+    "name_bn": "পদ্মা সেতু মাওয়া টোল প্লাজা",
+    "aliases_norm": [
+      "mawa",
+      "mawa toll plaza",
+      "padma bridge mawa",
+      "মাওয়া",
+      "মাওয়া টোল প্লাজা",
+      "পদ্মা সেতু মাওয়া"
+    ],
+    "coordinates": [90.2643, 23.4631],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000005",
+    "osm_id": "way/550123005",
+    "district_id": "BD3086",
+    "upazila_id": "BD30860094",
+    "landmark_type": "bridge_approach",
+    "name_en": "Padma Bridge Jajira Toll Plaza",
+    "name_bn": "পদ্মা সেতু জাজিরা টোল প্লাজা",
+    "aliases_norm": [
+      "jajira",
+      "zajira",
+      "jajira toll plaza",
+      "padma bridge jajira",
+      "জাজিরা",
+      "জাজিরা টোল প্লাজা",
+      "পদ্মা সেতু জাজিরা"
+    ],
+    "coordinates": [90.2614, 23.4184],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000006",
+    "osm_id": "node/334512006",
+    "district_id": "BD3056",
+    "upazila_id": "BD30560078",
+    "landmark_type": "ferry_ghat",
+    "name_en": "Paturia Ferry Ghat",
+    "name_bn": "পাটুরিয়া ফেরিঘাট",
+    "aliases_norm": [
+      "paturia",
+      "paturia ghat",
+      "paturia ferry ghat",
+      "পাটুরিয়া",
+      "পাটুরিয়া ঘাট",
+      "পাটুরিয়া ফেরিঘাট"
+    ],
+    "coordinates": [89.7845, 23.7798],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000007",
+    "osm_id": "node/334512007",
+    "district_id": "BD3082",
+    "upazila_id": "BD30820029",
+    "landmark_type": "ferry_ghat",
+    "name_en": "Daulatdia Ferry Ghat",
+    "name_bn": "দৌলতদিয়া ফেরিঘাট",
+    "aliases_norm": [
+      "daulatdia",
+      "daulatdia ghat",
+      "daulatdia ferry ghat",
+      "দৌলতদিয়া",
+      "দৌলতদিয়া ঘাট",
+      "দৌলতদিয়া ফেরিঘাট"
+    ],
+    "coordinates": [89.7764, 23.7604],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000008",
+    "osm_id": "node/334512008",
+    "district_id": "BD3059",
+    "upazila_id": "BD30590044",
+    "landmark_type": "ferry_ghat",
+    "name_en": "Shimulia Ferry Ghat",
+    "name_bn": "শিমুলিয়া ফেরিঘাট",
+    "aliases_norm": [
+      "shimulia",
+      "shimulia ghat",
+      "shimulia ferry ghat",
+      "শিমুলিয়া",
+      "শিমুলিয়া ঘাট",
+      "শিমুলিয়া ফেরিঘাট"
+    ],
+    "coordinates": [90.2856, 23.4702],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000009",
+    "osm_id": "node/441298009",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "highway_junction",
+    "name_en": "Jatrabari Intersection",
+    "name_bn": "যাত্রাবাড়ী মোড়",
+    "aliases_norm": [
+      "jatrabari",
+      "jatrabari intersection",
+      "যাত্রাবাড়ী",
+      "যাত্রাবাড়ী মোড়"
+    ],
+    "coordinates": [90.4342, 23.7104],
+    "license": "CC-BY-4.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000010",
+    "osm_id": "node/441298010",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "highway_junction",
+    "name_en": "Gabtoli Bus Terminal",
+    "name_bn": "গাবতলী বাস টার্মিনাল",
+    "aliases_norm": [
+      "gabtoli",
+      "gabtoli terminal",
+      "gabtoli bus terminal",
+      "গাবতলী",
+      "গাবতলী বাস টার্মিনাল"
+    ],
+    "coordinates": [90.3441, 23.7837],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000011",
+    "osm_id": "node/441298011",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "highway_junction",
+    "name_en": "Abdullahpur Intersection",
+    "name_bn": "আবদুল্লাহপুর মোড়",
+    "aliases_norm": [
+      "abdullahpur",
+      "abdullahpur intersection",
+      "আবদুল্লাহপুর",
+      "আবদুল্লাহপুর মোড়"
+    ],
+    "coordinates": [90.4011, 23.8789],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000012",
+    "osm_id": "node/441298012",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "intersection",
+    "name_en": "Shahbagh Intersection",
+    "name_bn": "শাহবাগ মোড়",
+    "aliases_norm": [
+      "shahbagh",
+      "shahbagh intersection",
+      "শাহবাগ",
+      "শাহবাগ মোড়"
+    ],
+    "coordinates": [90.3958, 23.7389],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000013",
+    "osm_id": "node/441298013",
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "landmark_type": "intersection",
+    "name_en": "Chattogram GEC Circle",
+    "name_bn": "চট্টগ্রাম জিইসি মোড়",
+    "aliases_norm": [
+      "gec circle",
+      "chattogram gec",
+      "chittagong gec",
+      "জিইসি মোড়",
+      "চট্টগ্রাম জিইসি মোড়"
+    ],
+    "coordinates": [91.8213, 22.3592],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000014",
+    "osm_id": "way/550123014",
+    "district_id": "BD3067",
+    "upazila_id": "BD30670004",
+    "landmark_type": "bridge",
+    "name_en": "Meghna Bridge",
+    "name_bn": "মেঘনা সেতু",
+    "aliases_norm": [
+      "meghna bridge",
+      "meghna toll plaza",
+      "মেঘনা সেতু",
+      "মেঘনা টোল প্লাজা"
+    ],
+    "coordinates": [90.6194, 23.6061],
+    "license": "ODbL-1.0"
+  }
+]

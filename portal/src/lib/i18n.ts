@@ -1,0 +1,426 @@
+import type {
+  EventTimeConfidence,
+  LanguageCode,
+  LocationPrecision,
+  NewsCategory,
+  OutletTier,
+} from "@/types/contract";
+
+export const SUPPORTED_LOCALES: readonly LanguageCode[] = ["bn", "en"] as const;
+
+export function isSupportedLocale(value: string): value is LanguageCode {
+  return value === "bn" || value === "en";
+}
+
+export const ALL_CATEGORIES: readonly NewsCategory[] = [
+  "transport",
+  "weather_disaster",
+  "civic",
+  "crime",
+  "economy",
+  "politics",
+  "health",
+  "education",
+  "other",
+] as const;
+
+export const ALL_PRECISIONS: readonly LocationPrecision[] = [
+  "Exact",
+  "Upazila",
+  "District-wide",
+  "National",
+] as const;
+
+export const CATEGORY_LABELS: Record<NewsCategory, { bn: string; en: string }> = {
+  transport: { bn: "পরিবহন ও সড়ক", en: "Transport" },
+  politics: { bn: "রাজনীতি", en: "Politics" },
+  economy: { bn: "অর্থনীতি ও বাণিজ্য", en: "Economy" },
+  weather_disaster: { bn: "আবহাওয়া ও দুর্যোগ", en: "Weather & Disaster" },
+  civic: { bn: "নাগরিক সেবা", en: "Civic" },
+  crime: { bn: "অপরাধ ও আইনশৃঙ্খলা", en: "Crime" },
+  health: { bn: "স্বাস্থ্য", en: "Health" },
+  education: { bn: "শিক্ষা", en: "Education" },
+  other: { bn: "অন্যান্য", en: "Other" },
+};
+
+export const PRECISION_LABELS: Record<LocationPrecision, { bn: string; en: string }> = {
+  Exact: { bn: "সুনির্দিষ্ট স্থান", en: "Exact" },
+  Upazila: { bn: "উপজেলা", en: "Upazila" },
+  "District-wide": { bn: "জেলাব্যাপী", en: "District-wide" },
+  National: { bn: "জাতীয়", en: "National" },
+};
+
+export const TIME_CONFIDENCE_LABELS: Record<
+  EventTimeConfidence,
+  { bn: string; en: string }
+> = {
+  high: { bn: "উচ্চ নির্ভুলতা", en: "High confidence" },
+  medium: { bn: "মাঝারি নির্ভুলতা", en: "Medium confidence" },
+  fallback: { bn: "প্রকাশের সময় অনুযায়ী", en: "Published fallback" },
+};
+
+export const TIER_LABELS: Record<OutletTier, { bn: string; en: string }> = {
+  1: { bn: "স্তর ১ (জাতীয়/শীর্ষ)", en: "Tier 1 (National Record)" },
+  2: { bn: "স্তর ২ (সম্প্রচার/আঞ্চলিক)", en: "Tier 2 (Broadcast/Regional)" },
+  3: { bn: "স্তর ৩ (স্থানীয়/অনলাইন)", en: "Tier 3 (Local/Online)" },
+};
+
+export interface Dictionary {
+  brandTitle: string;
+  brandSubtitle: string;
+  editionBadge: string;
+  backToFeed: string;
+  searchPlaceholder: string;
+  searchButton: string;
+  resetFilters: string;
+  allDivisions: string;
+  allDistricts: string;
+  allPrecisions: string;
+  allCategories: string;
+  trustAll: string;
+  trust50: string;
+  trust75: string;
+  trust85: string;
+  trustFilterLabel: string;
+  divisionLabel: string;
+  districtLabel: string;
+  precisionLabel: string;
+  categoryLabel: string;
+  dateLabel: string;
+  travelAlertsOnly: string;
+  travelAlertBadge: string;
+  nationalScope: string;
+  resultsCount: string;
+  noResultsTitle: string;
+  noResultsBody: string;
+  apiOfflineTitle: string;
+  apiOfflineBody: string;
+  notFoundTitle: string;
+  notFoundBody: string;
+  fullStoryCta: string;
+  viewOnMap: string;
+  viewNationalOnMap: string;
+  loadNextPage: string;
+  trustScoreLabel: string;
+  trustVerified: string;
+  trustHigh: string;
+  trustModerate: string;
+  trustLow: string;
+  originalSources: string;
+  syndicatedDuplicates: string;
+  tier1Short: string;
+  tier2Short: string;
+  tier3Short: string;
+  attributedSummaryTitle: string;
+  attributedSummaryHint: string;
+  claimsTitle: string;
+  claimsHint: string;
+  selectClaimPrompt: string;
+  verbatimQuoteLabel: string;
+  openOriginalArticle: string;
+  allClaimsFilter: string;
+  filteredByOutlet: string;
+  eventTimeLabel: string;
+  publishedTimeLabel: string;
+  locationLabel: string;
+  timelineTitle: string;
+  timelineEmpty: string;
+  revisionLabel: string;
+  whatChangedLabel: string;
+  showSnapshot: string;
+  hideSnapshot: string;
+  wireAuditTitle: string;
+  wireAuditSubtitle: string;
+  originalReportingTab: string;
+  wireDuplicatesTab: string;
+  noOriginalArticles: string;
+  noWireDuplicates: string;
+  duplicateOfLabel: string;
+  storyThreadTitle: string;
+  parentClusterLabel: string;
+  followupClustersLabel: string;
+  noRelatedClusters: string;
+  languageBn: string;
+  languageEn: string;
+  // Ground News Editorial Shell & Briefing labels
+  topTagline: string;
+  exploreMap: string;
+  openLiveMap: string;
+  navBriefing: string;
+  navNational: string;
+  navBlindspot: string;
+  navLocal: string;
+  navTravelAlerts: string;
+  trendingTopics: string;
+  bdEdition: string;
+  dailyBriefing: string;
+  topNewsStories: string;
+  blindspotTitle: string;
+  blindspotExplainer: string;
+  viewBlindspotFeed: string;
+  dailyLocalNewsTitle: string;
+  dailyLocalNewsBody: string;
+  selectDistrictPlaceholder: string;
+  searchDistrictPlaceholder: string;
+  setLocationCta: string;
+  readMore: string;
+  latestPrefix: string;
+  newsSuffix: string;
+  blindspotsSuffix: string;
+  mapWatchTitle: string;
+  mapWatchBody: string;
+  latestNewsStories: string;
+  loadMoreStories: string;
+  exploreTopicsDivisions: string;
+  sourcesWord: string;
+  trustWord: string;
+  storiesWord: string;
+  minRead: string;
+  andMore: string;
+  blindspotTag: string;
+  localFeedHeading: string;
+  blindspotFeedHeading: string;
+  filteredFeedHeading: string;
+  wireShort: string;
+}
+
+const DICTIONARIES: Record<LanguageCode, Dictionary> = {
+  bn: {
+    brandTitle: "অপরাজেয় সংবাদ বিশ্লেষণ",
+    brandSubtitle: "সূত্রের স্তরবিন্যাস, বিশ্বাসযোগ্যতা স্কোর ও ইভেন্ট ট্রেসব্যাক পোর্টাল",
+    editionBadge: "বাংলাদেশ • BST (Asia/Dhaka)",
+    backToFeed: "সংবাদ ফিডে ফিরুন",
+    searchPlaceholder: "খবর, জেলা বা সূত্র খুঁজুন...",
+    searchButton: "অনুসন্ধান",
+    resetFilters: "ফিল্টার মুছুন",
+    allDivisions: "সব বিভাগ (৮টি)",
+    allDistricts: "সব জেলা (৬৪টি)",
+    allPrecisions: "সব অবস্থান স্তর",
+    allCategories: "সব বিষয়",
+    trustAll: "সব স্কোর",
+    trust50: "৫০+ বিশ্বাসযোগ্যতা",
+    trust75: "৭৫+ উচ্চ বিশ্বাসযোগ্যতা",
+    trust85: "৮৫+ যাচাইকৃত",
+    trustFilterLabel: "বিশ্বাসযোগ্যতা",
+    divisionLabel: "বিভাগ",
+    districtLabel: "জেলা",
+    precisionLabel: "অবস্থান নির্ভুলতা",
+    categoryLabel: "বিষয়",
+    dateLabel: "তারিখ (BST)",
+    travelAlertsOnly: "শুধু যাতায়াত সতর্কতা",
+    travelAlertBadge: "যাতায়াত সতর্কতা",
+    nationalScope: "জাতীয় পর্যায়",
+    resultsCount: "মোট ঘটনা",
+    noResultsTitle: "কোনো সংবাদ ক্লাস্টার পাওয়া যায়নি",
+    noResultsBody: "আপনার নির্ধারিত ফিল্টার বা অনুসন্ধানের সাথে মিলে এমন কোনো ঘটনা এই মুহূর্তে নেই।",
+    apiOfflineTitle: "ব্যাকএন্ড API বর্তমানে সংযুক্ত নয়",
+    apiOfflineBody: "নিউজ ইন্টেলিজেন্স সার্ভার (localhost:8000) চালু হলে এখানে লাইভ সংবাদ ক্লাস্টার ও ট্রেসব্যাক তথ্য প্রদর্শিত হবে।",
+    notFoundTitle: "সংবাদ ক্লাস্টারটি পাওয়া যায়নি",
+    notFoundBody: "অনুরোধকৃত ক্লাস্টারটি মুছে ফেলা হয়েছে অথবা অন্য ক্লাস্টারে একীভূত হয়েছে।",
+    fullStoryCta: "পূর্ণ বিবরণ ও ট্রেসব্যাক",
+    viewOnMap: "মানচিত্রে দেখুন",
+    viewNationalOnMap: "জাতীয় মানচিত্র",
+    loadNextPage: "আরও সংবাদ দেখুন",
+    trustScoreLabel: "বিশ্বাসযোগ্যতা স্কোর",
+    trustVerified: "সর্বোচ্চ যাচাইকৃত",
+    trustHigh: "উচ্চ বিশ্বাসযোগ্যতা",
+    trustModerate: "মাঝারি বিশ্বাসযোগ্যতা",
+    trustLow: "সীমিত সূত্র / যাচাইসাপেক্ষ",
+    originalSources: "মৌলিক প্রতিবেদন",
+    syndicatedDuplicates: "সিন্ডিকেটেড / কপি",
+    tier1Short: "স্তর ১",
+    tier2Short: "স্তর ২",
+    tier3Short: "স্তর ৩",
+    attributedSummaryTitle: "সূত্র-উদ্ধৃত সারসংক্ষেপ",
+    attributedSummaryHint: "যেকোনো [সংবাদমাধ্যম] ট্যাগে ক্লিক করে তার সমর্থিত দাবি ও মূল উদ্ধৃতি দেখুন।",
+    claimsTitle: "দাবি-ভিত্তিক প্রমাণ ও উদ্ধৃতি",
+    claimsHint: "প্রতিটি দাবিতে ক্লিক করলে মূল প্রতিবেদনের হুবহু উদ্ধৃতি প্রদর্শিত হবে।",
+    selectClaimPrompt: "প্রমাণ দেখতে বাম দিক থেকে বা নিচ থেকে একটি দাবি নির্বাচন করুন।",
+    verbatimQuoteLabel: "মূল প্রতিবেদনের হুবহু উদ্ধৃতি",
+    openOriginalArticle: "মূল প্রতিবেদন পড়ুন",
+    allClaimsFilter: "সব দাবি দেখুন",
+    filteredByOutlet: "নির্বাচিত মাধ্যম:",
+    eventTimeLabel: "ঘটনার সময়",
+    publishedTimeLabel: "প্রথম প্রকাশ",
+    locationLabel: "অবস্থান",
+    timelineTitle: "ঘটনার বিবর্তন টাইমলাইন (সংশোধন ইতিহাস)",
+    timelineEmpty: "এখনও কোনো সংশোধন ইতিহাস নথিভুক্ত হয়নি।",
+    revisionLabel: "সংশোধন",
+    whatChangedLabel: "যা পরিবর্তিত হয়েছে",
+    showSnapshot: "এই সংস্করণের বিস্তারিত দেখুন",
+    hideSnapshot: "বিস্তারিত লুকান",
+    wireAuditTitle: "ওয়্যার-কপি ও মূল প্রতিবেদন নিরীক্ষা",
+    wireAuditSubtitle: "যেসব কপি-পেস্ট বা সিন্ডিকেটেড প্রতিবেদন বিশ্বাসযোগ্যতা গণনা থেকে আলাদা রাখা হয়েছে।",
+    originalReportingTab: "মৌলিক প্রতিবেদন",
+    wireDuplicatesTab: "ওয়্যার / সিন্ডিকেটেড কপি",
+    noOriginalArticles: "কোনো মৌলিক প্রতিবেদন পাওয়া যায়নি।",
+    noWireDuplicates: "এই ঘটনায় কোনো ওয়্যার ডুপ্লিকেট শনাক্ত হয়নি।",
+    duplicateOfLabel: "মূল প্রতিবেদনের কপি:",
+    storyThreadTitle: "সম্পর্কিত ঘটনার ধারা",
+    parentClusterLabel: "পূর্ববর্তী মূল ঘটনা",
+    followupClustersLabel: "পরবর্তী ফলো-আপ ঘটনা",
+    noRelatedClusters: "এই ঘটনার সাথে যুক্ত কোনো পূর্ববর্তী বা ফলো-আপ ক্লাস্টার নেই।",
+    languageBn: "বাংলা",
+    languageEn: "English",
+    topTagline: "বাংলাদেশের প্রতিটি সংবাদের পেছনের সব সূত্র যাচাই করুন",
+    exploreMap: "মানচিত্র দেখুন",
+    openLiveMap: "লাইভ মানচিত্র খুলুন",
+    navBriefing: "ব্রিফিং",
+    navNational: "জাতীয়",
+    navBlindspot: "ব্লাইন্ডস্পট",
+    navLocal: "স্থানীয়",
+    navTravelAlerts: "যাতায়াত সতর্কতা",
+    trendingTopics: "ট্রেন্ডিং বিষয়",
+    bdEdition: "বিডি সংস্করণ",
+    dailyBriefing: "দৈনিক ব্রিফিং",
+    topNewsStories: "শীর্ষ সংবাদ",
+    blindspotTitle: "ব্লাইন্ডস্পট",
+    blindspotExplainer: "সীমিত সূত্র বা প্রধান জাতীয় মাধ্যমে উপেক্ষিত জরুরি প্রতিবেদন।",
+    viewBlindspotFeed: "ব্লাইন্ডস্পট ফিড দেখুন",
+    dailyLocalNewsTitle: "দৈনিক স্থানীয় সংবাদ",
+    dailyLocalNewsBody: "আপনার জেলার যাচাইকৃত ঘটনা ও সতর্কতা সরাসরি জানুন।",
+    selectDistrictPlaceholder: "জেলা নির্বাচন করুন...",
+    searchDistrictPlaceholder: "জেলার নাম লিখুন...",
+    setLocationCta: "অবস্থান নির্ধারণ করুন",
+    readMore: "আরও পড়ুন",
+    latestPrefix: "সর্বশেষ",
+    newsSuffix: "সংবাদ",
+    blindspotsSuffix: "ব্লাইন্ডস্পট",
+    mapWatchTitle: "লাইভ মানচিত্র ও যাচাইকরণ পর্যবেক্ষণ",
+    mapWatchBody: "ঘটনার সময়ভিত্তিক অবস্থান, ট্রাভেল অ্যালার্ট ও উৎস স্তর সরাসরি ইন্টারেক্টিভ মানচিত্রে দেখুন।",
+    latestNewsStories: "সর্বশেষ সংবাদ বিশ্লেষণ",
+    loadMoreStories: "আরও সংবাদ লোড করুন",
+    exploreTopicsDivisions: "বিষয় ও বিভাগসমূহ",
+    sourcesWord: "টি সূত্র",
+    trustWord: "আস্থা",
+    storiesWord: "টি ঘটনা",
+    minRead: "৩ মিনিট পাঠ",
+    andMore: "এবং আরও।",
+    blindspotTag: "ব্লাইন্ডস্পট",
+    localFeedHeading: "স্থানীয় ও জেলা পর্যায়ের সংবাদ",
+    blindspotFeedHeading: "ব্লাইন্ডস্পট ফিড — সীমিত ও আঞ্চলিক সূত্র",
+    filteredFeedHeading: "সংবাদ বিশ্লেষণ ফিড",
+    wireShort: "ওয়্যার",
+  },
+  en: {
+    brandTitle: "Aparajeyo News Intelligence",
+    brandSubtitle: "Multi-Tier Source Provenance, Trust Scoring & Event Traceback",
+    editionBadge: "Bangladesh • BST (Asia/Dhaka)",
+    backToFeed: "Back to Intelligence Feed",
+    searchPlaceholder: "Search stories, districts, outlets...",
+    searchButton: "Search",
+    resetFilters: "Reset filters",
+    allDivisions: "All Divisions (8)",
+    allDistricts: "All Districts (64)",
+    allPrecisions: "All Precisions",
+    allCategories: "All Categories",
+    trustAll: "All Trust Scores",
+    trust50: "Trust >= 50",
+    trust75: "Trust >= 75",
+    trust85: "Trust >= 85",
+    trustFilterLabel: "Trust Score",
+    divisionLabel: "Division",
+    districtLabel: "District",
+    precisionLabel: "Location Precision",
+    categoryLabel: "Category",
+    dateLabel: "Date (BST)",
+    travelAlertsOnly: "Travel Alerts Only",
+    travelAlertBadge: "Travel Alert",
+    nationalScope: "National Scope",
+    resultsCount: "Clusters matched",
+    noResultsTitle: "No news clusters found",
+    noResultsBody: "No clustered incidents match your active filters or search query.",
+    apiOfflineTitle: "News Intelligence API is currently offline",
+    apiOfflineBody: "Start the FastAPI backend (localhost:8000) to stream live news clusters, trust breakdowns, and event tracebacks.",
+    notFoundTitle: "Cluster not found",
+    notFoundBody: "The requested story cluster does not exist or has been merged into another event.",
+    fullStoryCta: "Full Story & Traceback",
+    viewOnMap: "View on Map",
+    viewNationalOnMap: "National Map Overlay",
+    loadNextPage: "Load More Stories",
+    trustScoreLabel: "Trust Score",
+    trustVerified: "Verified Multi-Source",
+    trustHigh: "High Credibility",
+    trustModerate: "Moderate Coverage",
+    trustLow: "Limited / Uncorroborated",
+    originalSources: "Original Reports",
+    syndicatedDuplicates: "Wire / Syndicated",
+    tier1Short: "Tier 1",
+    tier2Short: "Tier 2",
+    tier3Short: "Tier 3",
+    attributedSummaryTitle: "Attributed Intelligence Summary",
+    attributedSummaryHint: "Click any [Outlet] citation chip to inspect supported claims and verbatim quotes.",
+    claimsTitle: "Claim-Level Verbatim Evidence",
+    claimsHint: "Select any claim to audit verbatim quotes, outlet tier, and original source links.",
+    selectClaimPrompt: "Select a claim above or beside to inspect its verbatim source evidence.",
+    verbatimQuoteLabel: "Verbatim Quote from Source",
+    openOriginalArticle: "Open original article",
+    allClaimsFilter: "Show all claims",
+    filteredByOutlet: "Filtered by outlet:",
+    eventTimeLabel: "Event Time",
+    publishedTimeLabel: "First Reported",
+    locationLabel: "Location",
+    timelineTitle: "Event Evolution Timeline",
+    timelineEmpty: "No revision snapshots recorded yet.",
+    revisionLabel: "Revision",
+    whatChangedLabel: "What Changed",
+    showSnapshot: "Inspect snapshot",
+    hideSnapshot: "Hide snapshot",
+    wireAuditTitle: "Wire-Duplicate & Source Audit",
+    wireAuditSubtitle: "Separates independent original reporting from collapsed wire copies excluded from Trust Score weighting.",
+    originalReportingTab: "Original Reporting",
+    wireDuplicatesTab: "Wire / Syndicated Duplicates",
+    noOriginalArticles: "No original articles recorded.",
+    noWireDuplicates: "No wire duplicates detected for this cluster.",
+    duplicateOfLabel: "Duplicate of:",
+    storyThreadTitle: "Multi-Day Story Thread",
+    parentClusterLabel: "Parent / Preceding Event",
+    followupClustersLabel: "Follow-Up Developments",
+    noRelatedClusters: "No linked parent or follow-up clusters.",
+    languageBn: "বাংলা",
+    languageEn: "English",
+    topTagline: "See every source behind every Bangladesh story",
+    exploreMap: "Explore Map",
+    openLiveMap: "Open Live Map",
+    navBriefing: "Briefing",
+    navNational: "National",
+    navBlindspot: "Blindspot",
+    navLocal: "Local",
+    navTravelAlerts: "Travel Alerts",
+    trendingTopics: "Trending Topics",
+    bdEdition: "BD Edition",
+    dailyBriefing: "Daily Briefing",
+    topNewsStories: "Top News Stories",
+    blindspotTitle: "BLINDSPOT",
+    blindspotExplainer: "Stories with low Tier-1 verification or isolated regional coverage.",
+    viewBlindspotFeed: "View Blindspot Feed",
+    dailyLocalNewsTitle: "Daily Local News",
+    dailyLocalNewsBody: "Discover verified stories happening right in your district.",
+    selectDistrictPlaceholder: "Choose a district...",
+    searchDistrictPlaceholder: "Filter 64 districts...",
+    setLocationCta: "Set Location",
+    readMore: "Read More",
+    latestPrefix: "Latest",
+    newsSuffix: "News",
+    blindspotsSuffix: "Blindspots",
+    mapWatchTitle: "Live Map & Verification Watch",
+    mapWatchBody: "Inspect time-sliced incident pins, travel alerts, and source provenance directly on the interactive Bangladesh map.",
+    latestNewsStories: "Latest News Stories",
+    loadMoreStories: "Load More Stories",
+    exploreTopicsDivisions: "Explore Topics & Divisions",
+    sourcesWord: "sources",
+    trustWord: "Trust",
+    storiesWord: "stories",
+    minRead: "3m read",
+    andMore: "and more.",
+    blindspotTag: "Blindspot",
+    localFeedHeading: "Local & District Intelligence",
+    blindspotFeedHeading: "Blindspot Feed — Low-Tier & Isolated Coverage",
+    filteredFeedHeading: "News Intelligence Feed",
+    wireShort: "wire",
+  },
+};
+
+export function getDictionary(locale: LanguageCode): Dictionary {
+  return DICTIONARIES[locale];
+}
