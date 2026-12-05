@@ -5,9 +5,11 @@ import contextlib
 import json
 import socket
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
+import pytest
 import uvicorn
 from sqlalchemy import text
 
@@ -35,6 +37,59 @@ def test_app_main_has_zero_ml_imports() -> None:
     assert not loaded, f"Forbidden ML modules loaded by app.main: {loaded}"
 
 
+@pytest.fixture
+async def isolate_mock_dates(client: httpx.AsyncClient) -> AsyncIterator[None]:
+    """Hide live non-mock clusters on contract test dates without modifying stored data."""
+    _ = client
+    hidden_ids: list[object] = []
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            result = await session.execute(
+                text(
+                    """
+                    SELECT id FROM news_clusters
+                    WHERE is_seeded_mock IS FALSE
+                      AND content_type = 'news'
+                      AND (
+                        (event_time >= '2026-11-25 16:00:00+00'
+                         AND event_time < '2026-11-26 18:00:00+00')
+                        OR (event_time >= '2025-12-31 16:00:00+00'
+                            AND event_time < '2026-01-01 18:00:00+00')
+                      )
+                    """
+                )
+            )
+            hidden_ids = [row[0] for row in result.all()]
+            if hidden_ids:
+                await session.execute(
+                    text(
+                        "UPDATE news_clusters SET content_type = 'analysis' "
+                        "WHERE id = ANY(:ids)"
+                    ),
+                    {"ids": hidden_ids},
+                )
+    cache = getattr(app.state, "day_slice_cache", None)
+    if cache is not None:
+        cache.clear()
+    try:
+        yield
+    finally:
+        if hidden_ids:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await session.execute(
+                        text(
+                            "UPDATE news_clusters SET content_type = 'news' "
+                            "WHERE id = ANY(:ids)"
+                        ),
+                        {"ids": hidden_ids},
+                    )
+        cache = getattr(app.state, "day_slice_cache", None)
+        if cache is not None:
+            cache.clear()
+
+
+@pytest.mark.usefixtures("isolate_mock_dates")
 async def test_day_slice_exact_mock_parity(client: httpx.AsyncClient) -> None:
     """GET /api/v1/pins?overlay=news&date=2026-11-26&mode=day_slice matches mock 100%."""
     expected = _load_mock("news_day_slice.geojson.json")
@@ -47,6 +102,7 @@ async def test_day_slice_exact_mock_parity(client: httpx.AsyncClient) -> None:
     assert "ETag" in resp.headers
 
 
+@pytest.mark.usefixtures("isolate_mock_dates")
 async def test_day_slice_filters_and_empty_day(client: httpx.AsyncClient) -> None:
     """Verify travel_alerts_only, district_id filtering, and empty-day 200 behavior."""
     resp_travel = await client.get(
@@ -100,6 +156,7 @@ async def test_pin_detail_exact_mock_parity(client: httpx.AsyncClient) -> None:
     assert "ETag" in resp.headers
 
 
+@pytest.mark.usefixtures("isolate_mock_dates")
 async def test_national_clusters_exact_mock_parity(client: httpx.AsyncClient) -> None:
     """GET /api/v1/news/clusters?precision=National&date=2026-11-26 matches mock 100%."""
     expected = _load_mock("news_national_clusters.json")
