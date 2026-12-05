@@ -256,5 +256,724 @@
     ],
     "coordinates": [90.6194, 23.6061],
     "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000015",
+    "osm_id": "way/550123015",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "airport",
+    "name_en": "Hazrat Shahjalal International Airport (HSIA)",
+    "name_bn": "হযরত শাহজালাল আন্তর্জাতিক বিমানবন্দর",
+    "aliases_norm": [
+      "hsia",
+      "hazrat shahjalal international airport",
+      "shahjalal international airport",
+      "dhaka airport",
+      "হযরত শাহজালাল আন্তর্জাতিক বিমানবন্দর",
+      "শাহজালাল আন্তর্জাতিক বিমানবন্দর",
+      "শাহজালাল বিমানবন্দর",
+      "ঢাকা বিমানবন্দর"
+    ],
+    "coordinates": [90.3978, 23.8433],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000016",
+    "osm_id": "way/550123016",
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "landmark_type": "airport",
+    "name_en": "Shah Amanat International Airport",
+    "name_bn": "শাহ আমানত আন্তর্জাতিক বিমানবন্দর",
+    "aliases_norm": [
+      "shah amanat airport",
+      "shah amanat international airport",
+      "chattogram airport",
+      "শাহ আমানত আন্তর্জাতিক বিমানবন্দর",
+      "শাহ আমানত বিমানবন্দর",
+      "চট্টগ্রাম বিমানবন্দর"
+    ],
+    "coordinates": [91.8133, 22.2496],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000017",
+    "osm_id": "way/550123017",
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "landmark_type": "airport",
+    "name_en": "Osmani International Airport",
+    "name_bn": "ওসমানী আন্তর্জাতিক বিমানবন্দর",
+    "aliases_norm": [
+      "osmani airport",
+      "osmani international airport",
+      "sylhet airport",
+      "ওসমানী আন্তর্জাতিক বিমানবন্দর",
+      "ওসমানী বিমানবন্দর",
+      "সিলেট বিমানবন্দর"
+    ],
+    "coordinates": [91.8668, 24.9632],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000018",
+    "osm_id": "way/550123018",
+    "district_id": "BD2022",
+    "upazila_id": "BD20220024",
+    "landmark_type": "airport",
+    "name_en": "Cox's Bazar Airport",
+    "name_bn": "কক্সবাজার বিমানবন্দর",
+    "aliases_norm": [
+      "cox's bazar airport",
+      "কক্সবাজার বিমানবন্দর"
+    ],
+    "coordinates": [91.9639, 21.4522],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000019",
+    "osm_id": "node/660123019",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "railway_station",
+    "name_en": "Kamalapur Railway Station",
+    "name_bn": "কমলাপুর রেলওয়ে স্টেশন",
+    "aliases_norm": [
+      "kamalapur",
+      "kamalapur station",
+      "kamalapur railway station",
+      "কমলাপুর",
+      "কমলাপুর স্টেশন",
+      "কমলাপুর রেলস্টেশন",
+      "কমলাপুর রেলওয়ে স্টেশন"
+    ],
+    "coordinates": [90.4264, 23.7322],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000020",
+    "osm_id": "node/660123020",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "railway_station",
+    "name_en": "Dhaka Airport Railway Station",
+    "name_bn": "বিমানবন্দর রেলওয়ে স্টেশন",
+    "aliases_norm": [
+      "airport railway station",
+      "bimanbandar railway station",
+      "dhaka airport railway station",
+      "dhaka airport station",
+      "বিমানবন্দর রেলস্টেশন",
+      "বিমানবন্দর রেলওয়ে স্টেশন",
+      "ঢাকা বিমানবন্দর স্টেশন"
+    ],
+    "coordinates": [90.4086, 23.8511],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000021",
+    "osm_id": "node/660123021",
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "landmark_type": "railway_station",
+    "name_en": "Chattogram Railway Station",
+    "name_bn": "চট্টগ্রাম রেলওয়ে স্টেশন",
+    "aliases_norm": [
+      "chattogram railway station",
+      "চট্টগ্রাম রেলস্টেশন",
+      "চট্টগ্রাম রেলওয়ে স্টেশন"
+    ],
+    "coordinates": [91.8325, 22.3336],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000022",
+    "osm_id": "node/660123022",
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "landmark_type": "railway_station",
+    "name_en": "Sylhet Railway Station",
+    "name_bn": "সিলেট রেলওয়ে স্টেশন",
+    "aliases_norm": [
+      "sylhet railway station",
+      "সিলেট রেলস্টেশন",
+      "সিলেট রেলওয়ে স্টেশন"
+    ],
+    "coordinates": [91.8694, 24.8814],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000023",
+    "osm_id": "node/660123023",
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "landmark_type": "railway_station",
+    "name_en": "Rajshahi Railway Station",
+    "name_bn": "রাজশাহী রেলওয়ে স্টেশন",
+    "aliases_norm": [
+      "rajshahi railway station",
+      "রাজশাহী রেলস্টেশন",
+      "রাজশাহী রেলওয়ে স্টেশন"
+    ],
+    "coordinates": [88.6094, 24.3758],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000024",
+    "osm_id": "way/770123024",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "hospital",
+    "name_en": "Dhaka Medical College Hospital (DMCH)",
+    "name_bn": "ঢাকা মেডিকেল কলেজ হাসপাতাল",
+    "aliases_norm": [
+      "dmch",
+      "dhaka medical college hospital",
+      "dhaka medical",
+      "ঢামেক",
+      "ঢামেক হাসপাতাল",
+      "ঢাকা মেডিকেল",
+      "ঢাকা মেডিকেল কলেজ হাসপাতাল"
+    ],
+    "coordinates": [90.3975, 23.7258],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000025",
+    "osm_id": "way/770123025",
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "landmark_type": "hospital",
+    "name_en": "Chattogram Medical College Hospital (CMCH)",
+    "name_bn": "চট্টগ্রাম মেডিকেল কলেজ হাসপাতাল",
+    "aliases_norm": [
+      "cmch",
+      "chattogram medical college hospital",
+      "chattogram medical",
+      "চমেক",
+      "চমেক হাসপাতাল",
+      "চট্টগ্রাম মেডিকেল",
+      "চট্টগ্রাম মেডিকেল কলেজ হাসপাতাল"
+    ],
+    "coordinates": [91.8306, 22.3594],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000026",
+    "osm_id": "way/770123026",
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "landmark_type": "hospital",
+    "name_en": "Rajshahi Medical College Hospital (RMCH)",
+    "name_bn": "রাজশাহী মেডিকেল কলেজ হাসপাতাল",
+    "aliases_norm": [
+      "rmch",
+      "rajshahi medical college hospital",
+      "rajshahi medical",
+      "রামেক",
+      "রামেক হাসপাতাল",
+      "রাজশাহী মেডিকেল",
+      "রাজশাহী মেডিকেল কলেজ হাসপাতাল"
+    ],
+    "coordinates": [88.5878, 24.3728],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000027",
+    "osm_id": "way/770123027",
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "landmark_type": "hospital",
+    "name_en": "MAG Osmani Medical College Hospital",
+    "name_bn": "ওসমানী মেডিকেল কলেজ হাসপাতাল",
+    "aliases_norm": [
+      "somch",
+      "osmani medical college hospital",
+      "osmani medical",
+      "ওসমানী মেডিকেল",
+      "ওসমানী মেডিকেল কলেজ হাসপাতাল",
+      "সিলেট ওসমানী মেডিকেল"
+    ],
+    "coordinates": [91.8539, 24.9011],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000028",
+    "osm_id": "way/770123028",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "hospital",
+    "name_en": "BSMMU (PG Hospital)",
+    "name_bn": "পিজি হাসপাতাল (বিএসএমএমইউ)",
+    "aliases_norm": [
+      "bsmmu",
+      "pg hospital",
+      "পিজি হাসপাতাল",
+      "বিএসএমএমইউ"
+    ],
+    "coordinates": [90.3953, 23.7392],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000029",
+    "osm_id": "way/770123029",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "hospital",
+    "name_en": "National Institute of Burn and Plastic Surgery",
+    "name_bn": "জাতীয় বার্ন ও প্লাস্টিক সার্জারি ইনস্টিটিউট",
+    "aliases_norm": [
+      "national burn institute",
+      "sheikh hasina burn institute",
+      "জাতীয় বার্ন ইনস্টিটিউট",
+      "বার্ন ইনস্টিটিউট"
+    ],
+    "coordinates": [90.4006, 23.7244],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000030",
+    "osm_id": "way/550123030",
+    "district_id": "BD3059",
+    "upazila_id": "BD30590044",
+    "landmark_type": "bridge",
+    "name_en": "Padma Bridge",
+    "name_bn": "পদ্মা সেতু",
+    "aliases_norm": [
+      "padma bridge",
+      "padma multipurpose bridge",
+      "পদ্মা সেতু",
+      "পদ্মা বহুমুখী সেতু"
+    ],
+    "coordinates": [90.2628, 23.4461],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000031",
+    "osm_id": "way/550123031",
+    "district_id": "BD2015",
+    "upazila_id": "BD20150004",
+    "landmark_type": "tunnel",
+    "name_en": "Karnaphuli Tunnel",
+    "name_bn": "কর্ণফুলী টানেল",
+    "aliases_norm": [
+      "karnaphuli tunnel",
+      "bangabandhu tunnel",
+      "কর্ণফুলী টানেল",
+      "বঙ্গবন্ধু টানেল"
+    ],
+    "coordinates": [91.8164, 22.2389],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000032",
+    "osm_id": "way/550123032",
+    "district_id": "BD5076",
+    "upazila_id": "BD50760039",
+    "landmark_type": "bridge",
+    "name_en": "Hardinge & Lalon Shah Bridge",
+    "name_bn": "হার্ডিঞ্জ ও লালন শাহ সেতু",
+    "aliases_norm": [
+      "hardinge bridge",
+      "lalon shah bridge",
+      "paksey bridge",
+      "হার্ডিঞ্জ সেতু",
+      "হার্ডিঞ্জ ব্রিজ",
+      "লালন শাহ সেতু",
+      "পাকশী সেতু"
+    ],
+    "coordinates": [89.0297, 24.0678],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000033",
+    "osm_id": "way/550123033",
+    "district_id": "BD3048",
+    "upazila_id": "BD30480011",
+    "landmark_type": "bridge",
+    "name_en": "Bhairab Bridge",
+    "name_bn": "ভৈরব সেতু",
+    "aliases_norm": [
+      "bhairab bridge",
+      "syed nazrul islam bridge",
+      "ভৈরব সেতু",
+      "সৈয়দ নজরুল ইসলাম সেতু"
+    ],
+    "coordinates": [90.9964, 24.0458],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000034",
+    "osm_id": "way/550123034",
+    "district_id": "BD3067",
+    "upazila_id": "BD30670004",
+    "landmark_type": "bridge",
+    "name_en": "Kanchpur Bridge",
+    "name_bn": "কাঁচপুর সেতু",
+    "aliases_norm": [
+      "kanchpur",
+      "kanchpur bridge",
+      "কাঁচপুর",
+      "কাঁচপুর সেতু",
+      "কাঁচপুর ব্রিজ"
+    ],
+    "coordinates": [90.5172, 23.7025],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000035",
+    "osm_id": "way/550123035",
+    "district_id": "BD2019",
+    "upazila_id": "BD20190036",
+    "landmark_type": "bridge",
+    "name_en": "Meghna-Gomti Bridge",
+    "name_bn": "মেঘনা-গোমতী সেতু",
+    "aliases_norm": [
+      "gomti bridge",
+      "meghna gomti bridge",
+      "daudkandi bridge",
+      "গোমতী সেতু",
+      "মেঘনা-গোমতী সেতু",
+      "দাউদকান্দি সেতু"
+    ],
+    "coordinates": [90.7031, 23.5333],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000036",
+    "osm_id": "way/550123036",
+    "district_id": "BD1078",
+    "upazila_id": "BD10780055",
+    "landmark_type": "bridge",
+    "name_en": "Payra Bridge",
+    "name_bn": "পায়রা সেতু",
+    "aliases_norm": [
+      "payra bridge",
+      "lebukhali bridge",
+      "পায়রা সেতু",
+      "লেবুখালী সেতু"
+    ],
+    "coordinates": [90.3408, 22.4678],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000037",
+    "osm_id": "way/550123037",
+    "district_id": "BD4047",
+    "upazila_id": "BD40470075",
+    "landmark_type": "bridge",
+    "name_en": "Khan Jahan Ali (Rupsa) Bridge",
+    "name_bn": "খানজাহান আলী (রূপসা) সেতু",
+    "aliases_norm": [
+      "rupsa bridge",
+      "khan jahan ali bridge",
+      "রূপসা সেতু",
+      "খানজাহান আলী সেতু"
+    ],
+    "coordinates": [89.5858, 22.7781],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000038",
+    "osm_id": "node/880123038",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "university",
+    "name_en": "Dhaka University TSC",
+    "name_bn": "টিএসসি মোড়",
+    "aliases_norm": [
+      "tsc",
+      "curzon hall",
+      "টিএসসি",
+      "কার্জন হল",
+      "মধুর ক্যান্টিন"
+    ],
+    "coordinates": [90.3958, 23.7325],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000039",
+    "osm_id": "way/880123039",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "university",
+    "name_en": "BUET Campus",
+    "name_bn": "বুয়েট ক্যাম্পাস",
+    "aliases_norm": [
+      "buet",
+      "buet campus",
+      "বুয়েট",
+      "বুয়েট ক্যাম্পাস",
+      "বাংলাদেশ প্রকৌশল বিশ্ববিদ্যালয়"
+    ],
+    "coordinates": [90.3925, 23.7267],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000040",
+    "osm_id": "way/880123040",
+    "district_id": "BD3026",
+    "upazila_id": "BD30260072",
+    "landmark_type": "university",
+    "name_en": "Jahangirnagar University",
+    "name_bn": "জাহাঙ্গীরনগর বিশ্ববিদ্যালয়",
+    "aliases_norm": [
+      "jahangirnagar university",
+      "জাহাঙ্গীরনগর বিশ্ববিদ্যালয়",
+      "জাবি ক্যাম্পাস"
+    ],
+    "coordinates": [90.2669, 23.8819],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000041",
+    "osm_id": "way/880123041",
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "landmark_type": "university",
+    "name_en": "Shahjalal University of Science and Technology (SUST)",
+    "name_bn": "শাহজালাল বিজ্ঞান ও প্রযুক্তি বিশ্ববিদ্যালয়",
+    "aliases_norm": [
+      "sust",
+      "shahjalal university",
+      "শাবিপ্রবি",
+      "শাহজালাল বিজ্ঞান ও প্রযুক্তি বিশ্ববিদ্যালয়",
+      "শাহজালাল বিশ্ববিদ্যালয়"
+    ],
+    "coordinates": [91.8319, 24.9172],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000042",
+    "osm_id": "way/880123042",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "university",
+    "name_en": "Jagannath University",
+    "name_bn": "জগন্নাথ বিশ্ববিদ্যালয়",
+    "aliases_norm": [
+      "jagannath university",
+      "জগন্নাথ বিশ্ববিদ্যালয়",
+      "জবি ক্যাম্পাস"
+    ],
+    "coordinates": [90.4114, 23.7103],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000043",
+    "osm_id": "node/334512043",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "ferry_ghat",
+    "name_en": "Sadarghat Launch Terminal",
+    "name_bn": "সদরঘাট লঞ্চ টার্মিনাল",
+    "aliases_norm": [
+      "sadarghat",
+      "sadarghat launch terminal",
+      "সদরঘাট",
+      "সদরঘাট লঞ্চ টার্মিনাল"
+    ],
+    "coordinates": [90.4094, 23.7056],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000044",
+    "osm_id": "node/334512044",
+    "district_id": "BD3056",
+    "upazila_id": "BD30560078",
+    "landmark_type": "ferry_ghat",
+    "name_en": "Aricha Ferry Ghat",
+    "name_bn": "আরিচা ফেরিঘাট",
+    "aliases_norm": [
+      "aricha",
+      "aricha ghat",
+      "aricha ferry ghat",
+      "আরিচা",
+      "আরিচা ঘাট",
+      "আরিচা ফেরিঘাট"
+    ],
+    "coordinates": [89.7728, 23.7708],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000045",
+    "osm_id": "node/334512045",
+    "district_id": "BD2013",
+    "upazila_id": "BD20130022",
+    "landmark_type": "ferry_ghat",
+    "name_en": "Chandpur Launch Terminal",
+    "name_bn": "চাঁদপুর লঞ্চঘাট",
+    "aliases_norm": [
+      "chandpur launch terminal",
+      "chandpur ghat",
+      "চাঁদপুর লঞ্চঘাট",
+      "চাঁদপুর লঞ্চ টার্মিনাল"
+    ],
+    "coordinates": [90.6406, 23.2294],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000046",
+    "osm_id": "node/334512046",
+    "district_id": "BD4041",
+    "upazila_id": "BD40410090",
+    "landmark_type": "port",
+    "name_en": "Benapole Land Port",
+    "name_bn": "বেনাপোল স্থলবন্দর",
+    "aliases_norm": [
+      "benapole",
+      "benapole port",
+      "benapole land port",
+      "বেনাপোল",
+      "বেনাপোল বন্দর",
+      "বেনাপোল স্থলবন্দর"
+    ],
+    "coordinates": [88.8950, 23.0419],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000047",
+    "osm_id": "node/441298047",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "bus_terminal",
+    "name_en": "Sayedabad Bus Terminal",
+    "name_bn": "সায়েদাবাদ বাস টার্মিনাল",
+    "aliases_norm": [
+      "sayedabad bus terminal",
+      "sayedabad terminal",
+      "সায়েদাবাদ বাস টার্মিনাল",
+      "সায়েদাবাদ টার্মিনাল"
+    ],
+    "coordinates": [90.4278, 23.7136],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000048",
+    "osm_id": "node/441298048",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "bus_terminal",
+    "name_en": "Mohakhali Bus Terminal",
+    "name_bn": "মহাখালী বাস টার্মিনাল",
+    "aliases_norm": [
+      "mohakhali bus terminal",
+      "mohakhali terminal",
+      "মহাখালী বাস টার্মিনাল",
+      "মহাখালী টার্মিনাল"
+    ],
+    "coordinates": [90.4017, 23.7819],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000049",
+    "osm_id": "node/441298049",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "intersection",
+    "name_en": "Science Lab Intersection",
+    "name_bn": "সায়েন্স ল্যাব মোড়",
+    "aliases_norm": [
+      "science lab",
+      "science lab intersection",
+      "সায়েন্স ল্যাব",
+      "সায়েন্স ল্যাব মোড়",
+      "সায়েন্সল্যাব"
+    ],
+    "coordinates": [90.3833, 23.7392],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000050",
+    "osm_id": "node/441298050",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "landmark_type": "intersection",
+    "name_en": "Zero Point (Gulistan)",
+    "name_bn": "গুলিস্তান জিরো পয়েন্ট",
+    "aliases_norm": [
+      "gulistan",
+      "gulistan zero point",
+      "noor hossain square",
+      "গুলিস্তান",
+      "গুলিস্তান জিরো পয়েন্ট",
+      "জিরো পয়েন্ট"
+    ],
+    "coordinates": [90.4106, 23.7267],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000051",
+    "osm_id": "node/441298051",
+    "district_id": "BD3033",
+    "upazila_id": "BD30330032",
+    "landmark_type": "highway_junction",
+    "name_en": "Chandra Intersection",
+    "name_bn": "চন্দ্রা মোড়",
+    "aliases_norm": [
+      "chandra intersection",
+      "chandra more",
+      "চন্দ্রা মোড়",
+      "চন্দ্রা ত্রিমোড়"
+    ],
+    "coordinates": [90.2442, 24.0414],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000052",
+    "osm_id": "node/441298052",
+    "district_id": "BD5088",
+    "upazila_id": "BD50880094",
+    "landmark_type": "highway_junction",
+    "name_en": "Hatikumrul Roundabout",
+    "name_bn": "হাটিকুমরুল গোলচত্বর",
+    "aliases_norm": [
+      "hatikumrul",
+      "hatikumrul roundabout",
+      "হাটিকুমরুল",
+      "হাটিকুমরুল গোলচত্বর"
+    ],
+    "coordinates": [89.5664, 24.4267],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000053",
+    "osm_id": "node/441298053",
+    "district_id": "BD3026",
+    "upazila_id": "BD30260072",
+    "landmark_type": "highway_junction",
+    "name_en": "Ashulia / Dhaka EPZ (Baipail)",
+    "name_bn": "আশুলিয়া (বাইপাইল)",
+    "aliases_norm": [
+      "ashulia",
+      "dhaka epz",
+      "depz",
+      "baipail",
+      "আশুলিয়া",
+      "বাইপাইল",
+      "ডিইপিজেড"
+    ],
+    "coordinates": [90.3208, 23.8975],
+    "license": "ODbL-1.0"
+  },
+  {
+    "id": "b1a7e8f0-4b2d-4c9a-9f1e-000000000054",
+    "osm_id": "node/441298054",
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "landmark_type": "highway_junction",
+    "name_en": "Kuril Flyover (Bishwa Road)",
+    "name_bn": "কুড়িল বিশ্বরোড ফ্লাইওভার",
+    "aliases_norm": [
+      "kuril",
+      "kuril flyover",
+      "kuril bishwa road",
+      "কুড়িল",
+      "কুড়িল বিশ্বরোড",
+      "কুড়িল ফ্লাইওভার"
+    ],
+    "coordinates": [90.4214, 23.8203],
+    "license": "ODbL-1.0"
   }
 ]

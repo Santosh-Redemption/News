@@ -1,9 +1,14 @@
-"""Deterministic bilingual category and travel-alert classifier."""
+"""Deterministic bilingual category, content-type, and travel-alert classifier."""
 
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from urllib.parse import unquote, urlparse
+
+import numpy as np
 
 from app.pipeline.normalize import normalize_bangla
 
@@ -19,7 +24,39 @@ NEWS_CATEGORIES: tuple[str, ...] = (
     "other",
 )
 
-_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+CONTENT_TYPES: tuple[str, ...] = (
+    "news",
+    "opinion",
+    "editorial",
+    "feature",
+    "analysis",
+)
+
+_NEWS_CATEGORY_SET: frozenset[str] = frozenset(NEWS_CATEGORIES)
+_CONTENT_TYPE_SET: frozenset[str] = frozenset(CONTENT_TYPES)
+
+# Longest Bangla case/plural suffixes first so "-গুলোতে" strips before "-তে"
+# and "-ের" strips before "-র". Normalized at import time.
+_BN_SUFFIXES: tuple[str, ...] = tuple(
+    normalize_bangla(suffix)
+    for suffix in (
+        "গুলোতে",
+        "গুলোর",
+        "য়ে",
+        "য়",
+        "তে",
+        "ের",
+        "র",
+        "ে",
+    )
+)
+
+# Tokenizes into Bangla word runs, ASCII word runs (matching \b semantics),
+# or punctuation barrier tokens so phrases only match whitespace-adjacent words.
+_TOKEN_STREAM_RE = re.compile(r"[\u0980-\u09FF]+|[a-z0-9_]+|[^\s\u0980-\u09FFa-z0-9_]+")
+_WORD_TOKEN_RE = re.compile(r"[\u0980-\u09FF]+|[a-z0-9_]+")
+
+_RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "transport": (
         "যানজট",
         "মহাসড়ক",
@@ -313,47 +350,676 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Secondary display-only subcategory keywords (used when URL/RSS gave no
+# subcategory and no core category won, or for business cues under economy).
+_RAW_SUBCATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "sports": (
+        "ক্রিকেট",
+        "ফুটবল",
+        "বিসিবি",
+        "বিপিএল",
+        "টুর্নামেন্ট",
+        "বিশ্বকাপ",
+        "খেলাধুলা",
+        "উইকেট",
+        "cricket",
+        "football",
+        "world cup",
+        "tournament",
+        "wicket",
+        "batsman",
+        "bowler",
+        "bpl",
+        "bcb",
+        "fifa",
+    ),
+    "entertainment": (
+        "বিনোদন",
+        "সিনেমা",
+        "চলচ্চিত্র",
+        "অভিনেতা",
+        "অভিনেত্রী",
+        "নাটক",
+        "কনসার্ট",
+        "entertainment",
+        "cinema",
+        "movie",
+        "actor",
+        "actress",
+        "concert",
+        "box office",
+        "filmmaker",
+    ),
+    "technology": (
+        "প্রযুক্তি",
+        "তথ্যপ্রযুক্তি",
+        "স্মার্টফোন",
+        "সফটওয়্যার",
+        "সাইবার",
+        "কৃত্রিম বুদ্ধিমত্তা",
+        "technology",
+        "smartphone",
+        "software",
+        "cybersecurity",
+        "artificial intelligence",
+        "startup",
+        "semiconductor",
+    ),
+    "international": (
+        "জাতিসংঘ",
+        "হোয়াইট হাউস",
+        "পেন্টাগন",
+        "আন্তর্জাতিক",
+        "united nations",
+        "white house",
+        "pentagon",
+        "geopolitics",
+        "european union",
+    ),
+}
+
+_RAW_BUSINESS_CUES: tuple[str, ...] = (
+    "ব্যবসা",
+    "বাণিজ্য",
+    "শেয়ারবাজার",
+    "পুঁজিবাজার",
+    "গার্মেন্টস",
+    "বিনিয়োগ",
+    "business",
+    "corporate",
+    "stock market",
+    "dse",
+    "garment",
+    "rmg",
+    "startup",
+)
+
+
+def _normalize_dedup_keywords(raw: Sequence[str]) -> tuple[str, ...]:
+    """Normalize Bangla/ASCII keyword literals and deduplicate preserving order."""
+    seen: dict[str, None] = {}
+    for kw in raw:
+        norm = normalize_bangla(kw).lower()
+        if norm:
+            seen[norm] = None
+    return tuple(seen.keys())
+
+
+# B4: normalize and deduplicate all keyword literals at import time.
+_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    category: _normalize_dedup_keywords(keywords)
+    for category, keywords in _RAW_CATEGORY_KEYWORDS.items()
+}
+
+_SUBCATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    sub: _normalize_dedup_keywords(keywords)
+    for sub, keywords in _RAW_SUBCATEGORY_KEYWORDS.items()
+}
+
+_BUSINESS_CUES: tuple[str, ...] = _normalize_dedup_keywords(_RAW_BUSINESS_CUES)
+
+
+@dataclass(frozen=True, slots=True)
+class _KeywordIndex:
+    """Pre-indexed O(T) lookup tables for single tokens and multi-word phrases."""
+
+    single_bn: dict[str, tuple[tuple[str, str], ...]]
+    single_en: dict[str, tuple[tuple[str, str], ...]]
+    phrase_bn: dict[tuple[str, ...], tuple[tuple[str, str], ...]]
+    phrase_en: dict[tuple[str, ...], tuple[tuple[str, str], ...]]
+    phrase_bn_lengths: tuple[int, ...]
+    phrase_en_lengths: tuple[int, ...]
+
+
+def _build_keyword_index(keyword_map: dict[str, tuple[str, ...]]) -> _KeywordIndex:
+    """Build hash indexes for single-token stems and multi-word phrases."""
+    single_bn: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    single_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    phrase_bn: dict[tuple[str, ...], list[tuple[str, str]]] = defaultdict(list)
+    phrase_en: dict[tuple[str, ...], list[tuple[str, str]]] = defaultdict(list)
+    bn_lengths: set[int] = set()
+    en_lengths: set[int] = set()
+
+    for label, keywords in keyword_map.items():
+        for kw in keywords:
+            toks = tuple(_WORD_TOKEN_RE.findall(kw))
+            if not toks:
+                continue
+            entry = (label, kw)
+            if kw.isascii():
+                if len(toks) == 1:
+                    single_en[toks[0]].append(entry)
+                else:
+                    phrase_en[toks].append(entry)
+                    en_lengths.add(len(toks))
+            else:
+                if len(toks) == 1:
+                    single_bn[toks[0]].append(entry)
+                else:
+                    phrase_bn[toks].append(entry)
+                    bn_lengths.add(len(toks))
+
+    return _KeywordIndex(
+        single_bn={k: tuple(v) for k, v in single_bn.items()},
+        single_en={k: tuple(v) for k, v in single_en.items()},
+        phrase_bn={k: tuple(v) for k, v in phrase_bn.items()},
+        phrase_en={k: tuple(v) for k, v in phrase_en.items()},
+        phrase_bn_lengths=tuple(sorted(bn_lengths)),
+        phrase_en_lengths=tuple(sorted(en_lengths)),
+    )
+
+
+_CATEGORY_INDEX: _KeywordIndex = _build_keyword_index(_CATEGORY_KEYWORDS)
+_SUBCATEGORY_INDEX: _KeywordIndex = _build_keyword_index(_SUBCATEGORY_KEYWORDS)
+_BUSINESS_CUE_INDEX: _KeywordIndex = _build_keyword_index({"business": _BUSINESS_CUES})
+
+# B4: normalize all travel-alert pattern literals through normalize_bangla at import time.
+_RAW_TRAVEL_ALERT_PATTERNS: tuple[str, ...] = (
+    r"(?<![\u0980-\u09FF])যানজট",
+    r"(?<![\u0980-\u09FF])মহাস[ড়ড়]ক(?:ে|ের)?\s*(?:অবরোধ|বন্ধ|যানজট)",
+    r"(?<![\u0980-\u09FF])স[ড়ড়]ক(?:ে|ের)?\s*(?:অবরোধ|বন্ধ|যোগাযোগ\s*বিচ্ছিন্ন)",
+    r"(?<![\u0980-\u09FF])(?:ফেরি|লঞ্চ|মেট্রোরেল|ট্রেন|নৌযান|যান)\s*(?:চলাচল\s*)?(?:বন্ধ|স্থগিত|ব্যাহত|বিঘ্নিত)",
+    r"(?<![\u0980-\u09FF])সেতু(?:র|তে)?\s*(?:টোল|যানজট|বন্ধ|ক্ষতিগ্রস্ত)",
+    r"(?<![\u0980-\u09FF])ঘন\s*কুয়াশা",
+    r"(?<![\u0980-\u09FF])রেল\s*যোগাযোগ\s*(?:বন্ধ|বিচ্ছিন্ন)",
+    r"\btailback\b",
+    r"\broadblock\b",
+    r"\bhighway\s*(?:blocked|blockade|closed|jam|gridlock|submerged)\b",
+    r"\bgridlock\b",
+    r"\b(?:ferry|launch|metro\s*rail|train)\s*(?:service|services|operations?)?\s*(?:suspended|halted|disrupted|stopped|closed)\b",
+    r"\b(?:bridge|highway)\s*(?:closed|blocked|traffic\s*jam|tailback)\b",
+    r"\bdense\s*fog\b",
+    r"\broad\s*(?:closed|submerged|flooded|blocked)\b",
+    r"\btraffic\s*(?:halt|halted|disrupted|gridlock|standstill)\b",
+)
+
 _TRAVEL_ALERT_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
-    re.compile(pat, re.IGNORECASE)
+    re.compile(normalize_bangla(pat), re.IGNORECASE) for pat in _RAW_TRAVEL_ALERT_PATTERNS
+)
+
+# Content-type text detection patterns (normalized at import time).
+_EDITORIAL_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(normalize_bangla(pat), re.IGNORECASE)
     for pat in (
-        r"যানজট",
-        r"মহাস[ড়ড়]ক\s*(?:অবরোধ|বন্ধ|যানজট)",
-        r"স[ড়ড়]ক\s*(?:অবরোধ|বন্ধ|যোগাযোগ\s*বিচ্ছিন্ন)",
-        r"(?:ফেরি|লঞ্চ|মেট্রোরেল|ট্রেন|নৌযান|যান)\s*(?:চলাচল\s*)?(?:বন্ধ|স্থগিত|ব্যাহত|বিঘ্নিত)",
-        r"সেতু(?:র|তে)?\s*(?:টোল|যানজট|বন্ধ|ক্ষতিগ্রস্ত)",
-        r"ঘন\s*কুয়াশা",
-        r"রেল\s*যোগাযোগ\s*(?:বন্ধ|বিচ্ছিন্ন)",
-        r"\btailback\b",
-        r"\broadblock\b",
-        r"\bhighway\s*(?:blocked|blockade|closed|jam|gridlock|submerged)\b",
-        r"\bgridlock\b",
-        r"\b(?:ferry|launch|metro\s*rail|train)\s*(?:service|services|operations?)?\s*(?:suspended|halted|disrupted|stopped|closed)\b",
-        r"\b(?:bridge|highway)\s*(?:closed|blocked|traffic\s*jam|tailback)\b",
-        r"\bdense\s*fog\b",
-        r"\broad\s*(?:closed|submerged|flooded|blocked)\b",
-        r"\btraffic\s*(?:halt|halted|disrupted|gridlock|standstill)\b",
+        r"(?<![\u0980-\u09FF])(?:উপসম্পাদকীয়|সম্পাদকীয়)(?![\u0980-\u09FF])",
+        r"(?:^\s*(?:\[\s*)?editorial(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*editorial\s*$)",
     )
 )
+_EDITORIAL_BODY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(normalize_bangla(pat), re.IGNORECASE)
+    for pat in (
+        r"^\s*(?:উপসম্পাদকীয়|সম্পাদকীয়|editorial)\s*[:|\-—–]",
+    )
+)
+
+_OPINION_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(normalize_bangla(pat), re.IGNORECASE)
+    for pat in (
+        r"(?:^\s*(?:\[\s*)?(?:মতামত|কলাম|মুক্তমত)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:মতামত|কলাম|মুক্তমত)\s*$)",
+        r"(?:^\s*(?:\[\s*)?(?:opinion|op-ed|column|commentary)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:opinion|op-ed|column|commentary)\s*$)",
+    )
+)
+_OPINION_BODY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(normalize_bangla(pat), re.IGNORECASE)
+    for pat in (
+        r"(?<![\u0980-\u09FF])লেখক\s*[:—–-]",
+        r"(?<![\u0980-\u09FF])(?:মতামতটি|এই\s+মতামত)\s+লেখকের\s+নিজস্ব",
+        r"^\s*(?:মতামত|কলাম|মুক্তমত|opinion|op-ed|column|commentary)\s*[:|\-—–]",
+        r"\bthe\s+(?:writer|author)\s+is\b",
+        r"\b(?:views|opinions)\s+expressed\s+(?:here|in\s+this\s+(?:article|piece|column))\s+are\b",
+    )
+)
+
+_ANALYSIS_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(normalize_bangla(pat), re.IGNORECASE)
+    for pat in (
+        r"(?:^\s*(?:\[\s*)?(?:বিশ্লেষণ|analysis|explainer|in-depth)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:বিশ্লেষণ|analysis|explainer)\s*$)",
+    )
+)
+
+_FEATURE_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(normalize_bangla(pat), re.IGNORECASE)
+    for pat in (
+        r"(?:^\s*(?:\[\s*)?(?:ফিচার|বিশেষ\s+প্রতিবেদন|feature|special\s+report)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:ফিচার|feature)\s*$)",
+    )
+)
+
+# URL path segment & RSS category mappings for major Bangladesh outlets.
+_RAW_SECTION_TOPIC_MAP: dict[str, tuple[str, str | None]] = {
+    # Politics
+    "politics": ("politics", None),
+    "rajniti": ("politics", None),
+    "election": ("politics", None),
+    "elections": ("politics", None),
+    "রাজনীতি": ("politics", None),
+    "নির্বাচন": ("politics", None),
+    # Economy / Business
+    "business": ("economy", "business"),
+    "trade": ("economy", "business"),
+    "trade-market": ("economy", "business"),
+    "markets": ("economy", "business"),
+    "market": ("economy", "business"),
+    "stock": ("economy", "business"),
+    "stocks": ("economy", "business"),
+    "share-market": ("economy", "business"),
+    "stock-market": ("economy", "business"),
+    "capital-market": ("economy", "business"),
+    "banking": ("economy", "business"),
+    "banks": ("economy", "business"),
+    "bank": ("economy", "business"),
+    "rmg": ("economy", "business"),
+    "garments": ("economy", "business"),
+    "industry": ("economy", "business"),
+    "corporate": ("economy", "business"),
+    "commerce": ("economy", "business"),
+    "ব্যবসা": ("economy", "business"),
+    "বাণিজ্য": ("economy", "business"),
+    "ব্যবসা-বাণিজ্য": ("economy", "business"),
+    "শেয়ারবাজার": ("economy", "business"),
+    "পুঁজিবাজার": ("economy", "business"),
+    "ব্যাংক": ("economy", "business"),
+    "economy": ("economy", None),
+    "economics": ("economy", None),
+    "finance": ("economy", None),
+    "budget": ("economy", None),
+    "অর্থনীতি": ("economy", None),
+    "বাজেট": ("economy", None),
+    # Crime
+    "crime": ("crime", None),
+    "crime-justice": ("crime", None),
+    "crime-and-justice": ("crime", None),
+    "law-and-order": ("crime", None),
+    "law-courts": ("crime", None),
+    "law-and-courts": ("crime", None),
+    "court": ("crime", None),
+    "courts": ("crime", None),
+    "অপরাধ": ("crime", None),
+    "আইন-আদালত": ("crime", None),
+    "আইন ও অপরাধ": ("crime", None),
+    "আদালত": ("crime", None),
+    # Transport / Accident
+    "transport": ("transport", None),
+    "transportation": ("transport", None),
+    "road-transport": ("transport", None),
+    "accident": ("transport", None),
+    "accidents": ("transport", None),
+    "traffic": ("transport", None),
+    "aviation": ("transport", None),
+    "দুর্ঘটনা": ("transport", None),
+    "সড়ক দুর্ঘটনা": ("transport", None),
+    "পরিবহন": ("transport", None),
+    "যোগাযোগ": ("transport", None),
+    # Weather / Disaster
+    "weather": ("weather_disaster", None),
+    "disaster": ("weather_disaster", None),
+    "disasters": ("weather_disaster", None),
+    "climate": ("weather_disaster", None),
+    "climate-crisis": ("weather_disaster", None),
+    "environment": ("weather_disaster", None),
+    "আবহাওয়া": ("weather_disaster", None),
+    "দুর্যোগ": ("weather_disaster", None),
+    "পরিবেশ": ("weather_disaster", None),
+    # Health
+    "health": ("health", None),
+    "healthcare": ("health", None),
+    "medical": ("health", None),
+    "medicine": ("health", None),
+    "স্বাস্থ্য": ("health", None),
+    "চিকিৎসা": ("health", None),
+    # Education
+    "education": ("education", None),
+    "campus": ("education", None),
+    "শিক্ষা": ("education", None),
+    "শিক্ষাঙ্গন": ("education", None),
+    "ক্যাম্পাস": ("education", None),
+    # Civic
+    "civic": ("civic", None),
+    "municipal": ("civic", None),
+    "utilities": ("civic", None),
+    "utility": ("civic", None),
+    "city-corporation": ("civic", None),
+    "নাগরিক": ("civic", None),
+    "নাগরিক সমস্যা": ("civic", None),
+    # Display-only subcategories mapped under contract-safe "other"
+    "sports": ("other", "sports"),
+    "sport": ("other", "sports"),
+    "cricket": ("other", "sports"),
+    "football": ("other", "sports"),
+    "খেলা": ("other", "sports"),
+    "খেলাধুলা": ("other", "sports"),
+    "ক্রিকেট": ("other", "sports"),
+    "ফুটবল": ("other", "sports"),
+    "entertainment": ("other", "entertainment"),
+    "showtime": ("other", "entertainment"),
+    "showbiz": ("other", "entertainment"),
+    "glitz": ("other", "entertainment"),
+    "binodon": ("other", "entertainment"),
+    "arts-entertainment": ("other", "entertainment"),
+    "culture": ("other", "entertainment"),
+    "বিনোদন": ("other", "entertainment"),
+    "সংস্কৃতি": ("other", "entertainment"),
+    "world": ("other", "international"),
+    "international": ("other", "international"),
+    "global": ("other", "international"),
+    "foreign": ("other", "international"),
+    "world-news": ("other", "international"),
+    "আন্তর্জাতিক": ("other", "international"),
+    "বিশ্ব": ("other", "international"),
+    "tech": ("other", "technology"),
+    "technology": ("other", "technology"),
+    "tech-startup": ("other", "technology"),
+    "sci-tech": ("other", "technology"),
+    "science-tech": ("other", "technology"),
+    "science-technology": ("other", "technology"),
+    "science-technology-environment": ("other", "technology"),
+    "tribune-tech": ("other", "technology"),
+    "ict": ("other", "technology"),
+    "it": ("other", "technology"),
+    "gadgets": ("other", "technology"),
+    "প্রযুক্তি": ("other", "technology"),
+    "তথ্যপ্রযুক্তি": ("other", "technology"),
+    "বিজ্ঞান ও প্রযুক্তি": ("other", "technology"),
+}
+
+_RAW_SECTION_CONTENT_TYPE_MAP: dict[str, tuple[str, str | None]] = {
+    "editorial": ("editorial", "opinion"),
+    "editorials": ("editorial", "opinion"),
+    "sub-editorial": ("editorial", "opinion"),
+    "subeditorial": ("editorial", "opinion"),
+    "সম্পাদকীয়": ("editorial", "opinion"),
+    "উপসম্পাদকীয়": ("editorial", "opinion"),
+    "opinion": ("opinion", "opinion"),
+    "opinions": ("opinion", "opinion"),
+    "op-ed": ("opinion", "opinion"),
+    "oped": ("opinion", "opinion"),
+    "views": ("opinion", "opinion"),
+    "thoughts": ("opinion", "opinion"),
+    "column": ("opinion", "opinion"),
+    "columns": ("opinion", "opinion"),
+    "commentary": ("opinion", "opinion"),
+    "motamot": ("opinion", "opinion"),
+    "muktomot": ("opinion", "opinion"),
+    "open-discussion": ("opinion", "opinion"),
+    "letters": ("opinion", "opinion"),
+    "মতামত": ("opinion", "opinion"),
+    "কলাম": ("opinion", "opinion"),
+    "মুক্তমত": ("opinion", "opinion"),
+    "দৃষ্টিভঙ্গি": ("opinion", "opinion"),
+    "পাঠকের মতামত": ("opinion", "opinion"),
+    "analysis": ("analysis", None),
+    "explainer": ("analysis", None),
+    "explainers": ("analysis", None),
+    "in-depth": ("analysis", None),
+    "perspective": ("analysis", None),
+    "perspectives": ("analysis", None),
+    "বিশ্লেষণ": ("analysis", None),
+    "feature": ("feature", None),
+    "features": ("feature", None),
+    "special-report": ("feature", None),
+    "weekend": ("feature", None),
+    "long-read": ("feature", None),
+    "ফিচার": ("feature", None),
+    "বিশেষ প্রতিবেদন": ("feature", None),
+}
+
+_SECTION_TOPIC_MAP: dict[str, tuple[str, str | None]] = {
+    normalize_bangla(k).lower(): v for k, v in _RAW_SECTION_TOPIC_MAP.items()
+}
+_SECTION_CONTENT_TYPE_MAP: dict[str, tuple[str, str | None]] = {
+    normalize_bangla(k).lower(): v for k, v in _RAW_SECTION_CONTENT_TYPE_MAP.items()
+}
+
+# Content-type specificity rank when multiple section markers appear (e.g. /opinion/editorial/).
+_CONTENT_TYPE_PRIORITY: dict[str, int] = {
+    "news": 0,
+    "feature": 1,
+    "analysis": 2,
+    "opinion": 3,
+    "editorial": 4,
+}
+
+_RSS_SPLIT_RE = re.compile(r"[/|>»]+")
+
+_OUTLET_TIER_WEIGHTS: dict[int, float] = {
+    1: 1.5,
+    2: 1.0,
+    3: 0.6,
+}
 
 
 @dataclass(frozen=True, slots=True)
 class ClassificationResult:
-    """Category and travel alert classification outcome."""
+    """Category, subcategory, content type, and travel alert classification outcome."""
 
     category: str
     is_travel_alert: bool
+    subcategory: str | None = None
+    content_type: str = "news"
+    confidence: float = 0.0
+    source: str = "keywords"
 
 
-def _keyword_score(text_norm_lower: str, keywords: tuple[str, ...]) -> int:
-    """Count distinct keyword hits using word boundaries for ASCII terms."""
-    score = 0
-    for kw in keywords:
-        if kw.isascii():
-            if re.search(rf"\b{re.escape(kw)}\b", text_norm_lower):
-                score += 1
-        elif kw in text_norm_lower:
-            score += 1
-    return score
+def _strip_bn_suffixes(token: str) -> tuple[str, ...]:
+    """Return unstripped token plus suffix-stripped stems (longest suffix first)."""
+    candidates: list[str] = [token]
+    for suffix in _BN_SUFFIXES:
+        if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+            stem = token[: -len(suffix)]
+            if stem not in candidates:
+                candidates.append(stem)
+    return tuple(candidates)
+
+
+def _is_bangla_token(token: str) -> bool:
+    """Return True if token starts with a Bangla Unicode character."""
+    return bool(token) and "\u0980" <= token[0] <= "\u09ff"
+
+
+def _is_ascii_word(token: str) -> bool:
+    """Return True if token is an ASCII word token."""
+    return bool(token) and token[0].isascii() and (token[0].isalnum() or token[0] == "_")
+
+
+def _score_index_tokens(
+    tokens: Sequence[str],
+    index: _KeywordIndex,
+) -> dict[str, int]:
+    """Count distinct keyword hits per label in a single O(T) pass over tokens."""
+    matched: dict[str, set[str]] = defaultdict(set)
+    n_tokens = len(tokens)
+
+    for i, tok in enumerate(tokens):
+        if _is_ascii_word(tok):
+            single_hits = index.single_en.get(tok)
+            if single_hits:
+                for label, kw in single_hits:
+                    matched[label].add(kw)
+
+            for plen in index.phrase_en_lengths:
+                end = i + plen
+                if end <= n_tokens:
+                    phrase = tuple(tokens[i:end])
+                    phrase_hits = index.phrase_en.get(phrase)
+                    if phrase_hits:
+                        for label, kw in phrase_hits:
+                            matched[label].add(kw)
+
+        elif _is_bangla_token(tok):
+            for stem in _strip_bn_suffixes(tok):
+                single_hits = index.single_bn.get(stem)
+                if single_hits:
+                    for label, kw in single_hits:
+                        matched[label].add(kw)
+
+            for plen in index.phrase_bn_lengths:
+                end = i + plen
+                if end <= n_tokens:
+                    window = tokens[i:end]
+                    if all(_is_bangla_token(t) for t in window):
+                        prefix = tuple(window[:-1])
+                        for last_stem in _strip_bn_suffixes(window[-1]):
+                            phrase_hits = index.phrase_bn.get((*prefix, last_stem))
+                            if phrase_hits:
+                                for label, kw in phrase_hits:
+                                    matched[label].add(kw)
+
+    return {label: len(kws) for label, kws in matched.items()}
+
+
+def _extract_url_section_tokens(url: str) -> list[str]:
+    """Extract normalized URL path segments suitable for section lookup."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if host == "news.google.com":
+        return []
+    raw_segments = [
+        normalize_bangla(unquote(seg)).strip().lower()
+        for seg in parsed.path.split("/")
+        if seg.strip()
+    ]
+    if not raw_segments:
+        return []
+    # Skip trailing long article slugs when multiple path segments exist.
+    if len(raw_segments) > 1 and (
+        raw_segments[-1].count("-") >= 3 or raw_segments[-1].isdigit()
+    ):
+        return raw_segments[:-1]
+    return raw_segments
+
+
+def _extract_rss_section_tokens(rss_categories: Sequence[str]) -> list[str]:
+    """Normalize RSS category tags, splitting composite breadcrumb labels."""
+    tokens: list[str] = []
+    for raw in rss_categories:
+        norm = normalize_bangla(raw).strip().lower()
+        if not norm:
+            continue
+        tokens.append(norm)
+        parts = [p.strip() for p in _RSS_SPLIT_RE.split(norm) if p.strip()]
+        if len(parts) > 1:
+            tokens.extend(parts)
+    return tokens
+
+
+def _match_section_tokens(
+    tokens: Sequence[str],
+) -> tuple[str | None, str | None, str | None]:
+    """Map a list of normalized section tokens to (category, subcategory, content_type)."""
+    category: str | None = None
+    subcategory: str | None = None
+    content_type: str | None = None
+    content_priority = -1
+
+    for tok in tokens:
+        ct_hit = _SECTION_CONTENT_TYPE_MAP.get(tok)
+        if ct_hit is not None:
+            ct, ct_sub = ct_hit
+            prio = _CONTENT_TYPE_PRIORITY.get(ct, 0)
+            if prio > content_priority:
+                content_type = ct
+                content_priority = prio
+                if ct_sub is not None:
+                    subcategory = ct_sub
+
+        topic_hit = _SECTION_TOPIC_MAP.get(tok)
+        if topic_hit is not None:
+            cat, topic_sub = topic_hit
+            if category is None or (category == "other" and cat != "other"):
+                category = cat
+            if topic_sub is not None and subcategory is None:
+                subcategory = topic_sub
+
+    return category, subcategory, content_type
+
+
+def _classify_from_url_and_sections_detailed(
+    url: str | None,
+    rss_categories: Sequence[str] | None = None,
+) -> tuple[str | None, str | None, str, str | None]:
+    """Internal helper returning (category, subcategory, content_type, source)."""
+    url_cat: str | None = None
+    url_sub: str | None = None
+    url_ct: str | None = None
+
+    if url:
+        url_cat, url_sub, url_ct = _match_section_tokens(_extract_url_section_tokens(url))
+
+    rss_cat: str | None = None
+    rss_sub: str | None = None
+    rss_ct: str | None = None
+    if rss_categories:
+        rss_cat, rss_sub, rss_ct = _match_section_tokens(
+            _extract_rss_section_tokens(rss_categories)
+        )
+
+    category = url_cat if url_cat is not None else rss_cat
+    subcategory = url_sub if url_sub is not None else rss_sub
+
+    # Pick the highest-priority non-news content type across URL and RSS.
+    url_prio = _CONTENT_TYPE_PRIORITY.get(url_ct or "news", 0)
+    rss_prio = _CONTENT_TYPE_PRIORITY.get(rss_ct or "news", 0)
+    if url_ct is not None and url_prio >= rss_prio:
+        content_type = url_ct
+    elif rss_ct is not None:
+        content_type = rss_ct
+    else:
+        content_type = "news"
+
+    if content_type in ("opinion", "editorial") and subcategory is None:
+        subcategory = "opinion"
+
+    source: str | None = None
+    if url_cat is not None or url_ct is not None:
+        source = "url_section"
+    elif rss_cat is not None or rss_ct is not None:
+        source = "rss_section"
+
+    return category, subcategory, content_type, source
+
+
+def classify_from_url_and_sections(
+    url: str | None,
+    rss_categories: Sequence[str] | None = None,
+) -> tuple[str | None, str | None, str]:
+    """Map BD outlet URL paths and RSS categories to (category, subcategory, content_type)."""
+    category, subcategory, content_type, _ = _classify_from_url_and_sections_detailed(
+        url, rss_categories
+    )
+    return category, subcategory, content_type
+
+
+def detect_content_type(
+    title: str,
+    body: str,
+    *,
+    url: str | None = None,
+    rss_categories: Sequence[str] | None = None,
+) -> str:
+    """Detect content_type in ('news', 'opinion', 'editorial', 'feature', 'analysis')."""
+    _, _, section_ct = classify_from_url_and_sections(url, rss_categories)
+    if section_ct != "news":
+        return section_ct
+
+    title_norm = normalize_bangla(title)
+    body_norm = normalize_bangla(body)
+
+    if any(p.search(title_norm) for p in _EDITORIAL_TITLE_PATTERNS) or any(
+        p.search(body_norm) for p in _EDITORIAL_BODY_PATTERNS
+    ):
+        return "editorial"
+
+    if any(p.search(title_norm) for p in _OPINION_TITLE_PATTERNS) or any(
+        p.search(body_norm) for p in _OPINION_BODY_PATTERNS
+    ):
+        return "opinion"
+
+    if any(p.search(title_norm) for p in _ANALYSIS_TITLE_PATTERNS):
+        return "analysis"
+
+    if any(p.search(title_norm) for p in _FEATURE_TITLE_PATTERNS):
+        return "feature"
+
+    return "news"
 
 
 def detect_travel_alert(title: str, body: str) -> bool:
@@ -362,21 +1028,315 @@ def detect_travel_alert(title: str, body: str) -> bool:
     return any(pattern.search(combined) for pattern in _TRAVEL_ALERT_PATTERNS)
 
 
-def classify_article(title: str, body: str) -> ClassificationResult:
-    """Classify article into one of the 9 NewsCategory slugs + travel alert boolean."""
+def _keyword_confidence(best_score: float, second_score: float, cap: float = 0.85) -> float:
+    """Compute bounded deterministic confidence in (0.0, cap] from weighted keyword scores."""
+    if best_score <= 0.0:
+        return 0.0
+    base = 1.0 - (1.0 / (1.0 + 0.35 * best_score))
+    margin_factor = (
+        0.5 + 0.5 * ((best_score - second_score) / best_score) if second_score > 0.0 else 1.0
+    )
+    return round(min(cap, base * margin_factor), 4)
+
+
+def classify_article(
+    title: str,
+    body: str,
+    *,
+    url: str | None = None,
+    rss_categories: Sequence[str] | None = None,
+) -> ClassificationResult:
+    """Classify article into one of 9 NewsCategory slugs, subcategory, content_type, and alert."""
+    is_travel = detect_travel_alert(title, body)
+
+    sec_cat, sec_sub, sec_ct, sec_source = _classify_from_url_and_sections_detailed(
+        url, rss_categories
+    )
+
+    content_type = sec_ct
+    if content_type == "news":
+        content_type = detect_content_type(title, body)
+
+    subcategory = sec_sub
+    if content_type in ("opinion", "editorial") and subcategory is None:
+        subcategory = "opinion"
+
+    # High-precision outlet URL/RSS topic section takes precedence over keyword heuristics.
+    if sec_cat is not None:
+        source = sec_source or "url_section"
+        confidence = 0.92 if source == "url_section" else 0.85
+        return ClassificationResult(
+            category=sec_cat if sec_cat in _NEWS_CATEGORY_SET else "other",
+            is_travel_alert=is_travel,
+            subcategory=subcategory,
+            content_type=content_type,
+            confidence=confidence,
+            source=source,
+        )
+
     title_norm = normalize_bangla(title).lower()
     body_norm = normalize_bangla(body).lower()
+    title_tokens = _TOKEN_STREAM_RE.findall(title_norm)
+    body_tokens = _TOKEN_STREAM_RE.findall(body_norm)
+
+    title_counts = _score_index_tokens(title_tokens, _CATEGORY_INDEX)
+    body_counts = _score_index_tokens(body_tokens, _CATEGORY_INDEX)
 
     best_cat = "other"
     best_score = 0.0
+    second_score = 0.0
 
-    for category, keywords in _CATEGORY_KEYWORDS.items():
-        title_hits = _keyword_score(title_norm, keywords)
-        body_hits = _keyword_score(body_norm, keywords)
-        weighted = (2.5 * title_hits) + (1.0 * body_hits)
+    for category in NEWS_CATEGORIES:
+        if category == "other":
+            continue
+        t_hits = title_counts.get(category, 0)
+        b_hits = body_counts.get(category, 0)
+        weighted = (2.5 * t_hits) + (1.0 * b_hits)
         if weighted > best_score:
+            second_score = best_score
             best_score = weighted
             best_cat = category
+        elif weighted > second_score:
+            second_score = weighted
 
-    is_travel = detect_travel_alert(title, body)
-    return ClassificationResult(category=best_cat, is_travel_alert=is_travel)
+    if best_score > 0.0:
+        if best_cat == "economy" and subcategory is None:
+            biz_t = _score_index_tokens(title_tokens, _BUSINESS_CUE_INDEX).get("business", 0)
+            biz_b = _score_index_tokens(body_tokens, _BUSINESS_CUE_INDEX).get("business", 0)
+            if (2.5 * biz_t + biz_b) >= 2.0:
+                subcategory = "business"
+
+        confidence = _keyword_confidence(best_score, second_score)
+        if content_type != "news" and sec_source is not None:
+            confidence = max(confidence, 0.75)
+
+        return ClassificationResult(
+            category=best_cat,
+            is_travel_alert=is_travel,
+            subcategory=subcategory,
+            content_type=content_type,
+            confidence=confidence,
+            source="keywords",
+        )
+
+    # No core category matched: check display-only subcategory keywords (sports, tech, etc.).
+    if subcategory is None:
+        sub_t = _score_index_tokens(title_tokens, _SUBCATEGORY_INDEX)
+        sub_b = _score_index_tokens(body_tokens, _SUBCATEGORY_INDEX)
+        best_sub: str | None = None
+        best_sub_score = 0.0
+        second_sub_score = 0.0
+        for sub_name in _SUBCATEGORY_KEYWORDS:
+            weighted = (2.5 * sub_t.get(sub_name, 0)) + (1.0 * sub_b.get(sub_name, 0))
+            if weighted > best_sub_score:
+                second_sub_score = best_sub_score
+                best_sub_score = weighted
+                best_sub = sub_name
+            elif weighted > second_sub_score:
+                second_sub_score = weighted
+
+        if best_sub is not None and best_sub_score > 0.0:
+            return ClassificationResult(
+                category="other",
+                is_travel_alert=is_travel,
+                subcategory=best_sub,
+                content_type=content_type,
+                confidence=_keyword_confidence(best_sub_score, second_sub_score, cap=0.75),
+                source="keywords",
+            )
+
+    has_section_ct = content_type != "news" and sec_source is not None
+    default_conf = 0.75 if has_section_ct else 0.0
+    default_source = sec_source if has_section_ct and sec_source is not None else "default"
+    return ClassificationResult(
+        category="other",
+        is_travel_alert=is_travel,
+        subcategory=subcategory,
+        content_type=content_type,
+        confidence=default_conf,
+        source=default_source,
+    )
+
+
+class EmbeddingCategoryClassifier:
+    """Zero-extra-dependency (numpy-only) L2-normalized ridge classifier over embeddings."""
+
+    def __init__(self, alpha: float = 1.0, temperature: float = 0.2) -> None:
+        if alpha <= 0.0:
+            raise ValueError("alpha must be > 0")
+        if temperature <= 0.0:
+            raise ValueError("temperature must be > 0")
+        self.alpha = float(alpha)
+        self.temperature = float(temperature)
+        self.classes_: tuple[str, ...] = ()
+        self._weights: np.ndarray | None = None
+        self._dim: int = 0
+
+    @property
+    def is_fitted(self) -> bool:
+        """Return True when the classifier has fitted weights."""
+        return self._weights is not None and len(self.classes_) > 0
+
+    @staticmethod
+    def _l2_normalize_rows(matrix: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        safe_norms = np.where(norms > 1e-12, norms, 1.0)
+        return matrix / safe_norms
+
+    def fit(
+        self,
+        vectors: Sequence[Sequence[float]] | np.ndarray,
+        labels: Sequence[str],
+    ) -> EmbeddingCategoryClassifier:
+        """Fit a class-balanced L2-normalized ridge classifier on (N, D) embeddings."""
+        x = np.asarray(vectors, dtype=np.float64)
+        if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] == 0:
+            raise ValueError("vectors must be a non-empty 2D array of shape (n_samples, dim)")
+        if len(labels) != x.shape[0]:
+            raise ValueError("vectors and labels must have the same length")
+
+        n_samples, dim = x.shape
+        classes = tuple(sorted(set(labels)))
+        if not classes:
+            raise ValueError("labels must contain at least one class")
+        class_to_idx = {cls: idx for idx, cls in enumerate(classes)}
+        n_classes = len(classes)
+
+        x_norm = self._l2_normalize_rows(x)
+
+        y = np.zeros((n_samples, n_classes), dtype=np.float64)
+        counts = np.zeros(n_classes, dtype=np.float64)
+        for i, lbl in enumerate(labels):
+            c_idx = class_to_idx[lbl]
+            y[i, c_idx] = 1.0
+            counts[c_idx] += 1.0
+
+        # Inverse-frequency class balancing so majority sections don't drown minority ones.
+        sample_weights = np.array(
+            [n_samples / (n_classes * counts[class_to_idx[lbl]]) for lbl in labels],
+            dtype=np.float64,
+        )
+        sqrt_w = np.sqrt(sample_weights)[:, np.newaxis]
+        xw = x_norm * sqrt_w
+        yw = y * sqrt_w
+
+        # Solve primal when N >= D and Woodbury dual when N < D (fast for 1024-dim embeddings).
+        if n_samples >= dim:
+            gram = xw.T @ xw
+            gram[np.diag_indices(dim)] += self.alpha
+            weights = np.linalg.solve(gram, xw.T @ yw)
+        else:
+            kernel = xw @ xw.T
+            kernel[np.diag_indices(n_samples)] += self.alpha
+            dual = np.linalg.solve(kernel, yw)
+            weights = xw.T @ dual
+
+        self.classes_ = classes
+        self._weights = weights
+        self._dim = dim
+        return self
+
+    def predict_proba(self, vector: Sequence[float] | np.ndarray) -> dict[str, float]:
+        """Return softmax probability distribution over fitted classes for one embedding."""
+        if not self.is_fitted or self._weights is None:
+            raise RuntimeError("EmbeddingCategoryClassifier must be fitted before predict")
+
+        q = np.asarray(vector, dtype=np.float64).reshape(-1)
+        if q.shape[0] != self._dim:
+            raise ValueError(f"Expected vector of dimension {self._dim}, got {q.shape[0]}")
+
+        norm = float(np.linalg.norm(q))
+        if norm <= 1e-12:
+            return {cls: 0.0 for cls in self.classes_}
+
+        q_norm = q / norm
+        scores = q_norm @ self._weights
+
+        if len(self.classes_) == 1:
+            conf = float(np.clip(scores[0], 0.0, 1.0))
+            return {self.classes_[0]: conf}
+
+        scaled = scores / self.temperature
+        scaled -= np.max(scaled)
+        exp_scores = np.exp(scaled)
+        probs = exp_scores / np.sum(exp_scores)
+        return {cls: float(prob) for cls, prob in zip(self.classes_, probs, strict=True)}
+
+    def predict(self, vector: Sequence[float] | np.ndarray) -> tuple[str, float]:
+        """Predict (category, confidence) for a single embedding vector."""
+        if not self.is_fitted or self._weights is None:
+            raise RuntimeError("EmbeddingCategoryClassifier must be fitted before predict")
+
+        q = np.asarray(vector, dtype=np.float64).reshape(-1)
+        if q.shape[0] != self._dim:
+            raise ValueError(f"Expected vector of dimension {self._dim}, got {q.shape[0]}")
+
+        if float(np.linalg.norm(q)) <= 1e-12:
+            return ("other", 0.0)
+
+        probs = self.predict_proba(q)
+        best_label = max(probs, key=lambda lbl: (probs[lbl], lbl != "other"))
+        return (best_label, round(probs[best_label], 4))
+
+
+def resolve_cluster_classification(
+    votes: Sequence[tuple[str, str | None, str, int, float]],
+) -> tuple[str, str | None, str]:
+    """Resolve cluster (category, subcategory, content_type) via tier- & confidence-weighted vote.
+
+    Each vote tuple is ``(category, subcategory, content_type, outlet_tier, confidence)``.
+    """
+    if not votes:
+        return ("other", None, "news")
+
+    cat_weights: dict[str, float] = defaultdict(float)
+    ctype_weights: dict[str, float] = defaultdict(float)
+    weighted_votes: list[tuple[str, str | None, str, float]] = []
+
+    for raw_cat, raw_sub, raw_ct, tier, confidence in votes:
+        cat = raw_cat if raw_cat in _NEWS_CATEGORY_SET else "other"
+        ct = raw_ct if raw_ct in _CONTENT_TYPE_SET else "news"
+        sub = raw_sub.strip().lower() if isinstance(raw_sub, str) and raw_sub.strip() else None
+
+        tier_w = _OUTLET_TIER_WEIGHTS.get(tier, 1.5 if tier < 1 else 0.6)
+        eff_conf = max(0.05, min(1.0, float(confidence)))
+        weight = tier_w * eff_conf
+
+        cat_weights[cat] += weight
+        ctype_weights[ct] += weight
+        weighted_votes.append((cat, sub, ct, weight))
+
+    best_category = max(
+        cat_weights,
+        key=lambda c: (cat_weights[c], c != "other", -NEWS_CATEGORIES.index(c)),
+    )
+    best_content_type = max(
+        ctype_weights,
+        key=lambda ct: (ctype_weights[ct], -CONTENT_TYPES.index(ct)),
+    )
+
+    # Vote on subcategory among votes consistent with the winning category.
+    sub_weights: dict[str, float] = defaultdict(float)
+    total_consistent_weight = 0.0
+    is_opinion_like = best_content_type in ("opinion", "editorial")
+
+    for cat, sub, _, weight in weighted_votes:
+        if cat != best_category and not (is_opinion_like and sub == "opinion"):
+            continue
+        total_consistent_weight += weight
+        if sub is None:
+            continue
+        if sub == "opinion" and not is_opinion_like:
+            continue
+        sub_weights[sub] += weight
+
+    best_subcategory: str | None = None
+    if sub_weights and total_consistent_weight > 0.0:
+        candidate_sub = max(sub_weights, key=lambda s: (sub_weights[s], s))
+        if sub_weights[candidate_sub] >= 0.25 * total_consistent_weight:
+            best_subcategory = candidate_sub
+
+    if best_subcategory is None and is_opinion_like:
+        best_subcategory = "opinion"
+
+    return (best_category, best_subcategory, best_content_type)

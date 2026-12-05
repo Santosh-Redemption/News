@@ -1,5 +1,5 @@
 /**
- * Aparajeyo: News <-> Map Integration Contract Types (v2.0)
+ * Aparajeyo: News <-> Map Integration Contract Types (v2.1)
  *
  * Zero-dependency TypeScript types shared across Product A (News API)
  * and Product B (Interactive Map). All JSON payloads use snake_case.
@@ -121,15 +121,22 @@ export interface NewsPinDetail {
   upazila_id: string | null;
   upazila_name_en: string | null;
   upazila_name_bn: string | null;
+  /** Optional sub-upazila locality such as metro thana or union (v2.1). */
+  locality_name_en?: string | null;
+  locality_name_bn?: string | null;
   location_precision: LocationPrecision;
   resolved_landmark: string | null;
   /** null when location_precision === "National". */
   coordinates: LngLat | null;
   category: NewsCategory;
+  /** Optional display-only finer topic slug supplementing closed NewsCategory (v2.1). */
+  subcategory?: string | null;
   is_travel_alert: boolean;
   event_time: string;
   event_time_epoch: number;
   event_time_confidence: EventTimeConfidence;
+  /** Optional verbatim time/date phrase from source text supporting event_time (v2.1). */
+  event_time_evidence?: string | null;
   published_time: string;
   headline_en: string;
   headline_bn: string;
@@ -159,6 +166,10 @@ export interface NewsClusterListResponse {
 /* 4. GET /api/v1/events/stream (SSE Events)                                  */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Payload for SSE `cluster_removed`: emitted on merge, retraction,
+ * localized->National transition, or BST event_time date change (referencing the old date).
+ */
 export interface ClusterRemovedPayload {
   id: string;
   merged_into_id: string | null;

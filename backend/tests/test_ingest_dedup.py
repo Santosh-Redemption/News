@@ -1,0 +1,740 @@
+"""Unit tests for ingest.py (B6, RSS categories, body_quality, batched URL dedup)
+and dedup_cluster.py (MinHashLSH WireDedupIndex, find_matching_cluster)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from sqlalchemy import Column, DateTime
+from sqlalchemy.dialects import postgresql
+
+from app.db.models import NewsArticle, NewsCluster, Outlet
+from app.pipeline import dedup_cluster, ingest
+from app.pipeline.dedup_cluster import (
+    CLUSTER_CANDIDATE_LIMIT,
+    WireDedupIndex,
+    check_wire_duplicate,
+    find_matching_cluster,
+)
+from app.pipeline.ingest import (
+    _DomainRateLimiter,
+    _extract_html_sync,
+    _FeedCandidate,
+    _fetch_and_build_article,
+    _fetch_existing_urls,
+    _parse_rss_candidates,
+    compute_minhash_bytes,
+    poll_due_outlets,
+)
+
+
+def _make_outlet(
+    *,
+    outlet_id: str = "test-outlet",
+    feed_type: str = "rss",
+    feed_url: str = "https://example.com/rss.xml",
+    language: str = "en",
+    tier: int = 1,
+) -> Outlet:
+    return Outlet(
+        id=outlet_id,
+        name_en="Test Outlet",
+        name_bn="টেস্ট আউটলেট",
+        domain="example.com",
+        feed_url=feed_url,
+        feed_type=feed_type,
+        tier=tier,
+        language=language,
+        poll_interval_minutes=15,
+        rate_limit_rpm=600,
+        consecutive_failures=0,
+        is_active=True,
+    )
+
+
+def _make_article_stub(
+    *,
+    article_id: UUID | None = None,
+    title: str,
+    body: str,
+    published_time: datetime,
+    outlet_id: str = "test-outlet",
+) -> NewsArticle:
+    sig = compute_minhash_bytes(title.lower(), body.lower())
+    return NewsArticle(
+        id=article_id or uuid4(),
+        outlet_id=outlet_id,
+        url=f"https://example.com/articles/{uuid4()}",
+        title=title,
+        title_norm=title.lower(),
+        body=body,
+        body_norm=body.lower(),
+        language="en",
+        published_time=published_time,
+        minhash_sig=sig,
+        is_wire_duplicate=False,
+        pipeline_status="ingested",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. B6: HTML publish date extraction & fallback
+# ---------------------------------------------------------------------------
+
+
+def test_extract_html_sync_trafilatura_dict_and_object_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_extract_html_sync extracts date from dict and object trafilatura docs."""
+    long_body = "A major fire broke out in Gulshan commercial area early morning. " * 4
+
+    monkeypatch.setattr(
+        ingest.trafilatura,
+        "bare_extraction",
+        lambda *_a, **_kw: {
+            "title": "Gulshan Fire",
+            "text": long_body,
+            "date": "2026-11-20T09:15:00+06:00",
+        },
+    )
+    title, body, pub_dt = _extract_html_sync("<html></html>", "https://example.com/1")
+    assert title == "Gulshan Fire"
+    assert body == long_body.strip()
+    assert pub_dt == datetime(2026, 11, 20, 3, 15, tzinfo=UTC)
+
+    doc_obj = SimpleNamespace(title="Object Title", text=long_body, date="2026-11-19")
+    monkeypatch.setattr(ingest.trafilatura, "bare_extraction", lambda *_a, **_kw: doc_obj)
+    title2, body2, pub_dt2 = _extract_html_sync("<html></html>", "https://example.com/2")
+    assert title2 == "Object Title"
+    assert body2 == long_body.strip()
+    # Date-only string interpreted in BST (+06:00) -> 18:00 UTC previous day
+    assert pub_dt2 == datetime(2026, 11, 18, 18, 0, tzinfo=UTC)
+
+
+def test_extract_html_sync_newspaper4k_publish_date_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When trafilatura returns short/empty body & no date, newspaper4k publish_date is used."""
+    monkeypatch.setattr(ingest.trafilatura, "bare_extraction", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ingest.trafilatura, "extract", lambda *_a, **_kw: None)
+
+    expected_dt = datetime(2026, 11, 18, 14, 30, tzinfo=UTC)
+
+    class _FakeNewspaperArticle:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.title = "Newspaper Fallback Headline"
+            self.text = "Detailed Dhaka traffic report from newspaper fallback. " * 4
+            self.publish_date = expected_dt
+
+        def download(self, *, input_html: str) -> None:
+            assert input_html
+
+        def parse(self) -> None:
+            return None
+
+    monkeypatch.setattr(ingest.newspaper, "Article", _FakeNewspaperArticle)
+    title, body, pub_dt = _extract_html_sync("<html><body>hi</body></html>", "https://example.com/3")
+    assert title == "Newspaper Fallback Headline"
+    assert body is not None and len(body) > 100
+    assert pub_dt == expected_dt
+
+
+@pytest.mark.asyncio
+async def test_b6_html_date_fallback_when_feed_has_no_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When has_feed_date is False, HTML-extracted publish date replaces now()."""
+    html_dt = datetime(2026, 11, 15, 7, 30, tzinfo=UTC)
+    long_body = "Heavy rainfall caused waterlogging across Chattogram port road today. " * 4
+
+    monkeypatch.setattr(
+        ingest,
+        "_extract_html_sync",
+        lambda _html, _url: ("Chattogram Waterlogging", long_body, html_dt),
+    )
+
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, text="<html><body>article</body></html>", request=req)
+    )
+    outlet = _make_outlet(feed_type="rss")
+    limiter = _DomainRateLimiter(max_concurrency=4)
+    fallback_now = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+
+    cand_no_date = _FeedCandidate(
+        url="https://example.com/no-date",
+        title="Chattogram Waterlogging",
+        published_time=fallback_now,
+        rss_snippet="Short summary",
+        has_feed_date=False,
+        rss_categories=["Weather", "Chattogram"],
+    )
+    cand_with_date = _FeedCandidate(
+        url="https://example.com/with-date",
+        title="Chattogram Waterlogging",
+        published_time=datetime(2026, 11, 22, 12, 0, tzinfo=UTC),
+        rss_snippet="Short summary",
+        has_feed_date=True,
+        rss_categories=["Weather"],
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        art_no_date = await _fetch_and_build_article(client, limiter, outlet, cand_no_date)
+        art_with_date = await _fetch_and_build_article(client, limiter, outlet, cand_with_date)
+
+    assert art_no_date is not None
+    assert art_no_date.published_time == html_dt
+    assert art_no_date.body_quality == "full"
+    assert art_no_date.rss_categories == ["Weather", "Chattogram"]
+
+    assert art_with_date is not None
+    # Explicit feed date must NOT be overwritten by HTML date
+    assert art_with_date.published_time == datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_b6_future_html_date_rejected_falls_back_to_now(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTML dates more than 24h in the future are ignored in favor of fallback time."""
+    future_dt = datetime.now(UTC) + timedelta(days=5)
+    long_body = "Transport workers called a strike on Dhaka-Sylhet highway this morning. " * 4
+
+    monkeypatch.setattr(
+        ingest,
+        "_extract_html_sync",
+        lambda _html, _url: ("Highway Strike", long_body, future_dt),
+    )
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, text="<html><body>article</body></html>", request=req)
+    )
+    outlet = _make_outlet(feed_type="rss")
+    limiter = _DomainRateLimiter(max_concurrency=4)
+    fallback_now = datetime.now(UTC)
+    cand = _FeedCandidate(
+        url="https://example.com/future-html",
+        title="Highway Strike",
+        published_time=fallback_now,
+        rss_snippet="",
+        has_feed_date=False,
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        art = await _fetch_and_build_article(client, limiter, outlet, cand)
+
+    assert art is not None
+    assert art.published_time == fallback_now
+
+
+# ---------------------------------------------------------------------------
+# 2. RSS categories & body_quality="snippet"
+# ---------------------------------------------------------------------------
+
+
+def test_parse_rss_candidates_extracts_categories_and_has_feed_date() -> None:
+    """_parse_rss_candidates populates rss_categories and accurate has_feed_date."""
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Test News</title>
+        <item>
+          <title>Parliament passes new transport bill</title>
+          <link>https://example.com/politics/bill</link>
+          <description>Lawmakers approved the revised highway safety bill in Dhaka.</description>
+          <pubDate>Thu, 20 Nov 2026 06:00:00 GMT</pubDate>
+          <category>Politics</category>
+          <category>Transport</category>
+          <category>politics</category>
+        </item>
+        <item>
+          <title>Flood alert issued in Sylhet</title>
+          <link>https://example.com/weather/sylhet-flood</link>
+          <description>Water levels in Surma river crossed danger mark.</description>
+          <category><![CDATA[<b>Weather</b>]]></category>
+          <category>Sylhet</category>
+        </item>
+      </channel>
+    </rss>
+    """
+    candidates = _parse_rss_candidates(rss_xml, max_candidates=10)
+    assert len(candidates) == 2
+
+    first, second = candidates
+    assert first.has_feed_date is True
+    assert first.published_time == datetime(2026, 11, 20, 6, 0, tzinfo=UTC)
+    assert first.rss_categories == ["Politics", "Transport"]
+
+    assert second.has_feed_date is False
+    assert second.rss_categories == ["Weather", "Sylhet"]
+
+
+@pytest.mark.asyncio
+async def test_body_quality_snippet_for_gnews_and_rss_fallback() -> None:
+    """body_quality is 'snippet' for Google News shells and blocked RSS fallback."""
+    requests_made: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        requests_made.append(str(req.url))
+        return httpx.Response(403, text="Access Denied", request=req)
+
+    transport = httpx.MockTransport(_handler)
+    limiter = _DomainRateLimiter(max_concurrency=4)
+    now_utc = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+
+    gnews_outlet = _make_outlet(outlet_id="gnews-1", feed_type="gnews_rss")
+    gnews_cand = _FeedCandidate(
+        url="https://news.google.com/rss/articles/CBMiTestToken123",
+        title="Metro rail service resumes in Dhaka",
+        published_time=now_utc,
+        rss_snippet=(
+            "Dhaka Metro Rail operations resumed after a brief technical glitch at Farmgate."
+        ),
+        has_feed_date=True,
+        rss_categories=["Transport"],
+    )
+
+    rss_outlet = _make_outlet(outlet_id="rss-blocked", feed_type="rss")
+    rss_cand = _FeedCandidate(
+        url="https://example.com/blocked-article",
+        title="Factory fire in Gazipur",
+        published_time=now_utc,
+        rss_snippet=(
+            "Three firefighting units rushed to a garments factory in Gazipur "
+            "after a blaze broke out."
+        ),
+        has_feed_date=True,
+        rss_categories=["Crime", "Gazipur"],
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        gnews_art = await _fetch_and_build_article(client, limiter, gnews_outlet, gnews_cand)
+        rss_art = await _fetch_and_build_article(client, limiter, rss_outlet, rss_cand)
+
+    assert gnews_art is not None
+    assert gnews_art.body_quality == "snippet"
+    assert gnews_art.raw_html_zstd is None
+    assert gnews_art.rss_categories == ["Transport"]
+    # GNews shell should not even perform an HTTP GET
+    assert "https://news.google.com/rss/articles/CBMiTestToken123" not in requests_made
+
+    assert rss_art is not None
+    assert rss_art.body_quality == "snippet"
+    assert rss_art.raw_html_zstd is None
+    assert rss_art.rss_categories == ["Crime", "Gazipur"]
+    assert "https://example.com/blocked-article" in requests_made
+
+
+# ---------------------------------------------------------------------------
+# 3. URL dedup query batching & two-phase poll_due_outlets
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fetch_existing_urls_batches_queries() -> None:
+    """_fetch_existing_urls queries only candidate URLs in chunks with WHERE IN."""
+    executed_sql: list[str] = []
+
+    class _FakeScalarResult:
+        def __init__(self, values: list[str]) -> None:
+            self._values = values
+
+        def scalars(self) -> _FakeScalarResult:
+            return self
+
+        def all(self) -> list[str]:
+            return self._values
+
+    existing_in_db = {"https://example.com/2", "https://example.com/5"}
+
+    async def _fake_execute(stmt: Any) -> _FakeScalarResult:
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        sql_str = str(compiled)
+        executed_sql.append(sql_str)
+        assert "WHERE news_articles.url IN" in sql_str
+        param_vals = set()
+        for val in compiled.params.values():
+            if isinstance(val, (list, tuple)):
+                param_vals.update(val)
+            elif isinstance(val, str):
+                param_vals.add(val)
+        return _FakeScalarResult(sorted(existing_in_db & param_vals))
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+
+    # Empty list -> 0 queries
+    assert await _fetch_existing_urls(session, [], batch_size=2) == set()
+    assert len(executed_sql) == 0
+
+    urls = [
+        "https://example.com/1",
+        "https://example.com/2",
+        "https://example.com/2",  # duplicate in input
+        "https://example.com/3",
+        "https://example.com/4",
+        "https://example.com/5",
+    ]
+    found = await _fetch_existing_urls(session, urls, batch_size=2)
+    assert found == existing_in_db
+    # 5 unique URLs with batch_size=2 -> 3 queries
+    assert len(executed_sql) == 3
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_queries_only_candidate_urls_and_skips_existing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """poll_due_outlets fetches feeds first, queries only candidate URLs, skips existing HTML."""
+    outlet = _make_outlet(outlet_id="prothom", feed_type="rss")
+    now_utc = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+
+    cands = [
+        _FeedCandidate(
+            url="https://example.com/already-stored",
+            title="Old Story Already Stored",
+            published_time=now_utc,
+            rss_snippet="Old story snippet that should never be fetched again.",
+            has_feed_date=True,
+            rss_categories=["National"],
+        ),
+        _FeedCandidate(
+            url="https://example.com/brand-new",
+            title="New Story In Dhaka",
+            published_time=now_utc,
+            rss_snippet="Fresh story snippet about Dhaka metro service.",
+            has_feed_date=True,
+            rss_categories=["Transport"],
+        ),
+    ]
+
+    async def _fake_collect(
+        *_args: Any, **_kwargs: Any
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        return (True, '"etag-1"', "Thu, 20 Nov 2026 10:00:00 GMT", cands)
+
+    fetched_urls: list[str] = []
+
+    async def _fake_fetch_article(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        cand: _FeedCandidate,
+        **_kwargs: Any,
+    ) -> ingest._FetchedArticle:
+        fetched_urls.append(cand.url)
+        body = "Full extracted article body about Dhaka metro service expansion today. " * 3
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            body=body,
+            body_norm=body.lower(),
+            raw_html_zstd=None,
+            language=out.language,
+            published_time=cand.published_time,
+            minhash_sig=compute_minhash_bytes(cand.title.lower(), body.lower()),
+            body_quality="full",
+            rss_categories=list(cand.rss_categories),
+        )
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fake_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch_article)
+
+    executed_sql: list[str] = []
+    inserted_row_id = uuid4()
+
+    class _FakeResult:
+        def __init__(self, rows: list[Any], single: Any = None) -> None:
+            self._rows = rows
+            self._single = single
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return self._rows
+
+        def scalar_one_or_none(self) -> Any:
+            return self._single
+
+    async def _fake_execute(stmt: Any) -> _FakeResult:
+        sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+        executed_sql.append(sql_str)
+        if "FROM outlets" in sql_str:
+            return _FakeResult([outlet])
+        if "SELECT news_articles.url" in sql_str:
+            # Must NEVER be an unbounded full-table scan
+            assert "WHERE news_articles.url IN" in sql_str
+            return _FakeResult(["https://example.com/already-stored"])
+        if "INSERT INTO news_articles" in sql_str:
+            return _FakeResult([], single=inserted_row_id)
+        raise AssertionError(f"Unexpected SQL: {sql_str}")
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.flush = AsyncMock()
+
+    inserted = await poll_due_outlets(session, force_all=True, max_articles_per_outlet=5)
+
+    assert inserted == [inserted_row_id]
+    # Only the fresh URL was fetched; existing URL skipped before HTML fetch
+    assert fetched_urls == ["https://example.com/brand-new"]
+    assert any("WHERE news_articles.url IN" in s for s in executed_sql)
+    assert outlet.consecutive_failures == 0
+    assert outlet.last_etag == '"etag-1"'
+
+
+# ---------------------------------------------------------------------------
+# 4. WireDedupIndex MinHashLSH parity with brute force
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_wire_dedup_index_parity_and_tie_breaker() -> None:
+    """WireDedupIndex matches brute-force check_wire_duplicate including tie-breaking."""
+    base_time = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    wire_title = "Massive fire breaks out at Mirpur chemical warehouse in Dhaka"
+    wire_body = (
+        "A massive fire broke out at a chemical warehouse in Mirpur section 11 in Dhaka "
+        "early Thursday morning prompting twelve firefighting units from Fire Service and "
+        "Civil Defence to rush to the scene and battle the flames for four hours while "
+        "local residents evacuated nearby residential buildings safely."
+    )
+    near_copy_body = (
+        "A massive fire broke out at a chemical warehouse in Mirpur section 11 in Dhaka "
+        "early Thursday morning prompting twelve firefighting units from Fire Service and "
+        "Civil Defence to rush to the scene and battle the flames for four hours while "
+        "local residents evacuated nearby residential buildings."
+    )
+    unrelated_title = "Bangladesh cricket team announces squad for Sylhet test match"
+    unrelated_body = (
+        "The Bangladesh Cricket Board selection panel named a fifteen member test squad "
+        "for the upcoming two match home series against Zimbabwe in Sylhet and Chattogram "
+        "with two uncapped fast bowlers earning maiden national call ups."
+    )
+
+    id_earlier_tier2 = UUID("00000000-0000-0000-0000-000000000010")
+    id_later_tier1 = UUID("00000000-0000-0000-0000-000000000001")
+    id_same_time_tier1 = UUID("00000000-0000-0000-0000-000000000020")
+    id_same_time_tier2 = UUID("00000000-0000-0000-0000-000000000002")
+    id_too_old = UUID("00000000-0000-0000-0000-000000000003")
+    id_unrelated = UUID("00000000-0000-0000-0000-000000000099")
+
+    wire_sig = compute_minhash_bytes(wire_title.lower(), wire_body.lower())
+    unrelated_sig = compute_minhash_bytes(unrelated_title.lower(), unrelated_body.lower())
+
+    # Candidate rows simulating DB records: (id, sig, published_time, tier)
+    db_rows = [
+        # Outside 48h window relative to target (base_time)
+        (id_too_old, wire_sig, base_time - timedelta(hours=50), 1),
+        # Earliest inside 48h window -> must win over later tier-1
+        (id_earlier_tier2, wire_sig, base_time - timedelta(hours=4), 2),
+        # Later inside 48h window
+        (id_later_tier1, wire_sig, base_time - timedelta(hours=2), 1),
+        # Unrelated story
+        (id_unrelated, unrelated_sig, base_time - timedelta(hours=1), 1),
+    ]
+
+    index = WireDedupIndex()
+    for cid, csig, cpub, ctier in db_rows:
+        index.add_article(cid, csig, cpub, ctier)
+    # Re-adding existing ID is idempotent (must not raise ValueError)
+    index.add_article(id_earlier_tier2, wire_sig, base_time - timedelta(hours=4), 2)
+    assert len(index) == len(db_rows)
+
+    target_near = _make_article_stub(
+        title=wire_title,
+        body=near_copy_body,
+        published_time=base_time,
+    )
+    target_unrelated = _make_article_stub(
+        title="Central bank revises export credit policy for SMEs",
+        body=(
+            "Bangladesh Bank issued a fresh circular revising refinance scheme interest rates "
+            "for small and medium enterprises operating across Rajshahi and Khulna divisions."
+        ),
+        published_time=base_time,
+    )
+
+    # Simulate brute-force session returning rows within 48h window
+    cutoff = base_time - timedelta(hours=48)
+    in_window_rows = [r for r in db_rows if r[2] >= cutoff]
+
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=in_window_rows))
+    )
+
+    brute_match = await check_wire_duplicate(fake_session, target_near)
+    lsh_match = await check_wire_duplicate(fake_session, target_near, lsh_index=index)
+    assert brute_match == id_earlier_tier2
+    assert lsh_match == brute_match
+
+    # Unrelated article -> None in both
+    assert await check_wire_duplicate(fake_session, target_unrelated) is None
+    assert await check_wire_duplicate(fake_session, target_unrelated, lsh_index=index) is None
+
+    # Self-match guard: an article present in the index must never match itself
+    self_only_index = WireDedupIndex()
+    self_only_index.add_article(target_near.id, target_near.minhash_sig, base_time, 1)
+    assert self_only_index.query(target_near) is None
+
+    # Tie-breaker on equal published_time: lower tier wins (tier 1 beats tier 2)
+    tie_index = WireDedupIndex()
+    same_pub = base_time - timedelta(hours=3)
+    tie_index.add_article(id_same_time_tier2, wire_sig, same_pub, 2)
+    tie_index.add_article(id_same_time_tier1, wire_sig, same_pub, 1)
+    assert tie_index.query(target_near) == id_same_time_tier1
+
+    # Verify check_wire_duplicate with lsh_index does NOT hit session.execute
+    never_called_session = MagicMock()
+    never_called_session.execute = AsyncMock(side_effect=AssertionError("DB should not be queried"))
+    assert (
+        await check_wire_duplicate(never_called_session, target_near, lsh_index=tie_index)
+        == id_same_time_tier1
+    )
+
+
+@pytest.mark.asyncio
+async def test_wire_dedup_index_load_recent() -> None:
+    """WireDedupIndex.load_recent populates the LSH index from an async session."""
+    pub = datetime(2026, 11, 20, 8, 0, tzinfo=UTC)
+    title = "Padma Bridge toll collection crosses record milestone"
+    body = (
+        "Toll collection on the Padma Multipurpose Bridge crossed a new daily record "
+        "during the holiday rush as thousands of buses and private vehicles crossed "
+        "between Mawa and Zajira toll plazas without major delays."
+    )
+    orig_id = uuid4()
+    sig = compute_minhash_bytes(title.lower(), body.lower())
+
+    session = MagicMock()
+    session.execute = AsyncMock(
+        return_value=MagicMock(all=MagicMock(return_value=[(orig_id, sig, pub, 1)]))
+    )
+
+    index = WireDedupIndex()
+    count = await index.load_recent(session, pub - timedelta(hours=1))
+    assert count == 1
+    assert len(index) == 1
+
+    dup_article = _make_article_stub(
+        title=title,
+        body=body,
+        published_time=pub + timedelta(hours=2),
+    )
+    assert index.query(dup_article) == orig_id
+
+
+# ---------------------------------------------------------------------------
+# 5. find_matching_cluster LIMIT 10, coalesce(last_article_time), conflict guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_find_matching_cluster_limit_and_conflict_guards() -> None:
+    """find_matching_cluster applies LIMIT 10 and enforces upazila/district guards."""
+    captured_sql: list[str] = []
+
+    cluster_wrong_upazila = SimpleNamespace(
+        id=uuid4(), district_id="BD3026", upazila_id="BD302614"
+    )
+    cluster_wrong_district = SimpleNamespace(
+        id=uuid4(), district_id="BD2015", upazila_id=None
+    )
+    cluster_compatible = SimpleNamespace(
+        id=uuid4(), district_id="BD3026", upazila_id="BD302620"
+    )
+
+    async def _fake_execute(stmt: Any) -> Any:
+        sql_str = str(
+            stmt.compile(
+                dialect=postgresql.dialect(),
+                compile_kwargs={"literal_binds": False},
+            )
+        )
+        captured_sql.append(sql_str)
+        return MagicMock(
+            scalars=MagicMock(
+                return_value=MagicMock(
+                    all=MagicMock(
+                        return_value=[
+                            cluster_wrong_upazila,
+                            cluster_wrong_district,
+                            cluster_compatible,
+                        ]
+                    )
+                )
+            )
+        )
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+
+    vec = [0.0] * 1024
+    vec[0] = 1.0
+    pub_time = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+
+    # Single-district article skips wrong upazila & wrong district, picks compatible cluster
+    matched = await find_matching_cluster(
+        session,
+        vec,
+        pub_time,
+        primary_district_id="BD3026",
+        primary_upazila_id="BD302620",
+        extracted_district_ids=["BD3026"],
+    )
+    assert matched is cluster_compatible
+    assert len(captured_sql) == 1
+    assert "LIMIT" in captured_sql[0]
+    assert CLUSTER_CANDIDATE_LIMIT == 10
+
+    # Multi-district (>=3 distinct districts) relaxes district guard (picks cluster_wrong_district
+    # when upazila_id is None)
+    matched_multi = await find_matching_cluster(
+        session,
+        vec,
+        pub_time,
+        primary_district_id="BD3026",
+        primary_upazila_id=None,
+        extracted_district_ids=["BD3026", "BD2015", "BD6091"],
+    )
+    assert matched_multi is cluster_wrong_upazila
+
+
+@pytest.mark.asyncio
+async def test_find_matching_cluster_coalesces_last_article_time_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When NewsCluster exposes last_article_time, clustering window uses coalesce()."""
+    captured_sql: list[str] = []
+
+    async def _fake_execute(stmt: Any) -> Any:
+        captured_sql.append(str(stmt.compile(dialect=postgresql.dialect())))
+        return MagicMock(
+            scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+        )
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    vec = [0.0] * 1024
+    vec[0] = 1.0
+    pub_time = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+
+    # Simulate presence of last_article_time column if schema-llm hasn't landed yet
+    if not hasattr(NewsCluster, "last_article_time"):
+        fake_col = Column("last_article_time", DateTime(timezone=True))
+        monkeypatch.setattr(dedup_cluster.NewsCluster, "last_article_time", fake_col, raising=False)
+
+    res = await find_matching_cluster(session, vec, pub_time, None, None, [])
+    assert res is None
+    assert "coalesce(" in captured_sql[0].lower()
+    assert "last_article_time" in captured_sql[0].lower()
+    assert "limit" in captured_sql[0].lower()

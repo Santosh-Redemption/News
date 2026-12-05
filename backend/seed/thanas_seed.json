@@ -1,0 +1,1121 @@
+[
+  {
+    "name_en": "Mirpur",
+    "name_bn": "মিরপুর",
+    "aliases_norm": [
+      "mirpur",
+      "mirpur 1",
+      "mirpur 2",
+      "mirpur 6",
+      "mirpur 10",
+      "mirpur 11",
+      "mirpur 12",
+      "mirpur 13",
+      "mirpur 14",
+      "mirpur dohs",
+      "mirpur model thana",
+      "মিরপুর",
+      "মিরপুর-১",
+      "মিরপুর-২",
+      "মিরপুর-১০",
+      "মিরপুর-১১",
+      "মিরপুর-১২",
+      "মিরপুর ১০",
+      "মিরপুর ডিওএইচএস",
+      "মিরপুর মডেল থানা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3654, 23.8042]
+  },
+  {
+    "name_en": "Uttara",
+    "name_bn": "উত্তরা",
+    "aliases_norm": [
+      "uttara",
+      "uttara east",
+      "uttara west",
+      "uttara sector",
+      "uttara model town",
+      "উত্তরা",
+      "উত্তরা পূর্ব",
+      "উত্তরা পশ্চিম",
+      "উত্তরা সেক্টর",
+      "উত্তরা মডেল টাউন"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3984, 23.8759]
+  },
+  {
+    "name_en": "Gulshan",
+    "name_bn": "গুলশান",
+    "aliases_norm": [
+      "gulshan",
+      "gulshan 1",
+      "gulshan 2",
+      "gulshan circle",
+      "গুলশান",
+      "গুলশান-১",
+      "গুলশান-২",
+      "গুলশান ১",
+      "গুলশান ২"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4152, 23.7925]
+  },
+  {
+    "name_en": "Banani",
+    "name_bn": "বনানী",
+    "aliases_norm": [
+      "banani",
+      "banani dohs",
+      "বনানী",
+      "বনানী ডিওএইচএস"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4043, 23.7937]
+  },
+  {
+    "name_en": "Mohammadpur",
+    "name_bn": "মোহাম্মদপুর",
+    "aliases_norm": [
+      "mohammadpur",
+      "lalmatia",
+      "bosila",
+      "basila",
+      "মোহাম্মদপুর",
+      "লালমাটিয়া",
+      "বসিলা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3587, 23.7662]
+  },
+  {
+    "name_en": "Badda",
+    "name_bn": "বাড্ডা",
+    "aliases_norm": [
+      "badda",
+      "merul badda",
+      "middle badda",
+      "uttar badda",
+      "aftabnagar",
+      "বাড্ডা",
+      "মেরুল বাড্ডা",
+      "মধ্য বাড্ডা",
+      "উত্তর বাড্ডা",
+      "আফতাবনগর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4267, 23.7806]
+  },
+  {
+    "name_en": "Tejgaon",
+    "name_bn": "তেজগাঁও",
+    "aliases_norm": [
+      "tejgaon",
+      "tejgaon industrial area",
+      "karwan bazar",
+      "kawran bazar",
+      "তেজগাঁও",
+      "তেজগাঁও শিল্পাঞ্চল",
+      "কারওয়ান বাজার",
+      "কাওরান বাজার"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3947, 23.7619]
+  },
+  {
+    "name_en": "Rampura",
+    "name_bn": "রামপুরা",
+    "aliases_norm": [
+      "rampura",
+      "banasree",
+      "রামপুরা",
+      "বনশ্রী"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4203, 23.7612]
+  },
+  {
+    "name_en": "Kafrul",
+    "name_bn": "কাফরুল",
+    "aliases_norm": [
+      "kafrul",
+      "kazipara",
+      "shewrapara",
+      "ibrahimpur",
+      "কাফরুল",
+      "কাজীপাড়া",
+      "শেওড়াপাড়া",
+      "ইব্রাহিমপুর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3821, 23.7967]
+  },
+  {
+    "name_en": "Pallabi",
+    "name_bn": "পল্লবী",
+    "aliases_norm": [
+      "pallabi",
+      "kalshi",
+      "পল্লবী",
+      "কালশী"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3667, 23.8256]
+  },
+  {
+    "name_en": "Adabor",
+    "name_bn": "আদাবর",
+    "aliases_norm": [
+      "adabor",
+      "shekhertek",
+      "আদাবর",
+      "শেখেরটেক"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3582, 23.7706]
+  },
+  {
+    "name_en": "Sher-e-Bangla Nagar",
+    "name_bn": "শেরেবাংলা নগর",
+    "aliases_norm": [
+      "sher-e-bangla nagar",
+      "agargaon",
+      "shyamoli",
+      "শেরেবাংলা নগর",
+      "শেরে বাংলা নগর",
+      "আগারগাঁও",
+      "শ্যামলী"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3788, 23.7712]
+  },
+  {
+    "name_en": "Khilkhet",
+    "name_bn": "খিলক্ষেত",
+    "aliases_norm": [
+      "khilkhet",
+      "nikunja",
+      "খিলক্ষেত",
+      "নিকুঞ্জ"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4225, 23.8297]
+  },
+  {
+    "name_en": "Vatara",
+    "name_bn": "ভাটারা",
+    "aliases_norm": [
+      "vatara",
+      "bhatara",
+      "bashundhara",
+      "bashundhara residential area",
+      "baridhara",
+      "ভাটারা",
+      "বসুন্ধরা",
+      "বসুন্ধরা আবাসিক এলাকা",
+      "বারিধারা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4319, 23.8135]
+  },
+  {
+    "name_en": "Turag",
+    "name_bn": "তুরাগ",
+    "aliases_norm": [
+      "turag",
+      "diabari",
+      "তুরাগ",
+      "দিয়াবাড়ি"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3653, 23.8842]
+  },
+  {
+    "name_en": "Dakshinkhan",
+    "name_bn": "দক্ষিণখান",
+    "aliases_norm": [
+      "dakshinkhan",
+      "dakshin khan",
+      "দক্ষিণখান"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4239, 23.8617]
+  },
+  {
+    "name_en": "Uttarkhan",
+    "name_bn": "উত্তরখান",
+    "aliases_norm": [
+      "uttarkhan",
+      "uttar khan",
+      "উত্তরখান"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4358, 23.8764]
+  },
+  {
+    "name_en": "Darus Salam",
+    "name_bn": "দারুস সালাম",
+    "aliases_norm": [
+      "darus salam",
+      "darussalam",
+      "kalyanpur",
+      "দারুস সালাম",
+      "দারুসসালাম",
+      "কল্যাণপুর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3489, 23.7825]
+  },
+  {
+    "name_en": "Shah Ali",
+    "name_bn": "শাহ আলী",
+    "aliases_norm": [
+      "shah ali",
+      "shah ali thana",
+      "শাহ আলী",
+      "শাহ আলী থানা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3522, 23.8069]
+  },
+  {
+    "name_en": "Rupnagar",
+    "name_bn": "রূপনগর",
+    "aliases_norm": [
+      "rupnagar",
+      "রূপনগর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3556, 23.8167]
+  },
+  {
+    "name_en": "Bhashantek",
+    "name_bn": "ভাষানটেক",
+    "aliases_norm": [
+      "bhashantek",
+      "vasantek",
+      "ভাষানটেক"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3886, 23.8131]
+  },
+  {
+    "name_en": "Mohakhali",
+    "name_bn": "মহাখালী",
+    "aliases_norm": [
+      "mohakhali",
+      "mohakhali dohs",
+      "niketon",
+      "মহাখালী",
+      "মহাখালী ডিওএইচএস",
+      "নিকেতন"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4048, 23.7778]
+  },
+  {
+    "name_en": "Hatirjheel",
+    "name_bn": "হাতিরঝিল",
+    "aliases_norm": [
+      "hatirjheel",
+      "moghbazar",
+      "mogbazar",
+      "হাতিরঝিল",
+      "মগবাজার"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.4094, 23.7589]
+  },
+  {
+    "name_en": "Dhaka Cantonment",
+    "name_bn": "ঢাকা ক্যান্টনমেন্ট",
+    "aliases_norm": [
+      "dhaka cantonment",
+      "cantonment thana",
+      "kachukhet",
+      "ঢাকা ক্যান্টনমেন্ট",
+      "ক্যান্টনমেন্ট থানা",
+      "কচুক্ষেত"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262500",
+    "coordinates": [90.3967, 23.8103]
+  },
+  {
+    "name_en": "Dhanmondi",
+    "name_bn": "ধানমন্ডি",
+    "aliases_norm": [
+      "dhanmondi",
+      "jigatola",
+      "zhigatola",
+      "satmasjid road",
+      "ধানমন্ডি",
+      "জিগাতলা",
+      "সাতমসজিদ রোড"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3752, 23.7461]
+  },
+  {
+    "name_en": "Motijheel",
+    "name_bn": "মতিঝিল",
+    "aliases_norm": [
+      "motijheel",
+      "arambagh",
+      "fakirapool",
+      "dilkusha",
+      "মতিঝিল",
+      "আরামবাগ",
+      "ফকিরাপুল",
+      "দিলকুশা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4172, 23.7330]
+  },
+  {
+    "name_en": "Paltan",
+    "name_bn": "পল্টন",
+    "aliases_norm": [
+      "paltan",
+      "naya paltan",
+      "nayapaltan",
+      "purana paltan",
+      "পল্টন",
+      "নয়াপল্টন",
+      "পুরানা পল্টন"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4114, 23.7364]
+  },
+  {
+    "name_en": "Ramna",
+    "name_bn": "রমনা",
+    "aliases_norm": [
+      "ramna",
+      "kakrail",
+      "shantinagar",
+      "malibagh",
+      "eskaton",
+      "রমনা",
+      "কাকরাইল",
+      "শান্তিনগর",
+      "মালিবাগ",
+      "ইস্কাটন"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4036, 23.7419]
+  },
+  {
+    "name_en": "Kalabagan",
+    "name_bn": "কলাবাগান",
+    "aliases_norm": [
+      "kalabagan",
+      "panthapath",
+      "green road",
+      "কলাবাগান",
+      "পান্থপথ",
+      "গ্রিন রোড"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3822, 23.7486]
+  },
+  {
+    "name_en": "New Market",
+    "name_bn": "নিউমার্কেট",
+    "aliases_norm": [
+      "new market",
+      "nilkhet",
+      "elephant road",
+      "azimpur",
+      "নিউমার্কেট",
+      "নিউ মার্কেট",
+      "নীলক্ষেত",
+      "এলিফ্যান্ট রোড",
+      "আজিমপুর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3842, 23.7331]
+  },
+  {
+    "name_en": "Lalbagh",
+    "name_bn": "লালবাগ",
+    "aliases_norm": [
+      "lalbagh",
+      "লালবাগ"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3881, 23.7194]
+  },
+  {
+    "name_en": "Hazaribagh",
+    "name_bn": "হাজারীবাগ",
+    "aliases_norm": [
+      "hazaribagh",
+      "hazaribag",
+      "হাজারীবাগ"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3694, 23.7347]
+  },
+  {
+    "name_en": "Kamrangirchar",
+    "name_bn": "কামরাঙ্গীরচর",
+    "aliases_norm": [
+      "kamrangirchar",
+      "কামরাঙ্গীরচর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3669, 23.7161]
+  },
+  {
+    "name_en": "Chawkbazar",
+    "name_bn": "চকবাজার",
+    "aliases_norm": [
+      "chawkbazar",
+      "dhaka chawkbazar",
+      "chawkbazar dhaka",
+      "চকবাজার",
+      "ঢাকার চকবাজার"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.3978, 23.7186]
+  },
+  {
+    "name_en": "Bangshal",
+    "name_bn": "বংশাল",
+    "aliases_norm": [
+      "bangshal",
+      "bongshal",
+      "nazira bazar",
+      "বংশাল",
+      "নাজিরাবাজার"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4050, 23.7192]
+  },
+  {
+    "name_en": "Sutrapur",
+    "name_bn": "সূত্রাপুর",
+    "aliases_norm": [
+      "sutrapur",
+      "dholaikhal",
+      "সূত্রাপুর",
+      "ধোলাইখাল"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4142, 23.7044]
+  },
+  {
+    "name_en": "Wari",
+    "name_bn": "ওয়ারী",
+    "aliases_norm": [
+      "wari",
+      "tikatuli",
+      "ওয়ারী",
+      "টিকাটুলী"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4183, 23.7181]
+  },
+  {
+    "name_en": "Gendaria",
+    "name_bn": "গেন্ডারিয়া",
+    "aliases_norm": [
+      "gendaria",
+      "গেন্ডারিয়া"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4222, 23.6986]
+  },
+  {
+    "name_en": "Khilgaon",
+    "name_bn": "খিলগাঁও",
+    "aliases_norm": [
+      "khilgaon",
+      "goran",
+      "খিলগাঁও",
+      "গোড়ান"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4269, 23.7511]
+  },
+  {
+    "name_en": "Sabujbagh",
+    "name_bn": "সবুজবাগ",
+    "aliases_norm": [
+      "sabujbagh",
+      "basabo",
+      "সবুজবাগ",
+      "বাসাবো"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4314, 23.7417]
+  },
+  {
+    "name_en": "Mugda",
+    "name_bn": "মুগদা",
+    "aliases_norm": [
+      "mugda",
+      "maniknagar",
+      "মুগদা",
+      "মানিকনগর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4319, 23.7314]
+  },
+  {
+    "name_en": "Shahjahanpur",
+    "name_bn": "শাহজাহানপুর",
+    "aliases_norm": [
+      "shahjahanpur",
+      "শাহজাহানপুর"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4203, 23.7422]
+  },
+  {
+    "name_en": "Demra",
+    "name_bn": "ডেমরা",
+    "aliases_norm": [
+      "demra",
+      "ডেমরা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4833, 23.7222]
+  },
+  {
+    "name_en": "Kadamtali",
+    "name_bn": "কদমতলী",
+    "aliases_norm": [
+      "kadamtali",
+      "shanir akhra",
+      "donia",
+      "কদমতলী",
+      "শনির আখড়া",
+      "দনিয়া"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4517, 23.6967]
+  },
+  {
+    "name_en": "Shyampur",
+    "name_bn": "শ্যামপুর",
+    "aliases_norm": [
+      "shyampur",
+      "jurain",
+      "postogola",
+      "শ্যামপুর",
+      "জুরাইন",
+      "পোস্তগোলা"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4375, 23.6914]
+  },
+  {
+    "name_en": "Jatrabari",
+    "name_bn": "যাত্রাবাড়ী",
+    "aliases_norm": [
+      "jatrabari thana",
+      "sayedabad",
+      "যাত্রাবাড়ী থানা",
+      "সায়েদাবাদ"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4342, 23.7104]
+  },
+  {
+    "name_en": "Old Dhaka (Kotwali)",
+    "name_bn": "পুরান ঢাকা (কোতোয়ালি)",
+    "aliases_norm": [
+      "old dhaka",
+      "puran dhaka",
+      "dhaka kotwali",
+      "পুরান ঢাকা",
+      "ঢাকা কোতোয়ালি"
+    ],
+    "district_id": "BD3026",
+    "upazila_id": "BD30262000",
+    "coordinates": [90.4086, 23.7089]
+  },
+  {
+    "name_en": "Pahartali",
+    "name_bn": "পাহাড়তলী",
+    "aliases_norm": [
+      "pahartali",
+      "পাহাড়তলী"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.7850, 22.3658]
+  },
+  {
+    "name_en": "Halishahar",
+    "name_bn": "হালিশহর",
+    "aliases_norm": [
+      "halishahar",
+      "হালিশহর"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.7819, 22.3336]
+  },
+  {
+    "name_en": "Panchlaish",
+    "name_bn": "পাঁচলাইশ",
+    "aliases_norm": [
+      "panchlaish",
+      "muradpur",
+      "sholoshahar",
+      "পাঁচলাইশ",
+      "মুরাদপুর",
+      "ষোলশহর"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8325, 22.3636]
+  },
+  {
+    "name_en": "Patenga",
+    "name_bn": "পতেঙ্গা",
+    "aliases_norm": [
+      "patenga",
+      "patenga sea beach",
+      "পতেঙ্গা",
+      "পতেঙ্গা সমুদ্র সৈকত"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.7975, 22.2450]
+  },
+  {
+    "name_en": "Double Mooring",
+    "name_bn": "ডবলমুরিং",
+    "aliases_norm": [
+      "double mooring",
+      "agrabad",
+      "dewanhat",
+      "ডবলমুরিং",
+      "আগ্রাবাদ",
+      "দেওয়ানহাট"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8114, 22.3306]
+  },
+  {
+    "name_en": "Khulshi",
+    "name_bn": "খুলশী",
+    "aliases_norm": [
+      "khulshi",
+      "nasirabad",
+      "খুলশী",
+      "নাসিরাবাদ"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8119, 22.3611]
+  },
+  {
+    "name_en": "Bakalia",
+    "name_bn": "বাকলিয়া",
+    "aliases_norm": [
+      "bakalia",
+      "বাকলিয়া"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8528, 22.3394]
+  },
+  {
+    "name_en": "Bayezid Bostami",
+    "name_bn": "বায়েজিদ বোস্তামী",
+    "aliases_norm": [
+      "bayezid",
+      "bayezid bostami",
+      "oxygen more",
+      "বায়েজিদ",
+      "বায়েজিদ বোস্তামী",
+      "অক্সিজেন মোড়"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8153, 22.3881]
+  },
+  {
+    "name_en": "Chandgaon",
+    "name_bn": "চান্দগাঁও",
+    "aliases_norm": [
+      "chandgaon",
+      "bahaddarhat",
+      "চান্দগাঁও",
+      "বহদ্দারহাট"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8525, 22.3767]
+  },
+  {
+    "name_en": "Akbar Shah",
+    "name_bn": "আকবরশাহ",
+    "aliases_norm": [
+      "akbar shah",
+      "akbarshah",
+      "আকবরশাহ",
+      "আকবর শাহ"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.7717, 22.3747]
+  },
+  {
+    "name_en": "Chawkbazar (Chattogram)",
+    "name_bn": "চকবাজার (চট্টগ্রাম)",
+    "aliases_norm": [
+      "chawkbazar",
+      "chattogram chawkbazar",
+      "chawkbazar chattogram",
+      "চকবাজার",
+      "চট্টগ্রাম চকবাজার"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8364, 22.3578]
+  },
+  {
+    "name_en": "Chattogram Kotwali",
+    "name_bn": "চট্টগ্রাম কোতোয়ালি",
+    "aliases_norm": [
+      "chattogram kotwali",
+      "anderkilla",
+      "laldighi",
+      "চট্টগ্রাম কোতোয়ালি",
+      "আন্দরকিল্লা",
+      "লালদীঘি"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8342, 22.3364]
+  },
+  {
+    "name_en": "Chattogram Bandar Thana",
+    "name_bn": "চট্টগ্রাম বন্দর থানা",
+    "aliases_norm": [
+      "chattogram bandar thana",
+      "bandar thana chattogram",
+      "saltgola",
+      "চট্টগ্রাম বন্দর থানা",
+      "সল্টগোলা"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8058, 22.3097]
+  },
+  {
+    "name_en": "EPZ (Chattogram)",
+    "name_bn": "ইপিজেড থানা (চট্টগ্রাম)",
+    "aliases_norm": [
+      "chattogram epz",
+      "cepz",
+      "epz thana",
+      "চট্টগ্রাম ইপিজেড",
+      "ইপিজেড থানা"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.7850, 22.2906]
+  },
+  {
+    "name_en": "Sadarghat (Chattogram)",
+    "name_bn": "সদরঘাট (চট্টগ্রাম)",
+    "aliases_norm": [
+      "chattogram sadarghat",
+      "sadarghat chattogram",
+      "চট্টগ্রাম সদরঘাট"
+    ],
+    "district_id": "BD2015",
+    "upazila_id": "BD20151600",
+    "coordinates": [91.8294, 22.3264]
+  },
+  {
+    "name_en": "Zindabazar",
+    "name_bn": "জিন্দাবাজার",
+    "aliases_norm": [
+      "zindabazar",
+      "bandarbazar",
+      "ambarkhana",
+      "subidbazar",
+      "জিন্দাবাজার",
+      "বন্দরবাজার",
+      "আম্বরখানা",
+      "সুবিদবাজার"
+    ],
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "coordinates": [91.8714, 24.8967]
+  },
+  {
+    "name_en": "Jalalabad",
+    "name_bn": "জালালাবাদ",
+    "aliases_norm": [
+      "jalalabad thana",
+      "akhalia",
+      "জালালাবাদ থানা",
+      "আখালিয়া"
+    ],
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "coordinates": [91.8381, 24.9183]
+  },
+  {
+    "name_en": "Shahporan",
+    "name_bn": "শাহপরান",
+    "aliases_norm": [
+      "shahporan",
+      "shahparan",
+      "tilagarh",
+      "শাহপরান",
+      "টিলাগড়"
+    ],
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "coordinates": [91.9183, 24.8925]
+  },
+  {
+    "name_en": "Sylhet Kotwali",
+    "name_bn": "সিলেট কোতোয়ালি",
+    "aliases_norm": [
+      "sylhet kotwali",
+      "sylhet kotwali thana",
+      "সিলেট কোতোয়ালি",
+      "সিলেট কোতোয়ালি থানা"
+    ],
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "coordinates": [91.8697, 24.8949]
+  },
+  {
+    "name_en": "Moglabazar",
+    "name_bn": "মোগলাবাজার",
+    "aliases_norm": [
+      "moglabazar",
+      "মোগলাবাজার"
+    ],
+    "district_id": "BD6091",
+    "upazila_id": "BD60915000",
+    "coordinates": [91.8831, 24.8489]
+  },
+  {
+    "name_en": "Boalia",
+    "name_bn": "বোয়ালিয়া",
+    "aliases_norm": [
+      "boalia",
+      "shaheb bazar",
+      "saheb bazar",
+      "বোয়ালিয়া",
+      "সাহেব বাজার"
+    ],
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "coordinates": [88.6011, 24.3669]
+  },
+  {
+    "name_en": "Motihar",
+    "name_bn": "মতিহার",
+    "aliases_norm": [
+      "motihar",
+      "binodpur",
+      "kazla",
+      "মতিহার",
+      "বিনোদপুর",
+      "কাজলা"
+    ],
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "coordinates": [88.6361, 24.3686]
+  },
+  {
+    "name_en": "Rajpara",
+    "name_bn": "রাজপাড়া",
+    "aliases_norm": [
+      "rajpara",
+      "রাজপাড়া"
+    ],
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "coordinates": [88.5797, 24.3742]
+  },
+  {
+    "name_en": "Shah Makhdum",
+    "name_bn": "শাহ মখদুম",
+    "aliases_norm": [
+      "shah makhdum",
+      "shahmakhdum",
+      "শাহ মখদুম",
+      "নওদাপাড়া"
+    ],
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "coordinates": [88.6064, 24.4050]
+  },
+  {
+    "name_en": "Chandrima",
+    "name_bn": "চন্দ্রিমা",
+    "aliases_norm": [
+      "chandrima thana",
+      "চন্দ্রিমা থানা"
+    ],
+    "district_id": "BD5081",
+    "upazila_id": "BD50816600",
+    "coordinates": [88.6222, 24.3844]
+  },
+  {
+    "name_en": "Sonadanga",
+    "name_bn": "সোনাডাঙ্গা",
+    "aliases_norm": [
+      "sonadanga",
+      "shibbari",
+      "সোনাডাঙ্গা",
+      "শিববাড়ি"
+    ],
+    "district_id": "BD4047",
+    "upazila_id": "BD40473300",
+    "coordinates": [89.5469, 22.8186]
+  },
+  {
+    "name_en": "Khalishpur",
+    "name_bn": "খালিশপুর",
+    "aliases_norm": [
+      "khalishpur",
+      "খালিশপুর"
+    ],
+    "district_id": "BD4047",
+    "upazila_id": "BD40473300",
+    "coordinates": [89.5411, 22.8508]
+  },
+  {
+    "name_en": "Daulatpur (Khulna)",
+    "name_bn": "দৌলতপুর (খুলনা)",
+    "aliases_norm": [
+      "khulna daulatpur",
+      "daulatpur khulna",
+      "daulatpur thana",
+      "খুলনার দৌলতপুর",
+      "দৌলতপুর থানা"
+    ],
+    "district_id": "BD4047",
+    "upazila_id": "BD40473300",
+    "coordinates": [89.5247, 22.8781]
+  },
+  {
+    "name_en": "Khan Jahan Ali",
+    "name_bn": "খানজাহান আলী",
+    "aliases_norm": [
+      "khan jahan ali thana",
+      "shiromoni",
+      "খানজাহান আলী থানা",
+      "শিরোমণি"
+    ],
+    "district_id": "BD4047",
+    "upazila_id": "BD40473300",
+    "coordinates": [89.4981, 22.9056]
+  },
+  {
+    "name_en": "Labanchora",
+    "name_bn": "লবণচরা",
+    "aliases_norm": [
+      "labanchora",
+      "লবণচরা"
+    ],
+    "district_id": "BD4047",
+    "upazila_id": "BD40473300",
+    "coordinates": [89.5664, 22.7858]
+  },
+  {
+    "name_en": "Khulna Sadar",
+    "name_bn": "খুলনা সদর",
+    "aliases_norm": [
+      "khulna sadar thana",
+      "moylapota",
+      "খুলনা সদর থানা",
+      "ময়লাপোতা"
+    ],
+    "district_id": "BD4047",
+    "upazila_id": "BD40473300",
+    "coordinates": [89.5678, 22.8108]
+  },
+  {
+    "name_en": "Tongi",
+    "name_bn": "টঙ্গী",
+    "aliases_norm": [
+      "tongi",
+      "tongi east",
+      "tongi west",
+      "cherag ali",
+      "টঙ্গী",
+      "টঙ্গী পূর্ব",
+      "টঙ্গী পশ্চিম",
+      "চেরাগ আলী"
+    ],
+    "district_id": "BD3033",
+    "upazila_id": "BD30333300",
+    "coordinates": [90.4028, 23.8979]
+  },
+  {
+    "name_en": "Konabari",
+    "name_bn": "কোনাবাড়ী",
+    "aliases_norm": [
+      "konabari",
+      "কোনাবাড়ী",
+      "কোনাবাড়ি"
+    ],
+    "district_id": "BD3033",
+    "upazila_id": "BD30333300",
+    "coordinates": [90.3175, 23.9986]
+  }
+]

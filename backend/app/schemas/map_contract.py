@@ -139,14 +139,18 @@ class NewsPinDetail(BaseModel):
     upazila_id: str | None = None
     upazila_name_en: str | None = None
     upazila_name_bn: str | None = None
+    locality_name_en: str | None = None
+    locality_name_bn: str | None = None
     location_precision: LocationPrecision
     resolved_landmark: str | None = None
     coordinates: LngLat | None = None
     category: NewsCategory
+    subcategory: str | None = None
     is_travel_alert: bool
     event_time: str
     event_time_epoch: int
     event_time_confidence: EventTimeConfidence
+    event_time_evidence: str | None = None
     published_time: str
     headline_en: str
     headline_bn: str

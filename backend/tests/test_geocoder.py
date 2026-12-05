@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
-import pytest
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
-from app.pipeline.geocoder import GeoGazetteer, NullLocationNer
+import pytest
+from shapely.geometry import Point
+
+from app.pipeline.geocoder import (
+    GeoGazetteer,
+    NullLocationNer,
+    strip_institutional_phrases,
+)
 
 
 @pytest.fixture(scope="module")
@@ -113,3 +125,345 @@ def test_exact_landmark_resolution(gazetteer: GeoGazetteer) -> None:
     assert res.upazila_id == "BD30930047"
     assert res.resolved_landmark == "Jamuna Bridge East Approach (Elenga–Bridge Highway)"
     assert res.coordinates == (89.7985, 24.3988)
+
+
+def test_institutional_stop_phrase_scrubbing(gazetteer: GeoGazetteer) -> None:
+    """Institutional/media/port phrases must not falsely inflate Dhaka/Chattogram counts."""
+    res_en = gazetteer.geocode(
+        "Dhaka Stock Exchange index rises after Bangladesh Bank policy update",
+        (
+            "Speaking to Dhaka Tribune and Dhaka Post, a Dhaka University economist "
+            "said Chattogram Port container volume and Dhaka Metropolitan Police "
+            "coordination support steady national trade."
+        ),
+        language="en",
+    )
+    assert res_en.location_precision == "National"
+    assert res_en.district_id is None
+    assert res_en.extracted_district_ids == []
+
+    res_bn = gazetteer.geocode(
+        "জাতীয় অর্থনীতি নিয়ে ঢাকা বিশ্ববিদ্যালয়ের সেমিনার",
+        (
+            "ঢাকা স্টক এক্সচেঞ্জ, বাংলাদেশ ব্যাংক, ডিএমপি এবং চট্টগ্রাম বন্দরের "
+            "প্রতিবেদন উদ্ধৃত করে ঢাকা পোস্ট ও ঢাকা ট্রিবিউনে এ তথ্য প্রকাশিত হয়েছে।"
+        ),
+    )
+    assert res_bn.location_precision == "National"
+    assert res_bn.district_id is None
+    assert res_bn.extracted_district_ids == []
+
+    # Regional story quoting institutional Dhaka/Chattogram entities keeps true district
+    res_sylhet = gazetteer.geocode(
+        "সিলেটে বন্যার কারণ বিশ্লেষণ",
+        (
+            "সিলেট অঞ্চলের নদী ভাঙন নিয়ে ঢাকা বিশ্ববিদ্যালয়ের অধ্যাপক "
+            "ঢাকা ট্রিবিউনকে সাক্ষাৎকার দিয়েছেন।"
+        ),
+    )
+    assert res_sylhet.location_precision == "District-wide"
+    assert res_sylhet.district_id == "BD6091"
+    assert "BD3026" not in res_sylhet.extracted_district_ids
+
+    # Direct scrubber sanity check
+    scrubbed = strip_institutional_phrases("dhaka university and chattogram port authority")
+    assert "dhaka" not in scrubbed
+    assert "chattogram" not in scrubbed
+
+
+def test_positional_and_admin_cue_weighting(gazetteer: GeoGazetteer) -> None:
+    """Title x3, lead x2, and explicit admin cues x3 must outscore passing body mentions."""
+    # Title (x3) beats two passing body-rest mentions (1 + 1 = 2)
+    res_title = gazetteer.geocode(
+        "সিলেটে ভয়াবহ বন্যা পরিস্থিতি",
+        (
+            "টানা বর্ষণে মানুষের ভোগান্তি চরমে পৌঁছেছে। "
+            "চট্টগ্রাম থেকে ত্রাণ পাঠানো হয়েছে এবং চট্টগ্রামের স্বেচ্ছাসেবীরা যোগ দিয়েছেন।"
+        ),
+    )
+    assert res_title.location_precision == "District-wide"
+    assert res_title.district_id == "BD6091"
+
+    # Lead sentence (x2) beats body-rest mention (x1)
+    res_lead = gazetteer.geocode(
+        "নদীর পানি বৃদ্ধি পেয়েছে",
+        (
+            "সুনামগঞ্জে নদীর পানি বিপৎসীমার ওপরে প্রবাহিত হচ্ছে। "
+            "ভোলার কয়েকটি এলাকায়ও পানি কিছুটা বেড়েছে।"
+        ),
+    )
+    assert res_lead.location_precision == "District-wide"
+    assert res_lead.district_id == "BD6090"
+
+    # Explicit Bangla admin cue (জেলায় -> x3) beats un-cued mentions in same zone
+    res_cue_bn = gazetteer.geocode(
+        "ভয়াবহ অগ্নিকাণ্ডে ব্যাপক ক্ষয়ক্ষতি",
+        (
+            "এ ঘটনায় তদন্ত কমিটি গঠন করা হয়েছে। "
+            "নরসিংদী জেলায় আগুনে পুড়ে গেছে দশটি দোকান; ফেনী ও কুমিল্লা থেকে দমকল এসেছে।"
+        ),
+    )
+    assert res_cue_bn.location_precision == "District-wide"
+    assert res_cue_bn.district_id == "BD3068"
+
+    # Explicit English admin cue (upazila / district -> x3)
+    res_cue_en = gazetteer.geocode(
+        "Highway accident leaves three injured",
+        (
+            "Police launched an inquiry into the crash. "
+            "The collision happened in Savar upazila while a truck was bound for Bogura."
+        ),
+        language="en",
+    )
+    assert res_cue_en.location_precision == "Upazila"
+    assert res_cue_en.district_id == "BD3026"
+    assert res_cue_en.upazila_id == "BD30260072"
+
+
+def test_landmark_competes_by_score_and_does_not_short_circuit(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Passing landmark mentions in another district or locality must not hijack the pin."""
+    # Passing 'Padma Bridge Mawa' mention in a Rajshahi/Paba story
+    res_raj = gazetteer.geocode(
+        "রাজশাহীতে বাস উল্টে নিহত ৩",
+        (
+            "রাজশাহী জেলার পবা উপজেলায় যাত্রীবাহী বাস খাদে পড়ে তিনজন নিহত হয়েছেন। "
+            "বাসটি ঢাকা থেকে পদ্মা সেতু মাওয়া হয়ে আসছিল বলে যাত্রীরা জানান।"
+        ),
+    )
+    assert res_raj.location_precision == "Upazila"
+    assert res_raj.district_id == "BD5081"
+    assert res_raj.upazila_id == "BD50810072"
+    assert res_raj.landmark_id is None
+
+    # Passing DMCH hospital mention in an Uttara fire story must keep Uttara
+    res_uttara = gazetteer.geocode(
+        "উত্তরায় আবাসিক ভবনে অগ্নিকাণ্ড, আহত ৪",
+        (
+            "রাজধানীর উত্তরা এলাকায় আজ সকালে একটি ভবনে আগুন লাগে। "
+            "আহতদের ঢাকা মেডিকেল কলেজ হাসপাতালে ভর্তি করা হয়েছে।"
+        ),
+    )
+    assert res_uttara.location_precision == "Upazila"
+    assert res_uttara.district_id == "BD3026"
+    assert res_uttara.upazila_id == "BD30262500"
+    assert res_uttara.locality_name_en == "Uttara"
+    assert res_uttara.locality_name_bn == "উত্তরা"
+
+    # True DMCH story resolves to Exact
+    res_dmch = gazetteer.geocode(
+        "ঢাকা মেডিকেল কলেজ হাসপাতালে রোগীদের ভিড়",
+        "ঢামেক হাসপাতালের জরুরি বিভাগে সকাল থেকে চিকিৎসা নিতে আসা রোগীদের চাপ বেড়েছে।",
+    )
+    assert res_dmch.location_precision == "Exact"
+    assert res_dmch.district_id == "BD3026"
+    assert res_dmch.resolved_landmark == "Dhaka Medical College Hospital (DMCH)"
+
+
+def test_metro_thanas_resolution_and_mirpur_disambiguation(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Metro thanas resolve to Upazila + parent city corp P-code + locality_name_en/bn."""
+    # Dhaka North: Mirpur
+    res_mirpur = gazetteer.geocode(
+        "মিরপুর-১০ এলাকায় সড়ক অবরোধ",
+        "রাজধানীর মিরপুরে সকাল থেকে যান চলাচল বন্ধ রয়েছে।",
+    )
+    assert res_mirpur.location_precision == "Upazila"
+    assert res_mirpur.district_id == "BD3026"
+    assert res_mirpur.upazila_id == "BD30262500"
+    assert res_mirpur.locality_name_en == "Mirpur"
+    assert res_mirpur.locality_name_bn == "মিরপুর"
+    assert res_mirpur.coordinates == (90.3654, 23.8042)
+
+    # Kushtia Mirpur upazila must still resolve to Kushtia (not Dhaka thana)
+    res_kushtia_mirpur = gazetteer.geocode(
+        "কুষ্টিয়ার মিরপুর উপজেলায় সড়ক দুর্ঘটনা",
+        "কুষ্টিয়া জেলার মিরপুর উপজেলায় ট্রাকচাপায় একজন নিহত হয়েছেন।",
+    )
+    assert res_kushtia_mirpur.location_precision == "Upazila"
+    assert res_kushtia_mirpur.district_id == "BD4050"
+    assert res_kushtia_mirpur.upazila_id == "BD40500094"
+    assert res_kushtia_mirpur.locality_name_en is None
+    assert res_kushtia_mirpur.locality_name_bn is None
+
+    # Dhaka South: Dhanmondi
+    res_dhanmondi = gazetteer.geocode(
+        "Fire breaks out in Dhanmondi restaurant",
+        "Firefighters rushed to Dhanmondi in Dhaka to douse the flames.",
+        language="en",
+    )
+    assert res_dhanmondi.location_precision == "Upazila"
+    assert res_dhanmondi.district_id == "BD3026"
+    assert res_dhanmondi.upazila_id == "BD30262000"
+    assert res_dhanmondi.locality_name_en == "Dhanmondi"
+    assert res_dhanmondi.locality_name_bn == "ধানমন্ডি"
+
+    # Chattogram: Pahartali
+    res_pahartali = gazetteer.geocode(
+        "পাহাড়তলী এলাকায় কারখানায় আগুন",
+        "চট্টগ্রামের পাহাড়তলী থানায় ফায়ার সার্ভিসের চারটি ইউনিট কাজ করছে।",
+    )
+    assert res_pahartali.location_precision == "Upazila"
+    assert res_pahartali.district_id == "BD2015"
+    assert res_pahartali.upazila_id == "BD20151600"
+    assert res_pahartali.locality_name_en == "Pahartali"
+    assert res_pahartali.locality_name_bn == "পাহাড়তলী"
+
+    # Sylhet / Rajshahi / Khulna metro thanas
+    res_syl = gazetteer.geocode("জিন্দাবাজারে যানজট", "সিলেটের জিন্দাবাজার এলাকায় দীর্ঘ যানজট।")
+    assert res_syl.upazila_id == "BD60915000"
+    assert res_syl.locality_name_en == "Zindabazar"
+
+    res_raj = gazetteer.geocode("বোয়ালিয়া থানায় মামলা", "রাজশাহীর বোয়ালিয়া এলাকায় অভিযান।")
+    assert res_raj.upazila_id == "BD50816600"
+    assert res_raj.locality_name_en == "Boalia"
+
+    res_khl = gazetteer.geocode("সোনাডাঙ্গা এলাকায় ছিনতাই", "খুলনার সোনাডাঙ্গা থানায় অভিযোগ দায়ের।")
+    assert res_khl.upazila_id == "BD40473300"
+    assert res_khl.locality_name_en == "Sonadanga"
+
+
+def test_expanded_landmarks_and_seed_integrity(gazetteer: GeoGazetteer) -> None:
+    """Expanded landmarks (HSIA, Kamalapur, Karnaphuli Tunnel) work and all seed codes match."""
+    res_hsia = gazetteer.geocode(
+        "Flights delayed at Hazrat Shahjalal International Airport",
+        "Dense fog disrupted landings at HSIA early this morning.",
+        language="en",
+    )
+    assert res_hsia.location_precision == "Exact"
+    assert res_hsia.district_id == "BD3026"
+    assert res_hsia.upazila_id == "BD30262500"
+    assert res_hsia.resolved_landmark == "Hazrat Shahjalal International Airport (HSIA)"
+
+    res_kamalapur = gazetteer.geocode(
+        "কমলাপুর রেলওয়ে স্টেশনে ঈদযাত্রার ভিড়",
+        "সকাল থেকেই কমলাপুর স্টেশনে ঘরমুখো মানুষের উপচে পড়া ভিড়।",
+    )
+    assert res_kamalapur.location_precision == "Exact"
+    assert res_kamalapur.district_id == "BD3026"
+    assert res_kamalapur.upazila_id == "BD30262000"
+    assert res_kamalapur.resolved_landmark == "Kamalapur Railway Station"
+
+    # Verify all 14 original UUIDs remain intact and every seed entry maps to valid P-codes
+    seed_dir = Path(__file__).resolve().parents[1] / "seed"
+    landmarks_raw = json.loads((seed_dir / "landmarks_seed.json").read_text(encoding="utf-8"))
+    thanas_raw = json.loads((seed_dir / "thanas_seed.json").read_text(encoding="utf-8"))
+
+    lm_ids = {lm["id"] for lm in landmarks_raw}
+    for idx in range(1, 15):
+        assert f"b1a7e8f0-4b2d-4c9a-9f1e-0000000000{idx:02d}" in lm_ids
+    assert len(landmarks_raw) >= 40
+    assert len(thanas_raw) >= 50
+
+    for lm in landmarks_raw:
+        assert UUID(lm["id"])
+        assert lm["district_id"] in gazetteer.districts
+        if lm.get("upazila_id"):
+            assert lm["upazila_id"] in gazetteer.upazilas
+            assert gazetteer.upazilas[lm["upazila_id"]].district_id == lm["district_id"]
+
+    for thana in thanas_raw:
+        assert thana["district_id"] in gazetteer.districts
+        assert thana["upazila_id"] in gazetteer.upazilas
+        assert gazetteer.upazilas[thana["upazila_id"]].type == "city_corporation"
+
+
+def test_ambiguous_upazilas_tracked_instead_of_silently_dropped(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Unresolved duplicate upazilas must be recorded on GeocodeResult.ambiguous_upazilas."""
+    res_ambig = gazetteer.geocode(
+        "কালীগঞ্জ উপজেলায় বাজারে অগ্নিকাণ্ড",
+        "আজ ভোরে কালীগঞ্জ উপজেলার প্রধান বাজারে আগুন লেগে ১০টি দোকান পুড়ে গেছে।",
+    )
+    assert res_ambig.location_precision == "National"
+    assert res_ambig.upazila_id is None
+    assert "Kaliganj" in res_ambig.ambiguous_upazilas
+
+    # When disambiguated by district, ambiguous_upazilas must remain empty
+    res_clear = gazetteer.geocode(
+        "গাজীপুরের কালীগঞ্জে আগুন",
+        "গাজীপুর জেলার কালীগঞ্জ উপজেলায় আগুন নিয়ন্ত্রণে এসেছে।",
+    )
+    assert res_clear.location_precision == "Upazila"
+    assert res_clear.upazila_id == "BD30330034"
+    assert res_clear.ambiguous_upazilas == []
+
+
+def test_aho_corasick_boundaries_and_speed(gazetteer: GeoGazetteer) -> None:
+    """AC matcher enforces ASCII word boundaries, rejects non-suffix Bangla stems, and is fast."""
+    # ASCII substring 'buet' inside 'tribute' and 'dhaka' inside 'adhaka' must not match
+    res_ascii = gazetteer.geocode(
+        "A tribute to national poets",
+        "Speakers paid tribute to literary icons at a nationwide ceremony in adhaka.",
+        language="en",
+    )
+    assert res_ascii.location_precision == "National"
+    assert res_ascii.district_id is None
+    assert res_ascii.landmark_id is None
+
+    # Non-suffix Bangla compound 'ঢাকাবাসী' should not trigger a false Dhaka incident
+    res_compound = gazetteer.geocode(
+        "বিদ্যুতের নতুন শুল্ক ঘোষণা",
+        "নতুন নীতিমালায় ঢাকাবাসীসহ সারাদেশের গ্রাহকদের জন্য অভিন্ন হার নির্ধারণ করা হয়েছে।",
+    )
+    assert res_compound.location_precision == "National"
+    assert res_compound.district_id is None
+
+    # Performance smoke check: 200 articles through single-pass AC in well under 1s
+    sample_title = "রাজশাহীর পবা উপজেলায় বাস দুর্ঘটনা, আহত ৫"
+    sample_body = (
+        "রাজশাহী জেলার পবা উপজেলায় আজ সকালে যাত্রীবাহী বাস উল্টে পাঁচজন আহত হয়েছেন। "
+        "ঢাকা ট্রিবিউনের প্রতিবেদনে বলা হয়, বাসটি পদ্মা সেতু হয়ে আসছিল।"
+    )
+    start = time.perf_counter()
+    for _ in range(200):
+        res = gazetteer.geocode(sample_title, sample_body)
+        assert res.upazila_id == "BD50810072"
+    elapsed = time.perf_counter() - start
+    assert elapsed < 1.0, f"Aho-Corasick scan too slow: {elapsed:.3f}s for 200 articles"
+
+
+@pytest.mark.asyncio
+async def test_from_db_loads_thanas_seed_fallback() -> None:
+    """GeoGazetteer.from_db loads seed/thanas_seed.json fallback for metro thana resolution."""
+    fake_div = SimpleNamespace(
+        id="BD30", name_en="Dhaka", name_bn="ঢাকা", name_bn_norm="ঢাকা"
+    )
+    fake_dist = SimpleNamespace(
+        id="BD3026",
+        division_id="BD30",
+        name_en="Dhaka",
+        name_bn="ঢাকা",
+        name_bn_norm="ঢাকা",
+        dc_office_geom=Point(90.411145, 23.711525),
+    )
+    fake_upz = SimpleNamespace(
+        id="BD30262500",
+        district_id="BD3026",
+        division_id="BD30",
+        type="city_corporation",
+        name_en="Dhaka North City Corporation",
+        name_bn="ঢাকা উত্তর সিটি কর্পোরেশন",
+        name_bn_norm="ঢাকা উত্তর সিটি কর্পোরেশন",
+        centroid=Point(90.406191, 23.820778),
+    )
+
+    with (
+        patch("app.pipeline.geocoder.list_divisions", AsyncMock(return_value=[fake_div])),
+        patch("app.pipeline.geocoder.list_districts", AsyncMock(return_value=[fake_dist])),
+        patch("app.pipeline.geocoder.list_upazilas", AsyncMock(return_value=[fake_upz])),
+        patch("app.pipeline.geocoder.list_landmarks", AsyncMock(return_value=[])),
+        patch("app.pipeline.geocoder.to_shape", side_effect=lambda g: g),
+    ):
+        gz = await GeoGazetteer.from_db(AsyncMock())
+
+    assert len(gz.thanas) >= 50
+    res = gz.geocode("গুলশানে অগ্নিকাণ্ড", "গুলশান-২ এলাকায় ভবনে আগুন।")
+    assert res.location_precision == "Upazila"
+    assert res.district_id == "BD3026"
+    assert res.upazila_id == "BD30262500"
+    assert res.locality_name_en == "Gulshan"
+    assert res.locality_name_bn == "গুলশান"

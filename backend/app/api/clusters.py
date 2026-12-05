@@ -46,6 +46,7 @@ router = APIRouter(prefix="/api/v1/news/clusters", tags=["clusters"])
 
 _VALID_PRECISIONS = set(get_args(LocationPrecision))
 _VALID_CATEGORIES = set(get_args(NewsCategory))
+_VALID_CONTENT_TYPES = {"news", "opinion", "editorial", "feature", "analysis"}
 _RRF_K = 60
 
 
@@ -196,6 +197,7 @@ async def list_news_clusters(
     district_id: str | None = Query(default=None),
     upazila_id: str | None = Query(default=None),
     category: str | None = Query(default=None),
+    content_type: str | None = Query(default=None),
     min_trust_score: float | None = Query(default=None, ge=0.0, le=100.0),
     travel_alerts_only: bool = Query(default=False),
     q: str | None = Query(default=None),
@@ -215,6 +217,12 @@ async def list_news_clusters(
             status_code=400,
             code="INVALID_PARAMETER",
             message=f"Invalid category '{category}'.",
+        )
+    if content_type is not None and content_type not in _VALID_CONTENT_TYPES:
+        raise ApiException(
+            status_code=400,
+            code="INVALID_PARAMETER",
+            message=f"Invalid content_type '{content_type}'.",
         )
 
     parsed_date = parse_bst_date(date, default_today=False)
@@ -247,6 +255,11 @@ async def list_news_clusters(
         conditions.append(NewsCluster.upazila_id == upazila_id.strip())
     if category is not None:
         conditions.append(NewsCluster.category == category)
+    if content_type is not None:
+        conditions.append(NewsCluster.content_type == content_type)
+    elif precision == "National":
+        # Contract v2.1 §2: Map National News Banner emits factual news events only.
+        conditions.append(NewsCluster.content_type == "news")
     if min_trust_score is not None:
         conditions.append(NewsCluster.trust_score >= Decimal(str(min_trust_score)))
     if travel_alerts_only:

@@ -1,0 +1,422 @@
+"""Unit tests for bilingual category, content-type, embedding, and cluster classification."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from app.pipeline.classifier import (
+    _CATEGORY_INDEX,
+    _CATEGORY_KEYWORDS,
+    _TOKEN_STREAM_RE,
+    _TRAVEL_ALERT_PATTERNS,
+    CONTENT_TYPES,
+    NEWS_CATEGORIES,
+    ClassificationResult,
+    EmbeddingCategoryClassifier,
+    _score_index_tokens,
+    classify_article,
+    classify_from_url_and_sections,
+    detect_content_type,
+    detect_travel_alert,
+    resolve_cluster_classification,
+)
+from app.pipeline.normalize import normalize_bangla
+
+
+class TestB3BanglaTokenizationAndSuffixes:
+    """B3: eliminate Bangla substring false positives and double-counting."""
+
+    @pytest.mark.parametrize(
+        "word",
+        ["বিশ্বাস", "বিশ্বাসে", "বাসিন্দা", "বাসিন্দাদের", "বাসা", "বাসায়"],
+    )
+    def test_bas_does_not_match_unrelated_bangla_words(self, word: str) -> None:
+        """'বাস' must not match বিশ্বাস, বাসিন্দা, or বাসা."""
+        res = classify_article(f"এলাকার {word} নিয়ে আলোচনা", f"স্থানীয় {word} জানিয়েছে।")
+        assert res.category != "transport"
+
+    @pytest.mark.parametrize(
+        "inflected",
+        ["বাস", "বাসে", "বাসের", "বাসগুলোতে", "বাসগুলোর"],
+    )
+    def test_bas_matches_exact_and_suffix_inflected_stems(self, inflected: str) -> None:
+        """Whole-stem matching accepts Bangla case/plural suffixes on 'বাস'."""
+        res = classify_article(f"{inflected} যাতায়াতে সমস্যা", f"সকালে {inflected} ভাঙচুর হয়।")
+        assert res.category == "transport"
+        assert res.confidence > 0.0
+
+    def test_shikkha_and_shikkharthi_do_not_double_count(self) -> None:
+        """'শিক্ষার্থী' alone must count once, not once for শিক্ষা + once for শিক্ষার্থী."""
+        tokens_single = _TOKEN_STREAM_RE.findall(normalize_bangla("শিক্ষার্থী").lower())
+        assert _score_index_tokens(tokens_single, _CATEGORY_INDEX).get("education") == 1
+
+        tokens_both = _TOKEN_STREAM_RE.findall(normalize_bangla("শিক্ষা ও শিক্ষার্থী").lower())
+        assert _score_index_tokens(tokens_both, _CATEGORY_INDEX).get("education") == 2
+
+        # Single title hit 'শিক্ষার্থী' (2.5) vs title 'পুলিশ' (2.5) + body 'মামলা' (1.0) = 3.5.
+        # Under old substring matching, শিক্ষা + শিক্ষার্থী double-counted to 5.0 and beat crime.
+        res_tie_guard = classify_article(
+            "শিক্ষার্থী নিখোঁজ: পুলিশ তৎপর",
+            "এ ঘটনায় থানায় মামলা হয়েছে।",
+        )
+        assert res_tie_guard.category == "crime"
+
+    def test_suffix_stripping_for_ye_and_er_stems(self) -> None:
+        """'বিদ্যালয়ে' strips 'ে' to 'বিদ্যালয়' and 'বাংলাদেশ ব্যাংকের' matches economy phrase."""
+        edu = classify_article("বিদ্যালয়ে নতুন ক্লাস শুরু", "সকালে অনুষ্ঠান হয়।")
+        assert edu.category == "education"
+
+        econ = classify_article("বাংলাদেশ ব্যাংকের নতুন নির্দেশনা", "বিজ্ঞপ্তি প্রকাশ।")
+        assert econ.category == "economy"
+
+    def test_bangla_multiword_phrase_boundary_and_inflection(self) -> None:
+        """Multi-word Bangla phrases match with trailing suffix but not across punctuation."""
+        inflected = classify_article("সড়ক দুর্ঘটনায় আহত ৩", "বিস্তারিত আসছে।")
+        assert inflected.category == "transport"
+
+        # Punctuation barrier prevents 'পানি। সংকট' from matching 'পানি সংকট'.
+        separated = classify_article("নদীর পানি। সংকট কাটেনি", "কোনো নতুন তথ্য নেই।")
+        assert separated.category == "other"
+
+    def test_ascii_word_boundaries_preserved(self) -> None:
+        """English keywords match only on whole word boundaries."""
+        no_match = classify_article(
+            "Suburb business relaunched today",
+            "Residents discussed local plans.",
+        )
+        assert no_match.category != "transport"
+
+        phrase_punct = classify_article("Metro, rail talks", "Nothing happened yet.")
+        assert phrase_punct.category == "transport"  # 'metro' single-word still matches
+
+        # 'water' and 'crisis' separated by period should not match 'water crisis'
+        water_sep = classify_article("Clean water. Crisis averted", "No issues reported.")
+        assert water_sep.category == "other"
+
+
+class TestB4UnicodeNormalizationAtImport:
+    """B4: normalize all keywords and travel-alert patterns at import time."""
+
+    def test_fog_travel_alert_matches_precomposed_and_decomposed(self) -> None:
+        """Dense fog in both decomposed and precomposed nukta forms triggers travel alert."""
+        decomposed_fog = "ঘন কু\u09af\u09bcাশার কারণে ফেরি চলাচল ব্যাহত"
+        precomposed_fog = "ঘন কু\u09dfাশায় মহাসড়কে দৃশ্যমানতা কমে গেছে"
+
+        assert detect_travel_alert(decomposed_fog, "") is True
+        assert detect_travel_alert(precomposed_fog, "") is True
+
+    def test_travel_alert_patterns_and_keywords_are_normalized_and_deduped(self) -> None:
+        """All compiled patterns and category keywords match normalize_bangla output."""
+        for pat in _TRAVEL_ALERT_PATTERNS:
+            assert pat.pattern == normalize_bangla(pat.pattern)
+
+        for cat, keywords in _CATEGORY_KEYWORDS.items():
+            assert len(keywords) == len(set(keywords)), f"Duplicate normalized keywords in {cat}"
+            for kw in keywords:
+                assert kw == normalize_bangla(kw).lower()
+
+    def test_zwj_rab_and_nukta_variants_match(self) -> None:
+        """'র‍্যাব' (with ZWJ) and decomposed nukta words match normalized text."""
+        res_rab = classify_article("র‍্যাব অভিযানে ৩ জন আটক", "র‍্যাব সদস্যরা অংশ নেয়।")
+        assert res_rab.category == "crime"
+
+        res_cyclone = classify_article("ঘূর্ণিঝ\u09a1\u09bcের শঙ্কা", "উপকূলে সতর্কতা জারি।")
+        assert res_cyclone.category == "weather_disaster"
+
+    def test_travel_alert_no_false_positive_on_obhijan_bondho(self) -> None:
+        """'অভিযান বন্ধ' must not match 'যান বন্ধ' travel-alert pattern."""
+        assert detect_travel_alert("উদ্ধার অভিযান বন্ধ ঘোষণা", "সন্ধ্যায় কার্যক্রম স্থগিত।") is False
+
+
+class TestUrlAndRssSectionClassification:
+    """§4.1: URL path and RSS section mapping for major BD outlets."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://www.prothomalo.com/politics/abc123def", ("politics", None, "news")),
+            (
+                "https://www.thedailystar.net/business/economy/news/gdp-growth-12345",
+                ("economy", "business", "news"),
+            ),
+            (
+                "https://www.tbsnews.net/economy/banking/central-bank-123",
+                ("economy", "business", "news"),
+            ),
+            ("https://www.tbsnews.net/economy/inflation-report-123", ("economy", None, "news")),
+            (
+                "https://www.thedailystar.net/opinion/editorial/news/fix-roads-999",
+                (None, "opinion", "editorial"),
+            ),
+            ("https://www.prothomalo.com/opinion/column/xyz123", (None, "opinion", "opinion")),
+            (
+                "https://www.tbsnews.net/thoughts/future-of-exports-123",
+                (None, "opinion", "opinion"),
+            ),
+            (
+                "https://www.prothomalo.com/sports/cricket/tigers-win-123",
+                ("other", "sports", "news"),
+            ),
+            (
+                "https://www.dhakatribune.com/showtime/345678/new-film",
+                ("other", "entertainment", "news"),
+            ),
+            (
+                "https://www.prothomalo.com/world/europe/summit-123",
+                ("other", "international", "news"),
+            ),
+            ("https://www.jugantor.com/international/987654", ("other", "international", "news")),
+            (
+                "https://www.thedailystar.net/tech-startup/news/ai-launch-123",
+                ("other", "technology", "news"),
+            ),
+            ("https://www.prothomalo.com/technology/abc123", ("other", "technology", "news")),
+            (
+                "https://www.tbsnews.net/bangladesh/health/dengue-cases-123",
+                ("health", None, "news"),
+            ),
+            (
+                "https://www.tbsnews.net/bangladesh/education/hsc-results-123",
+                ("education", None, "news"),
+            ),
+            ("https://www.prothomalo.com/bangladesh/crime/robbery-123", ("crime", None, "news")),
+            ("https://www.jugantor.com/accident/812345", ("transport", None, "news")),
+            ("https://www.dhakapost.com/weather/456789", ("weather_disaster", None, "news")),
+            (
+                "https://www.prothomalo.com/bangladesh/district/bus-economy-sports-headline-123",
+                (None, None, "news"),
+            ),
+            (
+                "https://news.google.com/rss/articles/CBMiSWh0dHBzOi8vd3d3LnByb3Rob21hbG8uY29t",
+                (None, None, "news"),
+            ),
+        ],
+    )
+    def test_url_section_mapping(
+        self, url: str, expected: tuple[str | None, str | None, str]
+    ) -> None:
+        """Major BD outlet URL paths resolve to expected (category, subcategory, content_type)."""
+        assert classify_from_url_and_sections(url) == expected
+
+    def test_rss_category_mapping_bilingual(self) -> None:
+        """RSS category tags work in both Bangla and English, including composite paths."""
+        assert classify_from_url_and_sections(None, ["স্বাস্থ্য"]) == ("health", None, "news")
+        assert classify_from_url_and_sections(None, ["মতামত"]) == (None, "opinion", "opinion")
+        assert classify_from_url_and_sections(None, ["সম্পাদকীয়"]) == (
+            None,
+            "opinion",
+            "editorial",
+        )
+        assert classify_from_url_and_sections(None, ["Bangladesh / Politics"]) == (
+            "politics",
+            None,
+            "news",
+        )
+        assert classify_from_url_and_sections(None, ["Sports", "Cricket"]) == (
+            "other",
+            "sports",
+            "news",
+        )
+
+    def test_url_section_prevents_keyword_misclassification(self) -> None:
+        """Sports URL prevents stray 'bus' or 'rally' keywords from hijacking category."""
+        res = classify_article(
+            "Team bus arrives late before thrilling rally in final",
+            "The squad faced traffic on the way to the stadium.",
+            url="https://www.thedailystar.net/sports/cricket/news/team-bus-arrives-12345",
+        )
+        assert res.category == "other"
+        assert res.subcategory == "sports"
+        assert res.content_type == "news"
+        assert res.source == "url_section"
+        assert res.confidence >= 0.85
+
+
+class TestContentTypeSubcategoryAndCompat:
+    """§4.2 & §4.3: content_type detection, subcategory, and 2-arg backward compatibility."""
+
+    @pytest.mark.parametrize(
+        ("title", "body", "expected_ct"),
+        [
+            ("মতামত: দেশের অর্থনীতির চ্যালেঞ্জ", "বিস্তারিত আলোচনা।", "opinion"),
+            ("সম্পাদকীয়: সড়ক নিরাপত্তা নিশ্চিত করুন", "প্রতিদিন দুর্ঘটনা বাড়ছে।", "editorial"),
+            ("উপসম্পাদকীয়: শিক্ষাব্যবস্থার সংস্কার", "নতুন নীতিমালা দরকার।", "editorial"),
+            ("কলাম: রাজধানীর যানজট", "নাগরিক ভোগান্তি চরমে।", "opinion"),
+            ("ঢাকার পরিবেশ সংকট", "লেখক: ঢাকা বিশ্ববিদ্যালয়ের অধ্যাপক।", "opinion"),
+            ("Opinion: Why export diversification matters", "Bangladesh needs reforms.", "opinion"),
+            ("Editorial: Curb inflation urgently", "Prices keep climbing.", "editorial"),
+            (
+                "Reforming the banking sector",
+                "The writer is an economist and policy researcher based in Dhaka.",
+                "opinion",
+            ),
+            (
+                "Analysis: What the monetary policy signals",
+                "Central bank kept rates steady.",
+                "analysis",
+            ),
+            (
+                "Feature: Life along the Jamuna char lands",
+                "Families adapt every monsoon.",
+                "feature",
+            ),
+            (
+                "বাজেট নিয়ে জনগণের মতামত জানতে চেয়েছে মন্ত্রণালয়",
+                "অর্থ মন্ত্রণালয় এক বিজ্ঞপ্তিতে জানিয়েছে।",
+                "news",
+            ),
+        ],
+    )
+    def test_content_type_text_detection(self, title: str, body: str, expected_ct: str) -> None:
+        """Byline and title markers detect opinion/editorial/feature/analysis cleanly."""
+        assert detect_content_type(title, body) == expected_ct
+        res = classify_article(title, body)
+        assert res.content_type == expected_ct
+        assert res.category in NEWS_CATEGORIES
+        assert res.content_type in CONTENT_TYPES
+
+    def test_opinion_preserves_inferred_topic_category(self) -> None:
+        """Opinion pieces still infer topic category while tagging content_type='opinion'."""
+        res = classify_article(
+            "Opinion: Inflation and central bank monetary policy",
+            "The writer is an economist analyzing Bangladesh Bank reserves.",
+            url="https://www.thedailystar.net/opinion/views/news/inflation-policy-123",
+        )
+        assert res.category == "economy"
+        assert res.content_type == "opinion"
+        assert res.subcategory == "opinion"
+
+    def test_keyword_subcategory_when_no_core_category_matches(self) -> None:
+        """Unmatched core-category articles still detect display-only subcategory."""
+        res = classify_article(
+            "Bangladesh win cricket thriller by 5 wickets",
+            "The batsman scored a century in the tournament.",
+        )
+        assert res.category == "other"
+        assert res.subcategory == "sports"
+        assert res.content_type == "news"
+
+    def test_backward_compatibility_two_arg_and_dataclass_defaults(self) -> None:
+        """2-arg classify_article and 2-field ClassificationResult remain backward-compatible."""
+        legacy = ClassificationResult(category="transport", is_travel_alert=True)
+        assert legacy.category == "transport"
+        assert legacy.is_travel_alert is True
+        assert legacy.subcategory is None
+        assert legacy.content_type == "news"
+        assert legacy.confidence == 0.0
+        assert legacy.source == "keywords"
+
+        res = classify_article("যমুনা সেতুতে ১৪ কিলোমিটার যানজট", "সকালে ট্রাক বিকল হওয়ায় যানজট।")
+        assert res.category == "transport"
+        assert res.is_travel_alert is True
+
+
+class TestEmbeddingCategoryClassifier:
+    """§4.4: numpy-only L2-normalized ridge classifier over 1024-dim embeddings."""
+
+    def test_fit_and_predict_1024_dim_dual_path(self) -> None:
+        """N < D dual solver fits and predicts 1024-dim embeddings accurately."""
+        rng = np.random.default_rng(42)
+        dim = 1024
+        cats = ("transport", "economy", "politics", "health")
+
+        prototypes = {c: rng.normal(size=dim) for c in cats}
+        vectors = []
+        labels = []
+        for cat in cats:
+            for _ in range(12):
+                vectors.append(prototypes[cat] + 0.15 * rng.normal(size=dim))
+                labels.append(cat)
+
+        clf = EmbeddingCategoryClassifier(alpha=1.0).fit(vectors, labels)
+        assert clf.is_fitted is True
+
+        for cat in cats:
+            query = prototypes[cat] + 0.1 * rng.normal(size=dim)
+            pred_label, conf = clf.predict(query)
+            assert pred_label == cat
+            assert 0.5 < conf <= 1.0
+
+    def test_fit_and_predict_primal_path_and_class_imbalance(self) -> None:
+        """N >= D primal solver with heavy class imbalance does not drown minority classes."""
+        rng = np.random.default_rng(7)
+        dim = 16
+        proto_major = np.zeros(dim)
+        proto_major[0] = 1.0
+        proto_minor = np.zeros(dim)
+        proto_minor[1] = 1.0
+
+        vectors = [proto_major + 0.05 * rng.normal(size=dim) for _ in range(40)] + [
+            proto_minor + 0.05 * rng.normal(size=dim) for _ in range(4)
+        ]
+        labels = ["politics"] * 40 + ["civic"] * 4
+
+        clf = EmbeddingCategoryClassifier(alpha=0.5).fit(vectors, labels)
+        pred_minor, conf_minor = clf.predict(proto_minor)
+        assert pred_minor == "civic"
+        assert conf_minor > 0.7
+
+        pred_major, conf_major = clf.predict(proto_major)
+        assert pred_major == "politics"
+        assert conf_major > 0.7
+
+    def test_edge_cases_unfitted_zero_vector_and_dim_mismatch(self) -> None:
+        """Unfitted predict raises RuntimeError; zero vector returns ('other', 0.0)."""
+        clf = EmbeddingCategoryClassifier()
+        assert clf.is_fitted is False
+        with pytest.raises(RuntimeError):
+            clf.predict(np.ones(8))
+
+        clf.fit(np.eye(3, 8), ["transport", "crime", "health"])
+        assert clf.predict(np.zeros(8)) == ("other", 0.0)
+
+        with pytest.raises(ValueError):
+            clf.predict(np.ones(4))
+
+
+class TestResolveClusterClassification:
+    """§4.5: tier- and confidence-weighted cluster majority vote."""
+
+    def test_empty_votes_defaults(self) -> None:
+        assert resolve_cluster_classification([]) == ("other", None, "news")
+
+    def test_tier1_url_section_outvotes_tier3_keywords(self) -> None:
+        votes = [
+            ("politics", None, "news", 1, 0.92),
+            ("crime", None, "news", 3, 0.45),
+        ]
+        assert resolve_cluster_classification(votes) == ("politics", None, "news")
+
+    def test_two_tier2_articles_outvote_one_low_conf_tier1(self) -> None:
+        votes = [
+            ("politics", None, "news", 1, 0.40),
+            ("economy", "business", "news", 2, 0.75),
+            ("economy", "business", "news", 2, 0.70),
+        ]
+        assert resolve_cluster_classification(votes) == ("economy", "business", "news")
+
+    def test_b5_snippet_fallback_overridden_by_confident_joiner(self) -> None:
+        """Snippet-only first article ('other', conf=0.0) is overridden when full article joins."""
+        votes = [
+            ("other", None, "news", 1, 0.0),
+            ("transport", None, "news", 2, 0.72),
+        ]
+        assert resolve_cluster_classification(votes) == ("transport", None, "news")
+
+    def test_subcategory_isolated_to_winning_category(self) -> None:
+        """A losing vote's subcategory ('sports') must not attach to winning 'politics' cluster."""
+        votes = [
+            ("politics", None, "news", 1, 0.92),
+            ("politics", None, "news", 2, 0.80),
+            ("other", "sports", "news", 3, 0.50),
+        ]
+        assert resolve_cluster_classification(votes) == ("politics", None, "news")
+
+    def test_opinion_content_type_vote(self) -> None:
+        votes = [
+            ("economy", "opinion", "opinion", 1, 0.85),
+            ("economy", "opinion", "opinion", 2, 0.80),
+            ("economy", None, "news", 3, 0.50),
+        ]
+        assert resolve_cluster_classification(votes) == ("economy", "opinion", "opinion")

@@ -80,6 +80,7 @@ async def get_pins_day_slice(
             func.ST_Y(NewsCluster.geom),
         )
         .where(
+            NewsCluster.content_type == "news",
             NewsCluster.location_precision != "National",
             NewsCluster.geom.is_not(None),
             NewsCluster.district_id.is_not(None),

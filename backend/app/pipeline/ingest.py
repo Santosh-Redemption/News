@@ -9,9 +9,11 @@ import logging
 import re
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
@@ -74,6 +76,7 @@ _NEWS_SITEMAP_RE = re.compile(r"(news[-_]?sitemap|sitemap[-_]?news|/news\.xml)",
 _ARTICLE_SITEMAP_RE = re.compile(r"(post|article|story|stories|content|daily)", re.IGNORECASE)
 _DIGITS_RE = re.compile(r"(\d+)")
 _DATE_IN_URL_RE = re.compile(r"(20\d{2})[-_/]?(\d{2})?(?:[-_/]?(\d{2}))?")
+_URL_DEDUP_BATCH_SIZE = 500
 
 
 @dataclass(slots=True)
@@ -84,6 +87,8 @@ class _FeedCandidate:
     title: str
     published_time: datetime
     rss_snippet: str
+    has_feed_date: bool = True
+    rss_categories: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -100,6 +105,19 @@ class _FetchedArticle:
     language: str
     published_time: datetime
     minhash_sig: bytes
+    body_quality: str = "full"
+    rss_categories: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _OutletFeedFetch:
+    """Intermediate feed-collection result prior to batched URL deduplication."""
+
+    outlet: Outlet
+    succeeded: bool
+    new_etag: str | None
+    new_last_modified: str | None
+    candidates: list[_FeedCandidate]
 
 
 @dataclass(slots=True)
@@ -200,11 +218,10 @@ def _strip_html_text(raw: str | None) -> str:
     return re.sub(r"\s+", " ", html.unescape(cleaned)).strip()
 
 
-def _parse_datetime_utc(raw: object, *, fallback: datetime | None = None) -> datetime:
-    """Parse RSS struct_time or ISO/RFC datetime string into timezone-aware UTC."""
-    now_utc = fallback or datetime.now(UTC)
+def _try_parse_datetime_utc(raw: object) -> datetime | None:
+    """Parse RSS struct_time, date/datetime, or ISO/RFC string into UTC, or None."""
     if raw is None:
-        return now_utc
+        return None
 
     if isinstance(raw, time.struct_time):
         return datetime(*raw[:6], tzinfo=UTC)
@@ -214,9 +231,12 @@ def _parse_datetime_utc(raw: object, *, fallback: datetime | None = None) -> dat
             return raw.astimezone(UTC)
         return raw.replace(tzinfo=_BST).astimezone(UTC)
 
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=_BST).astimezone(UTC)
+
     text_val = str(raw).strip()
     if not text_val:
-        return now_utc
+        return None
 
     # ISO-8601 fast path
     try:
@@ -245,7 +265,15 @@ def _parse_datetime_utc(raw: object, *, fallback: datetime | None = None) -> dat
     )
     if parsed is not None:
         return parsed.astimezone(UTC)
-    return now_utc
+    return None
+
+
+def _parse_datetime_utc(raw: object, *, fallback: datetime | None = None) -> datetime:
+    """Parse RSS struct_time or ISO/RFC datetime string into timezone-aware UTC."""
+    parsed = _try_parse_datetime_utc(raw)
+    if parsed is not None:
+        return parsed
+    return fallback or datetime.now(UTC)
 
 
 def _is_js_gate_or_block(title: str | None, body: str | None, html_text: str) -> bool:
@@ -258,10 +286,13 @@ def _is_js_gate_or_block(title: str | None, body: str | None, html_text: str) ->
     return False
 
 
-def _extract_html_sync(html_text: str, url: str) -> tuple[str | None, str | None]:
-    """Extract article title & body synchronously using Trafilatura with Newspaper4k fallback."""
+def _extract_html_sync(
+    html_text: str, url: str
+) -> tuple[str | None, str | None, datetime | None]:
+    """Extract title, body, and publish date using Trafilatura with Newspaper4k fallback."""
     extracted_title: str | None = None
     extracted_body: str | None = None
+    extracted_date_raw: object = None
 
     try:
         doc = trafilatura.bare_extraction(
@@ -275,9 +306,11 @@ def _extract_html_sync(html_text: str, url: str) -> tuple[str | None, str | None
             if isinstance(doc, dict):
                 extracted_title = doc.get("title")
                 extracted_body = doc.get("text")
+                extracted_date_raw = doc.get("date")
             else:
                 extracted_title = getattr(doc, "title", None)
                 extracted_body = getattr(doc, "text", None)
+                extracted_date_raw = getattr(doc, "date", None)
     except Exception:
         logger.debug("Trafilatura bare_extraction failed for %s", url, exc_info=True)
 
@@ -304,12 +337,17 @@ def _extract_html_sync(html_text: str, url: str) -> tuple[str | None, str | None
                 extracted_title = art.title.strip()
             if art.text and len(art.text.strip()) > len((extracted_body or "").strip()):
                 extracted_body = art.text.strip()
+            if art.publish_date and not extracted_date_raw:
+                extracted_date_raw = art.publish_date
         except Exception:
             logger.debug("Newspaper4k fallback failed for %s", url, exc_info=True)
+
+    extracted_date = _try_parse_datetime_utc(extracted_date_raw)
 
     return (
         extracted_title.strip() if extracted_title else None,
         extracted_body.strip() if extracted_body else None,
+        extracted_date,
     )
 
 
@@ -385,7 +423,7 @@ def _parse_sitemap_xml(content: bytes) -> tuple[str, list[tuple[str, datetime | 
                 if name == "loc" and sub.text:
                     loc = sub.text.strip()
                 elif name == "lastmod" and sub.text:
-                    lastmod = _parse_datetime_utc(sub.text.strip())
+                    lastmod = _try_parse_datetime_utc(sub.text.strip())
             if loc:
                 entries.append((loc, lastmod, None))
         return ("sitemapindex", entries)
@@ -404,19 +442,50 @@ def _parse_sitemap_xml(content: bytes) -> tuple[str, list[tuple[str, datetime | 
                 if name == "loc" and sub.text:
                     loc = sub.text.strip()
                 elif name == "lastmod" and sub.text:
-                    lastmod = _parse_datetime_utc(sub.text.strip())
+                    lastmod = _try_parse_datetime_utc(sub.text.strip())
                 elif name == "news":
                     for nchild in sub:
                         nname = _local_name(nchild.tag)
                         if nname == "title" and nchild.text:
                             news_title = _strip_html_text(nchild.text)
                         elif nname == "publication_date" and nchild.text:
-                            news_pub = _parse_datetime_utc(nchild.text.strip())
+                            news_pub = _try_parse_datetime_utc(nchild.text.strip())
             if loc:
                 urls.append((loc, news_pub or lastmod, news_title))
         return ("urlset", urls)
 
     return ("unknown", [])
+
+
+def _extract_rss_categories(entry: Mapping[str, Any]) -> list[str]:
+    """Extract deduplicated category/tag terms from a feedparser entry."""
+    raw_cats: list[str] = []
+    tags = entry.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, Mapping):
+                term = tag.get("term") or tag.get("label") or ""
+                cleaned = _strip_html_text(str(term))
+                if cleaned:
+                    raw_cats.append(cleaned)
+            elif isinstance(tag, str):
+                cleaned = _strip_html_text(tag)
+                if cleaned:
+                    raw_cats.append(cleaned)
+    single_cat = entry.get("category")
+    if isinstance(single_cat, str):
+        cleaned = _strip_html_text(single_cat)
+        if cleaned:
+            raw_cats.append(cleaned)
+
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for cat in raw_cats:
+        key = cat.casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cat)
+    return deduped
 
 
 def _parse_rss_candidates(
@@ -464,9 +533,14 @@ def _parse_rss_candidates(
             or entry.get("published")
             or entry.get("updated")
         )
-        pub_dt = _parse_datetime_utc(pub_raw, fallback=now_utc)
+        parsed_pub = _try_parse_datetime_utc(pub_raw)
+        has_feed_date = parsed_pub is not None
+        pub_dt = parsed_pub if parsed_pub is not None else now_utc
         if pub_dt > now_utc + timedelta(hours=24):
             pub_dt = now_utc
+            has_feed_date = False
+
+        rss_categories = _extract_rss_categories(entry)
 
         if not title:
             continue
@@ -477,6 +551,8 @@ def _parse_rss_candidates(
                 title=title,
                 published_time=pub_dt,
                 rss_snippet=snippet,
+                has_feed_date=has_feed_date,
+                rss_categories=rss_categories,
             )
         )
         if len(candidates) >= max_candidates:
@@ -601,15 +677,19 @@ async def _collect_outlet_candidates(
             if url in seen_urls:
                 continue
             seen_urls.add(url)
+            has_feed_date = dt is not None
             pub_dt = dt if dt is not None else now_utc
             if pub_dt > now_utc + timedelta(hours=24):
                 pub_dt = now_utc
+                has_feed_date = False
             candidates.append(
                 _FeedCandidate(
                     url=url,
                     title=news_title or "",
                     published_time=pub_dt,
                     rss_snippet="",
+                    has_feed_date=has_feed_date,
+                    rss_categories=[],
                 )
             )
             if len(candidates) >= max_candidates:
@@ -632,7 +712,9 @@ async def _fetch_and_build_article(
     html_bytes: bytes | None = None
     extracted_title: str | None = None
     extracted_body: str | None = None
+    extracted_date: object = None
     blocked_or_failed = False
+    body_quality = "full"
     rpm_budget = effective_rpm if effective_rpm is not None else outlet.rate_limit_rpm
 
     # Google News RSS links always point to news.google.com JS-redirect shells;
@@ -640,6 +722,7 @@ async def _fetch_and_build_article(
     cand_host = urlparse(cand.url).netloc.lower()
     if outlet.feed_type == "gnews_rss" and "news.google.com" in cand_host:
         blocked_or_failed = True
+        body_quality = "snippet"
     else:
         try:
             resp = await _rate_limited_get(
@@ -654,10 +737,11 @@ async def _fetch_and_build_article(
             elif outlet.feed_type == "gnews_rss" and "news.google.com" in final_host:
                 # Google News JS-redirect shell; avoid archiving shell HTML as article HTML.
                 blocked_or_failed = True
+                body_quality = "snippet"
             else:
                 html_bytes = resp.content
                 html_text = resp.text
-                extracted_title, extracted_body = await asyncio.to_thread(
+                extracted_title, extracted_body, extracted_date = await asyncio.to_thread(
                     _extract_html_sync,
                     html_text,
                     str(resp.url),
@@ -666,6 +750,7 @@ async def _fetch_and_build_article(
                     blocked_or_failed = True
                     extracted_title = None
                     extracted_body = None
+                    extracted_date = None
         except Exception as exc:
             logger.debug("Article fetch error for %s (%s): %s", outlet.id, cand.url, exc)
             blocked_or_failed = True
@@ -678,6 +763,7 @@ async def _fetch_and_build_article(
 
     # Clean RSS/Google News snippet fallback when direct HTML is blocked/JS-gated/too short.
     if (blocked_or_failed or len(body) < 80) and outlet.feed_type in ("rss", "gnews_rss"):
+        body_quality = "snippet"
         fallback_parts = [part for part in (cand.rss_snippet.strip(), cand.title.strip()) if part]
         if cand.rss_snippet.strip() and len(cand.rss_snippet.strip()) >= 40:
             body = cand.rss_snippet.strip()
@@ -688,6 +774,13 @@ async def _fetch_and_build_article(
 
     if not title or not body or len(body) < 20:
         return None
+
+    published_time = cand.published_time
+    if not cand.has_feed_date and extracted_date is not None:
+        now_utc = datetime.now(UTC)
+        parsed_html_dt = _parse_datetime_utc(extracted_date, fallback=published_time)
+        if parsed_html_dt <= now_utc + timedelta(hours=24):
+            published_time = parsed_html_dt
 
     title_norm = normalize_bangla(title)
     body_norm = normalize_bangla(body)
@@ -708,58 +801,62 @@ async def _fetch_and_build_article(
         body_norm=body_norm,
         raw_html_zstd=raw_html_zstd,
         language=outlet.language,
-        published_time=cand.published_time,
+        published_time=published_time,
         minhash_sig=minhash_sig,
+        body_quality=body_quality,
+        rss_categories=list(cand.rss_categories),
     )
 
 
-async def _poll_single_outlet(
+async def _fetch_existing_urls(
+    session: AsyncSession,
+    candidate_urls: Sequence[str],
+    *,
+    batch_size: int = _URL_DEDUP_BATCH_SIZE,
+) -> set[str]:
+    """Query DB only for candidate URLs (in batches) to check which already exist."""
+    unique_urls = list(dict.fromkeys(candidate_urls))
+    if not unique_urls:
+        return set()
+    existing: set[str] = set()
+    for start in range(0, len(unique_urls), batch_size):
+        chunk = unique_urls[start : start + batch_size]
+        res = await session.execute(
+            select(NewsArticle.url).where(NewsArticle.url.in_(chunk))
+        )
+        existing.update(res.scalars().all())
+    return existing
+
+
+async def _fetch_outlet_articles(
     client: httpx.AsyncClient,
     limiter: _DomainRateLimiter,
-    outlet: Outlet,
+    feed_result: _OutletFeedFetch,
     existing_urls: set[str],
     max_articles_per_outlet: int,
     *,
     target_date: date | None = None,
-    bypass_conditional: bool = False,
 ) -> _OutletPollResult:
-    """Poll one outlet end-to-end (feed -> new candidates -> concurrent HTML extraction)."""
-    if target_date is not None:
-        candidate_cap = max(max_articles_per_outlet * 2, 200)
-    else:
-        candidate_cap = min(max(max_articles_per_outlet * 2, 15), 30)
-    ok, new_etag, new_last_mod, candidates = await _collect_outlet_candidates(
-        client,
-        limiter,
-        outlet,
-        candidate_cap,
-        bypass_conditional=bypass_conditional or target_date is not None,
-    )
-    if not ok:
+    """Fetch HTML and build articles for fresh candidates of a single outlet."""
+    outlet = feed_result.outlet
+    if not feed_result.succeeded:
         return _OutletPollResult(
             outlet_id=outlet.id,
             succeeded=False,
-            new_etag=new_etag,
-            new_last_modified=new_last_mod,
+            new_etag=feed_result.new_etag,
+            new_last_modified=feed_result.new_last_modified,
             articles=[],
         )
 
-    if target_date is not None:
-        candidates = [
-            c
-            for c in candidates
-            if c.published_time.astimezone(_BST).date() == target_date
-        ]
-
-    fresh_candidates = [c for c in candidates if c.url not in existing_urls][
+    fresh_candidates = [c for c in feed_result.candidates if c.url not in existing_urls][
         :max_articles_per_outlet
     ]
     if not fresh_candidates:
         return _OutletPollResult(
             outlet_id=outlet.id,
             succeeded=True,
-            new_etag=new_etag,
-            new_last_modified=new_last_mod,
+            new_etag=feed_result.new_etag,
+            new_last_modified=feed_result.new_last_modified,
             articles=[],
         )
 
@@ -793,9 +890,54 @@ async def _poll_single_outlet(
     return _OutletPollResult(
         outlet_id=outlet.id,
         succeeded=True,
+        new_etag=feed_result.new_etag,
+        new_last_modified=feed_result.new_last_modified,
+        articles=articles,
+    )
+
+
+async def _poll_single_outlet(
+    client: httpx.AsyncClient,
+    limiter: _DomainRateLimiter,
+    outlet: Outlet,
+    existing_urls: set[str],
+    max_articles_per_outlet: int,
+    *,
+    target_date: date | None = None,
+    bypass_conditional: bool = False,
+) -> _OutletPollResult:
+    """Poll one outlet end-to-end (feed -> new candidates -> concurrent HTML extraction)."""
+    if target_date is not None:
+        candidate_cap = max(max_articles_per_outlet * 2, 200)
+    else:
+        candidate_cap = min(max(max_articles_per_outlet * 2, 15), 30)
+    ok, new_etag, new_last_mod, candidates = await _collect_outlet_candidates(
+        client,
+        limiter,
+        outlet,
+        candidate_cap,
+        bypass_conditional=bypass_conditional or target_date is not None,
+    )
+    if ok and target_date is not None:
+        candidates = [
+            c
+            for c in candidates
+            if c.published_time.astimezone(_BST).date() == target_date
+        ]
+    feed_result = _OutletFeedFetch(
+        outlet=outlet,
+        succeeded=ok,
         new_etag=new_etag,
         new_last_modified=new_last_mod,
-        articles=articles,
+        candidates=candidates if ok else [],
+    )
+    return await _fetch_outlet_articles(
+        client,
+        limiter,
+        feed_result,
+        existing_urls,
+        max_articles_per_outlet,
+        target_date=target_date,
     )
 
 
@@ -826,28 +968,74 @@ async def poll_due_outlets(
     if not due_outlets:
         return []
 
-    existing_res = await session.execute(select(NewsArticle.url))
-    existing_urls: set[str] = set(existing_res.scalars().all())
-
     logger.info("Polling %d outlets (target_date=%s)...", len(due_outlets), target_date)
     limiter = _DomainRateLimiter(max_concurrency=4)
+    bypass_conditional = force_all or target_date is not None
+    candidate_cap = (
+        max(max_articles_per_outlet * 2, 200)
+        if target_date is not None
+        else min(max(max_articles_per_outlet * 2, 15), 30)
+    )
+
     async with httpx.AsyncClient(
         headers=_DEFAULT_HEADERS,
         timeout=_HTTP_TIMEOUT,
         follow_redirects=True,
     ) as client:
+        # Phase 1: Fetch feed candidates concurrently across all due outlets.
+        async def _collect_one(outlet: Outlet) -> _OutletFeedFetch:
+            ok, new_etag, new_last_mod, candidates = await _collect_outlet_candidates(
+                client,
+                limiter,
+                outlet,
+                candidate_cap,
+                bypass_conditional=bypass_conditional,
+            )
+            if ok and target_date is not None:
+                candidates = [
+                    c
+                    for c in candidates
+                    if c.published_time.astimezone(_BST).date() == target_date
+                ]
+            return _OutletFeedFetch(
+                outlet=outlet,
+                succeeded=ok,
+                new_etag=new_etag,
+                new_last_modified=new_last_mod,
+                candidates=candidates if ok else [],
+            )
+
+        raw_feed_outputs = await asyncio.gather(
+            *(_collect_one(outlet) for outlet in due_outlets),
+            return_exceptions=True,
+        )
+
+        feed_results: list[_OutletFeedFetch] = []
+        candidate_urls: list[str] = []
+        for item in raw_feed_outputs:
+            if isinstance(item, Exception):
+                logger.warning("Unexpected outlet feed exception: %s", item)
+                continue
+            feed_results.append(item)
+            if item.succeeded:
+                for cand in item.candidates:
+                    candidate_urls.append(cand.url)
+
+        # Phase 2: Query ONLY candidate URLs against DB in batches.
+        existing_urls = await _fetch_existing_urls(session, candidate_urls)
+
+        # Phase 3: Fetch article HTML concurrently only for new candidate URLs.
         poll_outputs = await asyncio.gather(
             *(
-                _poll_single_outlet(
+                _fetch_outlet_articles(
                     client,
                     limiter,
-                    outlet,
+                    feed_res,
                     existing_urls,
                     max_articles_per_outlet,
                     target_date=target_date,
-                    bypass_conditional=force_all or target_date is not None,
                 )
-                for outlet in due_outlets
+                for feed_res in feed_results
             ),
             return_exceptions=True,
         )
@@ -856,6 +1044,8 @@ async def poll_due_outlets(
     inserted_ids: list[UUID] = []
     batch_seen_urls: set[str] = set(existing_urls)
     polled_ts = datetime.now(UTC)
+    has_body_quality = hasattr(NewsArticle, "body_quality")
+    has_rss_categories = hasattr(NewsArticle, "rss_categories")
 
     for result in poll_outputs:
         if isinstance(result, Exception):
@@ -877,22 +1067,28 @@ async def poll_due_outlets(
             batch_seen_urls.add(art.url)
 
             article_id = uuid4()
+            insert_values: dict[str, Any] = {
+                "id": article_id,
+                "outlet_id": art.outlet_id,
+                "url": art.url,
+                "title": art.title,
+                "title_norm": art.title_norm,
+                "body": art.body,
+                "body_norm": art.body_norm,
+                "raw_html_zstd": art.raw_html_zstd,
+                "language": art.language,
+                "published_time": art.published_time,
+                "minhash_sig": art.minhash_sig,
+                "pipeline_status": "ingested",
+            }
+            if has_body_quality:
+                insert_values["body_quality"] = art.body_quality
+            if has_rss_categories:
+                insert_values["rss_categories"] = art.rss_categories
+
             stmt = (
                 pg_insert(NewsArticle)
-                .values(
-                    id=article_id,
-                    outlet_id=art.outlet_id,
-                    url=art.url,
-                    title=art.title,
-                    title_norm=art.title_norm,
-                    body=art.body,
-                    body_norm=art.body_norm,
-                    raw_html_zstd=art.raw_html_zstd,
-                    language=art.language,
-                    published_time=art.published_time,
-                    minhash_sig=art.minhash_sig,
-                    pipeline_status="ingested",
-                )
+                .values(**insert_values)
                 .on_conflict_do_nothing(index_elements=[NewsArticle.url])
                 .returning(NewsArticle.id)
             )

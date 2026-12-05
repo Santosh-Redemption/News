@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -36,11 +37,13 @@ from app.db.repositories import (
     list_cluster_revisions,
     record_llm_usage,
 )
+from app.pipeline.classifier import NEWS_CATEGORIES
 from app.pipeline.trust_score import count_original_outlets_and_breakdown
 
 logger = logging.getLogger(__name__)
 litellm.drop_params = True
 BST = ZoneInfo("Asia/Dhaka")
+_VALID_NEWS_CATEGORIES = frozenset(NEWS_CATEGORIES)
 
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
@@ -68,6 +71,10 @@ class _LlmClusterSummary(BaseModel):
     what_changed_en: str
     what_changed_bn: str
     claims: list[_LlmClaimItem] = Field(default_factory=list)
+    suggested_category: str | None = None
+    suggested_subcategory: str | None = None
+    event_time_phrase: str | None = None
+    location_phrase: str | None = None
 
 
 @dataclass(slots=True)
@@ -82,6 +89,35 @@ class SummarySynthesisResult:
     what_changed_bn: str
     fact_attributions: list[dict[str, Any]]
     used_llm: bool
+    suggested_category: str | None = None
+    suggested_subcategory: str | None = None
+    event_time_phrase: str | None = None
+    location_phrase: str | None = None
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    """Strip optional LLM text field and coerce blank values to None."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _normalize_llm_suggestions(
+    parsed: _LlmClusterSummary,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Validate optional LLM verification fields against closed enums without inventing data."""
+    raw_cat = _clean_optional_text(parsed.suggested_category)
+    suggested_category = (
+        raw_cat.lower()
+        if raw_cat is not None and raw_cat.lower() in _VALID_NEWS_CATEGORIES
+        else None
+    )
+    raw_sub = _clean_optional_text(parsed.suggested_subcategory)
+    suggested_subcategory = raw_sub.lower()[:32] if raw_sub is not None else None
+    event_time_phrase = _clean_optional_text(parsed.event_time_phrase)
+    location_phrase = _clean_optional_text(parsed.location_phrase)
+    return suggested_category, suggested_subcategory, event_time_phrase, location_phrase
 
 
 def compute_affected_dates(
@@ -339,6 +375,7 @@ async def _call_llm_summarizer(
             f"  body: {art.body[:1200]}"
         )
 
+    categories_csv = ", ".join(NEWS_CATEGORIES)
     prompt = (
         "Synthesize a neutral, factual bilingual (English & Bangla) news cluster summary.\n"
         "Rules:\n"
@@ -347,6 +384,11 @@ async def _call_llm_summarizer(
         "2. In summary_bn, cite every factual sentence with inline [outlet_name_bn] brackets.\n"
         "3. Provide structured claims with outlet_ids and supporting verbatim quotes copied "
         "character-for-character from the source bodies.\n"
+        "4. Optionally populate suggested_category strictly from this closed list: "
+        f"[{categories_csv}] (or null if unsure), and optional suggested_subcategory slug.\n"
+        "5. Optionally populate event_time_phrase and location_phrase ONLY as short verbatim "
+        "phrases copied directly from the source text (never invent timestamps, coordinates, "
+        "or P-codes; return null if not explicitly stated).\n"
         f"{'Previous summary_en: ' + existing_summary_en if existing_summary_en else ''}\n\n"
         "Sources:\n" + "\n".join(source_blocks)
     )
@@ -494,6 +536,13 @@ async def _call_llm_summarizer(
         fallback = synthesize_extractive_fallback(originals, is_update=bool(existing_summary_en))
         fact_attributions = fallback.fact_attributions
 
+    (
+        suggested_category,
+        suggested_subcategory,
+        event_time_phrase,
+        location_phrase,
+    ) = _normalize_llm_suggestions(parsed)
+
     return SummarySynthesisResult(
         headline_en=parsed.headline_en.strip() or originals[0][0].title,
         headline_bn=parsed.headline_bn.strip() or originals[0][0].title,
@@ -503,6 +552,10 @@ async def _call_llm_summarizer(
         what_changed_bn=parsed.what_changed_bn.strip(),
         fact_attributions=fact_attributions,
         used_llm=True,
+        suggested_category=suggested_category,
+        suggested_subcategory=suggested_subcategory,
+        event_time_phrase=event_time_phrase,
+        location_phrase=location_phrase,
     )
 
 
@@ -622,14 +675,18 @@ async def _build_outbox_payload(
         "upazila_id": cluster.upazila_id,
         "upazila_name_en": upz_row.name_en if upz_row else None,
         "upazila_name_bn": upz_row.name_bn if upz_row else None,
+        "locality_name_en": getattr(cluster, "locality_name_en", None),
+        "locality_name_bn": getattr(cluster, "locality_name_bn", None),
         "location_precision": cluster.location_precision,
         "resolved_landmark": cluster.resolved_landmark,
         "coordinates": None,
         "category": cluster.category,
+        "subcategory": getattr(cluster, "subcategory", None),
         "is_travel_alert": bool(cluster.is_travel_alert),
         "event_time": evt_bst.isoformat(),
         "event_time_epoch": int(evt_bst.timestamp()),
         "event_time_confidence": cluster.event_time_confidence,
+        "event_time_evidence": getattr(cluster, "event_time_evidence", None),
         "published_time": pub_bst.isoformat(),
         "headline_en": cluster.headline_en,
         "headline_bn": cluster.headline_bn,
@@ -653,6 +710,7 @@ async def apply_cluster_summary_and_emit(
     previous_location_precision: str | None = None,
     previous_district_id: str | None = None,
     force_revision: bool = False,
+    on_synthesis: Callable[[SummarySynthesisResult], Awaitable[None] | None] | None = None,
 ) -> bool:
     """Recompute trust score, synthesize summary on fact-diff, append revision, emit outbox.
 
@@ -690,6 +748,11 @@ async def apply_cluster_summary_and_emit(
         cluster.summary_bn = synth.summary_bn
         cluster.fact_attributions = synth.fact_attributions
 
+        if on_synthesis is not None:
+            maybe_coro = on_synthesis(synth)
+            if inspect.isawaitable(maybe_coro):
+                await maybe_coro
+
         next_rev_no = (existing_revs[-1].revision_no + 1) if existing_revs else 1
         cluster.current_revision_no = next_rev_no
 
@@ -714,18 +777,35 @@ async def apply_cluster_summary_and_emit(
 
     affected_dates = compute_affected_dates(previous_event_time, cluster.event_time)
 
-    # Ghost-pin guard: if localized cluster transitioned to National, emit cluster_removed FIRST.
+    # Ghost-pin guard (Contract v2.1 §2.5): emit cluster_removed FIRST if a localized cluster
+    # transitioned to National, became non-news, OR moved to a different BST event_time date.
     was_localized = (
         previous_location_precision is not None
         and previous_location_precision != "National"
         and previous_district_id is not None
     )
-    if was_localized and cluster.location_precision == "National":
-        evt_bst = (
-            cluster.event_time.astimezone(BST)
-            if cluster.event_time.tzinfo
-            else cluster.event_time.replace(tzinfo=BST)
+    curr_evt_bst = (
+        cluster.event_time.astimezone(BST)
+        if cluster.event_time.tzinfo
+        else cluster.event_time.replace(tzinfo=BST)
+    )
+    prev_evt_bst = (
+        (
+            previous_event_time.astimezone(BST)
+            if previous_event_time.tzinfo
+            else previous_event_time.replace(tzinfo=BST)
         )
+        if previous_event_time is not None
+        else curr_evt_bst
+    )
+    date_changed = (
+        previous_event_time is not None
+        and prev_evt_bst.date() != curr_evt_bst.date()
+    )
+    is_news_event = getattr(cluster, "content_type", "news") == "news"
+    if was_localized and (
+        cluster.location_precision == "National" or date_changed or not is_news_event
+    ):
         await insert_outbox_event(
             session,
             event_type="cluster_removed",
@@ -734,9 +814,13 @@ async def apply_cluster_summary_and_emit(
             payload={
                 "id": str(cluster.id),
                 "merged_into_id": None,
-                "date": evt_bst.strftime("%Y-%m-%d"),
+                "date": prev_evt_bst.strftime("%Y-%m-%d"),
             },
         )
+
+    # Contract v2.1 §2: Map SSE emits factual news only (opinion/editorial stay portal-only).
+    if not is_news_event:
+        return diff_detected
 
     event_type, payload = await _build_outbox_payload(
         session, cluster, articles_with_outlets

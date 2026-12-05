@@ -1,9 +1,17 @@
 """Unit tests for Bangla/English Asia/Dhaka event_time extraction."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
-from app.pipeline.event_time import extract_event_time
+import pytest
+
+from app.pipeline.event_time import (
+    EventTimeResult,
+    extract_event_time,
+    extract_event_time_detailed,
+    resolve_cluster_event_time,
+)
+from app.pipeline.normalize import normalize_bangla
 
 BST = ZoneInfo("Asia/Dhaka")
 
@@ -99,3 +107,381 @@ def test_anchor_only_medium_and_fallback_to_published_time() -> None:
     )
     assert conf_fb == "fallback"
     assert evt_fb == pub
+
+
+# --- B1: Taka & quantity false positives ---
+
+
+def test_b1_taka_amounts_do_not_match_clock_regexes() -> None:
+    """Bangla Taka amounts ('২০ টাকা', '১৫ টাকায়', '২০টাকা') must not match clock times."""
+    pub = datetime(2026, 11, 26, 22, 0, tzinfo=BST)
+
+    for body in (
+        "বাজারে পেঁয়াজের দাম ২০ টাকা বেড়েছে।",
+        "ভোজ্যতেলের দাম ১৫ টাকায় নামিয়ে আনা হয়েছে।",
+        "খুচরা বাজারে আলুর দাম ২০টাকা কমেছে।",
+        "পুলিশ অভিযান চালিয়ে ৫টা গাড়ি জব্দ করেছে।",
+    ):
+        evt, conf = extract_event_time("বাজারদর", body, pub)
+        assert conf == "fallback", f"Unexpected match for: {body}"
+        assert evt == pub
+
+    # Period word before a Taka amount must not match _BN_CLOCK_RE as a high-confidence clock time.
+    res_period_taka = extract_event_time_detailed(
+        "ভাড়া বৃদ্ধি", "রাতে ১০ টাকা ভাড়া বাড়ানোয় যাত্রীদের ক্ষোভ।", pub
+    )
+    assert res_period_taka.confidence == "medium"
+    assert res_period_taka.event_time == datetime(2026, 11, 26, 21, 30, tzinfo=BST)
+    assert res_period_taka.evidence == "রাতে"
+
+    # Taka amount alongside a real time must select the real time, not 20:00.
+    res = extract_event_time_detailed(
+        "পরিবহন ধর্মঘট",
+        "ডিজেলের দাম ২০ টাকা কমায় সকাল ৯টায় পরিবহন ধর্মঘট প্রত্যাহার করা হয়।",
+        pub,
+    )
+    assert res.confidence == "high"
+    assert res.event_time == datetime(2026, 11, 26, 9, 0, tzinfo=BST)
+
+
+def test_b1_clock_does_not_swallow_following_count_as_minutes() -> None:
+    """'সকাল ১০টায় ২০ জন আহত হয়' must parse as 10:00, not 10:20."""
+    pub = datetime(2026, 11, 26, 14, 0, tzinfo=BST)
+    evt, conf = extract_event_time(
+        "সংঘর্ষ", "সকাল ১০টায় ২০ জন আহত হয়।", pub
+    )
+    assert conf == "high"
+    assert evt == datetime(2026, 11, 26, 10, 0, tzinfo=BST)
+
+
+# --- B2: Anchor word boundaries & outlet stripping ---
+
+
+def test_b2_newspaper_names_and_substrings_do_not_false_trigger() -> None:
+    """'ভোরের কাগজ', 'রাতারাতি', and other outlet names must not trigger anchors."""
+    pub = datetime(2026, 11, 26, 18, 0, tzinfo=BST)
+
+    for title, body in (
+        ("ভোরের কাগজ প্রতিবেদন", "ভোরের কাগজের প্রতিবেদনে এ তথ্য উঠে এসেছে।"),
+        ("দ্রব্যমূল্য বৃদ্ধি", "রাতারাতি পণ্যের দাম বেড়ে যাওয়ায় ক্রেতারা বিপাকে পড়েছেন।"),
+        ("সকালের সময় সংবাদ", "সকালের সময় ও বাংলাদেশ প্রতিদিন এ খবর প্রকাশ করেছে।"),
+    ):
+        res = extract_event_time_detailed(title, body, pub)
+        assert res.confidence == "fallback", f"False trigger on {title} / {body}"
+        assert res.event_time == pub
+        assert res.evidence is None
+        assert res.span is None
+
+
+def test_b2_valid_anchors_still_match_after_outlet_stripping() -> None:
+    """Stripping outlet names preserves accurate offsets for genuine anchors."""
+    pub = datetime(2026, 11, 26, 18, 0, tzinfo=BST)
+    title = "ভোরের কাগজ"
+    body = "ভোরের দিকে সাভারে সড়ক দুর্ঘটনা ঘটে।"
+    res = extract_event_time_detailed(title, body, pub)
+
+    assert res.confidence == "medium"
+    assert res.event_time == datetime(2026, 11, 26, 5, 0, tzinfo=BST)
+    assert res.evidence is not None
+    assert res.span is not None
+    combined = f"{normalize_bangla(title)}\n{normalize_bangla(body)}"
+    assert combined[res.span[0] : res.span[1]] == res.evidence
+
+
+# --- §2.1: Candidate collection & scoring ---
+
+
+def test_scoring_lead_clock_beats_late_special_half_hour() -> None:
+    """A lead 'রাত ১১টায়' with incident verb must beat paragraph-6 'দুপুর দেড়টার দিকে'."""
+    pub = datetime(2026, 11, 26, 16, 0, tzinfo=BST)
+    body = (
+        "গতকাল রাত ১১টায় সাভারে একটি কারখানায় ভয়াবহ আগুন লাগে। "
+        "খবর পেয়ে ফায়ার সার্ভিসের পাঁচটি ইউনিট ঘটনাস্থলে পৌঁছায়। "
+        "স্থানীয় বাসিন্দারা জানান, আগুনের শিখা দ্রুত ছড়িয়ে পড়ে। "
+        "পুলিশ এলাকাটি ঘিরে ফেলে নিরাপত্তা নিশ্চিত করে। "
+        "কারখানার ভেতরে কোনো শ্রমিক আটকা ছিল না বলে জানা গেছে। "
+        "পরে দুপুর দেড়টার দিকে কর্মকর্তারা ঘটনাস্থল পরিদর্শন করেন।"
+    )
+    res = extract_event_time_detailed("সাভারে কারখানায় আগুন", body, pub)
+    assert res.confidence == "high"
+    assert res.event_time == datetime(2026, 11, 25, 23, 0, tzinfo=BST)
+    assert res.evidence is not None
+    assert "১১টা" in res.evidence
+
+
+def test_scoring_title_and_incident_verb_boost() -> None:
+    """Title time with incident verb beats later non-incident reporting time."""
+    pub = datetime(2026, 11, 26, 15, 0, tzinfo=BST)
+    title = "রাত ৯টায় মিরপুরে অগ্নিকাণ্ড"
+    body = "সকাল ১০টায় প্রেস ব্রিফিংয়ে পুলিশ কমিশনার বিস্তারিত জানান।"
+    res = extract_event_time_detailed(title, body, pub)
+    assert res.confidence == "high"
+    assert res.event_time == datetime(2026, 11, 25, 21, 0, tzinfo=BST)
+
+
+def test_scoring_penalizes_future_and_scheduling_cues() -> None:
+    """Future scheduled times lose to actual incidents, and solo future times fall back."""
+    pub = datetime(2026, 11, 26, 14, 0, tzinfo=BST)
+
+    # Compound sentence: past incident vs future investigation
+    res_both = extract_event_time_detailed(
+        "কারখানায় আগুন",
+        "গতকাল রাত ৯টায় আগুন লাগে এবং আগামীকাল সকাল ১০টায় তদন্ত শুরু হবে।",
+        pub,
+    )
+    assert res_both.confidence == "high"
+    assert res_both.event_time == datetime(2026, 11, 25, 21, 0, tzinfo=BST)
+
+    # Future-only Bangla announcement -> fallback (must not roll back to yesterday!)
+    res_bn_fut = extract_event_time_detailed(
+        "মানববন্ধন",
+        "আগামীকাল সকাল ১০টায় জাতীয় প্রেস ক্লাবের সামনে মানববন্ধন অনুষ্ঠিত হবে।",
+        pub,
+    )
+    assert res_bn_fut.confidence == "fallback"
+    assert res_bn_fut.event_time == pub
+
+    # Future-only English scheduled event -> fallback
+    res_en_fut = extract_event_time_detailed(
+        "Seminar scheduled",
+        "The annual summit will be held at 10:00 AM tomorrow in Dhaka.",
+        pub,
+    )
+    assert res_en_fut.confidence == "fallback"
+    assert res_en_fut.event_time == pub
+
+
+# --- §2.2: Date extraction ---
+
+
+def test_date_bangla_weekdays() -> None:
+    """Resolve Bangla weekdays like 'গত বৃহস্পতিবার' relative to published_bst."""
+    # 2026-11-28 is a Saturday (weekday=5); Thursday is 2026-11-26 (weekday=3).
+    pub_sat = datetime(2026, 11, 28, 10, 0, tzinfo=BST)
+
+    res_date_only = extract_event_time_detailed(
+        "হত্যাকাণ্ড",
+        "গত বৃহস্পতিবার গাজীপুরে এ হত্যাকাণ্ড ঘটে।",
+        pub_sat,
+    )
+    assert res_date_only.confidence == "medium"
+    assert res_date_only.event_time.date() == datetime(2026, 11, 26).date()
+
+    res_with_clock = extract_event_time_detailed(
+        "দুর্ঘটনা",
+        "গত বৃহস্পতিবার রাত ১১টায় মহাসড়কে দুর্ঘটনা ঘটে।",
+        pub_sat,
+    )
+    assert res_with_clock.confidence == "high"
+    assert res_with_clock.event_time == datetime(2026, 11, 26, 23, 0, tzinfo=BST)
+
+    # When published on Thursday itself, "গত বৃহস্পতিবার" resolves to 7 days earlier.
+    pub_thu = datetime(2026, 11, 26, 10, 0, tzinfo=BST)
+    res_last_thu = extract_event_time_detailed(
+        "অভিযান",
+        "গত বৃহস্পতিবার এ অভিযান চালানো হয়।",
+        pub_thu,
+    )
+    assert res_last_thu.confidence == "medium"
+    assert res_last_thu.event_time.date() == datetime(2026, 11, 19).date()
+
+
+def test_date_gregorian_months_bangla_and_english_digits() -> None:
+    """Resolve Bangla & English month names with Bangla/ASCII digits."""
+    pub = datetime(2026, 11, 28, 12, 0, tzinfo=BST)
+
+    res_bn = extract_event_time_detailed(
+        "অগ্নিকাণ্ড",
+        "গত ২৬ নভেম্বর সকাল সাড়ে ৮টার দিকে কারখানায় আগুন লাগে।",
+        pub,
+    )
+    assert res_bn.confidence == "high"
+    assert res_bn.event_time == datetime(2026, 11, 26, 8, 30, tzinfo=BST)
+    assert res_bn.evidence is not None
+    assert "২৬ নভেম্বর" in res_bn.evidence
+
+    res_bn_only = extract_event_time_detailed(
+        "প্রতিবেদন",
+        "২৪ নভেম্বরের সংঘর্ষে তিনজন আহত হন।",
+        pub,
+    )
+    assert res_bn_only.confidence == "medium"
+    assert res_bn_only.event_time.date() == datetime(2026, 11, 24).date()
+
+    res_en = extract_event_time_detailed(
+        "Factory fire",
+        "The fire broke out on Nov 24 at 8:30 pm in Narayanganj.",
+        pub,
+    )
+    assert res_en.confidence == "high"
+    assert res_en.event_time == datetime(2026, 11, 24, 20, 30, tzinfo=BST)
+
+    # Year-boundary wrap: article published Jan 2, 2026 mentioning 28 December -> Dec 28, 2025.
+    pub_jan = datetime(2026, 1, 2, 9, 0, tzinfo=BST)
+    res_wrap = extract_event_time_detailed(
+        "দুর্ঘটনা",
+        "২৮ ডিসেম্বর এ দুর্ঘটনা ঘটে।",
+        pub_jan,
+    )
+    assert res_wrap.confidence == "medium"
+    assert res_wrap.event_time.date() == datetime(2025, 12, 28).date()
+
+
+def test_date_bangla_calendar_months() -> None:
+    """Convert Revised Bangladesh Bangla Calendar dates (e.g. '১১ অগ্রহায়ণ')."""
+    pub = datetime(2026, 11, 28, 12, 0, tzinfo=BST)
+
+    # Ogrohayon 1 = Nov 16 -> 11 Ogrohayon = Nov 26.
+    res_ogro = extract_event_time_detailed(
+        "গ্রামীণ মেলা",
+        "১১ অগ্রহায়ণ সকালে এ সংঘর্ষ ঘটে।",
+        pub,
+    )
+    assert res_ogro.confidence == "medium"
+    assert res_ogro.event_time == datetime(2026, 11, 26, 9, 0, tzinfo=BST)
+
+    # Boishakh 1 = Apr 14 (পহেলা বৈশাখ)
+    pub_apr = datetime(2026, 4, 16, 10, 0, tzinfo=BST)
+    res_boi = extract_event_time_detailed(
+        "উৎসব",
+        "পহেলা বৈশাখ দুপুরে এ ঘটনা ঘটে।",
+        pub_apr,
+    )
+    assert res_boi.confidence == "medium"
+    assert res_boi.event_time == datetime(2026, 4, 14, 13, 0, tzinfo=BST)
+
+    # Explicit Bangabda year: ১১ অগ্রহায়ণ ১৪৩৩ -> 2026-11-26
+    res_yr = extract_event_time_detailed(
+        "ঘটনা",
+        "১১ অগ্রহায়ণ ১৪৩৩ তারিখে এ ঘটনা ঘটে।",
+        pub,
+    )
+    assert res_yr.confidence == "medium"
+    assert res_yr.event_time.date() == datetime(2026, 11, 26).date()
+
+
+def test_date_relative_days_and_hours() -> None:
+    """Resolve পরশু, দুই দিন আগে, ২ ঘণ্টা আগে, and English equivalents."""
+    pub = datetime(2026, 11, 26, 15, 0, tzinfo=BST)
+
+    res_porshu = extract_event_time_detailed(
+        "চুরি", "পরশু রাতে চুরির ঘটনা ঘটে।", pub
+    )
+    assert res_porshu.confidence == "medium"
+    assert res_porshu.event_time == datetime(2026, 11, 24, 21, 30, tzinfo=BST)
+
+    res_two_days = extract_event_time_detailed(
+        "হামলা", "দুই দিন আগে এ হামলা ঘটে।", pub
+    )
+    assert res_two_days.confidence == "medium"
+    assert res_two_days.event_time.date() == datetime(2026, 11, 24).date()
+
+    res_hours = extract_event_time_detailed(
+        "উদ্ধার", "২ ঘণ্টা আগে মরদেহ উদ্ধার করা হয়।", pub
+    )
+    assert res_hours.confidence == "medium"
+    assert res_hours.event_time == datetime(2026, 11, 26, 13, 0, tzinfo=BST)
+
+    res_en_days = extract_event_time_detailed(
+        "Robbery", "The robbery occurred 3 days ago in Gazipur.", pub
+    )
+    assert res_en_days.confidence == "medium"
+    assert res_en_days.event_time.date() == datetime(2026, 11, 23).date()
+
+
+# --- §2.3 & §2.5: Structured EventTimeResult & snippet confidence cap ---
+
+
+def test_detailed_result_span_and_snippet_confidence_cap() -> None:
+    """Verify EventTimeResult fields, span accuracy, and snippet confidence cap."""
+    pub = datetime(2026, 11, 26, 12, 0, tzinfo=BST)
+    title = "সাভারে দুর্ঘটনা"
+    body = "সকাল ৮টা ৩০ মিনিটে বাস উল্টে যায়।"
+
+    full_res = extract_event_time_detailed(title, body, pub, body_quality="full")
+    assert isinstance(full_res, EventTimeResult)
+    assert full_res.confidence == "high"
+    assert full_res.event_time == datetime(2026, 11, 26, 8, 30, tzinfo=BST)
+    assert full_res.evidence == "সকাল ৮টা ৩০ মিনিটে"
+    assert full_res.span is not None
+    combined = f"{normalize_bangla(title)}\n{normalize_bangla(body)}"
+    assert combined[full_res.span[0] : full_res.span[1]] == full_res.evidence
+
+    # Snippet-only articles must cap "high" at "medium".
+    snip_res = extract_event_time_detailed(title, body, pub, body_quality="snippet")
+    assert snip_res.confidence == "medium"
+    assert snip_res.event_time == full_res.event_time
+    assert snip_res.evidence == full_res.evidence
+    assert snip_res.span == full_res.span
+
+    # Snippet fallback remains "fallback".
+    snip_fb = extract_event_time_detailed(
+        "বিবৃতি", "এক বিবৃতিতে এ তথ্য জানানো হয়।", pub, body_quality="snippet"
+    )
+    assert snip_fb.confidence == "fallback"
+    assert snip_fb.evidence is None
+    assert snip_fb.span is None
+
+
+# --- §2.4: Cluster-level consensus ---
+
+
+def test_resolve_cluster_event_time_highest_confidence_wins() -> None:
+    """Highest confidence beats lower confidence regardless of outlet count."""
+    t_med_1 = datetime(2026, 11, 26, 9, 0, tzinfo=BST)
+    t_med_2 = datetime(2026, 11, 26, 9, 0, tzinfo=BST)
+    t_high = datetime(2026, 11, 26, 8, 30, tzinfo=BST)
+
+    dt, conf, ev = resolve_cluster_event_time(
+        [
+            (t_med_1, "medium", "সকালে", "outlet-a"),
+            (t_med_2, "medium", "সকালে", "outlet-b"),
+            (t_high, "high", "সকাল সাড়ে ৮টায়", "outlet-c"),
+        ]
+    )
+    assert dt == t_high
+    assert conf == "high"
+    assert ev == "সকাল সাড়ে ৮টায়"
+
+
+def test_resolve_cluster_event_time_consensus_beats_single_outlier() -> None:
+    """Among equal confidence, earliest agreed by >=2 distinct outlets (±30m) beats outlier."""
+    t_outlier = datetime(2026, 11, 26, 4, 0, tzinfo=BST)
+    t_agree_1 = datetime(2026, 11, 26, 8, 30, tzinfo=BST)
+    t_agree_2 = datetime(2026, 11, 26, 8, 50, tzinfo=BST)
+
+    # Even if outlier outlet appears twice, it is only 1 distinct outlet!
+    dt, conf, ev = resolve_cluster_event_time(
+        [
+            (t_outlier, "high", "ভোর ৪টায়", "outlet-a"),
+            (datetime(2026, 11, 26, 4, 10, tzinfo=BST), "high", "ভোর ৪টা ১০", "outlet-a"),
+            (t_agree_2, "high", "সকাল ৮টা ৫০", "outlet-c"),
+            (t_agree_1, "high", "সকাল সাড়ে ৮টায়", "outlet-b"),
+        ]
+    )
+    assert dt == t_agree_1
+    assert conf == "high"
+    assert ev == "সকাল সাড়ে ৮টায়"
+
+
+def test_resolve_cluster_event_time_no_consensus_falls_back_to_earliest() -> None:
+    """Without >=2 distinct outlets within ±30 min, return earliest highest-confidence time."""
+    t_early_utc = datetime(2026, 11, 26, 2, 0, tzinfo=UTC)  # 08:00 BST
+    t_late_bst = datetime(2026, 11, 26, 11, 0, tzinfo=BST)
+
+    dt, conf, ev = resolve_cluster_event_time(
+        [
+            (t_late_bst, "high", "সকাল ১১টায়", "outlet-b"),
+            (t_early_utc, "high", "8:00 AM", "outlet-a"),
+        ]
+    )
+    assert dt == datetime(2026, 11, 26, 8, 0, tzinfo=BST)
+    assert dt.tzinfo == BST
+    assert conf == "high"
+    assert ev == "8:00 AM"
+
+
+def test_resolve_cluster_event_time_empty_raises() -> None:
+    """Empty candidate sequence raises ValueError."""
+    with pytest.raises(ValueError):
+        resolve_cluster_event_time([])

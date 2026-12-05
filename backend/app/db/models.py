@@ -196,6 +196,10 @@ class NewsCluster(Base):
             "(location_precision = 'Exact') = (resolved_landmark IS NOT NULL)",
             name="ck_news_clusters_exact_landmark",
         ),
+        CheckConstraint(
+            "content_type IN ('news','opinion','editorial','feature','analysis')",
+            name="ck_news_clusters_content_type",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -212,12 +216,18 @@ class NewsCluster(Base):
     upazila_id: Mapped[str | None] = mapped_column(
         String(10), ForeignKey("upazilas.id"), nullable=True
     )
+    locality_name_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    locality_name_bn: Mapped[str | None] = mapped_column(Text, nullable=True)
     location_precision: Mapped[str] = mapped_column(String(20), nullable=False)
     resolved_landmark: Mapped[str | None] = mapped_column(Text, nullable=True)
     geom: Mapped[Any | None] = mapped_column(
         Geometry("POINT", srid=4326, spatial_index=False), nullable=True
     )
     category: Mapped[str] = mapped_column(String(32), nullable=False)
+    subcategory: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    content_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="news", server_default="news"
+    )
     is_travel_alert: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false"
     )
@@ -225,8 +235,12 @@ class NewsCluster(Base):
         DateTime(timezone=True), nullable=False
     )
     event_time_confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    event_time_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
+    )
+    last_article_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     headline_en: Mapped[str] = mapped_column(Text, nullable=False)
     headline_bn: Mapped[str] = mapped_column(Text, nullable=False)
@@ -259,6 +273,14 @@ class NewsArticle(Base):
             "pipeline_status IN ('ingested','embedded','completed','failed')",
             name="ck_news_articles_pipeline_status",
         ),
+        CheckConstraint(
+            "body_quality IN ('full','snippet')",
+            name="ck_news_articles_body_quality",
+        ),
+        CheckConstraint(
+            "content_type IN ('news','opinion','editorial','feature','analysis')",
+            name="ck_news_articles_content_type",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -272,6 +294,16 @@ class NewsArticle(Base):
     title_norm: Mapped[str] = mapped_column(Text, nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
     body_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    body_quality: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="full", server_default="full"
+    )
+    rss_categories: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
+    content_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="news", server_default="news"
+    )
+    subcategory: Mapped[str | None] = mapped_column(String(32), nullable=True)
     raw_html_zstd: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
     published_time: Mapped[datetime] = mapped_column(
@@ -295,6 +327,9 @@ class NewsArticle(Base):
         DateTime(timezone=True), nullable=True
     )
     extracted_time_conf: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    extracted_event_time_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    extracted_locality_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    extracted_locality_bn: Mapped[str | None] = mapped_column(Text, nullable=True)
     cluster_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("news_clusters.id", ondelete="SET NULL"),
