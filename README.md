@@ -6,12 +6,12 @@ A bilingual (**Bangla / English**) Bangladesh news intelligence backend and Grou
 
 ## Core Capabilities
 
-- **Polite Two-Phase Multi-Format Ingestion (`31` Outlets):** Supports direct RSS/Atom (`rss`), XML `<sitemapindex>` / `<urlset>` (`sitemap`), and Google News publisher RSS (`gnews_rss`) with per-domain concurrency & rate-limit slot reservation, `ETag` / `If-Modified-Since` conditional GETs, batched candidate URL dedup (`IN` chunks of 500), `Trafilatura` + `Newspaper4k` extraction with HTML publish-date fallback in worker threads, `body_quality` (`full`/`snippet`) + `rss_categories` capture, and `zstd`-compressed raw HTML archival.
+- **Polite Two-Phase Multi-Format Ingestion (`31` Outlets):** Polls **11** direct RSS/Atom feeds (`rss`), **9** XML sitemaps (`sitemap`), and **11** Google News publisher feeds (`gnews_rss`) with per-domain concurrency & rate-limit slot reservation, `ETag` / `If-Modified-Since` conditional GETs, batched candidate URL dedup (`IN` chunks of 500), `Trafilatura` + `Newspaper4k` extraction with HTML publish-date fallback in worker threads, boilerplate/section-page filtering, `body_quality` (`full`/`snippet`) + `rss_categories` capture, and `zstd`-compressed raw HTML archival.
 - **Pre-Embedding Wire Deduplication (`48h` `MinHashLSH`) & Content-Type Routing:** Normalizes Bangla Unicode (`NFC` first, precomposed nukta map second, digits untouched) and indexes prior-48h completed originals in `WireDedupIndex` (`MinHashLSH`, 128-perm, `Jaccard >= 0.75`) **before** `bge-m3` encoding. Wire copies (`is_wire_duplicate = true`) attach with zero embedding/LLM calls, and non-news items (`opinion`/`editorial`/`feature`/`analysis`) skip dense encoding and stay Portal-only.
-- **Cross-Lingual Clustering & Multi-Day Threading (`BAAI/bge-m3` + `pgvector`):** Encodes original `content_type = 'news'` articles (`title_norm + body_norm[:1200]`) into 1024-dim L2-normalized embeddings, clusters Bangla and English coverage across a `[-72h, +12h]` window against `coalesce(last_article_time, published_time)` (`.limit(10)`, `cosine distance <= 0.18`, `similarity >= 0.82`) with an adjacent-upazila/district conflict guard, and links `30d` follow-up threads (`parent_cluster_id`, `cosine distance <= 0.22`).
-- **Single-Pass Aho-Corasick Geocoder & Scored BST Event Time:** Resolves locations strictly against canonical **HDX COD-AB v03** P-codes (`8` divisions, `64` districts, `507` upazilas/city corporations, **80** metro thanas in `seed/thanas_seed.json`, and **54** landmarks in `seed/landmarks_seed.json`) across four precision levels (`Exact` → `Upazila` + `locality_name_en/bn` → `District-wide` → `National`) with institutional stop-phrase scrubbing, positional/admin-cue weighting, competing landmark scoring, `ambiguous_upazilas` tracking, and lazy transformer NER fallback. Extracts incident times in `Asia/Dhaka` (`UTC+06:00`) with Taka/outlet-masthead guards, candidate scoring, Bangla/Gregorian/Bangla-calendar dates, verbatim `event_time_evidence`, snippet confidence capping, and cluster consensus.
-- **O(T) Bilingual Classifier, Deterministic Trust Score & Low-Confidence LLM Verification:** Classifies closed 9-value `category`, display-only `subcategory`, `content_type`, and `is_travel_alert` via an O(T) Bangla stem/phrase matcher, URL/RSS section rules, optional numpy `EmbeddingCategoryClassifier`, and tier-/confidence-weighted cluster voting. Scores clusters `0–100` from distinct original outlets by tier. Calls Cloud LLM (`Instructor` + `LiteLLM`) on multi-source clusters (`>= 2` outlets) within a daily USD budget ledger—supporting `on_synthesis` low-confidence re-parsing of verbatim `event_time_phrase`/`location_phrase` and validated `suggested_category`—with automatic citation-verified extractive fallback offline.
-- **Contract v2.1 Map API, Event Traceback & Gold Eval Harness:** Serves Map endpoints strictly scoped to `content_type = 'news'` with v2.1 fields (`locality_name_en/bn`, `subcategory`, `event_time_evidence`) and widened `cluster_removed` SSE events (including BST date shifts), records append-only `cluster_revisions` with untouched `verbatim_quote` provenance, runs ML-free hybrid search (`ParadeDB pg_search` BM25 + `pg_trgm` + gazetteer RRF `k=60`), and ships a Step 0 Gold Evaluation Harness (`app/scripts/eval_pipeline.py`).
+- **Cross-Lingual Clustering & Multi-Day Threading (`BAAI/bge-m3` ONNX-INT8/PyTorch + `pgvector`):** Encodes original `content_type = 'news'` articles (`title_norm + body_norm[:1200]`) into 1024-dim L2-normalized embeddings (lazy `onnxruntime` QInt8 inference when `EMBEDDER_ONNX_DIR/model_int8.onnx` is present, with PyTorch `SentenceTransformer` fallback), clusters Bangla and English coverage across a `[-72h, +12h]` window against `coalesce(last_article_time, published_time)` (`.limit(10)`, `cosine distance <= 0.18`, `similarity >= 0.82`) with an adjacent-upazila/district conflict guard, and links `30d` follow-up threads (`parent_cluster_id`, `cosine distance <= 0.22`).
+- **Single-Pass Aho-Corasick Geocoder & Scored BST Event Time:** Resolves locations strictly against canonical **HDX COD-AB v03** P-codes (`8` divisions, `64` districts, `507` upazilas/city corporations, **80** metro thanas in `seed/thanas_seed.json`, **4,540** ADM4 unions in `seed/unions_seed.json`, and **4,189** landmarks — 60 curated + 4,129 filtered OSM `ODbL-1.0` — in `seed/landmarks_seed.json`) across four precision levels (`Exact` → `Upazila` + `locality_name_en/bn` → `District-wide` → `National`) with institutional stop-phrase scrubbing, positional/admin-cue weighting, competing landmark scoring, `ambiguous_upazilas` tracking, hospital/foreign-title guards, and lazy transformer NER fallback. Extracts incident times in `Asia/Dhaka` (`UTC+06:00`) with Taka/outlet/header/forecast guards, candidate scoring, Bangla/Gregorian/Bangla-calendar dates, verbatim `event_time_evidence`, snippet confidence capping, and cluster consensus.
+- **O(T) Bilingual Classifier, Ridge Fusion, Deterministic Trust Score & LLM Verification:** Classifies closed 9-value `category`, display-only `subcategory`, `content_type`, and `is_travel_alert` via an O(T) Bangla stem/phrase matcher, per-outlet `section_map` regexes + URL/RSS section rules, calibrated pure-NumPy `bge-m3` ridge head (`seed/category_classifier_bge_m3.npz`), and tier-/confidence-weighted cluster voting. Scores clusters `0–100` from distinct original outlets by tier. Calls Cloud LLM (`Instructor` + `LiteLLM`) on multi-source clusters (`>= 2` outlets) within a daily USD budget ledger—supporting `on_synthesis` low-confidence re-parsing of verbatim `event_time_phrase`/`location_phrase` and validated `suggested_category`—with automatic citation-verified extractive fallback offline.
+- **Contract v2.1 Map API, Event Traceback & Gold Eval Harness:** Serves Map endpoints strictly scoped to `content_type = 'news'` with v2.1 fields (`locality_name_en/bn`, `subcategory`, `event_time_evidence`) and widened `cluster_removed` SSE events (including BST date shifts), records append-only `cluster_revisions` with untouched `verbatim_quote` provenance, runs ML-free hybrid search (`ParadeDB pg_search` BM25 + `pg_trgm` + gazetteer RRF `k=60`), and ships a Gold Evaluation Harness (`app/scripts/eval_pipeline.py`) benchmarked on 1,300 labeled real articles (`gold_sample.jsonl` + `gold_batch2_1000.jsonl`).
 - **Ground-News-Style Bilingual Portal (`Next.js 16`):** Dark editorial interface (`bn` / `en`) featuring a 3-column Daily Briefing, Lead Hero, `BLINDSPOT` cards, Category Spotlights, 64-district `Daily Local News` picker, 3-tier spectrum bars, Interactive Claim Evidence Drawer, Revision Timeline, Wire-Duplicate Audit, and `Asia/Dhaka` `"View on Map"` deep links.
 
 ---
@@ -35,8 +35,8 @@ flowchart LR
 | Layer | Technology | Notes |
 | :--- | :--- | :--- |
 | **Database** | `paradedb/paradedb:0.21.5-pg17` | PostgreSQL 17 with `postgis`, `vector`, `pg_trgm`, `pg_search` on port `5433:5432` |
-| **API Server** | Python 3.12, `FastAPI`, `uvicorn`, `SQLAlchemy 2.0 (asyncpg)`, `GeoAlchemy2`, `cachetools` | Zero `torch` / `transformers` imports in `app.main` (`< 1s` boot, `TTLCache` + `LISTEN/NOTIFY`) |
-| **Worker & NLP** | `APScheduler`, `httpx`, `feedparser`, `trafilatura`, `newspaper4k`, `zstandard`, `datasketch`, `BAAI/bge-m3` (CPU `torch`), `dateparser` | Runs blocking extraction/inference via `asyncio.to_thread()` |
+| **API Server** | Python 3.12, `FastAPI`, `uvicorn`, `SQLAlchemy 2.0 (asyncpg)`, `GeoAlchemy2`, `cachetools` | Zero `torch` / `transformers` / `onnxruntime` / `onnx` imports in `app.main` (`< 1s` boot, `TTLCache` + `LISTEN/NOTIFY`) |
+| **Worker & NLP** | `APScheduler`, `httpx`, `feedparser`, `trafilatura`, `newspaper4k`, `zstandard`, `datasketch`, `BAAI/bge-m3` (ONNX-INT8 / CPU `torch`), `dateparser` | Runs blocking extraction/inference via `asyncio.to_thread()` |
 | **Cloud LLM** | `instructor`, `litellm` | Multi-source clusters (`>= 2` outlets), daily USD cap in `llm_usage_ledger`, deterministic offline fallback |
 | **Portal Web** | `Next.js 16`, `React 19`, `TypeScript`, `Tailwind CSS v4`, `lucide-react` | `force-dynamic` bilingual App Router on port `3001` |
 
@@ -54,39 +54,45 @@ news/
 │   ├── alembic.ini
 │   ├── alembic/versions/
 │   │   ├── 0001_initial_schema.py      # Initial 10 tables, PostGIS/pgvector/BM25/trgm indexes
-│   │   └── 0002_pipeline_v21_columns.py # v2.1 columns, CHECKs, and content_type index
+│   │   ├── 0002_pipeline_v21_columns.py # v2.1 columns, CHECKs, and content_type index
+│   │   └── 0003_adm4_unions_table.py   # ADM4 unions table with GiST centroid & FK indexes
 │   ├── seed/
-│   │   ├── outlets.json                # 31 verified BD outlets (Tier 1/2/3)
-│   │   ├── landmarks_seed.json         # 54 BD bridges, airports, stations, hospitals, ghats, junctions
-│   │   └── thanas_seed.json            # 80 metro thanas/localities across 7 City Corporations
+│   │   ├── outlets.json                # 31 verified BD outlets (11 RSS, 9 Sitemap, 11 GNews) + 15 section_maps
+│   │   ├── landmarks_seed.json         # 4,189 landmarks (60 curated + 4,129 filtered OSM ODbL-1.0)
+│   │   ├── thanas_seed.json            # 80 metro thanas/localities across 7 City Corporations
+│   │   ├── unions_seed.json            # 4,540 ADM4 unions mapped to geo_codes.json
+│   │   └── category_classifier_bge_m3.npz # Trained pure-NumPy 1024-d ridge head over bge-m3
 │   ├── app/
-│   │   ├── config.py                   # Pydantic Settings (DATABASE_URL, PG_DSN, LLM & URLs)
+│   │   ├── config.py                   # Pydantic Settings (DATABASE_URL, PG_DSN, EMBEDDER_BACKEND, EMBEDDER_ONNX_DIR, LLM & URLs)
 │   │   ├── main.py                     # FastAPI app, CORS (expose ETag), 400/404 handlers, LISTEN hub
-│   │   ├── worker.py                   # CLI (--once / --date / daemon), pre-embed LSH+classify, B5 consensus, lazy NER, LLM verification
+│   │   ├── worker.py                   # CLI (--once / --date / daemon), pre-embed LSH+classify, ridge fusion, B5 consensus, lazy NER, LLM verification
 │   │   ├── api/
 │   │   │   ├── pins.py                 # GET /api/v1/pins (content_type='news'), GET /api/v1/pins/news/{id}
 │   │   │   ├── clusters.py             # GET /api/v1/news/clusters (content_type filter, RRF), /{id}/trace
 │   │   │   └── stream.py               # GET /api/v1/events/stream (SSE, v2.1 cluster_removed)
 │   │   ├── db/
-│   │   │   ├── models.py               # 10 SQLAlchemy/GeoAlchemy2/pgvector models (v2.1 columns)
-│   │   │   ├── repositories.py         # Outbox, usage ledger, and query helpers
+│   │   │   ├── models.py               # 11 SQLAlchemy/GeoAlchemy2/pgvector models (incl. UnionArea)
+│   │   │   ├── repositories.py         # Outbox, usage ledger, union & cluster query helpers
 │   │   │   └── session.py              # Async engine & session factory
 │   │   ├── schemas/
 │   │   │   ├── map_contract.py         # 1:1 Pydantic schemas matching Map contract v2.1 types.ts
 │   │   │   └── portal_api.py           # ClusterTraceResponse & portal query schemas
 │   │   ├── pipeline/
-│   │   │   ├── normalize.py            # NFC-then-nukta Bangla normalizer (preserves digits)
+│   │   │   ├── normalize.py            # NFC-then-nukta Bangla normalizer + boilerplate/section-page filters
 │   │   │   ├── ingest.py               # 2-phase batched RSS/Sitemap/GNews poller, HTML date fallback, body_quality, rss_categories, zstd
-│   │   │   ├── dedup_cluster.py        # WireDedupIndex (48h MinHashLSH), 72h bge-m3 (.limit(10), last_article_time), 30d threading
-│   │   │   ├── geocoder.py             # Single-pass Aho-Corasick, stop-phrases, weighted zones/cues, 80 thanas, 54 landmarks, ambiguous_upazilas
-│   │   │   ├── event_time.py           # Taka/outlet guards, candidate scoring, Bangla/Gregorian dates, evidence span, snippet cap, consensus
-│   │   │   ├── classifier.py           # O(T) stem matcher, URL/RSS mapping, content_type, subcategory, EmbeddingCategoryClassifier, cluster vote
+│   │   │   ├── dedup_cluster.py        # WireDedupIndex (48h MinHashLSH), lazy ONNX-INT8/PyTorch bge-m3 72h clustering, 30d threading
+│   │   │   ├── geocoder.py             # Single-pass Aho-Corasick, stop-phrases, weighted zones/cues, 80 thanas, 4,540 unions, 4,189 landmarks, ambiguous_upazilas
+│   │   │   ├── event_time.py           # Taka/outlet/header/forecast guards, candidate scoring, Bangla/Gregorian dates, evidence span, snippet cap, consensus
+│   │   │   ├── classifier.py           # O(T) stem matcher, per-outlet section_map + URL/RSS mapping, content_type, subcategory, ridge classifier + fusion, cluster vote
 │   │   │   ├── trust_score.py          # Deterministic tier-weighted Trust Score (0-100)
 │   │   │   └── summarizer.py           # Multi-source LLM + on_synthesis hook + offline fallback + revisions + v2.1 outbox
 │   │   └── scripts/
-│   │       ├── seed_all.py             # Idempotent seeder (geo_codes, 31 outlets, 54 landmarks, 7 mocks)
-│   │       └── eval_pipeline.py        # Step 0 Gold Evaluation Harness (--export, --eval, --smoke)
-│   └── tests/                          # conftest.py + 8 test suites (137 tests)
+│   │       ├── seed_all.py             # Idempotent seeder (geo_codes, 4,540 unions, 31 outlets, 4,189 landmarks, 7 mocks)
+│   │       ├── fetch_adm4_and_osm.py   # Fetch COD-AB ADM4 unions & filtered OSM Overpass landmarks
+│   │       ├── export_bge_m3_onnx.py   # Export BAAI/bge-m3 to QInt8 ONNX + --benchmark cosine/throughput check
+│   │       ├── train_category_classifier.py # 5-fold CV trainer for category_classifier_bge_m3.npz
+│   │       └── eval_pipeline.py        # Gold Evaluation Harness (--export, --targeted, --holdout, --exclude, --eval, --split, --use-embeddings, --smoke)
+│   └── tests/                          # conftest.py + 11 test suites (181 tests)
 └── portal/
     ├── package.json
     └── src/
@@ -121,6 +127,8 @@ cp .env.example .env
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5433/postgres` | Async SQLAlchemy DSN (`PG_DSN` is auto-derived without `+asyncpg`) |
+| `EMBEDDER_BACKEND` | `auto` | Embedding runtime (`auto` uses `onnx_int8` if exported, else `pytorch`) |
+| `EMBEDDER_ONNX_DIR` | `~/.cache/news-pipeline/bge-m3-onnx-int8` | Local directory for quantized `model_int8.onnx` and tokenizer files |
 | `CLOUD_LLM_MODEL` | `gemini/gemini-3.5-flash-lite` | LiteLLM model ID used for multi-source (`>= 2` outlets) cluster summaries |
 | `LLM_API_KEY` | *(empty)* | Optional API key; if empty, rate-limited, or over budget, worker falls back offline |
 | `DAILY_LLM_BUDGET_USD` | `2.0` | Daily spend cap tracked in `llm_usage_ledger` by `Asia/Dhaka` date |
@@ -143,9 +151,9 @@ uv run alembic upgrade head
 uv run python -m app.scripts.seed_all
 ```
 
-`alembic upgrade head` applies migrations `0001_initial_schema` → `0002_pipeline_v21_columns`. `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and populates:
-- **8** divisions, **64** districts, **507** upazilas / city corporations (from `master_plan/contracts/news_map/geo_codes.json`)
-- **54** landmarks (`seed/landmarks_seed.json`), **31** Bangladeshi news outlets (`seed/outlets.json`), and **7** contract mock clusters (`is_seeded_mock = TRUE`)
+`alembic upgrade head` applies migrations `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table`. `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and populates:
+- **8** divisions, **64** districts, **507** upazilas / city corporations (from `master_plan/contracts/news_map/geo_codes.json`), and **4,540** ADM4 unions (`seed/unions_seed.json`)
+- **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **31** Bangladeshi news outlets (`seed/outlets.json`), and **7** contract mock clusters (`is_seeded_mock = TRUE`)
 - *(Plus **80** metro thanas/localities loaded at runtime from `seed/thanas_seed.json`.)*
 
 ### 3. Run the 3 Processes
@@ -205,29 +213,33 @@ All JSON payloads use `snake_case` and `Asia/Dhaka` (`+06:00`) timestamps. JSON 
 
 ## Configured News Sources (`31` Outlets)
 
-Defined in [`backend/seed/outlets.json`](./backend/seed/outlets.json):
+Defined in [`backend/seed/outlets.json`](./backend/seed/outlets.json) (**11** direct `rss`, **9** direct `sitemap`, **11** `gnews_rss`; **15** with per-outlet `section_map` regexes):
 
-- **Tier 1 (`15`):** Prothom Alo (`bn`, RSS), The Daily Star (`en`, GNews RSS), TBS (`en`, RSS), bdnews24.com (`en`, Sitemap), bdnews24 Bangla (`bn`, Sitemap), Dhaka Tribune (`en`, Sitemap), Jugantor (`bn`, GNews RSS), Daily Ittefaq (`bn`, GNews RSS), Samakal (`bn`, GNews RSS), Kaler Kantho (`bn`, GNews RSS), The Financial Express (`en`, GNews RSS), BBC Bangla (`bn`, RSS), BSS News (`en`, GNews RSS), UNB (`en`, GNews RSS), Bonik Barta (`bn`, GNews RSS).
-- **Tier 2 (`13`):** New Age (`en`, Sitemap), Somoy News (`bn`, GNews RSS), Jago News 24 (`bn`, RSS), SylhetView24 (`bn`, GNews RSS), Bangla Tribune (`bn`, GNews RSS), Bangladesh Pratidin (`bn`, GNews RSS), Daily Sun (`en`, GNews RSS), Jamuna TV (`bn`, GNews RSS), Channel i Online (`bn`, GNews RSS), Ekattor TV (`bn`, GNews RSS), Dhaka Post (`bn`, GNews RSS), Desh Rupantor (`bn`, GNews RSS), Naya Diganta (`bn`, GNews RSS).
-- **Tier 3 (`3`):** RisingBD (`bn`, GNews RSS), Kalbela (`bn`, GNews RSS), ManabZamin (`bn`, GNews RSS).
+- **Tier 1 (`15`):** Prothom Alo (`bn`, RSS), The Daily Star (`en`, Sitemap), TBS (`en`, RSS), bdnews24.com (`en`, Sitemap), bdnews24 Bangla (`bn`, Sitemap), Dhaka Tribune (`en`, Sitemap), Jugantor (`bn`, GNews RSS), Daily Ittefaq (`bn`, RSS), Samakal (`bn`, RSS), Kaler Kantho (`bn`, GNews RSS), The Financial Express (`en`, GNews RSS), BBC Bangla (`bn`, RSS), BSS News (`en`, RSS), UNB (`en`, GNews RSS), Bonik Barta (`bn`, GNews RSS).
+- **Tier 2 (`13`):** New Age (`en`, Sitemap), Somoy News (`bn`, GNews RSS), Jago News 24 (`bn`, RSS), SylhetView24 (`bn`, GNews RSS), Bangla Tribune (`bn`, RSS), Bangladesh Pratidin (`bn`, GNews RSS), Daily Sun (`en`, GNews RSS), Jamuna TV (`bn`, Sitemap), Channel i Online (`bn`, RSS), Ekattor TV (`bn`, Sitemap), Dhaka Post (`bn`, RSS), Desh Rupantor (`bn`, RSS), Naya Diganta (`bn`, GNews RSS).
+- **Tier 3 (`3`):** RisingBD (`bn`, Sitemap), Kalbela (`bn`, GNews RSS), ManabZamin (`bn`, Sitemap).
 
 ---
 
 ## Testing, Verification & Gold Evaluation Harness
 
 ```bash
-# Backend lint & full test suite (137 tests across 8 modules)
+# Backend lint & full test suite (181 tests across 11 modules)
 cd /home/bad/Documents/Labs/Hackathon/news/backend
 uv run ruff check .
 uv run pytest -v
 
-# Step 0 Gold Evaluation Harness (smoke check, stratified export, and labeled benchmark)
+# Optional CPU ONNX export + ridge head training (dev split only)
+uv run python -m app.scripts.export_bge_m3_onnx --benchmark
+uv run python -m app.scripts.train_category_classifier
+
+# Gold Evaluation Harness (smoke check, targeted/holdout export, and labeled benchmark)
 uv run python -m app.scripts.eval_pipeline --smoke
 uv run python -m app.scripts.eval_pipeline --export gold_sample.jsonl --limit 300
-uv run python -m app.scripts.eval_pipeline --eval gold_labeled.jsonl
+uv run python -m app.scripts.eval_pipeline --eval gold_batch2_1000.jsonl --split test --use-embeddings
 
-# Verify app.main loads zero ML libraries
-uv run python -c "import sys, app.main; assert not [m for m in ('torch','transformers','sentence_transformers','gliner') if m in sys.modules]; print('ML-free OK')"
+# Verify app.main loads zero ML or ONNX libraries
+uv run python -c "import sys, app.main; assert not [m for m in ('torch','transformers','sentence_transformers','gliner','onnxruntime','onnx') if m in sys.modules]; print('ML-free OK')"
 
 # Portal typecheck & offline production build
 cd /home/bad/Documents/Labs/Hackathon/news/portal
@@ -236,11 +248,14 @@ pnpm exec tsc --noEmit && pnpm build
 
 | Test Suite | Tests | Coverage |
 | :--- | :---: | :--- |
-| `tests/test_contract_parity.py` | 10 | `app.main` ML isolation, 100% parity against Map contract mocks, hybrid `?q=` search, `/trace`, `ETag`/`304`, CORS `ETag`, `400`/`404` envelopes, and SSE replay |
+| `tests/test_contract_parity.py` | 10 | `app.main` ML/ONNX isolation, 100% parity against Map contract mocks, hybrid `?q=` search, `/trace`, `ETag`/`304`, CORS `ETag`, `400`/`404` envelopes, and SSE replay |
 | `tests/test_trust_score.py` | 4 | Tier weighting formula, Tier-3 `45.0` cap, monotonicity, and wire-duplicate immunity |
-| `tests/test_geocoder.py` | 13 | Single-pass Aho-Corasick matcher, nukta normalization, institutional stop-phrases, positional/admin-cue weighting, competing landmarks, 80 metro thanas & 54 landmarks P-code integrity, `ambiguous_upazilas`, and dateline-only `National` resolution |
-| `tests/test_event_time.py` | 21 | Taka/count & outlet-masthead guards, candidate scoring, Bangla/English weekdays, Gregorian & Bangla calendar dates, fractional hours, future-time rollback, verbatim `evidence`, snippet confidence cap, and cluster consensus |
-| `tests/test_classifier.py` | 64 | O(T) Bangla stem/phrase matcher, import-time nukta/ZWJ normalization, URL/RSS section mapping, `content_type`, display-only `subcategory`, travel alerts, numpy `EmbeddingCategoryClassifier`, and cluster vote |
+| `tests/test_geocoder.py` | 18 | Single-pass Aho-Corasick matcher, nukta normalization, institutional stop-phrases, positional/admin-cue weighting, competing landmarks, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks, hospital/foreign-title guards, and `ambiguous_upazilas` |
+| `tests/test_event_time.py` | 24 | Taka/count, outlet-masthead, header & forecast guards, candidate scoring, Bangla/English weekdays, Gregorian & Bangla calendar dates, fractional/after-midnight hours, verbatim `evidence`, snippet cap, and cluster consensus |
+| `tests/test_classifier.py` | 69 | O(T) Bangla stem/phrase matcher, import-time nukta/ZWJ normalization, URL/RSS + per-outlet `section_map`, `content_type`, `subcategory`, travel alerts, numpy `EmbeddingCategoryClassifier` (`.npz` + fusion), and cluster vote |
+| `tests/test_outlets_feeds.py` | 22 | Validates `seed/outlets.json` entries, per-outlet `section_map` compilation, and `outlet_id` routing with `/world/` keyword fallback |
 | `tests/test_ingest_dedup.py` | 12 | HTML publish-date fallback, `body_quality` & `rss_categories`, batched URL lookup (`IN`), `WireDedupIndex` (`MinHashLSH`), and `find_matching_cluster` (`.limit(10)` & `last_article_time`) |
+| `tests/test_onnx_embedder.py` | 6 | `EMBEDDER_BACKEND` resolution (`auto`/`onnx_int8`/`pytorch`), missing-dir PyTorch fallback, lazy imports, and live ONNX-INT8 vs PyTorch cosine parity |
+| `tests/test_eval_pipeline.py` | 3 | `--targeted` + `--holdout` + `--exclude` sampling, `_infer_body_quality`, and `--split` CLI filtering |
 | `tests/test_citations_and_trace.py` | 8 | Citation bracket normalization, monolingual-safe offline fallback, untouched Bangla digits in `verbatim_quote`, `22:00` BST dual-date eviction, append-only `cluster_revisions`, v2.1 BST date-shift `cluster_removed`, LLM suggestion validation, and Map `content_type='news'` filtering |
 | `tests/test_worker_integration.py` | 5 | Pre-embedding skip for wire duplicates & opinion, locality persistence, B5 cluster consensus & date-shift SSE emission, `on_synthesis` LLM low-confidence verification, and completed-only LSH pre-loading |
