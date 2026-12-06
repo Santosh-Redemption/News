@@ -10,20 +10,159 @@
     "language": "bn",
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/bangladesh/crime(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/bangladesh/environment(/|$)": [
+        "weather_disaster",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/celeb(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/world(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/photo(/|$)": [
+        null,
+        null,
+        "feature"
+      ],
+      "^/lifestyle(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "the-daily-star",
     "name_en": "The Daily Star",
     "name_bn": "দ্য ডেইলি স্টার",
     "domain": "www.thedailystar.net",
-    "feed_url": "https://news.google.com/rss/search?q=site:thedailystar.net+when:2d&hl=en&gl=BD&ceid=BD:en",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.thedailystar.net/googlenews.xml",
+    "feed_type": "sitemap",
     "tier": 1,
     "language": "en",
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/news/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/news/crime-justice(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/news/environment(/|$)": [
+        "weather_disaster",
+        null,
+        "news"
+      ],
+      "^/news/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/tech-startup(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/news/world(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/culture/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/slow-reads(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "tbs",
@@ -36,7 +175,94 @@
     "language": "en",
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/thoughts(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/bangladesh/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/bangladesh/crime(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/bangladesh/court(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/bangladesh/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/bangladesh/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/bangladesh/environment(/|$)": [
+        "weather_disaster",
+        null,
+        "news"
+      ],
+      "^/bangladesh/infrastructure(/|$)": [
+        "transport",
+        null,
+        "news"
+      ],
+      "^/bangladesh/transport(/|$)": [
+        "transport",
+        null,
+        "news"
+      ],
+      "^/economy/(?:banking|rmg|stocks|corporates|industry|trade|market)(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/tech(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/world(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/features(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "bdnews24-en",
@@ -49,7 +275,69 @@
     "language": "en",
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/aviation(/|$)": [
+        "transport",
+        null,
+        "news"
+      ],
+      "^/(?:sport|cricket|football)(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/(?:entertainment|arts)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/(?:world|neighbours)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/(?:lifestyle|media-en)(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "bdnews24-bn",
@@ -62,7 +350,64 @@
     "language": "bn",
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/(?:sport|cricket|football)(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/(?:glitz|arts)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/tech(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/(?:world|neighbour)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/(?:lifestyle|media_bn)(/|$)": [
+        null,
+        null,
+        "feature"
+      ],
+      "^/tube(/|$)": [
+        null,
+        null,
+        "news"
+      ]
+    }
   },
   {
     "id": "dhaka-tribune",
@@ -75,7 +420,69 @@
     "language": "en",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/bangladesh/(?:politics|foreign-affairs|government-affairs|parliament)(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/bangladesh/(?:crime|court|laws-rights)(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/bangladesh/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/bangladesh/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/sport(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/(?:entertainment|showtime)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/tribune-tech(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/world(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/feature(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "jugantor",
@@ -95,8 +502,8 @@
     "name_en": "Daily Ittefaq",
     "name_bn": "দৈনিক ইত্তেফাক",
     "domain": "www.ittefaq.com.bd",
-    "feed_url": "https://news.google.com/rss/search?q=site:ittefaq.com.bd+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.ittefaq.com.bd/feed/",
+    "feed_type": "rss",
     "tier": 1,
     "language": "bn",
     "poll_interval_minutes": 15,
@@ -108,13 +515,70 @@
     "name_en": "Samakal",
     "name_bn": "সমকাল",
     "domain": "samakal.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:samakal.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://samakal.com/rss",
+    "feed_type": "rss",
     "tier": 1,
     "language": "bn",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/crime(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/economics?(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/lifestyle(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "kaler-kantho",
@@ -153,20 +617,64 @@
     "language": "bn",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/bengali/sport(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/bengali/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/bengali/articles(/|$)": [
+        null,
+        null,
+        "news"
+      ]
+    }
   },
   {
     "id": "bss-news",
     "name_en": "BSS News",
     "name_bn": "বাসস",
     "domain": "www.bssnews.net",
-    "feed_url": "https://news.google.com/rss/search?q=site:bssnews.net+when:2d&hl=en&gl=BD&ceid=BD:en",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.bssnews.net/rss/rss.xml",
+    "feed_type": "rss",
     "tier": 1,
     "language": "en",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ]
+    }
   },
   {
     "id": "unb",
@@ -205,7 +713,64 @@
     "language": "en",
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/post/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/post/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/post/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/post/law-order(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/post/(?:banking|apparel|business-miscellany)(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/post/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/post/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/post/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/post/(?:cricket|football|sports|fifa-world-cup-\\d+)(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/post/(?:entertainment|literature)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/post/(?:asia|south-asia|middle-east|europe|africa|north-america|latin-america|foreign-affairs|international)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ]
+    }
   },
   {
     "id": "somoy-news",
@@ -231,7 +796,59 @@
     "language": "bn",
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/law-courts(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/feature(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "sylhetview24",
@@ -251,13 +868,70 @@
     "name_en": "Bangla Tribune",
     "name_bn": "বাংলা ট্রিবিউন",
     "domain": "www.banglatribune.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:banglatribune.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.banglatribune.com/feed/",
+    "feed_type": "rss",
     "tier": 2,
     "language": "bn",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/(?:columns?|opinion)(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/educations?(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports?(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/(?:tech-and-gadget|tech)(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/foreign(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/lifestyle(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "bd-pratidin",
@@ -290,21 +964,73 @@
     "name_en": "Jamuna TV",
     "name_bn": "যমুনা টিভি",
     "domain": "jamuna.tv",
-    "feed_url": "https://news.google.com/rss/search?q=site:jamuna.tv+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.jamuna.tv/news_sitemap.xml",
+    "feed_type": "sitemap",
     "tier": 2,
     "language": "bn",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/crime(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/(?:information-technology|tech)(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/lifestyle(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "channel-i",
     "name_en": "Channel i Online",
     "name_bn": "চ্যানেল আই অনলাইন",
     "domain": "www.channelionline.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:channelionline.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.channelionline.com/rss.xml",
+    "feed_type": "rss",
     "tier": 2,
     "language": "bn",
     "poll_interval_minutes": 20,
@@ -316,8 +1042,8 @@
     "name_en": "Ekattor TV",
     "name_bn": "একাত্তর টিভি",
     "domain": "ekattor.tv",
-    "feed_url": "https://news.google.com/rss/search?q=site:ekattor.tv+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://ekattor.tv/sitemap.php",
+    "feed_type": "sitemap",
     "tier": 2,
     "language": "bn",
     "poll_interval_minutes": 20,
@@ -329,21 +1055,83 @@
     "name_en": "Dhaka Post",
     "name_bn": "ঢাকা পোস্ট",
     "domain": "www.dhakapost.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:dhakapost.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.dhakapost.com/rss/rss.xml",
+    "feed_type": "rss",
     "tier": 2,
     "language": "bn",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/(?:law-courts|crime)(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/(?:education|campus)(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/weather(/|$)": [
+        "weather_disaster",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/tech(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/lifestyle(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "desh-rupantor",
     "name_en": "Desh Rupantor",
     "name_bn": "দেশ রূপান্তর",
     "domain": "www.deshrupantor.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:deshrupantor.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.deshrupantor.com/feed/",
+    "feed_type": "rss",
     "tier": 2,
     "language": "bn",
     "poll_interval_minutes": 20,
@@ -368,13 +1156,70 @@
     "name_en": "RisingBD",
     "name_bn": "রাইজিংবিডি",
     "domain": "www.risingbd.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:risingbd.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.risingbd.com/sitemap/news-sitemap.xml",
+    "feed_type": "sitemap",
     "tier": 3,
     "language": "bn",
     "poll_interval_minutes": 30,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/law-crime(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/(?:economy|business)(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/(?:education|campus)(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/environment(/|$)": [
+        "weather_disaster",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/entertainment(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/(?:international|abroad)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/(?:feature|photo-feature|lifestyle)(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
   },
   {
     "id": "kalbela",
@@ -394,8 +1239,8 @@
     "name_en": "ManabZamin",
     "name_bn": "মানবজমিন",
     "domain": "mzamin.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:mzamin.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://www.mzamin.com/sitemap.php",
+    "feed_type": "sitemap",
     "tier": 3,
     "language": "bn",
     "poll_interval_minutes": 20,

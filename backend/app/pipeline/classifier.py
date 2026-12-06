@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -1329,6 +1330,96 @@ def _extract_rss_section_tokens(rss_categories: Sequence[str]) -> list[str]:
     return tokens
 
 
+_OUTLETS_SEED_PATH = Path(__file__).resolve().parents[2] / "seed" / "outlets.json"
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledSectionRule:
+    """Compiled per-outlet URL regex rule from seed/outlets.json section_map."""
+
+    pattern: re.Pattern[str]
+    category: str | None
+    subcategory: str | None
+    content_type: str
+
+
+_OUTLET_SECTION_MAP_CACHE: dict[str, tuple[_CompiledSectionRule, ...]] | None = None
+
+
+def _load_outlet_section_maps(
+    outlets_path: Path | None = None,
+) -> dict[str, tuple[_CompiledSectionRule, ...]]:
+    """Lazily load and cache compiled per-outlet URL section_map regex rules."""
+    global _OUTLET_SECTION_MAP_CACHE
+    if outlets_path is None and _OUTLET_SECTION_MAP_CACHE is not None:
+        return _OUTLET_SECTION_MAP_CACHE
+
+    target_path = outlets_path or _OUTLETS_SEED_PATH
+    if not target_path.exists():
+        if outlets_path is None:
+            _OUTLET_SECTION_MAP_CACHE = {}
+        return {}
+
+    with target_path.open("r", encoding="utf-8") as fh:
+        outlets = json.load(fh)
+
+    compiled: dict[str, tuple[_CompiledSectionRule, ...]] = {}
+    for item in outlets:
+        oid = str(item.get("id") or "").strip()
+        raw_map = item.get("section_map")
+        if not oid or not isinstance(raw_map, dict):
+            continue
+        rules: list[_CompiledSectionRule] = []
+        for regex_str, mapping in raw_map.items():
+            if (
+                not isinstance(regex_str, str)
+                or not isinstance(mapping, (list, tuple))
+                or len(mapping) != 3
+            ):
+                continue
+            cat, sub, ct = mapping
+            cat_val = str(cat).strip() if cat is not None and str(cat).strip() else None
+            sub_val = str(sub).strip() if sub is not None and str(sub).strip() else None
+            ct_val = str(ct).strip() if ct is not None and str(ct).strip() else "news"
+            rules.append(
+                _CompiledSectionRule(
+                    pattern=re.compile(regex_str, re.IGNORECASE),
+                    category=cat_val,
+                    subcategory=sub_val,
+                    content_type=ct_val,
+                )
+            )
+        if rules:
+            compiled[oid] = tuple(rules)
+
+    if outlets_path is None:
+        _OUTLET_SECTION_MAP_CACHE = compiled
+    return compiled
+
+
+def _match_outlet_section_url(
+    url: str,
+    outlet_id: str,
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Match URL path against per-outlet compiled section_map regexes."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if host == "news.google.com":
+        return None, None, None, False
+    path = normalize_bangla(unquote(parsed.path)).strip()
+    if not path:
+        return None, None, None, False
+
+    rules = _load_outlet_section_maps().get(outlet_id)
+    if not rules:
+        return None, None, None, False
+
+    for rule in rules:
+        if rule.pattern.search(path):
+            return rule.category, rule.subcategory, rule.content_type, True
+    return None, None, None, False
+
+
 def _match_section_tokens(
     tokens: Sequence[str],
 ) -> tuple[str | None, str | None, str | None]:
@@ -1363,6 +1454,7 @@ def _match_section_tokens(
 def _classify_from_url_and_sections_detailed(
     url: str | None,
     rss_categories: Sequence[str] | None = None,
+    outlet_id: str | None = None,
 ) -> tuple[str | None, str | None, str, str | None]:
     """Internal helper returning (category, subcategory, content_type, source)."""
     url_cat: str | None = None
@@ -1370,7 +1462,21 @@ def _classify_from_url_and_sections_detailed(
     url_ct: str | None = None
 
     if url:
-        url_cat, url_sub, url_ct = _match_section_tokens(_extract_url_section_tokens(url))
+        outlet_matched = False
+        if outlet_id:
+            url_cat, url_sub, url_ct, outlet_matched = _match_outlet_section_url(url, outlet_id)
+        if not outlet_matched:
+            url_cat, url_sub, url_ct = _match_section_tokens(_extract_url_section_tokens(url))
+        elif url_cat is None or url_sub is None or url_ct is None:
+            shared_cat, shared_sub, shared_ct = _match_section_tokens(
+                _extract_url_section_tokens(url)
+            )
+            if url_cat is None:
+                url_cat = shared_cat
+            if url_sub is None:
+                url_sub = shared_sub
+            if url_ct is None:
+                url_ct = shared_ct
 
     rss_cat: str | None = None
     rss_sub: str | None = None
@@ -1397,9 +1503,9 @@ def _classify_from_url_and_sections_detailed(
         subcategory = "opinion"
 
     source: str | None = None
-    if url_cat is not None or url_ct is not None:
+    if url_cat is not None or (url_ct is not None and url_ct != "news"):
         source = "url_section"
-    elif rss_cat is not None or rss_ct is not None:
+    elif rss_cat is not None or (rss_ct is not None and rss_ct != "news"):
         source = "rss_section"
 
     return category, subcategory, content_type, source
@@ -1408,10 +1514,11 @@ def _classify_from_url_and_sections_detailed(
 def classify_from_url_and_sections(
     url: str | None,
     rss_categories: Sequence[str] | None = None,
+    outlet_id: str | None = None,
 ) -> tuple[str | None, str | None, str]:
     """Map BD outlet URL paths and RSS categories to (category, subcategory, content_type)."""
     category, subcategory, content_type, _ = _classify_from_url_and_sections_detailed(
-        url, rss_categories
+        url, rss_categories, outlet_id=outlet_id
     )
     return category, subcategory, content_type
 
@@ -1422,9 +1529,12 @@ def detect_content_type(
     *,
     url: str | None = None,
     rss_categories: Sequence[str] | None = None,
+    outlet_id: str | None = None,
 ) -> str:
     """Detect content_type in ('news', 'opinion', 'editorial', 'feature', 'analysis')."""
-    _, _, section_ct = classify_from_url_and_sections(url, rss_categories)
+    _, _, section_ct = classify_from_url_and_sections(
+        url, rss_categories, outlet_id=outlet_id
+    )
     if section_ct != "news":
         return section_ct
 
@@ -1493,17 +1603,20 @@ def classify_article(
     *,
     url: str | None = None,
     rss_categories: Sequence[str] | None = None,
+    outlet_id: str | None = None,
 ) -> ClassificationResult:
     """Classify article into one of 9 NewsCategory slugs, subcategory, content_type, and alert."""
     is_travel = detect_travel_alert(title, body)
 
     sec_cat, sec_sub, sec_ct, sec_source = _classify_from_url_and_sections_detailed(
-        url, rss_categories
+        url, rss_categories, outlet_id=outlet_id
     )
 
     content_type = sec_ct
     if content_type == "news":
-        content_type = detect_content_type(title, body, url=url, rss_categories=rss_categories)
+        content_type = detect_content_type(
+            title, body, url=url, rss_categories=rss_categories, outlet_id=outlet_id
+        )
 
     subcategory = sec_sub
     if content_type in ("opinion", "editorial") and subcategory is None:

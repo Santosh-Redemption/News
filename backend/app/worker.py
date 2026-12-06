@@ -284,6 +284,7 @@ async def _process_single_article(
         article.body,
         url=article.url,
         rss_categories=article.rss_categories,
+        outlet_id=article.outlet_id,
     )
     article.content_type = cls_res.content_type
     article.subcategory = cls_res.subcategory
@@ -499,6 +500,7 @@ async def _process_single_article(
                     art.body,
                     url=art.url,
                     rss_categories=art.rss_categories,
+                    outlet_id=art.outlet_id,
                 )
                 if emb_classifier is not None and art.dense_embedding is not None:
                     art_cls = _maybe_fuse_embedding_cls(
@@ -717,6 +719,7 @@ async def run_pipeline_once(
                     art.body,
                     url=art.url,
                     rss_categories=art.rss_categories,
+                    outlet_id=art.outlet_id,
                 )
                 pre_cls_by_id[art.id] = cls_res
 
