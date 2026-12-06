@@ -8,6 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _DEFAULT_CONTRACT_DIR = (
     Path(__file__).resolve().parents[3] / "master_plan" / "contracts" / "news_map"
 )
+_DEFAULT_EMBEDDER_ONNX_DIR = (
+    Path.home() / ".cache" / "news-pipeline" / "bge-m3-onnx-int8"
+)
 
 
 class Settings(BaseSettings):
@@ -21,6 +24,8 @@ class Settings(BaseSettings):
     NEWS_PORTAL_BASE_URL: str = "https://news.aparajeyo.com"
     CORS_ORIGINS: str = "http://localhost:3000,http://localhost:3001"
     CONTRACT_DIR: Path = _DEFAULT_CONTRACT_DIR
+    EMBEDDER_BACKEND: str = "auto"
+    EMBEDDER_ONNX_DIR: Path = _DEFAULT_EMBEDDER_ONNX_DIR
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

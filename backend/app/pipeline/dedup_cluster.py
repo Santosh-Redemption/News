@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from datasketch import MinHash, MinHashLSH
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.db.models import NewsArticle, NewsCluster, Outlet
 from app.pipeline.ingest import minhash_from_bytes
 
@@ -26,6 +28,10 @@ CLUSTER_CANDIDATE_LIMIT = 10
 
 PARENT_CLUSTER_LOOKBACK_DAYS = 30
 PARENT_MAX_COSINE_DISTANCE = 0.22  # cosine similarity >= 0.78
+
+
+_VALID_EMBEDDER_BACKENDS = frozenset({"auto", "onnx_int8", "pytorch"})
+ONNX_INT8_MODEL_FILENAME = "model_int8.onnx"
 
 
 class EmbedderProtocol(Protocol):
@@ -44,27 +50,128 @@ class BgeM3Embedder:
         model_name: str = "BAAI/bge-m3",
         max_seq_length: int = 512,
         device: str = "cpu",
+        backend: str | None = None,
+        onnx_dir: Path | str | None = None,
     ) -> None:
+        resolved_backend = (
+            settings.EMBEDDER_BACKEND if backend is None else backend
+        ).strip().lower()
+        if resolved_backend not in _VALID_EMBEDDER_BACKENDS:
+            raise ValueError(
+                f"Unsupported embedder backend {resolved_backend!r}; "
+                f"expected one of {sorted(_VALID_EMBEDDER_BACKENDS)}"
+            )
         self.model_name = model_name
         self.max_seq_length = max_seq_length
         self.device = device
+        self.backend = resolved_backend
+        self.onnx_dir = Path(
+            settings.EMBEDDER_ONNX_DIR if onnx_dir is None else onnx_dir
+        ).expanduser()
         self._model: Any = None
+        self._tokenizer: Any = None
+        self._active_backend: str | None = None
+
+    @property
+    def onnx_model_path(self) -> Path:
+        """Return expected path to the quantized INT8 ONNX model file."""
+        return self.onnx_dir / ONNX_INT8_MODEL_FILENAME
+
+    @property
+    def active_backend(self) -> str:
+        """Return resolved backend ('onnx_int8' or 'pytorch') without loading weights."""
+        if self._active_backend is not None:
+            return self._active_backend
+        if self.backend == "pytorch":
+            return "pytorch"
+        if self.backend == "onnx_int8":
+            return "onnx_int8"
+        return "onnx_int8" if self.onnx_model_path.is_file() else "pytorch"
 
     def _ensure_model(self) -> Any:
-        """Import SentenceTransformer and load weights only on first encode call."""
-        if self._model is None:
-            from sentence_transformers import SentenceTransformer
+        """Lazy-import ML/ONNX runtime and load weights only on first encode call."""
+        if self._model is not None:
+            return self._model
 
-            model = SentenceTransformer(self.model_name, device=self.device)
-            model.max_seq_length = self.max_seq_length
-            self._model = model
+        use_onnx = self.backend == "onnx_int8" or (
+            self.backend == "auto" and self.onnx_model_path.is_file()
+        )
+        if use_onnx:
+            if not self.onnx_model_path.is_file():
+                raise FileNotFoundError(
+                    f"ONNX INT8 model not found at {self.onnx_model_path}"
+                )
+            import onnxruntime as ort
+            from transformers import AutoTokenizer
+
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                str(self.onnx_dir),
+                local_files_only=True,
+            )
+            sess_options = ort.SessionOptions()
+            self._model = ort.InferenceSession(
+                str(self.onnx_model_path),
+                sess_options=sess_options,
+                providers=["CPUExecutionProvider"],
+            )
+            self._active_backend = "onnx_int8"
+            return self._model
+
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(self.model_name, device=self.device)
+        model.max_seq_length = self.max_seq_length
+        self._model = model
+        self._tokenizer = None
+        self._active_backend = "pytorch"
         return self._model
+
+    def _encode_onnx(
+        self,
+        session: Any,
+        texts: list[str],
+        batch_size: int = 16,
+    ) -> list[list[float]]:
+        """Run tokenized inputs through the ONNX INT8 session in bounded batches."""
+        assert self._tokenizer is not None
+        input_names = {inp.name for inp in session.get_inputs()}
+        indexed = sorted(enumerate(texts), key=lambda item: len(item[1]))
+        results: list[list[float] | None] = [None] * len(texts)
+
+        for start in range(0, len(indexed), batch_size):
+            chunk = indexed[start : start + batch_size]
+            chunk_texts = [text for _, text in chunk]
+            encoded = self._tokenizer(
+                chunk_texts,
+                padding=True,
+                truncation=True,
+                max_length=self.max_seq_length,
+                return_tensors="np",
+            )
+            ort_inputs = {
+                name: np.asarray(encoded[name], dtype=np.int64)
+                for name in input_names
+                if name in encoded
+            }
+            outputs = session.run(None, ort_inputs)
+            vecs = np.asarray(outputs[0], dtype=np.float32)
+            if vecs.ndim == 3:
+                vecs = vecs[:, 0, :]
+            norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
+            norms = np.where(norms > 0.0, norms, 1.0)
+            vecs = vecs / norms
+            for (orig_idx, _), vec in zip(chunk, vecs, strict=True):
+                results[orig_idx] = vec.tolist()
+
+        return [vec for vec in results if vec is not None]
 
     def encode(self, texts: list[str]) -> list[list[float]]:
         """Encode texts into 1024-dim L2-normalized float vectors."""
         if not texts:
             return []
         model = self._ensure_model()
+        if self._active_backend == "onnx_int8":
+            return self._encode_onnx(model, texts)
         vectors = model.encode(
             texts,
             normalize_embeddings=True,
