@@ -455,6 +455,7 @@ async def test_from_db_loads_thanas_seed_fallback() -> None:
         patch("app.pipeline.geocoder.list_divisions", AsyncMock(return_value=[fake_div])),
         patch("app.pipeline.geocoder.list_districts", AsyncMock(return_value=[fake_dist])),
         patch("app.pipeline.geocoder.list_upazilas", AsyncMock(return_value=[fake_upz])),
+        patch("app.pipeline.geocoder.list_unions", AsyncMock(return_value=[])),
         patch("app.pipeline.geocoder.list_landmarks", AsyncMock(return_value=[])),
         patch("app.pipeline.geocoder.to_shape", side_effect=lambda g: g),
     ):
@@ -566,4 +567,179 @@ def test_batch2_geocoder_calibration_regressions(gazetteer: GeoGazetteer) -> Non
         "বান্দরবান সীমান্তে হামলার পর আহতদের ঢাকা মেডিকেল কলেজ হাসপাতালে (ঢামেক) নেওয়া হয়।",
     )
     assert res_hosp.district_id == "BD2003"
+
+
+def test_adm4_union_resolution_and_precision_guards(gazetteer: GeoGazetteer) -> None:
+    """ADM4 unions resolve under subadmin-cue or parent-context rules without false positives."""
+    assert len(gazetteer.unions) >= 4500
+
+    # Rule (a): explicit subadmin cue resolves unique union to parent upazila
+    res_cue = gazetteer.geocode(
+        "সুবিল ইউনিয়নে সড়ক ভেঙে যোগাযোগ বিচ্ছিন্ন",
+        "সুবিল ইউনিয়নের প্রধান সড়কে ভারী বর্ষণে ভাঙন দেখা দিয়েছে।",
+    )
+    assert res_cue.location_precision == "Upazila"
+    assert res_cue.district_id == "BD2019"
+    assert res_cue.upazila_id == "BD20190040"
+    assert res_cue.locality_name_en == "Subil"
+
+    # Rule (a) English subadmin cue ('union')
+    res_en_cue = gazetteer.geocode(
+        "Flooding hits Subil union",
+        "Residents of Subil union faced severe waterlogging.",
+        language="en",
+    )
+    assert res_en_cue.location_precision == "Upazila"
+    assert res_en_cue.district_id == "BD2019"
+    assert res_en_cue.upazila_id == "BD20190040"
+
+    # Rule (b): unique union + parent district co-occurring without explicit subadmin cue
+    res_parent = gazetteer.geocode(
+        "কুমিল্লায় সুবিল এলাকায় অভিযান",
+        "কুমিল্লা জেলার সুবিলে অবৈধ দখল উচ্ছেদ করা হয়েছে।",
+    )
+    assert res_parent.location_precision == "Upazila"
+    assert res_parent.district_id == "BD2019"
+    assert res_parent.upazila_id == "BD20190040"
+
+    # Guard 1: bare unique union without subadmin cue or parent district/upazila -> National
+    res_bare = gazetteer.geocode(
+        "জাতীয় বাজেট নিয়ে আলোচনা",
+        "সুবিলে নতুন প্রকল্প নিয়ে কোনো উল্লেখ নেই, তবে সারাদেশে বাজেট নিয়ে আলোচনা চলছে।",
+    )
+    assert res_bare.location_precision == "National"
+    assert res_bare.upazila_id is None
+
+    # Guard 2: duplicate union name ('পাঁচগাছিয়া' / 'রসুলপুর') without parent district -> National
+    res_dup_no_parent = gazetteer.geocode(
+        "রসুলপুর ইউনিয়নে অগ্নিকাণ্ড",
+        "রসুলপুর গ্রামে আগুনে কয়েকটি ঘর পুড়ে গেছে।",
+    )
+    assert res_dup_no_parent.location_precision == "National"
+    assert res_dup_no_parent.upazila_id is None
+
+    # Guard 3: duplicate union name with subadmin cue + parent district disambiguates cleanly
+    res_dup_with_parent = gazetteer.geocode(
+        "গাইবান্ধার রসুলপুর ইউনিয়নে অগ্নিকাণ্ড",
+        "গাইবান্ধা জেলার রসুলপুর ইউনিয়নে আগুনে ক্ষতি হয়েছে।",
+    )
+    assert res_dup_with_parent.location_precision == "Upazila"
+    assert res_dup_with_parent.district_id == "BD5532"
+
+
+@pytest.mark.asyncio
+async def test_from_db_loads_unions() -> None:
+    """GeoGazetteer.from_db loads UnionArea rows from DB into AC automaton."""
+    fake_div = SimpleNamespace(
+        id="BD20", name_en="Chattogram", name_bn="চট্টগ্রাম", name_bn_norm="চট্টগ্রাম"
+    )
+    fake_dist = SimpleNamespace(
+        id="BD2019",
+        division_id="BD20",
+        name_en="Cumilla",
+        name_bn="কুমিল্লা",
+        name_bn_norm="কুমিল্লা",
+        dc_office_geom=Point(91.1809, 23.4607),
+    )
+    fake_upz = SimpleNamespace(
+        id="BD20190040",
+        district_id="BD2019",
+        division_id="BD20",
+        type="upazila",
+        name_en="Debidwar",
+        name_bn="দেবিদ্বার",
+        name_bn_norm="দেবিদ্বার",
+        centroid=Point(90.998086, 23.579748),
+    )
+    fake_union = SimpleNamespace(
+        id="BD20194095",
+        upazila_id="BD20190040",
+        district_id="BD2019",
+        division_id="BD20",
+        name_en="Subil",
+        name_bn="সুবিল",
+        name_bn_norm="সুবিল",
+        centroid=Point(91.01103, 23.619451),
+    )
+
+    with (
+        patch("app.pipeline.geocoder.list_divisions", AsyncMock(return_value=[fake_div])),
+        patch("app.pipeline.geocoder.list_districts", AsyncMock(return_value=[fake_dist])),
+        patch("app.pipeline.geocoder.list_upazilas", AsyncMock(return_value=[fake_upz])),
+        patch("app.pipeline.geocoder.list_unions", AsyncMock(return_value=[fake_union])),
+        patch("app.pipeline.geocoder.list_landmarks", AsyncMock(return_value=[])),
+        patch("app.pipeline.geocoder.to_shape", side_effect=lambda g: g),
+    ):
+        gz = await GeoGazetteer.from_db(AsyncMock())
+
+    assert "BD20194095" in gz.unions
+    res = gz.geocode("সুবিল ইউনিয়নে মেলা", "সুবিল ইউনিয়নে গ্রাম্য মেলা শুরু হয়েছে।")
+    assert res.location_precision == "Upazila"
+    assert res.upazila_id == "BD20190040"
+    assert res.locality_name_en == "Subil"
+
+
+def test_osm_landmarks_seed_integrity_and_resolution(gazetteer: GeoGazetteer) -> None:
+    """All 60 curated UUIDs + OSM landmarks validate against geo_codes.json and resolve cleanly."""
+    seed_dir = Path(__file__).resolve().parents[1] / "seed"
+    landmarks_raw = json.loads((seed_dir / "landmarks_seed.json").read_text(encoding="utf-8"))
+    unions_raw = json.loads((seed_dir / "unions_seed.json").read_text(encoding="utf-8"))
+
+    lm_ids = {lm["id"] for lm in landmarks_raw}
+    for idx in range(1, 61):
+        assert f"b1a7e8f0-4b2d-4c9a-9f1e-0000000000{idx:02d}" in lm_ids
+    assert len(landmarks_raw) > 1000
+    assert len(unions_raw) >= 4500
+
+    for lm in landmarks_raw:
+        assert UUID(lm["id"])
+        assert lm["district_id"] in gazetteer.districts
+        if lm.get("upazila_id"):
+            assert lm["upazila_id"] in gazetteer.upazilas
+            assert gazetteer.upazilas[lm["upazila_id"]].district_id == lm["district_id"]
+        lon, lat = lm["coordinates"]
+        assert 88.0 <= lon <= 92.7
+        assert 20.5 <= lat <= 26.7
+        for alias in lm["aliases_norm"]:
+            assert len(alias.strip()) >= 3
+
+    for un in unions_raw:
+        assert un["division_id"] in gazetteer.divisions
+        assert un["district_id"] in gazetteer.districts
+        assert un["upazila_id"] in gazetteer.upazilas
+        upz = gazetteer.upazilas[un["upazila_id"]]
+        assert upz.district_id == un["district_id"]
+        assert upz.division_id == un["division_id"]
+        lon, lat = un["coordinates"]
+        assert 88.0 <= lon <= 92.7
+        assert 20.5 <= lat <= 26.7
+
+    # OSM landmarks resolve to Exact precision
+    res_tista = gazetteer.geocode(
+        "তিস্তা সেতু এলাকায় যানজট",
+        "আজ সকালে তিস্তা সেতু পারাপারে ধীরগতি দেখা গেছে।",
+    )
+    assert res_tista.location_precision == "Exact"
+    assert res_tista.district_id == "BD5552"
+    assert res_tista.resolved_landmark == "Tista Bridge"
+
+    res_aminbazar = gazetteer.geocode(
+        "Traffic slows near Aminbazar Bridge",
+        "Commuters faced delays near Aminbazar Bridge in Savar.",
+        language="en",
+    )
+    assert res_aminbazar.location_precision == "Exact"
+    assert res_aminbazar.district_id == "BD3026"
+    assert res_aminbazar.upazila_id == "BD30260072"
+    assert res_aminbazar.resolved_landmark == "Aminbazar Bridge"
+
+    # University former-VC affiliation in body must not override Dhaka TSC event
+    res_former_vc = gazetteer.geocode(
+        "ঢাকায় রাজনৈতিক সমাবেশ",
+        (
+            "আজ বিকেলে ঢাকা বিশ্ববিদ্যালয়ের টিএসসি চত্বরে সমাবেশ অনুষ্ঠিত হয়। "
+            "সমাবেশে ইসলামী বিশ্ববিদ্যালয়ের সাবেক উপাচার্য বক্তব্য দেন।"
+        ),
+    )
+    assert res_former_vc.district_id == "BD3026"
 

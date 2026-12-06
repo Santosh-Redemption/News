@@ -19,6 +19,7 @@ from app.db.repositories import (
     list_districts,
     list_divisions,
     list_landmarks,
+    list_unions,
     list_upazilas,
 )
 from app.pipeline.normalize import normalize_bangla, strip_article_boilerplate
@@ -565,6 +566,15 @@ _CAMPUS_EVENT_CUE_RE = re.compile(
     r"migratory\s+birds|raju\s+sculpture)\b)",
     re.IGNORECASE | re.UNICODE,
 )
+_FORMER_AFFIL_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        re.escape(_bn_relaxed_key(normalize_bangla(w)))
+        for w in ("সাবেক", "প্রাক্তন")
+    )
+    + r"|\bformer\b)",
+    re.IGNORECASE | re.UNICODE,
+)
 _EXPERT_AFFIL_RE = re.compile(
     r"(?:"
     + "|".join(
@@ -577,9 +587,14 @@ _EXPERT_AFFIL_RE = re.compile(
             "প্রাক্তন",
             "সেমিনার",
             "সাক্ষাৎকার",
+            "সভাপতি",
+            "সাধারণ সম্পাদক",
+            "সমন্বয়ক",
+            "শাখা",
         )
     )
-    + r"|\b(?:professor|teacher|lecturer|researcher|economist|analyst|seminar)\b)",
+    + r"|\b(?:professor|teacher|lecturer|researcher|researching|economist|analyst|"
+    r"seminar|signed\s+an\s+agreement|agreement|mou|memorandum|partnership)\b)",
     re.IGNORECASE | re.UNICODE,
 )
 _FOREIGN_TITLE_RE = re.compile(
@@ -810,7 +825,7 @@ def _cue_applies_to_kind(cue: str | None, kind: str) -> bool:
     if cue == "thana":
         return kind in ("thana", "upazila")
     if cue == "subadmin":
-        return kind in ("upazila", "thana", "landmark")
+        return kind in ("upazila", "thana", "landmark", "union")
     return False
 
 
@@ -901,6 +916,20 @@ class UpazilaEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class UnionEntry:
+    """Bangladesh ADM4 union parishad mapped to parent upazila/district/division."""
+
+    id: str
+    upazila_id: str
+    district_id: str
+    division_id: str
+    name_en: str
+    name_bn: str
+    name_bn_norm: str
+    centroid: tuple[float, float]
+
+
+@dataclass(frozen=True, slots=True)
 class ThanaEntry:
     """Metro thana / urban locality mapped to its parent city corporation upazila."""
 
@@ -942,7 +971,7 @@ class GeocodeResult:
 
 @dataclass(frozen=True, slots=True)
 class _AcPayload:
-    kind: str  # "division" | "district" | "upazila" | "thana" | "landmark"
+    kind: str  # "division" | "district" | "upazila" | "thana" | "landmark" | "union"
     is_ascii: bool
     value: Any
     pattern_len: int
@@ -961,6 +990,10 @@ class _ZoneScanResult:
         default_factory=list
     )
     landmark_hits: list[tuple[int, int, int, int]] = field(default_factory=list)
+    landmark_spans: list[tuple[int, int, int]] = field(default_factory=list)
+    union_hits: list[
+        tuple[list[UnionEntry], int, str | None, tuple[int, int, int], bool]
+    ] = field(default_factory=list)
 
 
 def _select_non_overlapping(
@@ -984,6 +1017,34 @@ def _select_non_overlapping(
         selected.append(item)
     selected.sort(key=lambda item: item[0])
     return selected
+
+
+def _load_unions_seed(unions_path: Path | None = None) -> list[UnionEntry]:
+    """Load ADM4 unions from seed/unions_seed.json if available."""
+    path = unions_path or (_DEFAULT_SEED_DIR / "unions_seed.json")
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8") as fh:
+        raw_list: list[dict[str, Any]] = json.load(fh)
+    entries: list[UnionEntry] = []
+    for item in raw_list:
+        name_bn = str(item["name_bn"])
+        entries.append(
+            UnionEntry(
+                id=str(item["id"]),
+                upazila_id=str(item["upazila_id"]),
+                district_id=str(item["district_id"]),
+                division_id=str(item["division_id"]),
+                name_en=str(item["name_en"]),
+                name_bn=name_bn,
+                name_bn_norm=normalize_bangla(name_bn),
+                centroid=(
+                    float(item["coordinates"][0]),
+                    float(item["coordinates"][1]),
+                ),
+            )
+        )
+    return entries
 
 
 def _load_thanas_seed(thanas_path: Path | None = None) -> list[ThanaEntry]:
@@ -1026,12 +1087,16 @@ class GeoGazetteer:
         upazilas: list[UpazilaEntry],
         landmarks: list[LandmarkEntry],
         thanas: list[ThanaEntry] | None = None,
+        unions: list[UnionEntry] | None = None,
     ) -> None:
         self.divisions = {d.id: d for d in divisions}
         self.districts = {d.id: d for d in districts}
         self.upazilas = {u.id: u for u in upazilas}
         self.landmarks = landmarks
         self.thanas: list[ThanaEntry] = list(thanas) if thanas is not None else []
+        self.unions: dict[str, UnionEntry] = {
+            u.id: u for u in (unions if unions is not None else [])
+        }
 
         self._div_en: dict[str, str] = {}
         self._div_bn: dict[str, str] = {}
@@ -1097,6 +1162,20 @@ class GeoGazetteer:
                     if lm_idx not in self._landmark_by_alias[relaxed_alias]:
                         self._landmark_by_alias[relaxed_alias].append(lm_idx)
         self._landmark_aliases.sort(key=lambda item: len(item[0]), reverse=True)
+
+        # Index ADM4 unions by normalized/relaxed English and Bangla names.
+        self._union_by_alias: dict[str, list[UnionEntry]] = defaultdict(list)
+        for union in self.unions.values():
+            en_full = normalize_bangla(union.name_en).lower()
+            en_clean = self._clean_upazila_en(union.name_en)
+            bn_relaxed = _bn_relaxed_key(union.name_bn_norm).lower()
+            cand_keys: list[str] = []
+            for key in (en_full, en_clean, bn_relaxed):
+                if key and key not in cand_keys:
+                    cand_keys.append(key)
+            for key in cand_keys:
+                if union not in self._union_by_alias[key]:
+                    self._union_by_alias[key].append(union)
 
         # Build single-pass Aho-Corasick automaton once over ALL gazetteer entries (§6).
         self._ac: _AhoCorasickAutomaton[_AcPayload] = self._build_automaton()
@@ -1166,6 +1245,30 @@ class GeoGazetteer:
                 _AcPayload("landmark", pat.isascii(), lm_indices[0], len(pat)),
             )
 
+        # 6. ADM4 Unions
+        higher_admin_pats: set[str] = (
+            set(div_patterns)
+            | set(dist_patterns)
+            | set(upz_patterns)
+            | set(self._thana_by_alias)
+        )
+        for pat, entries in self._union_by_alias.items():
+            if len(pat) < 3:
+                continue
+            collides_higher = pat in higher_admin_pats
+            is_short_or_common = len(pat) < 4 or pat in _COMMON_WORD_UPAZILAS
+            ac.add(
+                pat,
+                _AcPayload(
+                    "union",
+                    pat.isascii(),
+                    entries,
+                    len(pat),
+                    also_district=collides_higher,
+                    is_common_word=is_short_or_common,
+                ),
+            )
+
         ac.build()
         return ac
 
@@ -1180,8 +1283,9 @@ class GeoGazetteer:
         contract_dir: Path | None = None,
         landmarks_path: Path | None = None,
         thanas_path: Path | None = None,
+        unions_path: Path | None = None,
     ) -> GeoGazetteer:
-        """Load gazetteer from geo_codes.json, landmarks_seed.json, and thanas_seed.json."""
+        """Load gazetteer from geo_codes.json, landmarks, thanas, and unions JSON."""
         c_dir = contract_dir or settings.CONTRACT_DIR
         geo_path = c_dir / "geo_codes.json"
         lm_path = landmarks_path or (_DEFAULT_SEED_DIR / "landmarks_seed.json")
@@ -1247,7 +1351,8 @@ class GeoGazetteer:
             for lm in landmarks_raw
         ]
         thanas = _load_thanas_seed(thanas_path)
-        return cls(divisions, districts, upazilas, landmarks, thanas)
+        unions = _load_unions_seed(unions_path)
+        return cls(divisions, districts, upazilas, landmarks, thanas, unions)
 
     @classmethod
     async def from_db(
@@ -1255,12 +1360,14 @@ class GeoGazetteer:
         session: AsyncSession,
         *,
         thanas_path: Path | None = None,
+        unions_path: Path | None = None,
     ) -> GeoGazetteer:
-        """Load gazetteer from PostgreSQL plus seed/thanas_seed.json fallback."""
+        """Load gazetteer from PostgreSQL plus seed fallbacks for thanas/unions."""
         div_rows = await list_divisions(session)
         dist_rows = await list_districts(session)
         upz_rows = await list_upazilas(session)
         lm_rows = await list_landmarks(session)
+        union_rows = await list_unions(session)
 
         divisions = [
             DivisionEntry(
@@ -1314,7 +1421,24 @@ class GeoGazetteer:
                 )
             )
         thanas = _load_thanas_seed(thanas_path)
-        return cls(divisions, districts, upazilas, landmarks, thanas)
+        unions: list[UnionEntry] = []
+        for un in union_rows:
+            pt = to_shape(un.centroid)
+            unions.append(
+                UnionEntry(
+                    id=un.id,
+                    upazila_id=un.upazila_id,
+                    district_id=un.district_id,
+                    division_id=un.division_id,
+                    name_en=un.name_en,
+                    name_bn=un.name_bn,
+                    name_bn_norm=un.name_bn_norm,
+                    centroid=(float(pt.x), float(pt.y)),
+                )
+            )
+        if not unions:
+            unions = _load_unions_seed(unions_path)
+        return cls(divisions, districts, upazilas, landmarks, thanas, unions)
 
     def _scan_zone(
         self,
@@ -1335,6 +1459,7 @@ class GeoGazetteer:
             "upazila": [],
             "thana": [],
             "landmark": [],
+            "union": [],
         }
 
         for start, end, pat, payload in self._ac.iter_matches(text_relaxed):
@@ -1350,17 +1475,24 @@ class GeoGazetteer:
                 # Skip bare upazila names identical to a district (e.g. Sherpur, Faridpur,
                 # Kishoreganj) unless explicitly qualified with an upazila admin cue.
                 continue
+            if (
+                payload.kind == "union"
+                and (payload.also_district or payload.is_common_word)
+                and cue != "subadmin"
+            ):
+                continue
             if payload.kind == "landmark" and zone_idx > 0:
                 lm = self.landmarks[payload.value]
                 lm_low = lm.name_en.lower()
                 if (
                     "university" in lm_low
                     or "buet" in lm_low
-                    or "বিশ্ববিদ্যালয়" in lm.name_bn
-                ):
-                    after_win = text_relaxed[valid_end : valid_end + 48]
-                    if _EXPERT_AFFIL_RE.search(after_win) and not _CAMPUS_EVENT_CUE_RE.search(
-                        after_win
+                    or normalize_bangla("বিশ্ববিদ্যালয়") in normalize_bangla(lm.name_bn)
+                ) and "tsc" not in lm_low and "sculpture" not in lm_low:
+                    after_win = text_relaxed[valid_end : valid_end + 64]
+                    if _FORMER_AFFIL_RE.search(after_win) or (
+                        _EXPERT_AFFIL_RE.search(after_win)
+                        and not _CAMPUS_EVENT_CUE_RE.search(after_win)
                     ):
                         continue
             by_kind[payload.kind].append(
@@ -1402,12 +1534,21 @@ class GeoGazetteer:
                 (thana_indices, zone_weight * mult, cue, (zone_idx, start, end))
             )
 
-        for idx, (_start, _end, plen, lm_idx, cue, _cw) in enumerate(
+        for idx, (start, end, plen, lm_idx, cue, _cw) in enumerate(
             _select_non_overlapping(by_kind["landmark"])
         ):
             mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "landmark") else 1
             res.landmark_hits.append(
                 (lm_idx, zone_weight * mult, plen, order_offset + idx)
+            )
+            res.landmark_spans.append((zone_idx, start, end))
+
+        for start, end, _plen, entries, cue, is_cw in _select_non_overlapping(
+            by_kind["union"]
+        ):
+            mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "union") else 1
+            res.union_hits.append(
+                (entries, zone_weight * mult, cue, (zone_idx, start, end), is_cw)
             )
 
         return res
@@ -1457,6 +1598,10 @@ class GeoGazetteer:
         ] = []
         thana_hits: list[tuple[list[int], int, str | None, tuple[int, int, int]]] = []
         landmark_hits: list[tuple[int, int, int, int]] = []
+        landmark_spans: set[tuple[int, int, int]] = set()
+        union_hits: list[
+            tuple[list[UnionEntry], int, str | None, tuple[int, int, int], bool]
+        ] = []
 
         order_offset = 0
         title_had_bd_hit = False
@@ -1478,12 +1623,15 @@ class GeoGazetteer:
                     or scan.upazila_hits
                     or scan.thana_hits
                     or scan.landmark_hits
+                    or any(h[2] == "subadmin" for h in scan.union_hits)
                 )
             division_scores.update(scan.division_scores)
             base_district_scores.update(scan.district_scores)
             upazila_hits.extend(scan.upazila_hits)
             thana_hits.extend(scan.thana_hits)
             landmark_hits.extend(scan.landmark_hits)
+            landmark_spans.update(scan.landmark_spans)
+            union_hits.extend(scan.union_hits)
             order_offset += len(scan.landmark_hits) + 1
 
         # Foreign-title guard: international headline with zero Bangladesh places in title
@@ -1512,6 +1660,7 @@ class GeoGazetteer:
             and not upazila_hits
             and not thana_hits
             and not landmark_hits
+            and not any(h[2] == "subadmin" for h in union_hits)
             and ner is not None
         ):
             combined = f"{title_clean}\n{body_clean}".strip()
@@ -1537,6 +1686,8 @@ class GeoGazetteer:
                 upazila_hits.extend(ner_scan.upazila_hits)
                 thana_hits.extend(ner_scan.thana_hits)
                 landmark_hits.extend(ner_scan.landmark_hits)
+                landmark_spans.update(ner_scan.landmark_spans)
+                union_hits.extend(ner_scan.union_hits)
 
         # Resolve spans that matched BOTH an upazila and a metro thana (e.g. Mirpur, Mohammadpur).
         upz_by_span = {h[3]: h for h in upazila_hits}
@@ -1659,6 +1810,52 @@ class GeoGazetteer:
                 else:
                     _record_ambiguous(self.thanas[t_indices[0]].name_en)
 
+        # Disambiguate ADM4 union hits with precision-preserving rules:
+        # (a) explicit subadmin cue, OR (b) unique union + parent district/upazila.
+        direct_upazila_ids: set[str] = set(resolved_upazilas.keys())
+        resolved_union_by_upazila: dict[str, tuple[UnionEntry, int]] = {}
+        for entries, weight, cue, span_key, is_cw in union_hits:
+            if span_key in landmark_spans:
+                continue
+            if cue != "subadmin" and (
+                is_cw
+                or span_key in upz_by_span
+                or span_key in thana_by_span
+            ):
+                continue
+            unique_upz_ids = {u.upazila_id for u in entries}
+            chosen_union: UnionEntry | None = None
+            if cue == "subadmin":
+                if len(unique_upz_ids) == 1:
+                    chosen_union = entries[0]
+                else:
+                    upz_matches = [u for u in entries if u.upazila_id in direct_upazila_ids]
+                    if len({u.upazila_id for u in upz_matches}) == 1:
+                        chosen_union = upz_matches[0]
+                    else:
+                        dist_matches_u = [
+                            u for u in entries if base_district_scores.get(u.district_id, 0) > 0
+                        ]
+                        if len({u.upazila_id for u in dist_matches_u}) == 1:
+                            chosen_union = dist_matches_u[0]
+            elif len(unique_upz_ids) == 1:
+                cand = entries[0]
+                if (
+                    base_district_scores.get(cand.district_id, 0) > 0
+                    or cand.upazila_id in direct_upazila_ids
+                ):
+                    chosen_union = cand
+            if chosen_union is not None:
+                resolved_upazilas[chosen_union.upazila_id] += weight
+                district_scores[chosen_union.district_id] += weight
+                if chosen_union.upazila_id not in direct_upazila_ids:
+                    prev_un = resolved_union_by_upazila.get(chosen_union.upazila_id)
+                    if prev_un is None or weight > prev_un[1]:
+                        resolved_union_by_upazila[chosen_union.upazila_id] = (
+                            chosen_union,
+                            weight,
+                        )
+
         # Aggregate landmark scores and add their weighted contributions to district_scores.
         # Medical landmarks (hospitals) frequently act as secondary referral destinations for
         # incidents in another district; suppress them when a competing outside district
@@ -1672,6 +1869,7 @@ class GeoGazetteer:
             is_hospital = (
                 "hospital" in lm.name_en.lower()
                 or normalize_bangla("মেডিকেল") in normalize_bangla(lm.name_bn)
+                or normalize_bangla("হাসপাতাল") in normalize_bangla(lm.name_bn)
             )
             if is_hospital and base_district_scores:
                 other_dist_score = max(
@@ -1798,6 +1996,21 @@ class GeoGazetteer:
                 )
             if best_upz_pair is not None:
                 upz = self.upazilas[best_upz_pair[0]]
+                union_pair = resolved_union_by_upazila.get(upz.id)
+                if union_pair is not None and upz.id not in direct_upazila_ids:
+                    union_entry = union_pair[0]
+                    return GeocodeResult(
+                        location_precision="Upazila",
+                        district_id=upz.district_id,
+                        upazila_id=upz.id,
+                        landmark_id=None,
+                        resolved_landmark=None,
+                        coordinates=union_entry.centroid,
+                        extracted_district_ids=all_district_ids,
+                        locality_name_en=union_entry.name_en,
+                        locality_name_bn=union_entry.name_bn,
+                        ambiguous_upazilas=ambiguous_upazilas,
+                    )
                 return GeocodeResult(
                     location_precision="Upazila",
                     district_id=upz.district_id,

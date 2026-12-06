@@ -24,6 +24,7 @@ from app.db.models import (
     NewsArticle,
     NewsCluster,
     Outlet,
+    UnionArea,
     Upazila,
 )
 from app.db.repositories import get_table_counts
@@ -137,6 +138,48 @@ async def seed_geo_codes(session: AsyncSession, contract_dir: Path) -> None:
                 "name_bn_norm": stmt.excluded.name_bn_norm,
                 "centroid": stmt.excluded.centroid,
                 "area_sqkm": stmt.excluded.area_sqkm,
+            },
+        )
+        await session.execute(stmt)
+
+
+async def seed_unions(session: AsyncSession) -> None:
+    """Upsert ADM4 unions from seed/unions_seed.json in batches."""
+    unions_path = _SEED_DIR / "unions_seed.json"
+    if not unions_path.exists():
+        return
+    with unions_path.open("r", encoding="utf-8") as fh:
+        unions = json.load(fh)
+
+    batch_size = 500
+    for idx in range(0, len(unions), batch_size):
+        chunk = unions[idx : idx + batch_size]
+        rows = []
+        for un in chunk:
+            lon, lat = un["coordinates"]
+            rows.append(
+                {
+                    "id": un["id"],
+                    "upazila_id": un["upazila_id"],
+                    "district_id": un["district_id"],
+                    "division_id": un["division_id"],
+                    "name_en": un["name_en"],
+                    "name_bn": un["name_bn"],
+                    "name_bn_norm": normalize_bangla(un["name_bn"]),
+                    "centroid": _point_expr(float(lon), float(lat)),
+                }
+            )
+        stmt = pg_insert(UnionArea).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[UnionArea.id],
+            set_={
+                "upazila_id": stmt.excluded.upazila_id,
+                "district_id": stmt.excluded.district_id,
+                "division_id": stmt.excluded.division_id,
+                "name_en": stmt.excluded.name_en,
+                "name_bn": stmt.excluded.name_bn,
+                "name_bn_norm": stmt.excluded.name_bn_norm,
+                "centroid": stmt.excluded.centroid,
             },
         )
         await session.execute(stmt)
@@ -1316,6 +1359,7 @@ async def seed_all() -> dict[str, int]:
     async with AsyncSessionLocal() as session:
         async with session.begin():
             await seed_geo_codes(session, contract_dir)
+            await seed_unions(session)
             outlet_map = await seed_outlets(session)
             _validate_citations(_build_mock_cluster_bundles(contract_dir, outlet_map), outlet_map)
             await seed_landmarks(session)

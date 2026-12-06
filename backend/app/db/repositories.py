@@ -17,6 +17,7 @@ from app.db.models import (
     NewsCluster,
     Outlet,
     RealtimeOutbox,
+    UnionArea,
     Upazila,
 )
 
@@ -36,6 +37,12 @@ async def list_districts(session: AsyncSession) -> list[District]:
 async def list_upazilas(session: AsyncSession) -> list[Upazila]:
     """Return all upazilas ordered by id."""
     result = await session.execute(select(Upazila).order_by(Upazila.id))
+    return list(result.scalars().all())
+
+
+async def list_unions(session: AsyncSession) -> list[UnionArea]:
+    """Return all ADM4 unions ordered by id."""
+    result = await session.execute(select(UnionArea).order_by(UnionArea.id))
     return list(result.scalars().all())
 
 
@@ -167,6 +174,7 @@ async def get_table_counts(session: AsyncSession) -> dict[str, int]:
         "divisions",
         "districts",
         "upazilas",
+        "unions",
         "gazetteer_landmarks",
         "outlets",
         "news_articles",

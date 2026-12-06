@@ -94,6 +94,29 @@ class Upazila(Base):
     area_sqkm: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
 
 
+class UnionArea(Base):
+    """Bangladesh ADM4 union parishad mapped to Upazila/District/Division P-codes."""
+
+    __tablename__ = "unions"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    upazila_id: Mapped[str] = mapped_column(
+        String(10), ForeignKey("upazilas.id"), nullable=False
+    )
+    district_id: Mapped[str] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=False
+    )
+    division_id: Mapped[str] = mapped_column(
+        String(4), ForeignKey("divisions.id"), nullable=False
+    )
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    centroid: Mapped[Any] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=False
+    )
+
+
 class GazetteerLandmark(Base):
     """ODbL-1.0 / CC-BY-4.0 attributed landmarks for Exact-precision geocoding."""
 
