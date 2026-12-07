@@ -7,16 +7,23 @@ import asyncio
 import logging
 import signal
 from collections import Counter
-from datetime import date, timedelta
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
+import numpy as np
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import NewsArticle, NewsCluster, Outlet
-from app.db.repositories import list_cluster_articles
+from app.db.repositories import (
+    insert_outbox_event,
+    list_cluster_articles,
+    record_cluster_merge,
+)
 from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.classifier import (
     NEWS_CATEGORIES,
@@ -29,11 +36,13 @@ from app.pipeline.classifier import (
 from app.pipeline.dedup_cluster import (
     WIRE_DEDUP_WINDOW_HOURS,
     BgeM3Embedder,
+    ClusterMatchResult,
     EmbedderProtocol,
     WireDedupIndex,
     build_embedding_text,
     check_wire_duplicate,
-    find_matching_cluster,
+    evaluate_cluster_consolidation_pair,
+    find_matching_cluster_detailed,
     find_parent_cluster,
     update_centroid,
 )
@@ -49,9 +58,15 @@ from app.pipeline.geocoder import (
     LocationNerProtocol,
 )
 from app.pipeline.ingest import poll_due_outlets
+from app.pipeline.normalize import clean_headline_for_matching
+from app.pipeline.pair_verifier import (
+    ClusterPairVerifierProtocol,
+    build_pair_verifier,
+)
 from app.pipeline.summarizer import (
     SummarySynthesisResult,
     apply_cluster_summary_and_emit,
+    compute_affected_dates,
 )
 
 logging.basicConfig(
@@ -60,9 +75,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("app.worker")
 
+BST = ZoneInfo("Asia/Dhaka")
 _TIME_CONF_RANK: dict[str, int] = {"fallback": 0, "medium": 1, "high": 2}
+_PRECISION_RANK: dict[str, int] = {
+    "National": 0,
+    "District-wide": 1,
+    "Upazila": 2,
+    "Exact": 3,
+}
 _VALID_NEWS_CATEGORIES = frozenset(NEWS_CATEGORIES)
 _LLM_CLASSIFIER_CONF_THRESHOLD = 0.5
+_CONSOLIDATION_PREFILTER_MIN_COS = 0.65
 
 
 def _point_wkt(coords: tuple[float, float] | None) -> str | None:
@@ -262,6 +285,236 @@ def _maybe_fuse_embedding_cls(
     )
 
 
+def _resolve_title_clean_norm(
+    article: NewsArticle,
+    outlet: Outlet | None = None,
+) -> str:
+    """Return masthead-cleaned normalized headline, persisting onto article if missing."""
+    existing = (getattr(article, "title_clean_norm", None) or "").strip()
+    if existing:
+        return existing
+    cleaned = clean_headline_for_matching(
+        article.title or article.title_norm,
+        outlet_name_en=outlet.name_en if outlet is not None else None,
+        outlet_name_bn=outlet.name_bn if outlet is not None else None,
+        domain=outlet.domain if outlet is not None else None,
+    )
+    resolved = cleaned or article.title_norm
+    article.title_clean_norm = resolved
+    return resolved
+
+
+def _should_reuse_title_embedding(
+    title_clean: str,
+    title_norm: str,
+    body_norm: str,
+    body_quality: str,
+) -> bool:
+    """Return True when body adds no extra text beyond headline (single BGE-M3 call)."""
+    b = (body_norm or "").strip()
+    t = (title_clean or "").strip()
+    tn = (title_norm or "").strip()
+    if not b or b == t or b == tn:
+        return True
+    return body_quality == "snippet" and len(b) <= len(t) + 25
+
+
+def _compute_mean_centroid(
+    vectors: Sequence[Sequence[float] | object | None],
+) -> list[float] | None:
+    """Compute L2-normalized mean vector across non-null dense embeddings."""
+    valid = [np.asarray(vec, dtype=np.float64) for vec in vectors if vec is not None]
+    if not valid:
+        return None
+    mean = np.mean(np.stack(valid, axis=0), axis=0)
+    norm = float(np.linalg.norm(mean))
+    return (mean / norm).tolist() if norm > 0.0 else mean.tolist()
+
+
+def _to_unit_vector(vec: Sequence[float] | object) -> np.ndarray:
+    """Convert dense vector to unit-normalized float64 numpy array."""
+    arr = np.asarray(vec, dtype=np.float64)
+    norm = float(np.linalg.norm(arr))
+    return arr / norm if norm > 0.0 else arr
+
+
+def _collect_cluster_languages(originals: Sequence[tuple[NewsArticle, Outlet]]) -> list[str]:
+    """Return sorted unique ISO language codes across original cluster articles."""
+    return sorted({art.language for art, _ in originals if art.language})
+
+
+def _collect_mentioned_district_ids(
+    originals: Sequence[tuple[NewsArticle, Outlet]],
+) -> list[str]:
+    """Return sorted unique district P-codes mentioned across original cluster articles."""
+    districts: set[str] = set()
+    for art, _ in originals:
+        if art.extracted_district_ids:
+            districts.update(d for d in art.extracted_district_ids if d)
+        if art.primary_district_id:
+            districts.add(art.primary_district_id)
+    return sorted(districts)
+
+
+_LocationSnapshot = tuple[
+    str,
+    str | None,
+    str | None,
+    str | None,
+    object | None,
+    str | None,
+    str | None,
+]
+
+
+def _upgrade_cluster_location_from_snapshot(
+    cluster: NewsCluster,
+    loc_snapshot: _LocationSnapshot,
+) -> None:
+    """Adopt a more specific location tuple (from a merged cluster) while respecting constraints."""
+    precision, dist_id, upz_id, landmark, geom, loc_en, loc_bn = loc_snapshot
+    if precision == "National" or dist_id is None or geom is None:
+        return
+    if cluster.location_precision == "National":
+        cluster.location_precision = precision
+        cluster.district_id = dist_id
+        cluster.upazila_id = upz_id
+        cluster.resolved_landmark = landmark
+        cluster.geom = geom
+        cluster.locality_name_en = loc_en
+        cluster.locality_name_bn = loc_bn
+        return
+    if cluster.district_id != dist_id:
+        return
+    if _PRECISION_RANK.get(precision, 0) > _PRECISION_RANK.get(cluster.location_precision, 0):
+        cluster.location_precision = precision
+        cluster.upazila_id = upz_id
+        cluster.resolved_landmark = landmark
+        cluster.geom = geom
+        if loc_en is not None:
+            cluster.locality_name_en = loc_en
+            cluster.locality_name_bn = loc_bn
+    elif (
+        cluster.location_precision in ("Upazila", "Exact")
+        and cluster.locality_name_en is None
+        and loc_en is not None
+    ):
+        cluster.locality_name_en = loc_en
+        cluster.locality_name_bn = loc_bn
+
+
+async def _ensure_parent_link_causal(
+    session: AsyncSession,
+    cluster: NewsCluster,
+) -> None:
+    """Clear parent_cluster_id if self-referential or temporally non-causal."""
+    if cluster.parent_cluster_id is None:
+        return
+    if cluster.parent_cluster_id == cluster.id:
+        cluster.parent_cluster_id = None
+        return
+    parent = await session.get(NewsCluster, cluster.parent_cluster_id)
+    if parent is None or parent.published_time > cluster.published_time:
+        cluster.parent_cluster_id = None
+
+
+async def _recompute_cluster_consensus(
+    cluster: NewsCluster,
+    originals: Sequence[tuple[NewsArticle, Outlet]],
+    *,
+    current_article_id: UUID | None = None,
+    current_cls: ClassificationResult | None = None,
+    geo_res: GeocodeResult | None = None,
+    location_snapshot: _LocationSnapshot | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
+) -> float:
+    """Recompute B5 event_time, category, languages, mentioned districts, and location."""
+    cluster.cluster_languages = _collect_cluster_languages(originals)
+    cluster.mentioned_district_ids = _collect_mentioned_district_ids(originals)
+
+    time_candidates = [
+        (
+            art.extracted_event_time or art.published_time,
+            art.extracted_time_conf or "fallback",
+            art.extracted_event_time_evidence,
+            art.outlet_id,
+        )
+        for art, _ in originals
+    ]
+    if time_candidates:
+        c_time, c_conf, c_ev = resolve_cluster_event_time(time_candidates)
+        cluster.event_time = c_time
+        cluster.event_time_confidence = c_conf
+        cluster.event_time_evidence = c_ev
+
+    cls_votes: list[tuple[str, str | None, str, int, float]] = []
+    max_cls_conf = current_cls.confidence if current_cls is not None else 0.0
+    any_travel = bool(
+        cluster.is_travel_alert
+        or (current_cls.is_travel_alert if current_cls is not None else False)
+    )
+    for art, outlet in originals:
+        if (
+            current_article_id is not None
+            and current_cls is not None
+            and art.id == current_article_id
+        ):
+            art_cls = current_cls
+        else:
+            art_cls = await asyncio.to_thread(
+                classify_article,
+                art.title,
+                art.body,
+                url=art.url,
+                rss_categories=art.rss_categories,
+                outlet_id=art.outlet_id,
+            )
+            if emb_classifier is not None and art.dense_embedding is not None:
+                art_cls = _maybe_fuse_embedding_cls(
+                    art_cls, [float(x) for x in art.dense_embedding], emb_classifier
+                )
+        cls_votes.append(
+            (
+                art_cls.category,
+                art_cls.subcategory,
+                art_cls.content_type,
+                int(outlet.tier),
+                float(art_cls.confidence),
+            )
+        )
+        if art_cls.confidence > max_cls_conf:
+            max_cls_conf = art_cls.confidence
+        if art_cls.is_travel_alert:
+            any_travel = True
+
+    if cls_votes:
+        c_cat, c_sub, c_ct = resolve_cluster_classification(cls_votes)
+        cluster.category = c_cat
+        cluster.subcategory = c_sub
+        cluster.content_type = c_ct
+    cluster.is_travel_alert = any_travel
+
+    all_mentions: list[str] = []
+    for art, _ in originals:
+        if art.extracted_district_ids:
+            all_mentions.extend(art.extracted_district_ids)
+
+    if _should_generalize_cluster_to_national(cluster, all_mentions):
+        cluster.location_precision = "National"
+        cluster.district_id = None
+        cluster.upazila_id = None
+        cluster.resolved_landmark = None
+        cluster.geom = None
+        cluster.locality_name_en = None
+        cluster.locality_name_bn = None
+    elif geo_res is not None:
+        _upgrade_cluster_location(cluster, geo_res)
+    elif location_snapshot is not None:
+        _upgrade_cluster_location_from_snapshot(cluster, location_snapshot)
+
+    return max_cls_conf
+
+
 async def _process_single_article(
     session: AsyncSession,
     article: NewsArticle,
@@ -269,15 +522,22 @@ async def _process_single_article(
     embedder: EmbedderProtocol,
     *,
     precomputed_vec: list[float] | None = None,
+    precomputed_title_vec: list[float] | None = None,
     precomputed_cls: ClassificationResult | None = None,
     precomputed_dup_of_id: UUID | None = None,
     skip_dup_check: bool = False,
     lsh_index: WireDedupIndex | None = None,
     ner: LocationNerProtocol | None = None,
     outlet_tier: int | None = None,
+    outlet: Outlet | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
+    verifier: ClusterPairVerifierProtocol | None = None,
 ) -> None:
-    """Run dedup, geo/time/category extraction, clustering, consensus, and summarization."""
+    """Run dedup, geo/time/category extraction, dual-vector clustering, and summarization."""
+    outlet_obj = outlet if outlet is not None else await session.get(Outlet, article.outlet_id)
+    title_clean = _resolve_title_clean_norm(article, outlet_obj)
+    is_inplace_edit = article.cluster_id is not None and (article.update_count or 0) > 0
+
     cls_res: ClassificationResult = precomputed_cls or await asyncio.to_thread(
         classify_article,
         article.title,
@@ -289,7 +549,9 @@ async def _process_single_article(
     article.content_type = cls_res.content_type
     article.subcategory = cls_res.subcategory
 
-    if skip_dup_check:
+    if is_inplace_edit:
+        dup_of_id: UUID | None = None
+    elif skip_dup_check:
         dup_of_id = precomputed_dup_of_id
     else:
         dup_of_id = await check_wire_duplicate(session, article, lsh_index=lsh_index)
@@ -334,6 +596,37 @@ async def _process_single_article(
         article.extracted_locality_en = None
         article.extracted_locality_bn = None
 
+        if is_inplace_edit and article.cluster_id is not None:
+            existing_non_news = await session.get(NewsCluster, article.cluster_id)
+            if existing_non_news is not None:
+                prev_evt = existing_non_news.event_time
+                prev_prec = existing_non_news.location_precision
+                prev_dist = existing_non_news.district_id
+                existing_non_news.category = cls_res.category
+                existing_non_news.subcategory = cls_res.subcategory
+                existing_non_news.content_type = cls_res.content_type
+                existing_non_news.event_time = time_res.event_time
+                existing_non_news.event_time_confidence = time_res.confidence
+                existing_non_news.event_time_evidence = time_res.evidence
+                current_last = (
+                    existing_non_news.last_article_time or existing_non_news.published_time
+                )
+                existing_non_news.last_article_time = max(
+                    current_last, article.content_updated_at or article.published_time
+                )
+                article.pipeline_status = "completed"
+                await session.flush()
+                await apply_cluster_summary_and_emit(
+                    session,
+                    existing_non_news,
+                    trigger_article_ids=[article.id],
+                    previous_event_time=prev_evt,
+                    previous_location_precision=prev_prec,
+                    previous_district_id=prev_dist,
+                    force_revision=True,
+                )
+                return
+
         standalone_cluster = NewsCluster(
             parent_cluster_id=None,
             district_id=None,
@@ -360,6 +653,9 @@ async def _process_single_article(
             source_tier_breakdown={},
             fact_attributions=[],
             centroid_embedding=None,
+            title_centroid_embedding=None,
+            cluster_languages=[article.language] if article.language else [],
+            mentioned_district_ids=[],
             is_seeded_mock=False,
             current_revision_no=1,
         )
@@ -378,10 +674,16 @@ async def _process_single_article(
         if lsh_index is not None:
             tier_val = outlet_tier
             if tier_val is None:
-                outlet_row = await session.get(Outlet, article.outlet_id)
-                tier_val = int(outlet_row.tier) if outlet_row is not None else 2
+                tier_val = int(outlet_obj.tier) if outlet_obj is not None else 2
             lsh_index.add_article(
-                article.id, article.minhash_sig, article.published_time, tier_val
+                article.id,
+                article.minhash_sig,
+                article.published_time,
+                tier_val,
+                outlet_id=article.outlet_id,
+                title_clean_norm=title_clean,
+                body_quality=article.body_quality,
+                body_norm=article.body_norm,
             )
         return
 
@@ -395,12 +697,32 @@ async def _process_single_article(
 
     if precomputed_vec is not None:
         vec = precomputed_vec
-    elif article.dense_embedding is not None:
+        if precomputed_title_vec is not None:
+            title_vec = precomputed_title_vec
+        elif not is_inplace_edit and article.title_embedding is not None:
+            title_vec = [float(x) for x in article.title_embedding]
+        else:
+            title_vec = list(vec)
+    elif not is_inplace_edit and article.dense_embedding is not None:
         vec = [float(x) for x in article.dense_embedding]
+        if precomputed_title_vec is not None:
+            title_vec = precomputed_title_vec
+        elif article.title_embedding is not None:
+            title_vec = [float(x) for x in article.title_embedding]
+        else:
+            title_vec = list(vec)
     else:
-        emb_text = build_embedding_text(article.title_norm, article.body_norm)
-        raw_vecs = await asyncio.to_thread(embedder.encode, [emb_text])
-        vec = [float(x) for x in raw_vecs[0]]
+        if _should_reuse_title_embedding(
+            title_clean, article.title_norm, article.body_norm, article.body_quality
+        ):
+            raw_vecs = await asyncio.to_thread(embedder.encode, [title_clean])
+            vec = [float(x) for x in raw_vecs[0]]
+            title_vec = list(vec)
+        else:
+            emb_text = build_embedding_text(title_clean, article.body_norm)
+            raw_vecs = await asyncio.to_thread(embedder.encode, [title_clean, emb_text])
+            title_vec = [float(x) for x in raw_vecs[0]]
+            vec = [float(x) for x in raw_vecs[1]]
 
     if emb_classifier is not None:
         cls_res = _maybe_fuse_embedding_cls(cls_res, vec, emb_classifier)
@@ -414,28 +736,111 @@ async def _process_single_article(
     article.extracted_locality_en = geo_res.locality_name_en
     article.extracted_locality_bn = geo_res.locality_name_bn
     article.dense_embedding = vec
+    article.title_embedding = title_vec
     article.pipeline_status = "embedded"
     await session.flush()
+
+    # In-place update on an existing clustered article: refresh centroids + B5 consensus
+    # and append a new ClusterRevision WITHOUT creating a duplicate cluster.
+    if is_inplace_edit and article.cluster_id is not None:
+        existing_cluster = await session.get(NewsCluster, article.cluster_id)
+        if existing_cluster is not None:
+            prev_event_time = existing_cluster.event_time
+            prev_precision = existing_cluster.location_precision
+            prev_district_id = existing_cluster.district_id
+
+            article.pipeline_status = "completed"
+            await session.flush()
+
+            originals = await list_cluster_articles(
+                session, existing_cluster.id, include_wire_duplicates=False
+            )
+            new_body_centroid = _compute_mean_centroid(
+                [art.dense_embedding for art, _ in originals]
+            )
+            new_title_centroid = _compute_mean_centroid(
+                [
+                    art.title_embedding
+                    if art.title_embedding is not None
+                    else art.dense_embedding
+                    for art, _ in originals
+                ]
+            )
+            if new_body_centroid is not None:
+                existing_cluster.centroid_embedding = new_body_centroid
+            if new_title_centroid is not None:
+                existing_cluster.title_centroid_embedding = new_title_centroid
+
+            current_last = existing_cluster.last_article_time or existing_cluster.published_time
+            existing_cluster.last_article_time = max(
+                current_last, article.content_updated_at or article.published_time
+            )
+
+            max_cls_conf = await _recompute_cluster_consensus(
+                existing_cluster,
+                originals,
+                current_article_id=article.id,
+                current_cls=cls_res,
+                geo_res=geo_res,
+                emb_classifier=emb_classifier,
+            )
+            await session.flush()
+
+            def _verify_on_inplace_edit(synth: SummarySynthesisResult) -> None:
+                apply_llm_low_confidence_verification(
+                    existing_cluster,
+                    synth,
+                    gazetteer=gazetteer,
+                    cls_confidence=max_cls_conf,
+                    ambiguous_upazilas=geo_res.ambiguous_upazilas,
+                    language=article.language,
+                )
+
+            await apply_cluster_summary_and_emit(
+                session,
+                existing_cluster,
+                trigger_article_ids=[article.id],
+                previous_event_time=prev_event_time,
+                previous_location_precision=prev_precision,
+                previous_district_id=prev_district_id,
+                force_revision=True,
+                on_synthesis=_verify_on_inplace_edit,
+            )
+            return
 
     if lsh_index is not None:
         tier_val = outlet_tier
         if tier_val is None:
-            outlet_row = await session.get(Outlet, article.outlet_id)
-            tier_val = int(outlet_row.tier) if outlet_row is not None else 2
+            tier_val = int(outlet_obj.tier) if outlet_obj is not None else 2
         lsh_index.add_article(
-            article.id, article.minhash_sig, article.published_time, tier_val
+            article.id,
+            article.minhash_sig,
+            article.published_time,
+            tier_val,
+            outlet_id=article.outlet_id,
+            title_clean_norm=title_clean,
+            body_quality=article.body_quality,
+            body_norm=article.body_norm,
         )
 
-    matched_cluster = await find_matching_cluster(
+    active_verifier = verifier if verifier is not None else build_pair_verifier()
+    match_res: ClusterMatchResult = await find_matching_cluster_detailed(
         session,
         vec,
         article.published_time,
         geo_res.district_id,
         geo_res.upazila_id,
         geo_res.extracted_district_ids,
+        title_embedding=title_vec,
+        article_title=title_clean,
+        article_body=article.body_norm,
+        article_language=article.language,
+        body_quality=article.body_quality,
+        verifier=active_verifier,
     )
 
-    if matched_cluster is not None:
+    if match_res.cluster is not None:
+        matched_cluster = match_res.cluster
         prev_event_time = matched_cluster.event_time
         prev_precision = matched_cluster.location_precision
         prev_district_id = matched_cluster.district_id
@@ -456,8 +861,18 @@ async def _process_single_article(
         matched_cluster.centroid_embedding = update_centroid(
             existing_centroid, vec, orig_count
         )
+        existing_title_centroid = (
+            list(matched_cluster.title_centroid_embedding)
+            if matched_cluster.title_centroid_embedding is not None
+            else existing_centroid
+        )
+        matched_cluster.title_centroid_embedding = update_centroid(
+            existing_title_centroid, title_vec, orig_count
+        )
+
         if article.published_time < matched_cluster.published_time:
             matched_cluster.published_time = article.published_time
+            await _ensure_parent_link_causal(session, matched_cluster)
 
         current_last = matched_cluster.last_article_time or matched_cluster.published_time
         matched_cluster.last_article_time = max(current_last, article.published_time)
@@ -469,81 +884,14 @@ async def _process_single_article(
         originals = await list_cluster_articles(
             session, matched_cluster.id, include_wire_duplicates=False
         )
-
-        # B5 consensus: recompute event_time, confidence, and evidence across original articles.
-        time_candidates = [
-            (
-                art.extracted_event_time or art.published_time,
-                art.extracted_time_conf or "fallback",
-                art.extracted_event_time_evidence,
-                art.outlet_id,
-            )
-            for art, _ in originals
-        ]
-        if time_candidates:
-            c_time, c_conf, c_ev = resolve_cluster_event_time(time_candidates)
-            matched_cluster.event_time = c_time
-            matched_cluster.event_time_confidence = c_conf
-            matched_cluster.event_time_evidence = c_ev
-
-        # B5 consensus: recompute category, subcategory, content_type, and travel alert.
-        cls_votes: list[tuple[str, str | None, str, int, float]] = []
-        max_cls_conf = cls_res.confidence
-        any_travel = bool(matched_cluster.is_travel_alert or cls_res.is_travel_alert)
-        for art, outlet in originals:
-            if art.id == article.id:
-                art_cls = cls_res
-            else:
-                art_cls = await asyncio.to_thread(
-                    classify_article,
-                    art.title,
-                    art.body,
-                    url=art.url,
-                    rss_categories=art.rss_categories,
-                    outlet_id=art.outlet_id,
-                )
-                if emb_classifier is not None and art.dense_embedding is not None:
-                    art_cls = _maybe_fuse_embedding_cls(
-                        art_cls, [float(x) for x in art.dense_embedding], emb_classifier
-                    )
-            cls_votes.append(
-                (
-                    art_cls.category,
-                    art_cls.subcategory,
-                    art_cls.content_type,
-                    int(outlet.tier),
-                    float(art_cls.confidence),
-                )
-            )
-            if art_cls.confidence > max_cls_conf:
-                max_cls_conf = art_cls.confidence
-            if art_cls.is_travel_alert:
-                any_travel = True
-
-        if cls_votes:
-            c_cat, c_sub, c_ct = resolve_cluster_classification(cls_votes)
-            matched_cluster.category = c_cat
-            matched_cluster.subcategory = c_sub
-            matched_cluster.content_type = c_ct
-        matched_cluster.is_travel_alert = any_travel
-
-        # Re-check whether multi-district coverage generalizes localized cluster to National
-        all_mentions: list[str] = []
-        for art, _ in originals:
-            if art.extracted_district_ids:
-                all_mentions.extend(art.extracted_district_ids)
-
-        if _should_generalize_cluster_to_national(matched_cluster, all_mentions):
-            matched_cluster.location_precision = "National"
-            matched_cluster.district_id = None
-            matched_cluster.upazila_id = None
-            matched_cluster.resolved_landmark = None
-            matched_cluster.geom = None
-            matched_cluster.locality_name_en = None
-            matched_cluster.locality_name_bn = None
-        else:
-            _upgrade_cluster_location(matched_cluster, geo_res)
-
+        max_cls_conf = await _recompute_cluster_consensus(
+            matched_cluster,
+            originals,
+            current_article_id=article.id,
+            current_cls=cls_res,
+            geo_res=geo_res,
+            emb_classifier=emb_classifier,
+        )
         await session.flush()
 
         def _verify_on_join(synth: SummarySynthesisResult) -> None:
@@ -567,8 +915,24 @@ async def _process_single_article(
         )
         return
 
-    parent_cluster_id: UUID | None = await find_parent_cluster(
-        session, vec, article.published_time, geo_res.district_id
+    if match_res.decision == "followup" and match_res.verified_parent_id is not None:
+        parent_cluster_id: UUID | None = match_res.verified_parent_id
+    else:
+        parent_cluster_id = await find_parent_cluster(
+            session,
+            vec,
+            article.published_time,
+            geo_res.district_id,
+            title_embedding=title_vec,
+            extracted_district_ids=geo_res.extracted_district_ids,
+            article_title=title_clean,
+            article_body=article.body_norm,
+            article_language=article.language,
+            body_quality=article.body_quality,
+        )
+
+    initial_mentioned = sorted(
+        {d for d in (*geo_res.extracted_district_ids, geo_res.district_id) if d}
     )
     new_cluster = NewsCluster(
         parent_cluster_id=parent_cluster_id,
@@ -596,6 +960,9 @@ async def _process_single_article(
         source_tier_breakdown={},
         fact_attributions=[],
         centroid_embedding=vec,
+        title_centroid_embedding=title_vec,
+        cluster_languages=[article.language] if article.language else [],
+        mentioned_district_ids=initial_mentioned,
         is_seeded_mock=False,
         current_revision_no=1,
     )
@@ -624,6 +991,319 @@ async def _process_single_article(
     )
 
 
+async def consolidate_recent_clusters(
+    session: AsyncSession,
+    *,
+    gazetteer: GeoGazetteer | None = None,
+    verifier: ClusterPairVerifierProtocol | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
+    lookback_hours: int = 48,
+    reference_time: datetime | None = None,
+    anchor_cluster_ids: Sequence[UUID] | None = None,
+    include_all_active: bool = False,
+) -> int:
+    """Merge converged split non-mock news clusters within lookback_hours.
+
+    For each confirmed merge (older survivor <- newer absorbed):
+    1. Moves NewsArticle.cluster_id and reparents causal child parent_cluster_id.
+    2. Calls record_cluster_merge(session, absorbed.id, survivor.id).
+    3. Emits Contract v2.1 `cluster_removed` for absorbed BEFORE upserting survivor.
+    4. Deletes absorbed cluster, recomputes survivor centroids & B5 consensus, and
+       emits an updated ClusterRevision + outbox upsert on survivor.
+    """
+    cluster_time_expr = func.coalesce(NewsCluster.last_article_time, NewsCluster.published_time)
+    base_conditions = [
+        NewsCluster.is_seeded_mock.is_(False),
+        NewsCluster.content_type == "news",
+        NewsCluster.centroid_embedding.is_not(None),
+    ]
+
+    anchor_set: set[UUID] | None = (
+        set(anchor_cluster_ids) if anchor_cluster_ids is not None else None
+    )
+    if anchor_set is not None and not anchor_set:
+        return 0
+
+    if not include_all_active:
+        if anchor_set is not None:
+            anchor_times = (
+                await session.execute(
+                    select(
+                        func.min(cluster_time_expr),
+                        func.max(cluster_time_expr),
+                    ).where(
+                        NewsCluster.id.in_(anchor_set),
+                        NewsCluster.is_seeded_mock.is_(False),
+                        NewsCluster.content_type == "news",
+                    )
+                )
+            ).first()
+            if anchor_times is None or anchor_times[0] is None or anchor_times[1] is None:
+                return 0
+            min_ts, max_ts = anchor_times[0], anchor_times[1]
+            base_conditions.append(cluster_time_expr >= min_ts - timedelta(hours=lookback_hours))
+            base_conditions.append(cluster_time_expr <= max_ts + timedelta(hours=lookback_hours))
+        elif reference_time is not None:
+            base_conditions.append(
+                cluster_time_expr >= reference_time - timedelta(hours=lookback_hours)
+            )
+            base_conditions.append(
+                cluster_time_expr <= reference_time + timedelta(hours=lookback_hours)
+            )
+        else:
+            cutoff = datetime.now(UTC) - timedelta(hours=lookback_hours)
+            base_conditions.append(
+                or_(cluster_time_expr >= cutoff, NewsCluster.updated_at >= cutoff)
+            )
+
+    stmt = (
+        select(NewsCluster)
+        .where(*base_conditions)
+        .order_by(
+            NewsCluster.published_time.asc(),
+            NewsCluster.created_at.asc(),
+            NewsCluster.id.asc(),
+        )
+    )
+    clusters = list((await session.execute(stmt)).scalars().all())
+    if len(clusters) < 2:
+        return 0
+
+    active_verifier = verifier if verifier is not None else build_pair_verifier()
+    active_gazetteer = gazetteer
+    max_delta_seconds = float(lookback_hours * 3600)
+
+    body_mat = np.stack(
+        [_to_unit_vector(cl.centroid_embedding) for cl in clusters],
+        axis=0,
+    )
+    title_mat = np.stack(
+        [
+            _to_unit_vector(
+                cl.title_centroid_embedding
+                if cl.title_centroid_embedding is not None
+                else cl.centroid_embedding
+            )
+            for cl in clusters
+        ],
+        axis=0,
+    )
+
+    dead_ids: set[UUID] = set()
+    merged_count = 0
+    n = len(clusters)
+
+    for i in range(n):
+        older = clusters[i]
+        if older.id in dead_ids:
+            continue
+        if i + 1 >= n:
+            break
+
+        body_sims = body_mat[i + 1 :] @ body_mat[i]
+        title_sims = title_mat[i + 1 :] @ title_mat[i]
+        best_sims = np.maximum(body_sims, title_sims)
+
+        candidate_indices: list[tuple[float, int]] = []
+        for offset, sim_val in enumerate(best_sims):
+            if float(sim_val) < _CONSOLIDATION_PREFILTER_MIN_COS:
+                continue
+            j = i + 1 + offset
+            newer = clusters[j]
+            if newer.id in dead_ids:
+                continue
+            if anchor_set is not None and older.id not in anchor_set and newer.id not in anchor_set:
+                continue
+            dt_sec = abs((newer.published_time - older.published_time).total_seconds())
+            if dt_sec > max_delta_seconds:
+                continue
+            candidate_indices.append((float(sim_val), j))
+
+        candidate_indices.sort(key=lambda item: item[0], reverse=True)
+
+        for _, j in candidate_indices:
+            newer = clusters[j]
+            if older.id in dead_ids or newer.id in dead_ids:
+                continue
+
+            decision = await evaluate_cluster_consolidation_pair(
+                session,
+                older,
+                newer,
+                verifier=active_verifier,
+            )
+            if decision != "same_event":
+                continue
+
+            absorbed_id = newer.id
+            prev_event_time = older.event_time
+            prev_precision = older.location_precision
+            prev_district_id = older.district_id
+
+            newer_loc_snapshot = (
+                newer.location_precision,
+                newer.district_id,
+                newer.upazila_id,
+                newer.resolved_landmark,
+                newer.geom,
+                newer.locality_name_en,
+                newer.locality_name_bn,
+            )
+            absorbed_evt_bst = (
+                newer.event_time.astimezone(BST)
+                if newer.event_time.tzinfo
+                else newer.event_time.replace(tzinfo=BST)
+            )
+            absorbed_affected_dates = compute_affected_dates(newer.event_time)
+            absorbed_district_id = newer.district_id
+            inherited_parent_id = (
+                newer.parent_cluster_id
+                if (
+                    older.parent_cluster_id is None
+                    and newer.parent_cluster_id is not None
+                    and newer.parent_cluster_id != older.id
+                )
+                else None
+            )
+
+            moved_articles = await list_cluster_articles(
+                session, absorbed_id, include_wire_duplicates=True
+            )
+            moved_original_ids = [
+                art.id for art, _ in moved_articles if not art.is_wire_duplicate
+            ]
+            trigger_ids = moved_original_ids or [art.id for art, _ in moved_articles]
+
+            # 1. Move all articles from absorbed -> survivor.
+            await session.execute(
+                update(NewsArticle)
+                .where(NewsArticle.cluster_id == absorbed_id)
+                .values(cluster_id=older.id)
+                .execution_options(synchronize_session="fetch")
+            )
+
+            # 2. Reparent causal child clusters from absorbed -> survivor (clear non-causal).
+            await session.execute(
+                update(NewsCluster)
+                .where(
+                    NewsCluster.parent_cluster_id == absorbed_id,
+                    NewsCluster.id != older.id,
+                    NewsCluster.published_time >= older.published_time,
+                )
+                .values(parent_cluster_id=older.id)
+                .execution_options(synchronize_session="fetch")
+            )
+            await session.execute(
+                update(NewsCluster)
+                .where(NewsCluster.parent_cluster_id == absorbed_id)
+                .values(parent_cluster_id=None)
+                .execution_options(synchronize_session="fetch")
+            )
+            if older.parent_cluster_id == absorbed_id:
+                older.parent_cluster_id = None
+            elif inherited_parent_id is not None:
+                older.parent_cluster_id = inherited_parent_id
+
+            # 3. Record redirect absorbed -> survivor before deleting absorbed.
+            await record_cluster_merge(session, absorbed_id, older.id)
+
+            # 4. Emit Contract v2.1 cluster_removed for absorbed BEFORE upserting survivor.
+            await insert_outbox_event(
+                session,
+                event_type="cluster_removed",
+                district_id=absorbed_district_id,
+                affected_dates=absorbed_affected_dates,
+                payload={
+                    "id": str(absorbed_id),
+                    "merged_into_id": str(older.id),
+                    "date": absorbed_evt_bst.strftime("%Y-%m-%d"),
+                },
+            )
+
+            # 5. Delete absorbed cluster (revisions cascade; redirects already reparented).
+            await session.delete(newer)
+            await session.flush()
+
+            # 6. Recompute survivor centroids, timestamps, languages, districts, & B5 consensus.
+            originals = await list_cluster_articles(
+                session, older.id, include_wire_duplicates=False
+            )
+            if originals:
+                new_body_centroid = _compute_mean_centroid(
+                    [art.dense_embedding for art, _ in originals]
+                )
+                new_title_centroid = _compute_mean_centroid(
+                    [
+                        art.title_embedding
+                        if art.title_embedding is not None
+                        else art.dense_embedding
+                        for art, _ in originals
+                    ]
+                )
+                if new_body_centroid is not None:
+                    older.centroid_embedding = new_body_centroid
+                    body_mat[i] = _to_unit_vector(new_body_centroid)
+                if new_title_centroid is not None:
+                    older.title_centroid_embedding = new_title_centroid
+                    title_mat[i] = _to_unit_vector(new_title_centroid)
+
+                older.published_time = min(art.published_time for art, _ in originals)
+                older.last_article_time = max(
+                    (art.content_updated_at or art.published_time) for art, _ in originals
+                )
+
+            await _ensure_parent_link_causal(session, older)
+            max_cls_conf = await _recompute_cluster_consensus(
+                older,
+                originals,
+                location_snapshot=newer_loc_snapshot,
+                emb_classifier=emb_classifier,
+            )
+            await session.flush()
+
+            if active_gazetteer is None:
+                active_gazetteer = await GeoGazetteer.from_db(session)
+            rep_lang = older.cluster_languages[0] if older.cluster_languages else "bn"
+
+            def _verify_on_consolidate(
+                synth: SummarySynthesisResult,
+                *,
+                _cluster: NewsCluster = older,
+                _gaz: GeoGazetteer = active_gazetteer,
+                _conf: float = max_cls_conf,
+                _lang: str = rep_lang,
+            ) -> None:
+                apply_llm_low_confidence_verification(
+                    _cluster,
+                    synth,
+                    gazetteer=_gaz,
+                    cls_confidence=_conf,
+                    ambiguous_upazilas=None,
+                    language=_lang,
+                )
+
+            # 7. Append revision & emit upserted event for survivor AFTER cluster_removed.
+            await apply_cluster_summary_and_emit(
+                session,
+                older,
+                trigger_article_ids=trigger_ids,
+                previous_event_time=prev_event_time,
+                previous_location_precision=prev_precision,
+                previous_district_id=prev_district_id,
+                force_revision=True,
+                on_synthesis=_verify_on_consolidate,
+            )
+
+            dead_ids.add(absorbed_id)
+            if anchor_set is not None:
+                anchor_set.add(older.id)
+            merged_count += 1
+
+    if merged_count:
+        logger.info("Consolidated %d split clusters into surviving events.", merged_count)
+    return merged_count
+
+
 async def run_pipeline_once(
     *,
     force_all: bool = False,
@@ -632,11 +1312,15 @@ async def run_pipeline_once(
     embedder: EmbedderProtocol | None = None,
     ner: LocationNerProtocol | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
+    verifier: ClusterPairVerifierProtocol | None = None,
 ) -> dict[str, int]:
-    """Execute one full ingest -> dedup/classify -> batch-embed -> cluster -> summarize pass."""
-    stats = {"ingested": 0, "processed": 0, "failed": 0}
+    """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
+    stats = {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
     active_embedder: EmbedderProtocol = embedder or BgeM3Embedder()
     active_ner: LocationNerProtocol = ner if ner is not None else LazyTransformerLocationNer()
+    active_verifier: ClusterPairVerifierProtocol = (
+        verifier if verifier is not None else build_pair_verifier()
+    )
     active_emb_cls = (
         emb_classifier
         if emb_classifier is not None
@@ -664,7 +1348,7 @@ async def run_pipeline_once(
     async with AsyncSessionLocal() as session:
         gazetteer = await GeoGazetteer.from_db(session)
         pending_stmt = (
-            select(NewsArticle, Outlet.tier)
+            select(NewsArticle, Outlet)
             .join(Outlet, NewsArticle.outlet_id == Outlet.id)
             .where(NewsArticle.pipeline_status.in_(("ingested", "embedded")))
             .order_by(
@@ -675,14 +1359,16 @@ async def run_pipeline_once(
         )
         pending_rows = list((await session.execute(pending_stmt)).all())
         pending_ids = [art.id for art, _ in pending_rows]
-        tier_by_id = {art.id: int(tier) for art, tier in pending_rows}
+        outlet_by_id = {art.id: outlet for art, outlet in pending_rows}
+        tier_by_id = {art.id: int(outlet.tier) for art, outlet in pending_rows}
 
-        # §6: Build one MinHashLSH index over the prior 48h and run wire-dedup + classification
-        # BEFORE batch bge-m3 encoding so wire duplicates & non-news skip expensive embeddings.
+        # §6: Build one outlet-aware MinHashLSH index over the prior 48h and run wire-dedup +
+        # classification BEFORE dual-vector batch encoding so wire dups & non-news skip ML.
         lsh_index = WireDedupIndex()
         pre_cls_by_id: dict[UUID, ClassificationResult] = {}
         pre_dup_of_by_id: dict[UUID, UUID] = {}
         vec_by_id: dict[UUID, list[float]] = {}
+        title_vec_by_id: dict[UUID, list[float]] = {}
 
         if pending_rows:
             earliest_pub = min(art.published_time for art, _ in pending_rows)
@@ -696,6 +1382,11 @@ async def run_pipeline_once(
                     NewsArticle.minhash_sig,
                     NewsArticle.published_time,
                     Outlet.tier,
+                    NewsArticle.outlet_id,
+                    NewsArticle.title_clean_norm,
+                    NewsArticle.title_norm,
+                    NewsArticle.body_quality,
+                    NewsArticle.body_norm,
                 )
                 .join(Outlet, NewsArticle.outlet_id == Outlet.id)
                 .where(
@@ -705,14 +1396,38 @@ async def run_pipeline_once(
                 )
                 .order_by(NewsArticle.published_time.asc(), Outlet.tier.asc())
             )
-            for cand_id, cand_sig, cand_pub, cand_tier in (
-                await session.execute(completed_stmt)
-            ).all():
-                lsh_index.add_article(cand_id, cand_sig, cand_pub, int(cand_tier))
+            for (
+                cand_id,
+                cand_sig,
+                cand_pub,
+                cand_tier,
+                cand_outlet_id,
+                cand_title_clean,
+                cand_title_norm,
+                cand_body_quality,
+                cand_body_norm,
+            ) in (await session.execute(completed_stmt)).all():
+                resolved_cand_title = (
+                    cand_title_clean
+                    or clean_headline_for_matching(cand_title_norm or "")
+                    or ""
+                )
+                lsh_index.add_article(
+                    cand_id,
+                    cand_sig,
+                    cand_pub,
+                    int(cand_tier),
+                    outlet_id=cand_outlet_id,
+                    title_clean_norm=resolved_cand_title,
+                    body_quality=cand_body_quality or "full",
+                    body_norm=cand_body_norm or "",
+                )
 
-            to_encode: list[tuple[UUID, str, str]] = []
+            # (article_id, kind: "both" | "title" | "body", text)
+            encode_jobs: list[tuple[UUID, str, str]] = []
 
-            for art, outlet_tier in pending_rows:
+            for art, outlet in pending_rows:
+                title_clean = _resolve_title_clean_norm(art, outlet)
                 cls_res = await asyncio.to_thread(
                     classify_article,
                     art.title,
@@ -723,33 +1438,80 @@ async def run_pipeline_once(
                 )
                 pre_cls_by_id[art.id] = cls_res
 
-                dup_of_id = await check_wire_duplicate(session, art, lsh_index=lsh_index)
-                if dup_of_id is not None:
-                    while dup_of_id in pre_dup_of_by_id:
-                        dup_of_id = pre_dup_of_by_id[dup_of_id]
-                    pre_dup_of_by_id[art.id] = dup_of_id
+                is_inplace_edit = art.cluster_id is not None and (art.update_count or 0) > 0
+                if not is_inplace_edit:
+                    dup_of_id = await check_wire_duplicate(session, art, lsh_index=lsh_index)
+                    if dup_of_id is not None:
+                        while dup_of_id in pre_dup_of_by_id:
+                            dup_of_id = pre_dup_of_by_id[dup_of_id]
+                        pre_dup_of_by_id[art.id] = dup_of_id
+                        continue
+
+                    lsh_index.add_article(
+                        art.id,
+                        art.minhash_sig,
+                        art.published_time,
+                        int(outlet.tier),
+                        outlet_id=art.outlet_id,
+                        title_clean_norm=title_clean,
+                        body_quality=art.body_quality,
+                        body_norm=art.body_norm,
+                    )
+
+                if cls_res.content_type != "news":
                     continue
 
-                lsh_index.add_article(
-                    art.id, art.minhash_sig, art.published_time, int(outlet_tier)
-                )
-                if cls_res.content_type == "news" and art.dense_embedding is None:
-                    to_encode.append((art.id, art.title_norm, art.body_norm))
+                need_body = is_inplace_edit or art.dense_embedding is None
+                need_title = is_inplace_edit or art.title_embedding is None
+                if not need_body and not need_title:
+                    continue
 
-            # Pre-compute dense embeddings in batches of 32 for eligible original news only
-            to_encode.sort(key=lambda row: len(row[1]) + min(len(row[2]), 1200))
-            if to_encode:
-                logger.info("Batch-encoding %d original news articles...", len(to_encode))
-            for start in range(0, len(to_encode), 32):
-                chunk = to_encode[start : start + 32]
-                texts = [build_embedding_text(row[1], row[2]) for row in chunk]
+                if _should_reuse_title_embedding(
+                    title_clean, art.title_norm, art.body_norm, art.body_quality
+                ):
+                    if need_body and need_title:
+                        encode_jobs.append((art.id, "both", title_clean))
+                    elif need_title and art.dense_embedding is not None:
+                        title_vec_by_id[art.id] = [float(x) for x in art.dense_embedding]
+                    elif need_body and art.title_embedding is not None:
+                        vec_by_id[art.id] = [float(x) for x in art.title_embedding]
+                    else:
+                        encode_jobs.append((art.id, "both", title_clean))
+                else:
+                    if need_title:
+                        encode_jobs.append((art.id, "title", title_clean))
+                    if need_body:
+                        encode_jobs.append(
+                            (art.id, "body", build_embedding_text(title_clean, art.body_norm))
+                        )
+
+            # Pre-compute dual embeddings in length-sorted batches of 32 for original news only
+            encode_jobs.sort(key=lambda item: len(item[2]))
+            if encode_jobs:
+                logger.info(
+                    "Batch-encoding %d embedding inputs for original news...",
+                    len(encode_jobs),
+                )
+            for start in range(0, len(encode_jobs), 32):
+                chunk = encode_jobs[start : start + 32]
+                texts = [row[2] for row in chunk]
                 encoded = await asyncio.to_thread(active_embedder.encode, texts)
-                for row, vec in zip(chunk, encoded, strict=True):
-                    vec_by_id[row[0]] = [float(x) for x in vec]
-            if to_encode:
+                for (art_id, kind, _), vec in zip(chunk, encoded, strict=True):
+                    vec_list = [float(x) for x in vec]
+                    if kind == "both":
+                        vec_by_id[art_id] = vec_list
+                        title_vec_by_id[art_id] = list(vec_list)
+                    elif kind == "title":
+                        title_vec_by_id[art_id] = vec_list
+                    else:
+                        vec_by_id[art_id] = vec_list
+            if encode_jobs:
                 logger.info("Batch encoding complete.")
 
         total_pending = len(pending_ids)
+        touched_cluster_ids: list[UUID] = []
+        seen_touched: set[UUID] = set()
+
         for idx, article_id in enumerate(pending_ids, start=1):
             article = await session.get(NewsArticle, article_id)
             if article is None or article.pipeline_status == "completed":
@@ -762,16 +1524,26 @@ async def run_pipeline_once(
                         gazetteer,
                         active_embedder,
                         precomputed_vec=vec_by_id.get(article_id),
+                        precomputed_title_vec=title_vec_by_id.get(article_id),
                         precomputed_cls=pre_cls_by_id.get(article_id),
                         precomputed_dup_of_id=pre_dup_of_by_id.get(article_id),
                         skip_dup_check=True,
                         lsh_index=lsh_index,
                         ner=active_ner,
                         outlet_tier=tier_by_id.get(article_id),
+                        outlet=outlet_by_id.get(article_id),
                         emb_classifier=active_emb_cls,
+                        verifier=active_verifier,
                     )
                 await session.commit()
                 stats["processed"] += 1
+                if (
+                    article.cluster_id is not None
+                    and article.content_type == "news"
+                    and article.cluster_id not in seen_touched
+                ):
+                    seen_touched.add(article.cluster_id)
+                    touched_cluster_ids.append(article.cluster_id)
                 if idx % 50 == 0 or idx == total_pending:
                     logger.info("Processed %d/%d pending articles...", idx, total_pending)
             except Exception as exc:
@@ -783,6 +1555,21 @@ async def run_pipeline_once(
                         failed_row.pipeline_status = "failed"
                         await err_session.commit()
                 stats["failed"] += 1
+
+        if touched_cluster_ids:
+            try:
+                merged = await consolidate_recent_clusters(
+                    session,
+                    gazetteer=gazetteer,
+                    verifier=active_verifier,
+                    emb_classifier=active_emb_cls,
+                    anchor_cluster_ids=touched_cluster_ids,
+                )
+                await session.commit()
+                stats["consolidated"] = merged
+            except Exception:
+                await session.rollback()
+                logger.exception("End-of-tick cluster consolidation failed.")
 
     logger.info("Worker pass complete: %s", stats)
     return stats

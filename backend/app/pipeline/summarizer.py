@@ -38,6 +38,8 @@ from app.db.repositories import (
     record_llm_usage,
 )
 from app.pipeline.classifier import NEWS_CATEGORIES
+from app.pipeline.ingest import minhash_from_bytes
+from app.pipeline.pair_verifier import extract_significant_numbers
 from app.pipeline.trust_score import count_original_outlets_and_breakdown
 
 logger = logging.getLogger(__name__)
@@ -195,6 +197,117 @@ def _append_citation(sentence: str, outlet_name: str) -> str:
     return f"{stripped} [{outlet_name}]."
 
 
+def _normalize_bst(ts: datetime) -> datetime:
+    """Ensure datetime is timezone-aware in Asia/Dhaka for safe comparisons."""
+    return ts.astimezone(BST) if ts.tzinfo else ts.replace(tzinfo=BST)
+
+
+def _article_recency_key(art: NewsArticle) -> tuple[datetime, int, datetime]:
+    """Order articles by effective update timestamp, update_count, and published_time."""
+    updated_at = getattr(art, "content_updated_at", None)
+    eff = updated_at if isinstance(updated_at, datetime) else art.published_time
+    return (
+        _normalize_bst(eff),
+        int(getattr(art, "update_count", 0) or 0),
+        _normalize_bst(art.published_time),
+    )
+
+
+def _select_summary_sources(
+    originals: Sequence[tuple[NewsArticle, Outlet]],
+    *,
+    max_items: int,
+    is_update: bool = False,
+) -> list[tuple[NewsArticle, Outlet]]:
+    """Select up to max_items originals while guaranteeing the latest update is included."""
+    if not originals:
+        return []
+    ranked = sorted(
+        originals,
+        key=lambda pair: (pair[1].tier, _normalize_bst(pair[0].published_time)),
+    )
+    if len(ranked) <= max_items:
+        return ranked
+
+    selected: list[tuple[NewsArticle, Outlet]] = []
+    selected_ids: set[UUID] = set()
+
+    latest_pair = max(originals, key=lambda pair: _article_recency_key(pair[0]))
+    if is_update or int(getattr(latest_pair[0], "update_count", 0) or 0) > 0:
+        selected.append(latest_pair)
+        selected_ids.add(latest_pair[0].id)
+
+    seen_outlets: set[str] = {pair[1].id for pair in selected}
+    for pair in ranked:
+        if len(selected) >= max_items:
+            break
+        art, outlet = pair
+        if art.id in selected_ids or outlet.id in seen_outlets:
+            continue
+        selected.append(pair)
+        selected_ids.add(art.id)
+        seen_outlets.add(outlet.id)
+
+    # Fill remaining slots with most recent remaining updates first.
+    if len(selected) < max_items:
+        by_recency = sorted(
+            originals,
+            key=lambda pair: _article_recency_key(pair[0]),
+            reverse=True,
+        )
+        for pair in by_recency:
+            if len(selected) >= max_items:
+                break
+            if pair[0].id in selected_ids:
+                continue
+            selected.append(pair)
+            selected_ids.add(pair[0].id)
+
+    return sorted(
+        selected,
+        key=lambda pair: (pair[1].tier, _normalize_bst(pair[0].published_time)),
+    )
+
+
+def _pick_extractive_headline(
+    pairs: Sequence[tuple[NewsArticle, Outlet]],
+    *,
+    is_update: bool,
+) -> str:
+    """Pick top-tier headline, preferring the latest update when cluster is updating."""
+    if not pairs:
+        return ""
+    if is_update:
+        best_tier = min(outlet.tier for _, outlet in pairs)
+        top_tier = [pair for pair in pairs if pair[1].tier == best_tier]
+        latest = max(top_tier, key=lambda pair: _article_recency_key(pair[0]))
+        return latest[0].title
+    return pairs[0][0].title
+
+
+def _safe_minhash_jaccard(sig_a: bytes | None, sig_b: bytes | None) -> float | None:
+    """Compute MinHash Jaccard similarity safely, returning None on missing/invalid bytes."""
+    if not sig_a or not sig_b:
+        return None
+    try:
+        mh_a = minhash_from_bytes(sig_a)
+        mh_b = minhash_from_bytes(sig_b)
+        return float(mh_a.jaccard(mh_b))
+    except Exception:
+        return None
+
+
+def _clean_title_key(art: NewsArticle) -> str:
+    """Return normalized headline key for change comparison."""
+    raw = (
+        getattr(art, "title_clean_norm", None)
+        or getattr(art, "title_norm", None)
+        or art.title
+        or ""
+    )
+    return " ".join(str(raw).strip().lower().split())
+
+
 def synthesize_extractive_fallback(
     articles_with_outlets: Sequence[tuple[NewsArticle, Outlet]],
     *,
@@ -209,21 +322,24 @@ def synthesize_extractive_fallback(
     if not originals:
         originals = list(articles_with_outlets)
 
-    # Sort by tier ASC, published_time ASC and take up to 3 highest-tier articles
-    ranked = sorted(
-        originals,
-        key=lambda pair: (pair[1].tier, pair[0].published_time),
+    selected = _select_summary_sources(originals, max_items=3, is_update=is_update)
+    en_articles = _select_summary_sources(
+        [(a, o) for a, o in originals if a.language == "en"],
+        max_items=3,
+        is_update=is_update,
     )
-    selected = ranked[:3]
-    en_articles = [(a, o) for a, o in ranked if a.language == "en"][:3]
-    bn_articles = [(a, o) for a, o in ranked if a.language == "bn"][:3]
+    bn_articles = _select_summary_sources(
+        [(a, o) for a, o in originals if a.language == "bn"],
+        max_items=3,
+        is_update=is_update,
+    )
 
     # Headline selection (monolingual-safe: fall back to other language if cluster is single-lang)
-    headline_en = (
-        en_articles[0][0].title if en_articles else selected[0][0].title
+    headline_en = _pick_extractive_headline(
+        en_articles if en_articles else selected, is_update=is_update
     )
-    headline_bn = (
-        bn_articles[0][0].title if bn_articles else selected[0][0].title
+    headline_bn = _pick_extractive_headline(
+        bn_articles if bn_articles else selected, is_update=is_update
     )
 
     # Summary EN: English originals first; if Bangla-only, keep original + [outlet.name_en]
@@ -256,11 +372,7 @@ def synthesize_extractive_fallback(
     fact_attributions: list[dict[str, Any]] = []
     for art, outlet in selected:
         verbatim = _first_lead_sentence(art.body, art.title)
-        pub_bst = (
-            art.published_time.astimezone(BST)
-            if art.published_time.tzinfo
-            else art.published_time.replace(tzinfo=BST)
-        )
+        pub_bst = _normalize_bst(art.published_time)
         fact_attributions.append(
             {
                 "claim_en": verbatim,
@@ -282,16 +394,32 @@ def synthesize_extractive_fallback(
         )
 
     outlet_count = len({o.id for _, o in originals})
-    what_changed_en = (
-        f"Updated summary incorporating {outlet_count} original reporting outlets."
-        if is_update
-        else f"Initial report captured from {selected[0][1].name_en}."
-    )
-    what_changed_bn = (
-        f"{outlet_count}টি মূল সংবাদমাধ্যমের তথ্য সমন্বয় করে প্রতিবেদন হালনাগাদ করা হয়েছে।"
-        if is_update
-        else f"{selected[0][1].name_bn}-এর প্রাথমিক প্রতিবেদনের ভিত্তিতে ঘটনাটি নথিভুক্ত হয়েছে।"
-    )
+    if not is_update:
+        what_changed_en = f"Initial report captured from {selected[0][1].name_en}."
+        what_changed_bn = (
+            f"{selected[0][1].name_bn}-এর প্রাথমিক প্রতিবেদনের ভিত্তিতে ঘটনাটি নথিভুক্ত হয়েছে।"
+        )
+    elif outlet_count >= 2:
+        what_changed_en = (
+            f"Updated summary incorporating {outlet_count} original reporting outlets."
+        )
+        what_changed_bn = (
+            f"{outlet_count}টি মূল সংবাদমাধ্যমের তথ্য সমন্বয় করে প্রতিবেদন হালনাগাদ করা হয়েছে।"
+        )
+    elif len(originals) >= 2:
+        what_changed_en = (
+            f"Updated summary incorporating {len(originals)} reports from {selected[0][1].name_en}."
+        )
+        what_changed_bn = (
+            f"{selected[0][1].name_bn}-এর {len(originals)}টি হালনাগাদ প্রতিবেদনের তথ্য "
+            "সমন্বয় করে সারসংক্ষেপ হালনাগাদ করা হয়েছে।"
+        )
+    else:
+        what_changed_en = f"Updated report following in-place edit from {selected[0][1].name_en}."
+        what_changed_bn = (
+            f"{selected[0][1].name_bn}-এর প্রতিবেদনে নতুন তথ্য যুক্ত হওয়ায় "
+            "সারসংক্ষেপ হালনাগাদ করা হয়েছে।"
+        )
 
     return SummarySynthesisResult(
         headline_en=headline_en,
@@ -309,8 +437,11 @@ def has_material_fact_diff(
     cluster: NewsCluster,
     articles_with_outlets: Sequence[tuple[NewsArticle, Outlet]],
     new_breakdown: dict[str, int],
+    *,
+    trigger_article_ids: Sequence[UUID] | None = None,
+    existing_revs: Sequence[ClusterRevision] | None = None,
 ) -> bool:
-    """Return True if cluster needs a new revision (new cluster or new original facts)."""
+    """Return True if cluster needs a new revision (new outlet, in-place edit, or follow-up)."""
     if cluster.current_revision_no < 1 or not cluster.summary_en:
         return True
 
@@ -325,10 +456,68 @@ def has_material_fact_diff(
         for oid in item.get("outlet_ids", []):
             cited_outlets.add(str(oid))
 
-    original_outlets = {
-        art.outlet_id for art, _ in articles_with_outlets if not art.is_wire_duplicate
-    }
-    return bool(original_outlets - cited_outlets)
+    originals = [
+        art for art, _ in articles_with_outlets if not art.is_wire_duplicate
+    ]
+    original_outlets = {art.outlet_id for art in originals}
+    if original_outlets - cited_outlets:
+        return True
+
+    recorded_trigger_ids: set[UUID] = set()
+    if existing_revs:
+        for rev in existing_revs:
+            for tid in rev.trigger_article_ids or ():
+                recorded_trigger_ids.add(tid)
+
+    originals_by_id = {art.id: art for art in originals}
+    if trigger_article_ids is not None:
+        candidates = [
+            originals_by_id[tid]
+            for tid in trigger_article_ids
+            if tid in originals_by_id
+        ]
+    else:
+        candidates = [
+            art
+            for art in originals
+            if art.id not in recorded_trigger_ids
+            or int(getattr(art, "update_count", 0) or 0) > 0
+        ]
+
+    for cand in candidates:
+        # (a) Same-URL in-place edit detected during ingest.
+        if int(getattr(cand, "update_count", 0) or 0) > 0:
+            return True
+
+        # (b) Second+ non-wire article from an already-present outlet not yet in revisions.
+        if cand.id in recorded_trigger_ids:
+            continue
+        same_outlet_priors = [
+            prior
+            for prior in originals
+            if prior.id != cand.id and prior.outlet_id == cand.outlet_id
+        ]
+        if not same_outlet_priors:
+            continue
+
+        sims = [
+            sim
+            for prior in same_outlet_priors
+            if (sim := _safe_minhash_jaccard(cand.minhash_sig, prior.minhash_sig))
+            is not None
+        ]
+        if sims and max(sims) < 0.88:
+            return True
+
+        latest_prior = max(same_outlet_priors, key=_article_recency_key)
+        if _clean_title_key(cand) != _clean_title_key(latest_prior):
+            return True
+        if extract_significant_numbers(cand.title) != extract_significant_numbers(
+            latest_prior.title
+        ):
+            return True
+
+    return False
 
 
 async def _call_llm_summarizer(
@@ -336,6 +525,7 @@ async def _call_llm_summarizer(
     articles_with_outlets: Sequence[tuple[NewsArticle, Outlet]],
     *,
     existing_summary_en: str | None = None,
+    is_update: bool = False,
 ) -> SummarySynthesisResult | None:
     """Call Instructor + LiteLLM with explicit api_key, budget guard, and cost logging."""
     api_key = settings.LLM_API_KEY.strip()
@@ -359,18 +549,25 @@ async def _call_llm_summarizer(
     originals = [
         (a, o) for a, o in articles_with_outlets if not a.is_wire_duplicate
     ]
+    effective_update = is_update or bool(existing_summary_en)
     distinct_outlets = {a.outlet_id for a, _ in originals}
-    if len(distinct_outlets) < 2:
+    if len(distinct_outlets) < 2 and not (effective_update and len(originals) >= 2):
         return None
-    originals = originals[:5]
+
+    originals = _select_summary_sources(
+        originals, max_items=6, is_update=effective_update
+    )
 
     source_blocks = []
-    article_by_outlet: dict[str, tuple[NewsArticle, Outlet]] = {}
+    articles_by_outlet: dict[str, list[tuple[NewsArticle, Outlet]]] = {}
     for art, outlet in originals:
-        article_by_outlet.setdefault(outlet.id, (art, outlet))
+        articles_by_outlet.setdefault(outlet.id, []).append((art, outlet))
+        pub_str = _normalize_bst(art.published_time).isoformat()
+        upd_count = int(getattr(art, "update_count", 0) or 0)
         source_blocks.append(
-            f"- outlet_id: {outlet.id} | name_en: {outlet.name_en} | name_bn: {outlet.name_bn} "
-            f"| tier: {outlet.tier} | lang: {art.language}\n"
+            f"- outlet_id: {outlet.id} | article_id: {art.id} | name_en: {outlet.name_en} "
+            f"| name_bn: {outlet.name_bn} | tier: {outlet.tier} | lang: {art.language} "
+            f"| published: {pub_str} | updates: {upd_count}\n"
             f"  title: {art.title}\n"
             f"  body: {art.body[:1200]}"
         )
@@ -498,19 +695,32 @@ async def _call_llm_summarizer(
 
     fact_attributions: list[dict[str, Any]] = []
     for claim in parsed.claims:
-        valid_oids = [oid for oid in claim.outlet_ids if oid in article_by_outlet]
+        valid_oids = list(
+            dict.fromkeys(
+                oid for oid in claim.outlet_ids if oid in articles_by_outlet
+            )
+        )
         if not valid_oids:
             valid_oids = [originals[0][1].id]
         evidence: list[dict[str, Any]] = []
         for oid in valid_oids:
-            art, outlet = article_by_outlet[oid]
+            outlet_articles = articles_by_outlet[oid]
             raw_quote = claim.supporting_quotes.get(oid, "")
+            chosen_pair: tuple[NewsArticle, Outlet] | None = None
+            if raw_quote:
+                for cand_art, cand_outlet in reversed(outlet_articles):
+                    if raw_quote in cand_art.body:
+                        chosen_pair = (cand_art, cand_outlet)
+                        break
+            if chosen_pair is None:
+                chosen_pair = (
+                    max(outlet_articles, key=lambda pair: _article_recency_key(pair[0]))
+                    if effective_update
+                    else outlet_articles[0]
+                )
+            art, outlet = chosen_pair
             verbatim = _select_verbatim_quote(art.body, raw_quote, art.title)
-            pub_bst = (
-                art.published_time.astimezone(BST)
-                if art.published_time.tzinfo
-                else art.published_time.replace(tzinfo=BST)
-            )
+            pub_bst = _normalize_bst(art.published_time)
             evidence.append(
                 {
                     "article_id": str(art.id),
@@ -533,7 +743,7 @@ async def _call_llm_summarizer(
         )
 
     if not fact_attributions:
-        fallback = synthesize_extractive_fallback(originals, is_update=bool(existing_summary_en))
+        fallback = synthesize_extractive_fallback(originals, is_update=effective_update)
         fact_attributions = fallback.fact_attributions
 
     (
@@ -568,7 +778,10 @@ async def synthesize_cluster_summary(
 ) -> SummarySynthesisResult:
     """Synthesize bilingual summary via LLM if allowed & healthy, else offline fallback."""
     llm_result = await _call_llm_summarizer(
-        session, articles_with_outlets, existing_summary_en=existing_summary_en
+        session,
+        articles_with_outlets,
+        existing_summary_en=existing_summary_en,
+        is_update=is_update,
     )
     if llm_result is not None:
         return llm_result
@@ -729,7 +942,13 @@ async def apply_cluster_summary_and_emit(
     diff_detected = (
         force_revision
         or is_new_cluster
-        or has_material_fact_diff(cluster, articles_with_outlets, breakdown)
+        or has_material_fact_diff(
+            cluster,
+            articles_with_outlets,
+            breakdown,
+            trigger_article_ids=trigger_article_ids,
+            existing_revs=existing_revs,
+        )
     )
 
     cluster.source_tier_breakdown = breakdown

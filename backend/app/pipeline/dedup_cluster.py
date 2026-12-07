@@ -1,8 +1,10 @@
-"""MinHash 48h wire-dedup, BGE-M3 72h cross-lingual clustering, and 30d threading."""
+"""MinHash 48h outlet-aware wire-dedup, BGE-M3 72h dual-vector clustering, and 30d threading."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -16,22 +18,52 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db.models import NewsArticle, NewsCluster, Outlet
 from app.pipeline.ingest import minhash_from_bytes
+from app.pipeline.normalize import clean_headline_for_matching
+from app.pipeline.pair_verifier import (
+    ClusterPairVerifierProtocol,
+    PairContext,
+    PairDecision,
+    build_pair_verifier,
+    compute_anchor_delta,
+    detect_stage_shift,
+    extract_entity_tokens,
+    extract_significant_numbers,
+    has_referral_cue,
+)
 
 WIRE_DEDUP_WINDOW_HOURS = 48
 WIRE_DEDUP_JACCARD_THRESHOLD = 0.75
+WIRE_DEDUP_SAME_OUTLET_JACCARD_THRESHOLD = 0.90
+WIRE_DEDUP_SNIPPET_TITLE_JACCARD_THRESHOLD = 0.80
+WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD = 0.85
+WIRE_DEDUP_SNIPPET_MIN_WORDS = 8
 WIRE_DEDUP_NUM_PERM = 128
 
 CLUSTER_LOOKBACK_HOURS = 72
 CLUSTER_LOOKAHEAD_HOURS = 12
-CLUSTER_MAX_COSINE_DISTANCE = 0.18  # cosine similarity >= 0.82
-CLUSTER_CANDIDATE_LIMIT = 10
+CLUSTER_MAX_COSINE_DISTANCE = 0.18  # legacy single-vector cosine similarity >= 0.82
+CLUSTER_CANDIDATE_LIMIT = 10  # preserved for legacy single-vector contract & tests
+CLUSTER_DUAL_CANDIDATE_LIMIT = 20
+CLUSTER_DUAL_MAX_COSINE_DISTANCE = 0.32  # cosine similarity >= 0.68
+
+CLUSTER_AUTO_MERGE_MONO = 0.80
+CLUSTER_AUTO_MERGE_CROSS = 0.74
+CLUSTER_GREY_ZONE_MONO = 0.74
+CLUSTER_GREY_ZONE_CROSS = 0.68
 
 PARENT_CLUSTER_LOOKBACK_DAYS = 30
-PARENT_MAX_COSINE_DISTANCE = 0.22  # cosine similarity >= 0.78
-
+PARENT_MAX_COSINE_DISTANCE = 0.22  # legacy single-vector cosine similarity >= 0.78
+PARENT_DUAL_MAX_COSINE_DISTANCE = 0.32
+PARENT_CANDIDATE_LIMIT = 20
+PARENT_MIN_SCORE_SAME_GEO_MONO = 0.74
+PARENT_MIN_SCORE_SAME_GEO_CROSS = 0.68
+PARENT_MIN_SCORE_CROSS_GEO_MONO = 0.77
+PARENT_MIN_SCORE_CROSS_GEO_CROSS = 0.71
+DHAKA_DISTRICT_ID = "BD3026"
 
 _VALID_EMBEDDER_BACKENDS = frozenset({"auto", "onnx_int8", "pytorch"})
 ONNX_INT8_MODEL_FILENAME = "model_int8.onnx"
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u0980-\u09FF]+", re.UNICODE)
 
 
 class EmbedderProtocol(Protocol):
@@ -40,6 +72,18 @@ class EmbedderProtocol(Protocol):
     def encode(self, texts: list[str]) -> list[list[float]]:
         """Encode normalized texts into L2-normalized embedding vectors."""
         ...
+
+
+@dataclass(slots=True)
+class ClusterMatchResult:
+    """Detailed result from dual-vector cluster matching and grey-zone verification."""
+
+    cluster: NewsCluster | None
+    decision: PairDecision
+    verified_parent_id: UUID | None = None
+    score: float = 0.0
+    cos_title: float = 0.0
+    cos_body: float = 0.0
 
 
 class BgeM3Embedder:
@@ -185,19 +229,128 @@ def build_embedding_text(title_norm: str, body_norm: str) -> str:
     return f"{title_norm}\n{body_norm[:1200]}"
 
 
+def cosine_similarity(
+    vec_a: Sequence[float] | np.ndarray,
+    vec_b: Sequence[float] | np.ndarray,
+) -> float:
+    """Compute cosine similarity between two dense embedding vectors."""
+    a = np.asarray(vec_a, dtype=np.float64)
+    b = np.asarray(vec_b, dtype=np.float64)
+    if a.size == 0 or b.size == 0 or a.shape != b.shape:
+        return 0.0
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom <= 0.0:
+        return 0.0
+    return float(np.clip(np.dot(a, b) / denom, -1.0, 1.0))
+
+
+def compute_semantic_score(
+    *,
+    cos_body: float,
+    cos_title: float,
+    body_quality: str = "full",
+    body_len: int = 1000,
+) -> float:
+    """Compute snippet-aware dual-vector semantic similarity score."""
+    if body_quality == "snippet" or body_len < 240:
+        return max(cos_title, 0.75 * cos_title + 0.25 * cos_body)
+    return max(0.55 * cos_body + 0.45 * cos_title, cos_body, 0.96 * cos_title)
+
+
+def is_cross_lingual_pair(
+    article_language: str | None,
+    cluster_languages: Sequence[str] | None,
+) -> bool:
+    """Return True when article language is absent from a populated cluster language set."""
+    if not article_language or not cluster_languages:
+        return False
+    return article_language not in cluster_languages
+
+
+def _tokenize_words(text: str) -> list[str]:
+    """Tokenize normalized text into lowercase ASCII/Bangla words."""
+    if not text:
+        return []
+    return [tok.lower() for tok in _WORD_TOKEN_RE.findall(text)]
+
+
+def _word_4grams(words: Sequence[str]) -> frozenset[tuple[str, ...]]:
+    """Build 4-word shingle set for snippet-vs-full containment checks."""
+    if len(words) < 4:
+        return frozenset()
+    return frozenset(tuple(words[i : i + 4]) for i in range(len(words) - 3))
+
+
+def _snippet_vs_full_containment_score(
+    *,
+    title_tokens_a: frozenset[str],
+    body_words_a: Sequence[str],
+    fourgrams_a: frozenset[tuple[str, ...]],
+    body_quality_a: str,
+    title_tokens_b: frozenset[str],
+    body_words_b: Sequence[str],
+    fourgrams_b: frozenset[tuple[str, ...]],
+    body_quality_b: str,
+) -> float | None:
+    """Return containment score (>= 0.85) if snippet-vs-full cross-outlet wire match."""
+    if body_quality_a != "snippet" and body_quality_b != "snippet":
+        return None
+    if not title_tokens_a or not title_tokens_b:
+        return None
+    title_union = title_tokens_a | title_tokens_b
+    if not title_union:
+        return None
+    title_jaccard = len(title_tokens_a & title_tokens_b) / len(title_union)
+    if title_jaccard < WIRE_DEDUP_SNIPPET_TITLE_JACCARD_THRESHOLD:
+        return None
+
+    if body_quality_a == "snippet" and (
+        body_quality_b != "snippet" or len(body_words_a) <= len(body_words_b)
+    ):
+        snip_words, snip_4g, full_4g = body_words_a, fourgrams_a, fourgrams_b
+    else:
+        snip_words, snip_4g, full_4g = body_words_b, fourgrams_b, fourgrams_a
+
+    if len(snip_words) < WIRE_DEDUP_SNIPPET_MIN_WORDS or not snip_4g or not full_4g:
+        return None
+    containment = len(snip_4g & full_4g) / len(snip_4g)
+    if containment >= WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD:
+        return containment
+    return None
+
+
+@dataclass(slots=True)
+class _WireEntry:
+    """Cached metadata for one non-duplicate article in WireDedupIndex."""
+
+    minhash: MinHash
+    published_time: datetime
+    tier: int
+    outlet_id: str | None
+    title_clean_norm: str
+    body_quality: str
+    body_norm: str
+    title_tokens: frozenset[str]
+    body_words: tuple[str, ...]
+    fourgrams: frozenset[tuple[str, ...]]
+
+
 class WireDedupIndex:
-    """In-memory MinHashLSH index for fast 48h wire-duplicate lookups."""
+    """In-memory outlet-aware MinHashLSH + snippet-containment index for 48h wire-dedup."""
 
     def __init__(
         self,
         *,
         threshold: float = WIRE_DEDUP_JACCARD_THRESHOLD,
+        same_outlet_threshold: float = WIRE_DEDUP_SAME_OUTLET_JACCARD_THRESHOLD,
         num_perm: int = WIRE_DEDUP_NUM_PERM,
     ) -> None:
         self.threshold = threshold
+        self.same_outlet_threshold = same_outlet_threshold
         self.num_perm = num_perm
         self._lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
-        self._entries: dict[UUID, tuple[MinHash, datetime, int]] = {}
+        self._entries: dict[UUID, _WireEntry] = {}
+        self._title_token_index: dict[str, set[UUID]] = {}
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -208,13 +361,35 @@ class WireDedupIndex:
         minhash_sig: bytes,
         published_time: datetime,
         tier: int,
+        outlet_id: str | None = None,
+        title_clean_norm: str = "",
+        body_quality: str = "full",
+        body_norm: str = "",
     ) -> None:
-        """Insert a non-duplicate article into the LSH index (idempotent by article_id)."""
+        """Insert a non-duplicate article into the LSH & title indexes (idempotent)."""
         if article_id in self._entries or not minhash_sig:
             return
         cand_mh = minhash_from_bytes(minhash_sig)
         self._lsh.insert(article_id, cand_mh)
-        self._entries[article_id] = (cand_mh, published_time, int(tier))
+
+        title_tokens = frozenset(_tokenize_words(title_clean_norm))
+        body_words = tuple(_tokenize_words(body_norm))
+        fourgrams = _word_4grams(body_words)
+
+        self._entries[article_id] = _WireEntry(
+            minhash=cand_mh,
+            published_time=published_time,
+            tier=int(tier),
+            outlet_id=outlet_id,
+            title_clean_norm=title_clean_norm,
+            body_quality=body_quality or "full",
+            body_norm=body_norm,
+            title_tokens=title_tokens,
+            body_words=body_words,
+            fourgrams=fourgrams,
+        )
+        for tok in title_tokens:
+            self._title_token_index.setdefault(tok, set()).add(article_id)
 
     async def load_recent(self, session: AsyncSession, cutoff: datetime) -> int:
         """Load non-duplicate articles published at or after cutoff into the LSH index."""
@@ -224,6 +399,11 @@ class WireDedupIndex:
                 NewsArticle.minhash_sig,
                 NewsArticle.published_time,
                 Outlet.tier,
+                NewsArticle.outlet_id,
+                NewsArticle.title_clean_norm,
+                NewsArticle.title_norm,
+                NewsArticle.body_quality,
+                NewsArticle.body_norm,
             )
             .join(Outlet, NewsArticle.outlet_id == Outlet.id)
             .where(
@@ -234,39 +414,121 @@ class WireDedupIndex:
         )
         rows = (await session.execute(stmt)).all()
         loaded = 0
-        for cand_id, cand_sig, cand_pub, cand_tier in rows:
+        for row in rows:
+            if len(row) == 4:
+                cand_id, cand_sig, cand_pub, cand_tier = row
+                cand_outlet: str | None = None
+                cand_title_clean = ""
+                cand_quality = "full"
+                cand_body = ""
+            else:
+                (
+                    cand_id,
+                    cand_sig,
+                    cand_pub,
+                    cand_tier,
+                    cand_outlet,
+                    title_clean_norm,
+                    title_norm,
+                    cand_quality,
+                    cand_body,
+                ) = row[:9]
+                cand_title_clean = (
+                    title_clean_norm
+                    or clean_headline_for_matching(title_norm or "")
+                    or ""
+                )
             if cand_id not in self._entries:
-                self.add_article(cand_id, cand_sig, cand_pub, int(cand_tier))
+                self.add_article(
+                    cand_id,
+                    cand_sig,
+                    cand_pub,
+                    int(cand_tier),
+                    outlet_id=cand_outlet,
+                    title_clean_norm=cand_title_clean,
+                    body_quality=cand_quality or "full",
+                    body_norm=cand_body or "",
+                )
                 loaded += 1
         return loaded
 
     def query(self, article: NewsArticle) -> UUID | None:
-        """Return best wire-duplicate match using LSH candidates + exact Jaccard check."""
+        """Return best wire-duplicate match (outlet-aware Jaccard + snippet containment)."""
         if not self._entries or not article.minhash_sig:
             return None
 
         target_mh = minhash_from_bytes(article.minhash_sig)
-        candidate_ids = self._lsh.query(target_mh)
-        if not candidate_ids:
-            return None
-
         cutoff = article.published_time - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
         best_match: tuple[datetime, int, float, UUID] | None = None
 
-        for cand_id in candidate_ids:
+        # 1. MinHash LSH candidate check with outlet-aware thresholds.
+        for cand_id in self._lsh.query(target_mh):
             if cand_id == article.id:
                 continue
             entry = self._entries.get(cand_id)
-            if entry is None:
+            if entry is None or entry.published_time < cutoff:
                 continue
-            cand_mh, cand_pub, cand_tier = entry
-            if cand_pub < cutoff:
-                continue
-            sim = float(target_mh.jaccard(cand_mh))
-            if sim >= self.threshold:
-                candidate_key = (cand_pub, cand_tier, -sim, cand_id)
+            sim = float(target_mh.jaccard(entry.minhash))
+            is_same_outlet = bool(
+                entry.outlet_id
+                and article.outlet_id
+                and entry.outlet_id == article.outlet_id
+            )
+            min_sim = self.same_outlet_threshold if is_same_outlet else self.threshold
+            if sim >= min_sim:
+                candidate_key = (entry.published_time, entry.tier, -sim, cand_id)
                 if best_match is None or candidate_key < best_match:
                     best_match = candidate_key
+
+        # 2. Cross-outlet snippet-vs-full containment check via clean title token index.
+        art_title_clean = (
+            getattr(article, "title_clean_norm", None)
+            or clean_headline_for_matching(article.title or article.title_norm or "")
+        )
+        art_title_tokens = frozenset(_tokenize_words(art_title_clean))
+        if len(art_title_tokens) >= 2 and self._title_token_index:
+            hit_counts: dict[UUID, int] = {}
+            for tok in art_title_tokens:
+                for cid in self._title_token_index.get(tok, ()):
+                    if cid != article.id:
+                        hit_counts[cid] = hit_counts.get(cid, 0) + 1
+
+            art_body_words = tuple(_tokenize_words(article.body_norm or ""))
+            art_4g = _word_4grams(art_body_words)
+            art_quality = getattr(article, "body_quality", "full") or "full"
+
+            for cand_id, hits in hit_counts.items():
+                if hits < 2:
+                    continue
+                entry = self._entries.get(cand_id)
+                if entry is None or entry.published_time < cutoff:
+                    continue
+                # Snippet-vs-full syndication applies only across distinct outlets.
+                if (
+                    entry.outlet_id is not None
+                    and article.outlet_id is not None
+                    and entry.outlet_id == article.outlet_id
+                ):
+                    continue
+                containment = _snippet_vs_full_containment_score(
+                    title_tokens_a=art_title_tokens,
+                    body_words_a=art_body_words,
+                    fourgrams_a=art_4g,
+                    body_quality_a=art_quality,
+                    title_tokens_b=entry.title_tokens,
+                    body_words_b=entry.body_words,
+                    fourgrams_b=entry.fourgrams,
+                    body_quality_b=entry.body_quality,
+                )
+                if containment is not None:
+                    candidate_key = (
+                        entry.published_time,
+                        entry.tier,
+                        -containment,
+                        cand_id,
+                    )
+                    if best_match is None or candidate_key < best_match:
+                        best_match = candidate_key
 
         return best_match[3] if best_match is not None else None
 
@@ -277,7 +539,7 @@ async def check_wire_duplicate(
     *,
     lsh_index: WireDedupIndex | None = None,
 ) -> UUID | None:
-    """Return matched original article ID if Jaccard >= 0.75 over prior 48h."""
+    """Return matched original article ID using outlet-aware 48h wire-dedup rules."""
     if lsh_index is not None:
         return lsh_index.query(article)
 
@@ -288,6 +550,11 @@ async def check_wire_duplicate(
             NewsArticle.minhash_sig,
             NewsArticle.published_time,
             Outlet.tier,
+            NewsArticle.outlet_id,
+            NewsArticle.title_clean_norm,
+            NewsArticle.title_norm,
+            NewsArticle.body_quality,
+            NewsArticle.body_norm,
         )
         .join(Outlet, NewsArticle.outlet_id == Outlet.id)
         .where(
@@ -302,17 +569,385 @@ async def check_wire_duplicate(
         return None
 
     target_mh = minhash_from_bytes(article.minhash_sig)
+    art_title_clean = (
+        getattr(article, "title_clean_norm", None)
+        or clean_headline_for_matching(article.title or article.title_norm or "")
+    )
+    art_title_tokens = frozenset(_tokenize_words(art_title_clean))
+    art_body_words = tuple(_tokenize_words(article.body_norm or ""))
+    art_4g = _word_4grams(art_body_words)
+    art_quality = getattr(article, "body_quality", "full") or "full"
+
     best_match: tuple[datetime, int, float, UUID] | None = None
 
-    for cand_id, cand_sig, cand_pub, cand_tier in rows:
+    for row in rows:
+        if len(row) == 4:
+            cand_id, cand_sig, cand_pub, cand_tier = row
+            cand_outlet: str | None = None
+            cand_title_clean = ""
+            cand_quality = "full"
+            cand_body = ""
+        else:
+            (
+                cand_id,
+                cand_sig,
+                cand_pub,
+                cand_tier,
+                cand_outlet,
+                title_clean_norm,
+                title_norm,
+                cand_quality,
+                cand_body,
+            ) = row[:9]
+            cand_title_clean = (
+                title_clean_norm
+                or clean_headline_for_matching(title_norm or "")
+                or ""
+            )
+
         cand_mh = minhash_from_bytes(cand_sig)
         sim = float(target_mh.jaccard(cand_mh))
-        if sim >= WIRE_DEDUP_JACCARD_THRESHOLD:
-            candidate_key = (cand_pub, cand_tier, -sim, cand_id)
+        is_same_outlet = bool(
+            cand_outlet and article.outlet_id and cand_outlet == article.outlet_id
+        )
+        min_sim = (
+            WIRE_DEDUP_SAME_OUTLET_JACCARD_THRESHOLD
+            if is_same_outlet
+            else WIRE_DEDUP_JACCARD_THRESHOLD
+        )
+        score: float | None = sim if sim >= min_sim else None
+
+        if score is None and not is_same_outlet and (
+            art_quality == "snippet" or cand_quality == "snippet"
+        ):
+            cand_title_tokens = frozenset(_tokenize_words(cand_title_clean))
+            cand_body_words = tuple(_tokenize_words(cand_body or ""))
+            score = _snippet_vs_full_containment_score(
+                title_tokens_a=art_title_tokens,
+                body_words_a=art_body_words,
+                fourgrams_a=art_4g,
+                body_quality_a=art_quality,
+                title_tokens_b=cand_title_tokens,
+                body_words_b=cand_body_words,
+                fourgrams_b=_word_4grams(cand_body_words),
+                body_quality_b=cand_quality or "full",
+            )
+
+        if score is not None:
+            candidate_key = (cand_pub, int(cand_tier), -score, cand_id)
             if best_match is None or candidate_key < best_match:
                 best_match = candidate_key
 
     return best_match[3] if best_match is not None else None
+
+
+def _cluster_representative_text(
+    cluster: NewsCluster,
+    article_language: str | None = None,
+) -> tuple[str, str, str]:
+    """Return representative (title, body, language) from a cluster for lexical verification."""
+    langs = list(getattr(cluster, "cluster_languages", None) or [])
+    hl_en = getattr(cluster, "headline_en", "") or ""
+    hl_bn = getattr(cluster, "headline_bn", "") or ""
+    sum_en = getattr(cluster, "summary_en", "") or ""
+    sum_bn = getattr(cluster, "summary_bn", "") or ""
+
+    if article_language == "bn" and "bn" in langs:
+        return (hl_bn or hl_en, sum_bn or sum_en, "bn")
+    if article_language == "en" and "en" in langs:
+        return (hl_en or hl_bn, sum_en or sum_bn, "en")
+    if "bn" in langs and "en" not in langs:
+        return (hl_bn or hl_en, sum_bn or sum_en, "bn")
+    if "en" in langs and "bn" not in langs:
+        return (hl_en or hl_bn, sum_en or sum_bn, "en")
+    title = hl_bn if (article_language == "bn" and hl_bn) else (hl_en or hl_bn)
+    body = sum_bn if (article_language == "bn" and sum_bn) else (sum_en or sum_bn)
+    rep_lang = langs[0] if langs else ""
+    return (title, body, rep_lang)
+
+
+def _passes_geo_guard(
+    *,
+    primary_district_id: str | None,
+    primary_upazila_id: str | None,
+    extracted_district_ids: Sequence[str],
+    article_title: str,
+    article_body: str,
+    cluster: NewsCluster,
+    cluster_title: str,
+    cluster_body: str,
+    cos_title: float,
+    adj_score: float,
+) -> bool:
+    """Return True if article & cluster pass upazila/district conflict & referral guards."""
+    is_multi_district = len(set(extracted_district_ids)) >= 3
+    upazila_conflict = (
+        primary_upazila_id is not None
+        and cluster.upazila_id is not None
+        and primary_upazila_id != cluster.upazila_id
+    )
+    district_conflict = (
+        not is_multi_district
+        and primary_district_id is not None
+        and cluster.district_id is not None
+        and primary_district_id != cluster.district_id
+    )
+    if not upazila_conflict and not district_conflict:
+        return True
+
+    mentioned_b = set(getattr(cluster, "mentioned_district_ids", None) or [])
+    if cluster.district_id:
+        mentioned_b.add(cluster.district_id)
+    ext_a = set(extracted_district_ids)
+    if primary_district_id:
+        ext_a.add(primary_district_id)
+    shares_mentioned_district = bool(ext_a & mentioned_b)
+
+    referral_relaxed = (
+        shares_mentioned_district
+        and cos_title >= 0.83
+        and (
+            has_referral_cue(article_title, article_body)
+            or has_referral_cue(cluster_title, cluster_body)
+        )
+    )
+    if referral_relaxed:
+        return True
+
+    if upazila_conflict:
+        return adj_score >= 0.88 and not district_conflict
+
+    return False
+
+
+async def find_matching_cluster_detailed(
+    session: AsyncSession,
+    embedding: list[float],
+    published_time: datetime,
+    primary_district_id: str | None,
+    primary_upazila_id: str | None,
+    extracted_district_ids: Sequence[str],
+    *,
+    title_embedding: list[float] | None = None,
+    article_title: str = "",
+    article_body: str = "",
+    article_language: str | None = None,
+    body_quality: str = "full",
+    verifier: ClusterPairVerifierProtocol | None = None,
+) -> ClusterMatchResult:
+    """Dual-vector, snippet- & language-aware cluster matcher with 3-way grey-zone verifier."""
+    window_start = published_time - timedelta(hours=CLUSTER_LOOKBACK_HOURS)
+    window_end = published_time + timedelta(hours=CLUSTER_LOOKAHEAD_HOURS)
+
+    body_dist = NewsCluster.centroid_embedding.cosine_distance(embedding)
+    title_col = getattr(NewsCluster, "title_centroid_embedding", None)
+    if title_embedding is not None and title_col is not None:
+        title_dist = func.coalesce(title_col.cosine_distance(title_embedding), 1.0)
+        min_dist = func.least(body_dist, title_dist)
+    else:
+        min_dist = body_dist
+
+    last_article_col = getattr(NewsCluster, "last_article_time", None)
+    cluster_time_expr = (
+        func.coalesce(last_article_col, NewsCluster.published_time)
+        if last_article_col is not None
+        else NewsCluster.published_time
+    )
+
+    stmt = (
+        select(NewsCluster)
+        .where(
+            NewsCluster.is_seeded_mock.is_(False),
+            NewsCluster.content_type == "news",
+            NewsCluster.centroid_embedding.is_not(None),
+            cluster_time_expr >= window_start,
+            cluster_time_expr <= window_end,
+            min_dist <= CLUSTER_DUAL_MAX_COSINE_DISTANCE,
+        )
+        .order_by(min_dist.asc())
+        .limit(CLUSTER_DUAL_CANDIDATE_LIMIT)
+    )
+    candidates = (await session.execute(stmt)).scalars().all()
+    if not candidates:
+        return ClusterMatchResult(cluster=None, decision="different")
+
+    best_auto: tuple[float, float, float, NewsCluster] | None = None
+    best_followup: tuple[float, float, float, NewsCluster] | None = None
+    grey_candidates: list[
+        tuple[float, float, float, float, NewsCluster, str, str, str]
+    ] = []
+
+    for cluster in candidates:
+        c_body_vec = getattr(cluster, "centroid_embedding", None)
+        cos_body = (
+            cosine_similarity(c_body_vec, embedding)
+            if c_body_vec is not None
+            else 1.0
+        )
+        c_title_vec = getattr(cluster, "title_centroid_embedding", None)
+        if title_embedding is not None and c_title_vec is not None:
+            cos_title = cosine_similarity(c_title_vec, title_embedding)
+        else:
+            cos_title = cos_body
+
+        sem_score = compute_semantic_score(
+            cos_body=cos_body,
+            cos_title=cos_title,
+            body_quality=body_quality,
+            body_len=len(article_body),
+        )
+        is_cross = is_cross_lingual_pair(
+            article_language, getattr(cluster, "cluster_languages", None)
+        )
+        cluster_title, cluster_body, cluster_lang = _cluster_representative_text(
+            cluster, article_language
+        )
+        mentioned_b = list(getattr(cluster, "mentioned_district_ids", None) or [])
+
+        anchor_delta, reaction_mismatch = compute_anchor_delta(
+            title_a=article_title,
+            body_a=article_body,
+            district_a=primary_district_id,
+            extracted_districts_a=extracted_district_ids,
+            title_b=cluster_title,
+            body_b=cluster_body,
+            district_b=cluster.district_id,
+            mentioned_districts_b=mentioned_b,
+        )
+        adj_score = sem_score + anchor_delta
+
+        auto_thresh = CLUSTER_AUTO_MERGE_CROSS if is_cross else CLUSTER_AUTO_MERGE_MONO
+        grey_thresh = CLUSTER_GREY_ZONE_CROSS if is_cross else CLUSTER_GREY_ZONE_MONO
+
+        # Reaction/protest veto: NEVER merge into an incident pin; link as follow-up if causal.
+        if reaction_mismatch:
+            cluster_pub = getattr(cluster, "published_time", None)
+            if (
+                adj_score >= max(0.65, grey_thresh - 0.03)
+                and (cluster_pub is None or cluster_pub <= published_time)
+            ):
+                if best_followup is None or adj_score > best_followup[0]:
+                    best_followup = (adj_score, cos_title, cos_body, cluster)
+            continue
+
+        geo_ok = _passes_geo_guard(
+            primary_district_id=primary_district_id,
+            primary_upazila_id=primary_upazila_id,
+            extracted_district_ids=extracted_district_ids,
+            article_title=article_title,
+            article_body=article_body,
+            cluster=cluster,
+            cluster_title=cluster_title,
+            cluster_body=cluster_body,
+            cos_title=cos_title,
+            adj_score=adj_score,
+        )
+        if not geo_ok:
+            continue
+
+        # Clear stage shift in lower auto-merge band routes through grey-zone verifier.
+        stage_shifted = (
+            adj_score < 0.88
+            and bool(article_title)
+            and bool(cluster_title)
+            and detect_stage_shift(
+                article_title,
+                article_body,
+                published_time,
+                cluster_title,
+                cluster_body,
+                getattr(cluster, "published_time", None),
+            )
+        )
+
+        if adj_score >= auto_thresh and not stage_shifted:
+            if best_auto is None or adj_score > best_auto[0]:
+                best_auto = (adj_score, cos_title, cos_body, cluster)
+        elif adj_score >= grey_thresh:
+            grey_candidates.append(
+                (
+                    adj_score,
+                    sem_score,
+                    cos_title,
+                    cos_body,
+                    cluster,
+                    cluster_title,
+                    cluster_body,
+                    cluster_lang,
+                )
+            )
+
+    if best_auto is not None:
+        score, cos_t, cos_b, winner = best_auto
+        return ClusterMatchResult(
+            cluster=winner,
+            decision="same_event",
+            verified_parent_id=None,
+            score=score,
+            cos_title=cos_t,
+            cos_body=cos_b,
+        )
+
+    if grey_candidates:
+        active_verifier = verifier or build_pair_verifier()
+        grey_candidates.sort(key=lambda item: item[0], reverse=True)
+        for (
+            adj_score,
+            sem_score,
+            cos_t,
+            cos_b,
+            cluster,
+            cluster_title,
+            cluster_body,
+            cluster_lang,
+        ) in grey_candidates[:3]:
+            ctx = PairContext(
+                title_a=article_title,
+                body_a=article_body,
+                lang_a=article_language or "",
+                pub_a=published_time,
+                district_a=primary_district_id,
+                extracted_districts_a=list(extracted_district_ids),
+                title_b=cluster_title,
+                body_b=cluster_body,
+                lang_b=cluster_lang,
+                pub_b=getattr(cluster, "published_time", None),
+                district_b=cluster.district_id,
+                mentioned_districts_b=list(
+                    getattr(cluster, "mentioned_district_ids", None) or []
+                ),
+                cos_title=cos_t,
+                cos_body=cos_b,
+                sem_score=sem_score,
+            )
+            decision = await active_verifier.verify(session, ctx)
+            if decision == "same_event":
+                return ClusterMatchResult(
+                    cluster=cluster,
+                    decision="same_event",
+                    verified_parent_id=None,
+                    score=adj_score,
+                    cos_title=cos_t,
+                    cos_body=cos_b,
+                )
+            if decision == "followup":
+                cluster_pub = getattr(cluster, "published_time", None)
+                if cluster_pub is None or cluster_pub <= published_time:
+                    if best_followup is None or adj_score > best_followup[0]:
+                        best_followup = (adj_score, cos_t, cos_b, cluster)
+
+    if best_followup is not None:
+        score, cos_t, cos_b, parent_cluster = best_followup
+        return ClusterMatchResult(
+            cluster=None,
+            decision="followup",
+            verified_parent_id=parent_cluster.id,
+            score=score,
+            cos_title=cos_t,
+            cos_body=cos_b,
+        )
+
+    return ClusterMatchResult(cluster=None, decision="different")
 
 
 async def find_matching_cluster(
@@ -322,8 +957,41 @@ async def find_matching_cluster(
     primary_district_id: str | None,
     primary_upazila_id: str | None,
     extracted_district_ids: list[str],
+    *,
+    title_embedding: list[float] | None = None,
+    article_title: str | None = None,
+    article_body: str = "",
+    article_language: str | None = None,
+    body_quality: str = "full",
+    verifier: ClusterPairVerifierProtocol | None = None,
 ) -> NewsCluster | None:
-    """Find closest compatible non-mock cluster in [-72h, +12h] with conflict guard."""
+    """Find closest compatible non-mock cluster in [-72h, +12h] with conflict guard.
+
+    Preserves exact legacy single-vector behavior (LIMIT 10) when called with only the
+    original 6 arguments; delegates to dual-vector matching when v2.2 args are supplied.
+    """
+    if (
+        title_embedding is not None
+        or article_title is not None
+        or article_language is not None
+        or verifier is not None
+    ):
+        result = await find_matching_cluster_detailed(
+            session,
+            embedding,
+            published_time,
+            primary_district_id,
+            primary_upazila_id,
+            extracted_district_ids,
+            title_embedding=title_embedding,
+            article_title=article_title or "",
+            article_body=article_body,
+            article_language=article_language,
+            body_quality=body_quality,
+            verifier=verifier,
+        )
+        return result.cluster
+
     window_start = published_time - timedelta(hours=CLUSTER_LOOKBACK_HOURS)
     window_end = published_time + timedelta(hours=CLUSTER_LOOKAHEAD_HOURS)
     distance_expr = NewsCluster.centroid_embedding.cosine_distance(embedding)
@@ -376,30 +1044,266 @@ async def find_parent_cluster(
     embedding: list[float],
     published_time: datetime,
     district_id: str | None,
+    *,
+    title_embedding: list[float] | None = None,
+    extracted_district_ids: Sequence[str] = (),
+    article_title: str = "",
+    article_body: str = "",
+    article_language: str | None = None,
+    body_quality: str = "full",
+    exclude_cluster_id: UUID | None = None,
 ) -> UUID | None:
-    """Find closest non-mock cluster within prior 30d matching district (or National)."""
+    """Find closest causal (published_time <= target) parent cluster within prior 30d."""
     cutoff = published_time - timedelta(days=PARENT_CLUSTER_LOOKBACK_DAYS)
-    distance_expr = NewsCluster.centroid_embedding.cosine_distance(embedding)
+    body_dist = NewsCluster.centroid_embedding.cosine_distance(embedding)
 
-    district_filter = (
-        NewsCluster.district_id.is_(None)
-        if district_id is None
-        else NewsCluster.district_id == district_id
+    use_dual = (
+        title_embedding is not None
+        or bool(extracted_district_ids)
+        or bool(article_title)
+        or article_language is not None
     )
 
-    stmt = (
-        select(NewsCluster.id)
-        .where(
+    if not use_dual:
+        district_filter = (
+            NewsCluster.district_id.is_(None)
+            if district_id is None
+            else NewsCluster.district_id == district_id
+        )
+        conditions = [
             NewsCluster.is_seeded_mock.is_(False),
+            NewsCluster.content_type == "news",
             NewsCluster.centroid_embedding.is_not(None),
             NewsCluster.published_time >= cutoff,
+            NewsCluster.published_time <= published_time,
             district_filter,
-            distance_expr <= PARENT_MAX_COSINE_DISTANCE,
-        )
-        .order_by(distance_expr.asc())
-        .limit(1)
+            body_dist <= PARENT_MAX_COSINE_DISTANCE,
+        ]
+        if exclude_cluster_id is not None:
+            conditions.append(NewsCluster.id != exclude_cluster_id)
+        stmt = select(NewsCluster.id).where(*conditions).order_by(body_dist.asc()).limit(1)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    title_col = getattr(NewsCluster, "title_centroid_embedding", None)
+    if title_embedding is not None and title_col is not None:
+        title_dist = func.coalesce(title_col.cosine_distance(title_embedding), 1.0)
+        min_dist = func.least(body_dist, title_dist)
+    else:
+        min_dist = body_dist
+
+    conditions = [
+        NewsCluster.is_seeded_mock.is_(False),
+        NewsCluster.content_type == "news",
+        NewsCluster.centroid_embedding.is_not(None),
+        NewsCluster.published_time >= cutoff,
+        NewsCluster.published_time <= published_time,
+        min_dist <= PARENT_DUAL_MAX_COSINE_DISTANCE,
+    ]
+    if exclude_cluster_id is not None:
+        conditions.append(NewsCluster.id != exclude_cluster_id)
+
+    stmt = (
+        select(NewsCluster)
+        .where(*conditions)
+        .order_by(min_dist.asc())
+        .limit(PARENT_CANDIDATE_LIMIT)
     )
-    return (await session.execute(stmt)).scalar_one_or_none()
+    candidates = (await session.execute(stmt)).scalars().all()
+    if not candidates:
+        return None
+
+    ext_a = set(extracted_district_ids)
+    if district_id:
+        ext_a.add(district_id)
+    art_ents = extract_entity_tokens(article_title, article_body[:200])
+    art_nums = extract_significant_numbers(f"{article_title} {article_body[:200]}")
+
+    best: tuple[float, UUID] | None = None
+    for cluster in candidates:
+        if exclude_cluster_id is not None and cluster.id == exclude_cluster_id:
+            continue
+        if cluster.published_time > published_time:
+            continue
+
+        c_body_vec = getattr(cluster, "centroid_embedding", None)
+        cos_body = (
+            cosine_similarity(c_body_vec, embedding)
+            if c_body_vec is not None
+            else 0.0
+        )
+        c_title_vec = getattr(cluster, "title_centroid_embedding", None)
+        cos_title = (
+            cosine_similarity(c_title_vec, title_embedding)
+            if (title_embedding is not None and c_title_vec is not None)
+            else cos_body
+        )
+        sem_score = compute_semantic_score(
+            cos_body=cos_body,
+            cos_title=cos_title,
+            body_quality=body_quality,
+            body_len=len(article_body),
+        )
+        is_cross = is_cross_lingual_pair(
+            article_language, getattr(cluster, "cluster_languages", None)
+        )
+
+        # Tier A: Same district or both National.
+        is_same_geo = (district_id is None and cluster.district_id is None) or (
+            district_id is not None and cluster.district_id == district_id
+        )
+        if is_same_geo:
+            min_score = (
+                PARENT_MIN_SCORE_SAME_GEO_CROSS
+                if is_cross
+                else PARENT_MIN_SCORE_SAME_GEO_MONO
+            )
+            if sem_score >= min_score:
+                rank_score = sem_score + 0.03
+                if best is None or rank_score > best[0]:
+                    best = (rank_score, cluster.id)
+            continue
+
+        # Tier B: Cross-district affinity (mentioned district overlap or Dhaka/National follow-up).
+        ment_b = set(getattr(cluster, "mentioned_district_ids", None) or [])
+        if cluster.district_id:
+            ment_b.add(cluster.district_id)
+        district_overlap = bool(ext_a & ment_b)
+        dhaka_or_national_followup = (
+            district_id in (None, DHAKA_DISTRICT_ID)
+            and cluster.district_id is not None
+        )
+        if not (district_overlap or dhaka_or_national_followup):
+            continue
+
+        cluster_title, cluster_body, _ = _cluster_representative_text(
+            cluster, article_language
+        )
+        cand_ents = extract_entity_tokens(cluster_title, cluster_body[:200])
+        cand_nums = extract_significant_numbers(f"{cluster_title} {cluster_body[:200]}")
+        has_shared_anchor = bool(
+            (art_ents & cand_ents)
+            or (art_nums & cand_nums)
+            or (not article_title and district_overlap)
+        )
+        if not has_shared_anchor:
+            continue
+
+        min_score = (
+            PARENT_MIN_SCORE_CROSS_GEO_CROSS
+            if is_cross
+            else PARENT_MIN_SCORE_CROSS_GEO_MONO
+        )
+        if sem_score >= min_score:
+            geo_bonus = 0.01 if district_overlap else 0.0
+            rank_score = sem_score + geo_bonus
+            if best is None or rank_score > best[0]:
+                best = (rank_score, cluster.id)
+
+    return best[1] if best is not None else None
+
+
+async def evaluate_cluster_consolidation_pair(
+    session: AsyncSession | None,
+    older: NewsCluster,
+    newer: NewsCluster,
+    *,
+    verifier: ClusterPairVerifierProtocol | None = None,
+) -> PairDecision:
+    """Evaluate whether two converged clusters (older, newer) represent the same event."""
+    older_body = getattr(older, "centroid_embedding", None)
+    newer_body = getattr(newer, "centroid_embedding", None)
+    if older_body is None or newer_body is None:
+        return "different"
+
+    cos_body = cosine_similarity(older_body, newer_body)
+    older_title_vec = getattr(older, "title_centroid_embedding", None)
+    newer_title_vec = getattr(newer, "title_centroid_embedding", None)
+    cos_title = (
+        cosine_similarity(older_title_vec, newer_title_vec)
+        if (older_title_vec is not None and newer_title_vec is not None)
+        else cos_body
+    )
+    sem_score = compute_semantic_score(
+        cos_body=cos_body,
+        cos_title=cos_title,
+        body_quality="full",
+        body_len=max(len(newer.summary_en or ""), len(newer.summary_bn or ""), 240),
+    )
+
+    langs_older = set(getattr(older, "cluster_languages", None) or [])
+    langs_newer = set(getattr(newer, "cluster_languages", None) or [])
+    is_cross = bool(langs_older and langs_newer and not (langs_older & langs_newer))
+
+    newer_lang = next(iter(langs_newer), "") if langs_newer else ""
+    title_a, body_a, lang_a = _cluster_representative_text(newer, newer_lang or None)
+    title_b, body_b, lang_b = _cluster_representative_text(older, newer_lang or None)
+
+    mentioned_a = list(getattr(newer, "mentioned_district_ids", None) or [])
+    mentioned_b = list(getattr(older, "mentioned_district_ids", None) or [])
+
+    anchor_delta, reaction_mismatch = compute_anchor_delta(
+        title_a=title_a,
+        body_a=body_a,
+        district_a=newer.district_id,
+        extracted_districts_a=mentioned_a,
+        title_b=title_b,
+        body_b=body_b,
+        district_b=older.district_id,
+        mentioned_districts_b=mentioned_b,
+    )
+    if reaction_mismatch:
+        return "followup"
+
+    adj_score = sem_score + anchor_delta
+    if not _passes_geo_guard(
+        primary_district_id=newer.district_id,
+        primary_upazila_id=newer.upazila_id,
+        extracted_district_ids=mentioned_a,
+        article_title=title_a,
+        article_body=body_a,
+        cluster=older,
+        cluster_title=title_b,
+        cluster_body=body_b,
+        cos_title=cos_title,
+        adj_score=adj_score,
+    ):
+        return "different"
+
+    auto_thresh = CLUSTER_AUTO_MERGE_CROSS if is_cross else CLUSTER_AUTO_MERGE_MONO
+    grey_thresh = CLUSTER_GREY_ZONE_CROSS if is_cross else CLUSTER_GREY_ZONE_MONO
+
+    stage_shifted = (
+        adj_score < 0.88
+        and bool(title_a)
+        and bool(title_b)
+        and detect_stage_shift(
+            title_a, body_a, newer.published_time, title_b, body_b, older.published_time
+        )
+    )
+    if adj_score >= auto_thresh and not stage_shifted:
+        return "same_event"
+    if adj_score < grey_thresh:
+        return "different"
+
+    active_verifier = verifier or build_pair_verifier()
+    ctx = PairContext(
+        title_a=title_a,
+        body_a=body_a,
+        lang_a=lang_a,
+        pub_a=newer.published_time,
+        district_a=newer.district_id,
+        extracted_districts_a=mentioned_a,
+        title_b=title_b,
+        body_b=body_b,
+        lang_b=lang_b,
+        pub_b=older.published_time,
+        district_b=older.district_id,
+        mentioned_districts_b=mentioned_b,
+        cos_title=cos_title,
+        cos_body=cos_body,
+        sem_score=sem_score,
+    )
+    return await active_verifier.verify(session, ctx)
 
 
 def update_centroid(
