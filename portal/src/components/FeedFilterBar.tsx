@@ -122,59 +122,73 @@ export function FeedFilterBar({
   );
 
   const selectClass =
-    "w-full rounded-lg border border-[#2d3038] bg-[#111214] px-2.5 py-2 text-xs font-medium text-[#f5f6f8] focus:border-[#2f8be6] focus:outline-none";
+    "w-full rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs font-medium text-[var(--ink-primary)] focus:border-[var(--brand-forest-accent)] focus:outline-none";
 
   return (
-    <section className="rounded-xl border border-[#26282e] bg-[#18191c] p-4 space-y-3.5">
+    <section
+      aria-label={locale === "bn" ? "অনুসন্ধান ও ফিল্টার" : "Search and filters"}
+      className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-4"
+    >
       {/* Hybrid Search Row */}
       <form
         onSubmit={handleSearchSubmit}
+        role="search"
         className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
       >
         <div className="relative flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9aa0aa]" />
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--ink-secondary)]"
+            aria-hidden="true"
+          />
           <input
+            id="filter-search"
             type="search"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder={dict.searchPlaceholder}
-            className="w-full rounded-full border border-[#2d3038] bg-[#111214] py-2 pl-9 pr-3 text-xs sm:text-sm text-[#f5f6f8] placeholder:text-[#6f7682] focus:border-[#2f8be6] focus:outline-none"
+            aria-label={dict.searchPlaceholder}
+            className="w-full rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] py-2 pl-9 pr-3 text-xs sm:text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--brand-forest-accent)] focus:outline-none"
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="submit"
-            className="inline-flex items-center justify-center rounded-full bg-[#f0f1f4] px-4 py-2 text-xs font-bold text-[#111214] hover:bg-white transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center rounded-[var(--radius-sm)] bg-[var(--brand-forest)] px-4 py-2 text-xs font-bold text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)] transition-colors cursor-pointer"
           >
             {dict.searchButton}
           </button>
 
           <button
             type="button"
+            aria-pressed={travelOnly}
             onClick={() => {
               const next = !travelOnly;
               setTravelOnly(next);
               navigateWithFilters({ travelOnly: next });
             }}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
               travelOnly
-                ? "border-[#e2573c] bg-[#e2573c] text-[#111214]"
-                : "border-[#2d3038] bg-[#1c1e22] text-[#d1d5db] hover:border-[#e2573c]/70 hover:text-[#ff8770]"
+                ? "border-[var(--tier-3)] bg-[var(--tier-3)] text-white"
+                : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--tier-3)] hover:text-[var(--tier-3-ink)]"
             }`}
           >
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{dict.travelAlertsOnly}</span>
           </button>
         </div>
       </form>
 
-      {/* Dropdowns Grid */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+      {/* 6-Facet Filter Grid */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <div>
-          <label className="mb-1 block text-[10.5px] font-bold uppercase tracking-wider text-[#9aa0aa]">
+          <label
+            htmlFor="filter-division"
+            className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
+          >
             {dict.divisionLabel}
           </label>
           <select
+            id="filter-division"
             value={divisionId}
             onChange={(e) => handleDivisionChange(e.target.value)}
             className={selectClass}
@@ -189,10 +203,14 @@ export function FeedFilterBar({
         </div>
 
         <div>
-          <label className="mb-1 block text-[10.5px] font-bold uppercase tracking-wider text-[#9aa0aa]">
+          <label
+            htmlFor="filter-district"
+            className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
+          >
             {dict.districtLabel}
           </label>
           <select
+            id="filter-district"
             value={districtId}
             onChange={(e) => {
               const nextDist = e.target.value;
@@ -213,10 +231,14 @@ export function FeedFilterBar({
         </div>
 
         <div>
-          <label className="mb-1 block text-[10.5px] font-bold uppercase tracking-wider text-[#9aa0aa]">
+          <label
+            htmlFor="filter-precision"
+            className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
+          >
             {dict.precisionLabel}
           </label>
           <select
+            id="filter-precision"
             value={precision}
             onChange={(e) => {
               const nextPrec = e.target.value;
@@ -235,10 +257,14 @@ export function FeedFilterBar({
         </div>
 
         <div>
-          <label className="mb-1 block text-[10.5px] font-bold uppercase tracking-wider text-[#9aa0aa]">
+          <label
+            htmlFor="filter-category"
+            className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
+          >
             {dict.categoryLabel}
           </label>
           <select
+            id="filter-category"
             value={category}
             onChange={(e) => {
               const nextCat = e.target.value;
@@ -257,10 +283,14 @@ export function FeedFilterBar({
         </div>
 
         <div>
-          <label className="mb-1 block text-[10.5px] font-bold uppercase tracking-wider text-[#9aa0aa]">
+          <label
+            htmlFor="filter-trust"
+            className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
+          >
             {dict.trustFilterLabel}
           </label>
           <select
+            id="filter-trust"
             value={minTrust}
             onChange={(e) => {
               const nextTrust = e.target.value;
@@ -277,10 +307,14 @@ export function FeedFilterBar({
         </div>
 
         <div>
-          <label className="mb-1 block text-[10.5px] font-bold uppercase tracking-wider text-[#9aa0aa]">
+          <label
+            htmlFor="filter-date"
+            className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
+          >
             {dict.dateLabel}
           </label>
           <input
+            id="filter-date"
             type="date"
             value={date}
             onChange={(e) => {
@@ -288,19 +322,19 @@ export function FeedFilterBar({
               setDate(nextDate);
               navigateWithFilters({ date: nextDate });
             }}
-            className="w-full rounded-lg border border-[#2d3038] bg-[#111214] px-2.5 py-1.5 text-xs font-medium text-[#f5f6f8] focus:border-[#2f8be6] focus:outline-none"
+            className="w-full rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] focus:border-[var(--brand-forest-accent)] focus:outline-none"
           />
         </div>
       </div>
 
       {hasActiveFilters && (
-        <div className="flex justify-end border-t border-[#24262b] pt-2.5">
+        <div className="flex justify-end border-t border-[var(--border-subtle)] pt-2.5">
           <button
             type="button"
             onClick={handleReset}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#9aa0aa] hover:text-[#f5f6f8] cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:underline cursor-pointer"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{dict.resetFilters}</span>
           </button>
         </div>

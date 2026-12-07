@@ -24,11 +24,11 @@ export function ViewOnMapButton({
     cluster.district_id !== null ? dict.viewOnMap : dict.viewNationalOnMap;
 
   const baseStyles =
-    "inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap";
+    "inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] px-3.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap";
   const variantStyles =
     variant === "primary"
-      ? "bg-[#eceae4] text-[#111214] hover:bg-white shadow-xs"
-      : "border border-[#2d3038] bg-[#1b1c20] text-[#f5f6f8] hover:bg-[#222429] hover:border-[#3c404b]";
+      ? "bg-[var(--brand-forest)] text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)]"
+      : "border border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)] hover:text-[var(--brand-forest)]";
 
   return (
     <a
@@ -37,9 +37,16 @@ export function ViewOnMapButton({
       rel="noopener noreferrer"
       className={`${baseStyles} ${variantStyles}`}
     >
-      <MapPin className="h-3.5 w-3.5 text-[#e2573c] shrink-0" />
+      <MapPin
+        className={`h-3.5 w-3.5 shrink-0 ${
+          variant === "primary"
+            ? "text-[var(--rail-ink-secondary)]"
+            : "text-[var(--tier-3)]"
+        }`}
+        aria-hidden="true"
+      />
       <span>{label}</span>
-      <ExternalLink className="h-3 w-3 opacity-60 shrink-0" />
+      <ExternalLink className="h-3 w-3 opacity-70 shrink-0" aria-hidden="true" />
     </a>
   );
 }

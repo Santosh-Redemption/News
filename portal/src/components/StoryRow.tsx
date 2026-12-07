@@ -1,9 +1,9 @@
 import Link from "next/link";
 import { AlertTriangle, MapPin } from "lucide-react";
 import { CATEGORY_LABELS, getDictionary, PRECISION_LABELS } from "@/lib/i18n";
-import { buildMapDeepLink } from "@/lib/mapLink";
+import { buildMapDeepLink, formatDhakaDateTime } from "@/lib/mapLink";
 import { SourceTierBar } from "./SourceTierBar";
-import { StoryThumbnail } from "./StoryThumbnail";
+import { TrustScoreBadge } from "./TrustScoreBadge";
 import type { LanguageCode, NewsPinDetail } from "@/types/contract";
 
 interface StoryRowProps {
@@ -15,6 +15,7 @@ interface StoryRowProps {
 export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
   const dict = getDictionary(locale);
   const headline = locale === "bn" ? item.headline_bn : item.headline_en;
+
   const districtName =
     item.location_precision === "National"
       ? dict.nationalScope
@@ -22,15 +23,13 @@ export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
         PRECISION_LABELS[item.location_precision][locale];
   const upazilaName =
     locale === "bn" ? item.upazila_name_bn : item.upazila_name_en;
-  const locationEyebrow = upazilaName
-    ? `${upazilaName}, ${districtName}`
-    : districtName;
+  const localityName =
+    locale === "bn" ? item.locality_name_bn : item.locality_name_en;
 
-  const leadOutlet = item.sources[0]
-    ? locale === "bn"
-      ? item.sources[0].outlet_name_bn
-      : item.sources[0].outlet_name_en
-    : null;
+  const locationParts = [localityName, upazilaName, districtName].filter(
+    (v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i,
+  );
+  const locationLabel = locationParts.join(", ");
 
   const mapHref = buildMapDeepLink(item);
   const sourceCount =
@@ -39,88 +38,88 @@ export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
       item.source_tier_breakdown.tier2_count +
       item.source_tier_breakdown.tier3_count;
 
+  const mapLabel =
+    item.district_id !== null ? dict.viewOnMap : dict.viewNationalOnMap;
+
   return (
     <article
-      className={`border-b border-[#24262b] ${
+      className={`border-b border-[var(--border-rule)] ${
         compact ? "py-3" : "py-4"
-      } flex items-center justify-between gap-4`}
+      } transition-colors hover:bg-[var(--bg-surface-hover)]/60 -mx-2 px-2 rounded-[var(--radius-xs)]`}
     >
-      <div className="min-w-0 flex-1 space-y-1.5">
-        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#9aa0aa]">
-          <span className="font-medium text-[#b5bac4]">
-            {CATEGORY_LABELS[item.category][locale]}
-          </span>
-          <span className="text-[#4a4f5c]">·</span>
-          <span className="truncate">{locationEyebrow}</span>
-          {item.is_travel_alert && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#e2573c]/15 px-2 py-0.5 text-[10px] font-bold text-[#ff8770] ring-1 ring-inset ring-[#e2573c]/40">
-              <AlertTriangle className="h-2.5 w-2.5" />
-              <span>{dict.travelAlertBadge}</span>
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 space-y-2">
+          <Link href={`/${locale}/cluster/${item.id}`} className="block group">
+            <h3
+              className={`font-editorial ${
+                compact
+                  ? "text-[15px] leading-snug"
+                  : "text-[17px] sm:text-[18.5px] leading-snug"
+              } font-bold text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline transition-colors line-clamp-2`}
+            >
+              {headline}
+            </h3>
+          </Link>
+
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ink-secondary)]">
+            <span className="font-semibold text-[var(--ink-primary)]">
+              {CATEGORY_LABELS[item.category][locale]}
             </span>
-          )}
+            <span className="text-[var(--border-rule)]" aria-hidden="true">·</span>
+            <span className="truncate">{locationLabel}</span>
+            {!compact && (
+              <>
+                <span className="text-[var(--border-rule)]" aria-hidden="true">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--ink-secondary)]">
+                  {formatDhakaDateTime(item.event_time, locale)}
+                </span>
+              </>
+            )}
+            {item.is_travel_alert && (
+              <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--tier-3-ink)]">
+                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{dict.travelAlertBadge}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <SourceTierBar
+              breakdown={item.source_tier_breakdown}
+              locale={locale}
+              variant="mini"
+              trustScore={item.trust_score}
+              sourceCount={sourceCount}
+            />
+
+            <a
+              href={mapHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={mapLabel}
+              aria-label={mapLabel}
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-[var(--radius-xs)] border border-transparent px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--ink-secondary)] hover:border-[var(--border-rule)] hover:bg-[var(--bg-surface)] hover:text-[var(--brand-forest)] transition-colors"
+            >
+              <MapPin className="h-3 w-3 text-[var(--tier-3)] shrink-0" aria-hidden="true" />
+              {!compact && <span className="hidden sm:inline">{dict.viewOnMap}</span>}
+            </a>
+          </div>
         </div>
 
-        <Link href={`/${locale}/cluster/${item.id}`} className="block group">
-          <h3
-            className={`${
-              compact
-                ? "text-[14.5px] leading-snug"
-                : "text-[16px] sm:text-[17px] leading-snug"
-            } font-bold text-[#f5f6f8] group-hover:text-[#66b0ff] transition-colors line-clamp-2`}
-          >
-            {headline}
-          </h3>
-        </Link>
-
-        <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
-          <SourceTierBar
-            breakdown={item.source_tier_breakdown}
-            locale={locale}
-            variant="mini"
-            trustScore={item.trust_score}
-            sourceCount={sourceCount}
-          />
-          <a
-            href={mapHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={
-              item.district_id !== null
-                ? dict.viewOnMap
-                : dict.viewNationalOnMap
-            }
-            aria-label={
-              item.district_id !== null
-                ? dict.viewOnMap
-                : dict.viewNationalOnMap
-            }
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#9aa0aa] hover:bg-[#222429] hover:text-[#f5f6f8] transition-colors"
-          >
-            <MapPin className="h-3 w-3 text-[#e2573c]" />
-          </a>
-        </div>
+        {!compact && (
+          <div className="hidden sm:flex shrink-0 flex-col items-end gap-1.5 pt-0.5">
+            <TrustScoreBadge
+              score={item.trust_score}
+              locale={locale}
+              size="sm"
+              showLabel={false}
+            />
+            <span className="rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--ink-secondary)]">
+              {PRECISION_LABELS[item.location_precision][locale]}
+            </span>
+          </div>
+        )}
       </div>
-
-      {!compact && (
-        <Link
-          href={`/${locale}/cluster/${item.id}`}
-          className="block w-[112px] h-[76px] shrink-0 rounded-lg overflow-hidden border border-[#26282e] hover:border-[#3c404b] transition-colors"
-          tabIndex={-1}
-        >
-          <StoryThumbnail
-            id={item.id}
-            category={item.category}
-            locationPrecision={item.location_precision}
-            districtId={item.district_id}
-            districtName={districtName}
-            leadOutlet={leadOutlet}
-            isTravelAlert={item.is_travel_alert}
-            locale={locale}
-            variant="row"
-            className="w-full h-full"
-          />
-        </Link>
-      )}
     </article>
   );
 }

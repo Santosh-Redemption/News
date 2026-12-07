@@ -1,0 +1,60 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+web
+
+## Users
+
+- **Daily Bangladeshi readers (primary):** Reading in Bangla (`/bn`, default) or English (`/en`) on mobile or desktop to quickly scan verified national and local news, spot coverage blindspots, and check district or travel alerts.
+- **Journalists, researchers, and civic monitors (primary):** Auditing cross-outlet source-tier balance (Tier 1 national record, Tier 2 broadcast/regional, Tier 3 local/online), clicking `[Outlet]` citations to inspect verbatim quotes, tracking append-only story revisions, and checking wire-service duplicate filtering.
+
+## Product Purpose
+
+Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news intelligence portal that turns multi-outlet reporting from 31 Bangladeshi sources into single-event clusters with transparent source-tier credibility, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
+
+## Positioning
+
+Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cross-lingual (`bn` ↔ `en`) event clustering (`BAAI/bge-m3`), deterministic `0–100` source-tier trust scoring, explicit Blindspot detection, click-to-inspect verbatim claim evidence, append-only revision diffs, wire-copy deduplication audits, and exact `Asia/Dhaka` (`BST`) deep links into Bangladesh's 64-district / 507-upazila / 4,540-union interactive map.
+
+## Operating Context
+
+- Standalone `Next.js 16` App Router portal (`news/portal`, port `3001`, `force-dynamic`) consuming the `FastAPI` Contract v2.1 API (`news/backend`, port `8000`) backed by ParadeDB PostgreSQL 17 (`5433`).
+- Paired with sibling Product B (**Aparajeyo Bangla** interactive map at `NEXT_PUBLIC_MAP_BASE_URL`, default `http://localhost:3000`) via strict `Asia/Dhaka` (`BST`) deep links.
+- Bilingual routes: `/` redirects to `/bn`; `/cluster/[id]` redirects to `/bn/cluster/[id]`; primary surfaces are `/[locale]` (default briefing + filtered/search/blindspot/local views) and `/[locale]/cluster/[id]` (story detail + Event Traceback workspace).
+
+## Capabilities and Constraints
+
+- Closed 9-category taxonomy (`transport`, `weather_disaster`, `civic`, `crime`, `economy`, `politics`, `health`, `education`, `other`) plus optional display-only `subcategory`.
+- 4-level Bangladesh geographic precision (`Exact`, `Upazila`, `District-wide`, `National`), plus optional `locality_name_en/bn`, `resolved_landmark`, `coordinates`, `event_time_evidence`, and `is_travel_alert`.
+- Hybrid search & multi-facet filtering (`q`, `division_id`, `district_id`, `upazila_id`, `precision`, `category`, `min_trust_score`, `date`, `travel_alerts_only`, cursor pagination).
+- Interactive Event Traceback: clickable `[Outlet]` citations in `AttributedSummary`, linked `ClaimEvidenceDrawer` with verbatim quotes, `EventEvolutionTimeline` with trust-score deltas and snapshots, `WireAuditSection` separating originals from syndicated duplicates, and multi-day `parent_cluster` / `followup_clusters` story threads.
+- Must preserve Contract v2.1 types (`portal/src/types/contract.ts`, `portal/src/types/trace.ts`), all existing routes/query params, `buildMapDeepLink`, `Asia/Dhaka` (`BST`) time formatting, and resilient API-offline / 404 / empty states.
+- Must never fabricate headlines, quotes, outlets, or commercial claims.
+
+## Brand Commitments
+
+- Name: **Aparajeyo News Intelligence | অপরাজেয় সংবাদ বিশ্লেষণ** (wordmark: `APARAJEYO`), Bangladesh Edition.
+- Visual identity is open for a full redesign through the Impeccable workflow; the previous dark Ground-News-style layout is not binding.
+
+## Evidence on Hand
+
+- 31 verified Bangladeshi outlets (`backend/seed/outlets.json`), HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
+- Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/clusters/:id/trace`).
+- **Absence to respect:** `NewsPinDetail` contains no `image_url` or editorial photography field. The UI must not invent or depend on fake news photos; visual structure comes from real data, typography, source-tier graphics, and geographic metadata.
+
+## Product Principles
+
+- **Provenance over assertion:** Every summarized claim stays one click from its verbatim source quote and original outlet link.
+- **Bilingual parity:** Bangla (`bn`) is a first-class default alongside English (`en`), with intentional bilingual typography and comfortable reading measure.
+- **Coverage transparency:** Source-tier balance (`T1`/`T2`/`T3`), blindspot asymmetry, and wire-duplicate filtering read clearly at a glance without jargon.
+- **Geographic grounding:** Every localized story connects clearly to its Bangladesh division, district, upazila/locality, and live map deep link.
+- **Calm reading under high density:** Scanning 30+ stories and auditing multi-revision forensic tracebacks must stay structured, scannable, and fatigue-free across mobile and desktop.
+
+## Accessibility & Inclusion
+
+- WCAG 2.1 AA contrast (`>= 4.5:1` normal text, `>= 3:1` large text and UI controls) across all tier badges, alerts, and interactive states.
+- Full keyboard navigation, visible focus states, semantic landmarks and heading hierarchy, and non-color-only state cues (icons/labels alongside color).
+- Responsive across mobile (`320px–390px`), tablet (`768px`), and desktop (`1024px–1440px+`).

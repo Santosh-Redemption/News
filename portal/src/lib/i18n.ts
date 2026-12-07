@@ -182,6 +182,40 @@ export interface Dictionary {
   blindspotFeedHeading: string;
   filteredFeedHeading: string;
   wireShort: string;
+  // Story Detail 2-Column Dossier & Research Workbench
+  keyTakeawaysTitle: string;
+  keyTakeawaysHint: string;
+  inlineEvidenceLabel: string;
+  viewAllEvidence: string;
+  tabCoverage: string;
+  tabEvidence: string;
+  tabTimeline: string;
+  coverageSearchPlaceholder: string;
+  filterAll: string;
+  filterOriginal: string;
+  filterWire: string;
+  allTiers: string;
+  allLanguages: string;
+  sortByTier: string;
+  sortChronological: string;
+  showMoreArticles: string;
+  noMatchingArticles: string;
+  showAllRevisions: string;
+  showMilestonesOnly: string;
+  milestonesSummary: string;
+  verbatimMatchesClaim: string;
+  claimEvidenceHeading: string;
+  factSheetTitle: string;
+  coverageSpanLabel: string;
+  languagesLabel: string;
+  credibilityTitle: string;
+  blindspotWarning: string;
+  copyCitationLabel: string;
+  copiedLabel: string;
+  citeMarkdown: string;
+  citeApa: string;
+  citeBibtex: string;
+  citeBrief: string;
 }
 
 const DICTIONARIES: Record<LanguageCode, Dictionary> = {
@@ -301,6 +335,39 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     blindspotFeedHeading: "ব্লাইন্ডস্পট ফিড — সীমিত ও আঞ্চলিক সূত্র",
     filteredFeedHeading: "সংবাদ বিশ্লেষণ ফিড",
     wireShort: "ওয়্যার",
+    keyTakeawaysTitle: "মূল সারসংক্ষেপ ও তথ্যবিন্দু",
+    keyTakeawaysHint: "যেকোনো [সংবাদমাধ্যম] ট্যাগে ক্লিক করে সরাসরি মূল উদ্ধৃতি দেখুন।",
+    inlineEvidenceLabel: "নির্বাচিত মাধ্যমের প্রমাণ",
+    viewAllEvidence: "সব দাবি ও উদ্ধৃতি দেখুন",
+    tabCoverage: "সংবাদ কভারেজ ও শিরোনাম",
+    tabEvidence: "দাবি ও মূল উদ্ধৃতি",
+    tabTimeline: "বিবর্তন টাইমলাইন",
+    coverageSearchPlaceholder: "শিরোনাম বা সংবাদমাধ্যম খুঁজুন...",
+    filterAll: "সব",
+    filterOriginal: "মৌলিক",
+    filterWire: "ওয়্যার কপি",
+    allTiers: "সব স্তর",
+    allLanguages: "সব ভাষা",
+    sortByTier: "স্তর অনুযায়ী",
+    sortChronological: "সময় অনুযায়ী",
+    showMoreArticles: "আরও প্রতিবেদন দেখুন",
+    noMatchingArticles: "বর্তমান ফিল্টার অনুযায়ী কোনো প্রতিবেদন পাওয়া যায়নি।",
+    showAllRevisions: "সব সংশোধন দেখুন",
+    showMilestonesOnly: "শুধু গুরুত্বপূর্ণ ধাপ দেখুন",
+    milestonesSummary: "গুরুত্বপূর্ণ পরিবর্তনসমূহ প্রদর্শিত হচ্ছে",
+    verbatimMatchesClaim: "মূল প্রতিবেদনের হুবহু অংশ",
+    claimEvidenceHeading: "দাবির মূল উদ্ধৃতি",
+    factSheetTitle: "ঘটনার সংক্ষিপ্ত তথ্যপত্র",
+    coverageSpanLabel: "প্রতিবেদন প্রকাশের ব্যাপ্তি",
+    languagesLabel: "ভাষাভিত্তিক কভারেজ",
+    credibilityTitle: "বিশ্বাসযোগ্যতা ও সূত্রের ভারসাম্য",
+    blindspotWarning: "সীমিত সূত্র বা প্রধান জাতীয় মাধ্যমের অনুপস্থিতি — অতিরিক্ত যাচাইসাপেক্ষ।",
+    copyCitationLabel: "তথ্যসূত্র কপি",
+    copiedLabel: "কপি হয়েছে",
+    citeMarkdown: "Markdown লিংক",
+    citeApa: "APA তথ্যসূত্র",
+    citeBibtex: "BibTeX এন্ট্রি",
+    citeBrief: "সংক্ষিপ্ত নোট",
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
@@ -418,6 +485,39 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     blindspotFeedHeading: "Blindspot Feed — Low-Tier & Isolated Coverage",
     filteredFeedHeading: "News Intelligence Feed",
     wireShort: "wire",
+    keyTakeawaysTitle: "Key Takeaways",
+    keyTakeawaysHint: "Click any [Outlet] citation chip to peek at its verbatim quote.",
+    inlineEvidenceLabel: "Source Evidence Peek",
+    viewAllEvidence: "Open full Claims & Evidence tab",
+    tabCoverage: "Coverage & Framing",
+    tabEvidence: "Claims & Evidence",
+    tabTimeline: "Revision Timeline",
+    coverageSearchPlaceholder: "Filter headlines or outlets...",
+    filterAll: "All",
+    filterOriginal: "Original",
+    filterWire: "Wire Copy",
+    allTiers: "All Tiers",
+    allLanguages: "All Languages",
+    sortByTier: "By Tier",
+    sortChronological: "Chronological",
+    showMoreArticles: "Show more articles",
+    noMatchingArticles: "No articles match the active filters.",
+    showAllRevisions: "Show all revisions",
+    showMilestonesOnly: "Milestones only",
+    milestonesSummary: "Showing milestone revisions",
+    verbatimMatchesClaim: "Verbatim excerpt from source article",
+    claimEvidenceHeading: "Supporting Verbatim Evidence",
+    factSheetTitle: "Event Fact Sheet",
+    coverageSpanLabel: "Coverage Span",
+    languagesLabel: "Languages",
+    credibilityTitle: "Credibility & Source Balance",
+    blindspotWarning: "Blindspot signal: limited corroboration or missing Tier-1 national coverage.",
+    copyCitationLabel: "Copy Citation",
+    copiedLabel: "Copied",
+    citeMarkdown: "Markdown Link",
+    citeApa: "APA Citation",
+    citeBibtex: "BibTeX Entry",
+    citeBrief: "Plain Brief",
   },
 };
 

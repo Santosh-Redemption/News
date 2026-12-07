@@ -4,19 +4,20 @@ import {
   AlertTriangle,
   ArrowLeft,
   Clock,
+  EyeOff,
   GitBranch,
+  Languages,
   MapPin,
   ServerOff,
 } from "lucide-react";
-import { EventEvolutionTimeline } from "@/components/EventEvolutionTimeline";
+import { CopyCitationMenu } from "@/components/CopyCitationMenu";
 import { PortalShell } from "@/components/PortalShell";
 import { SourceTierBar } from "@/components/SourceTierBar";
-import { StoryThumbnail } from "@/components/StoryThumbnail";
-import { TracebackWorkspace } from "@/components/TracebackWorkspace";
+import { StoryDossierWorkbench } from "@/components/StoryDossierWorkbench";
 import { TrustScoreBadge } from "@/components/TrustScoreBadge";
 import { ViewOnMapButton } from "@/components/ViewOnMapButton";
-import { WireAuditSection } from "@/components/WireAuditSection";
 import { fetchClusterTrace } from "@/lib/api";
+import { cleanDisplayText } from "@/lib/editorialText";
 import {
   CATEGORY_LABELS,
   getDictionary,
@@ -34,7 +35,7 @@ interface ClusterDetailPageProps {
   params: Promise<{ locale: string; id: string }>;
 }
 
-function RelatedClusterCard({
+function RelatedClusterLink({
   item,
   locale,
   badgeLabel,
@@ -44,7 +45,9 @@ function RelatedClusterCard({
   badgeLabel: string;
 }) {
   const dict = getDictionary(locale);
-  const headline = locale === "bn" ? item.headline_bn : item.headline_en;
+  const headline = cleanDisplayText(
+    locale === "bn" ? item.headline_bn : item.headline_en,
+  );
   const district =
     item.location_precision === "National"
       ? dict.nationalScope
@@ -54,10 +57,13 @@ function RelatedClusterCard({
   return (
     <Link
       href={`/${locale}/cluster/${item.id}`}
-      className="block rounded-xl border border-[#26282e] bg-[#141518] p-4 hover:border-[#2f8be6]/60 hover:bg-[#1b1c20] transition-colors space-y-2"
+      className="block py-3 first:pt-0 last:pb-0 space-y-1.5 group hover:bg-[var(--bg-surface-hover)]/50 -mx-2 px-2 rounded-[var(--radius-xs)] transition-colors"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="rounded bg-[#222429] border border-[#2d3038] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#d5d8df]">
+      <h3 className="font-editorial text-[14.5px] font-bold text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline leading-snug">
+        {headline}
+      </h3>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-bold uppercase tracking-wider text-[var(--ink-primary)]">
           {badgeLabel}
         </span>
         <TrustScoreBadge
@@ -67,12 +73,9 @@ function RelatedClusterCard({
           showLabel={false}
         />
       </div>
-      <h3 className="font-editorial text-sm font-bold text-[#f5f6f8] leading-snug">
-        {headline}
-      </h3>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9aa0aa]">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
         <span>{district}</span>
-        <span className="tabular-nums">
+        <span className="font-mono tabular-nums">
           {formatDhakaDateTime(item.event_time, locale)}
         </span>
       </div>
@@ -98,48 +101,57 @@ export default async function ClusterDetailPage({
       switchHrefBn={`/bn/cluster/${id}`}
       switchHrefEn={`/en/cluster/${id}`}
     >
-      <div className="mx-auto max-w-5xl space-y-6">
-        <div>
-          <Link
-            href={`/${locale}`}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#66b0ff] hover:text-white hover:underline"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{dict.backToFeed}</span>
-          </Link>
-        </div>
-
+      <div className="mx-auto max-w-[1280px] space-y-6">
         {!result.ok ? (
-          result.notFound ? (
-            <div className="rounded-xl border border-[#26282e] bg-[#18191c] p-8 text-center space-y-3">
-              <h2 className="text-lg font-bold text-[#f5f6f8]">
-                {dict.notFoundTitle}
-              </h2>
-              <p className="text-sm text-[#9aa0aa]">{dict.notFoundBody}</p>
-              <div className="pt-2">
-                <Link
-                  href={`/${locale}`}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#f0f1f4] px-4 py-2 text-xs font-bold text-[#111214] hover:bg-white"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>{dict.backToFeed}</span>
-                </Link>
-              </div>
+          <>
+            <div>
+              <Link
+                href={`/${locale}`}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--brand-forest-accent)] hover:text-[var(--brand-forest)] hover:underline"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{dict.backToFeed}</span>
+              </Link>
             </div>
-          ) : (
-            <div className="rounded-xl border border-[#e2573c]/40 bg-[#e2573c]/10 p-6 text-[#f5f6f8]">
-              <div className="flex items-start gap-3">
-                <ServerOff className="mt-0.5 h-5 w-5 shrink-0 text-[#ff8770]" />
-                <div className="space-y-1">
-                  <h2 className="text-base font-bold">{dict.apiOfflineTitle}</h2>
-                  <p className="text-sm text-[#d5d8df]">{dict.apiOfflineBody}</p>
-                  <p className="font-mono text-xs text-[#ff8770] pt-1">
-                    {result.message}
-                  </p>
+
+            {result.notFound ? (
+              <div className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-8 text-center space-y-3">
+                <h1 className="font-editorial text-xl font-bold text-[var(--ink-primary)]">
+                  {dict.notFoundTitle}
+                </h1>
+                <p className="text-sm text-[var(--ink-secondary)]">
+                  {dict.notFoundBody}
+                </p>
+                <div className="pt-2">
+                  <Link
+                    href={`/${locale}`}
+                    className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--brand-forest)] px-4 py-2 text-xs font-bold text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)] transition-colors"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{dict.backToFeed}</span>
+                  </Link>
                 </div>
               </div>
-            </div>
-          )
+            ) : (
+              <div
+                role="alert"
+                className="rounded-[var(--radius-sm)] border border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] p-6 text-[var(--tier-3-ink)]"
+              >
+                <div className="flex items-start gap-3">
+                  <ServerOff className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+                  <div className="space-y-1.5">
+                    <h1 className="font-editorial text-lg font-bold">
+                      {dict.apiOfflineTitle}
+                    </h1>
+                    <p className="text-sm text-[var(--ink-primary)]">
+                      {dict.apiOfflineBody}
+                    </p>
+                    <p className="font-mono text-xs pt-1">{result.message}</p>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         ) : (
           (() => {
             const {
@@ -151,8 +163,9 @@ export default async function ClusterDetailPage({
               followup_clusters,
             } = result.data;
 
-            const headline =
-              locale === "bn" ? cluster.headline_bn : cluster.headline_en;
+            const headline = cleanDisplayText(
+              locale === "bn" ? cluster.headline_bn : cluster.headline_en,
+            );
             const summary =
               locale === "bn" ? cluster.summary_bn : cluster.summary_en;
 
@@ -163,6 +176,11 @@ export default async function ClusterDetailPage({
               if (cluster.resolved_landmark) {
                 locationParts.push(cluster.resolved_landmark);
               }
+              const locality =
+                locale === "bn"
+                  ? cluster.locality_name_bn
+                  : cluster.locality_name_en;
+              if (locality) locationParts.push(locality);
               const upazila =
                 locale === "bn"
                   ? cluster.upazila_name_bn
@@ -175,174 +193,253 @@ export default async function ClusterDetailPage({
               if (district) locationParts.push(district);
             }
 
-            const districtLabel =
-              cluster.location_precision === "National"
-                ? dict.nationalScope
-                : (locale === "bn"
-                    ? cluster.district_name_bn
-                    : cluster.district_name_en) || null;
-            const leadOutlet = cluster.sources[0]
-              ? locale === "bn"
-                ? cluster.sources[0].outlet_name_bn
-                : cluster.sources[0].outlet_name_en
-              : null;
+            const pCodeParts = [cluster.district_id, cluster.upazila_id].filter(
+              Boolean,
+            );
+
+            const isBlindspot =
+              cluster.trust_score < 65 ||
+              cluster.source_tier_breakdown.tier1_count === 0 ||
+              cluster.source_tier_breakdown.unique_original_count <= 1;
+
+            const sortedArticleTimes = [...all_articles]
+              .map((a) => ({
+                raw: a.published_time,
+                ms: new Date(a.published_time).getTime(),
+              }))
+              .filter((t) => !Number.isNaN(t.ms))
+              .sort((a, b) => a.ms - b.ms);
+            const firstReportedIso =
+              sortedArticleTimes[0]?.raw ?? cluster.published_time;
+            const latestReportedIso =
+              sortedArticleTimes[sortedArticleTimes.length - 1]?.raw ??
+              cluster.published_time;
+
+            const bnArticles = all_articles.filter(
+              (a) => a.language === "bn",
+            ).length;
+            const enArticles = all_articles.filter(
+              (a) => a.language === "en",
+            ).length;
 
             return (
               <div className="space-y-6">
-                {/* Story Hero Card */}
-                <section className="overflow-hidden rounded-xl border border-[#26282e] bg-[#18191c]">
-                  <div className="relative h-40 sm:h-52 w-full border-b border-[#26282e]">
-                    <StoryThumbnail
-                      id={cluster.id}
-                      category={cluster.category}
-                      locationPrecision={cluster.location_precision}
-                      districtId={cluster.district_id}
-                      districtName={districtLabel}
-                      leadOutlet={leadOutlet}
-                      isTravelAlert={cluster.is_travel_alert}
-                      locale={locale}
-                      variant="hero"
-                      className="h-full w-full"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-[#18191c] via-[#18191c]/35 to-transparent" />
-                  </div>
+                {/* Top Action Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <Link
+                    href={`/${locale}`}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--brand-forest-accent)] hover:text-[var(--brand-forest)] hover:underline"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{dict.backToFeed}</span>
+                  </Link>
 
-                  <div className="p-5 sm:p-7 space-y-5 -mt-8 relative">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full bg-[#222429] border border-[#2d3038] px-3 py-1 text-xs font-semibold text-[#f5f6f8]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CopyCitationMenu cluster={cluster} locale={locale} />
+                    <ViewOnMapButton
+                      cluster={cluster}
+                      locale={locale}
+                      variant="outline"
+                    />
+                  </div>
+                </div>
+
+                {/* 2-Column Editorial Dossier */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
+                  {/* Main Reading & Research Column (8 cols) */}
+                  <div className="xl:col-span-8 space-y-8">
+                    {/* Story Masthead */}
+                    <header className="space-y-4">
+                      <h1 className="font-editorial text-2xl sm:text-[34px] font-bold leading-[1.2] tracking-[-0.015em] text-[var(--ink-primary)] text-balance">
+                        {headline}
+                      </h1>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                        <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-bold text-[var(--ink-primary)]">
                           {CATEGORY_LABELS[cluster.category][locale]}
                         </span>
-                        <span className="rounded-full border border-[#2d3038] bg-[#141518] px-3 py-1 text-xs font-medium text-[#9aa0aa]">
-                          {PRECISION_LABELS[cluster.location_precision][locale]}
+                        {cluster.subcategory && (
+                          <span className="rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-secondary)]">
+                            {cluster.subcategory}
+                          </span>
+                        )}
+                        <span className="font-medium text-[var(--ink-primary)]">
+                          {locationParts.join(" · ")}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-[11.5px] tabular-nums">
+                          {formatDhakaDateTime(cluster.event_time, locale)}
                         </span>
                         {cluster.is_travel_alert && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-[#e2573c]/45 bg-[#e2573c]/20 px-3 py-1 text-xs font-bold text-[#ff8770]">
-                            <AlertTriangle className="h-3.5 w-3.5" />
+                          <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] px-2 py-0.5 text-[11px] font-bold text-[var(--tier-3-ink)]">
+                            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                             <span>{dict.travelAlertBadge}</span>
                           </span>
                         )}
                       </div>
+                    </header>
 
-                      <div className="flex flex-wrap items-center gap-2.5">
+                    {/* Key Takeaways + Inline Citation Peek + Tabbed Research Workbench */}
+                    <StoryDossierWorkbench
+                      summary={summary}
+                      sources={cluster.sources}
+                      claims={fact_attributions_detailed}
+                      revisions={revisions}
+                      articles={all_articles}
+                      locale={locale}
+                    />
+                  </div>
+
+                  {/* Sticky Context Rail (4 cols) */}
+                  <aside className="xl:col-span-4 xl:sticky xl:top-16 space-y-5">
+                    {/* 1) Credibility & Source Balance Plate */}
+                    <section className="border border-[var(--border-rule)] border-t-2 border-t-[var(--border-strong)] bg-[var(--bg-surface)] p-5 space-y-4">
+                      <div className="space-y-2.5">
+                        <h2 className="font-editorial text-base font-bold text-[var(--ink-primary)]">
+                          {dict.credibilityTitle}
+                        </h2>
                         <TrustScoreBadge
                           score={cluster.trust_score}
                           locale={locale}
-                          size="lg"
+                          size="md"
                         />
+                      </div>
+
+                      {isBlindspot && (
+                        <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] p-3 text-xs leading-relaxed text-[var(--tier-3-ink)]">
+                          <EyeOff className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="font-medium">
+                            {dict.blindspotWarning}
+                          </span>
+                        </div>
+                      )}
+
+                      <SourceTierBar
+                        breakdown={cluster.source_tier_breakdown}
+                        locale={locale}
+                        variant="detailed"
+                        compact
+                      />
+
+                      <div className="pt-1">
                         <ViewOnMapButton
                           cluster={cluster}
                           locale={locale}
                           variant="primary"
                         />
                       </div>
-                    </div>
+                    </section>
 
-                    <h1 className="font-editorial text-2xl font-bold leading-tight text-[#f5f6f8] sm:text-3xl">
-                      {headline}
-                    </h1>
+                    {/* 2) Event Fact Sheet (5W Ledger) */}
+                    <section className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
+                      <h2 className="font-editorial text-base font-bold text-[var(--ink-primary)] border-b border-[var(--border-rule)] pb-2.5">
+                        {dict.factSheetTitle}
+                      </h2>
 
-                    <div className="grid grid-cols-1 gap-3 border-y border-[#24262b] py-3.5 text-xs text-[#9aa0aa] sm:grid-cols-3">
-                      <div className="flex items-start gap-2">
-                        <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#e2573c]" />
-                        <div>
-                          <div className="font-semibold text-[#f5f6f8]">
-                            {dict.locationLabel}
-                          </div>
-                          <div>{locationParts.join(" · ")}</div>
+                      <dl className="divide-y divide-[var(--border-subtle)] text-xs">
+                        <div className="py-2.5 first:pt-0 space-y-0.5">
+                          <dt className="flex items-center gap-1.5 font-bold text-[var(--ink-secondary)]">
+                            <MapPin className="h-3.5 w-3.5 text-[var(--tier-3)]" aria-hidden="true" />
+                            <span>{dict.locationLabel}</span>
+                          </dt>
+                          <dd className="text-[var(--ink-primary)] font-medium pl-5">
+                            {locationParts.join(" · ")}
+                            <span className="ml-1.5 rounded-[var(--radius-xs)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-secondary)]">
+                              {PRECISION_LABELS[cluster.location_precision][locale]}
+                            </span>
+                          </dd>
+                          {pCodeParts.length > 0 && (
+                            <dd className="pl-5 font-mono text-[10.5px] text-[var(--ink-secondary)]">
+                              {pCodeParts.join(" / ")}
+                            </dd>
+                          )}
                         </div>
-                      </div>
 
-                      <div className="flex items-start gap-2">
-                        <Clock className="mt-0.5 h-4 w-4 shrink-0 text-[#2f8be6]" />
-                        <div>
-                          <div className="font-semibold text-[#f5f6f8]">
-                            {dict.eventTimeLabel}
-                          </div>
-                          <div className="tabular-nums text-[#d5d8df]">
+                        <div className="py-2.5 space-y-0.5">
+                          <dt className="flex items-center gap-1.5 font-bold text-[var(--ink-secondary)]">
+                            <Clock className="h-3.5 w-3.5 text-[var(--tier-1)]" aria-hidden="true" />
+                            <span>{dict.eventTimeLabel}</span>
+                          </dt>
+                          <dd className="pl-5 font-mono text-[11.5px] tabular-nums text-[var(--ink-primary)]">
                             {formatDhakaDateTime(cluster.event_time, locale)}
-                          </div>
-                          <div className="text-[11px] text-[#9aa0aa]">
+                          </dd>
+                          <dd className="pl-5 text-[11px] text-[var(--ink-secondary)]">
                             {
                               TIME_CONFIDENCE_LABELS[
                                 cluster.event_time_confidence
                               ][locale]
                             }
-                          </div>
+                            {cluster.event_time_evidence && (
+                              <span className="ml-1 font-mono text-[10.5px]">
+                                (“{cluster.event_time_evidence}”)
+                              </span>
+                            )}
+                          </dd>
                         </div>
-                      </div>
 
-                      <div className="flex items-start gap-2">
-                        <Clock className="mt-0.5 h-4 w-4 shrink-0 text-[#5e6470]" />
-                        <div>
-                          <div className="font-semibold text-[#f5f6f8]">
-                            {dict.publishedTimeLabel}
-                          </div>
-                          <div className="tabular-nums text-[#d5d8df]">
-                            {formatDhakaDateTime(cluster.published_time, locale)}
-                          </div>
+                        <div className="py-2.5 space-y-0.5">
+                          <dt className="flex items-center gap-1.5 font-bold text-[var(--ink-secondary)]">
+                            <Clock className="h-3.5 w-3.5 text-[var(--ink-secondary)]" aria-hidden="true" />
+                            <span>{dict.coverageSpanLabel}</span>
+                          </dt>
+                          <dd className="pl-5 font-mono text-[11px] tabular-nums text-[var(--ink-primary)]">
+                            {formatDhakaDateTime(firstReportedIso, locale)}
+                            {latestReportedIso !== firstReportedIso && (
+                              <>
+                                <span className="mx-1 text-[var(--ink-secondary)]">
+                                  →
+                                </span>
+                                {formatDhakaDateTime(latestReportedIso, locale)}
+                              </>
+                            )}
+                          </dd>
                         </div>
-                      </div>
-                    </div>
 
-                    <SourceTierBar
-                      breakdown={cluster.source_tier_breakdown}
-                      locale={locale}
-                      variant="detailed"
-                    />
-                  </div>
-                </section>
+                        <div className="py-2.5 last:pb-0 space-y-0.5">
+                          <dt className="flex items-center gap-1.5 font-bold text-[var(--ink-secondary)]">
+                            <Languages className="h-3.5 w-3.5 text-[var(--brand-forest-accent)]" aria-hidden="true" />
+                            <span>{dict.languagesLabel}</span>
+                          </dt>
+                          <dd className="pl-5 font-mono text-[11.5px] tabular-nums text-[var(--ink-primary)]">
+                            {bnArticles} বাংলা · {enArticles} EN
+                          </dd>
+                        </div>
+                      </dl>
+                    </section>
 
-                {/* Interactive Attributed Summary + Claim Evidence Drawer */}
-                <TracebackWorkspace
-                  summary={summary}
-                  sources={cluster.sources}
-                  claims={fact_attributions_detailed}
-                  locale={locale}
-                />
+                    {/* 3) Multi-Day Story Thread */}
+                    <section className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
+                      <h2 className="flex items-center gap-2 font-editorial text-base font-bold text-[var(--ink-primary)] border-b border-[var(--border-rule)] pb-2.5">
+                        <GitBranch className="h-4 w-4 text-[var(--brand-forest)]" aria-hidden="true" />
+                        <span>{dict.storyThreadTitle}</span>
+                      </h2>
 
-                {/* Event Evolution Timeline (Revisions 1..N) */}
-                <EventEvolutionTimeline
-                  revisions={revisions}
-                  locale={locale}
-                />
-
-                {/* Wire-Duplicate Audit */}
-                <WireAuditSection articles={all_articles} locale={locale} />
-
-                {/* Multi-Day Story Thread (parent_cluster & followup_clusters) */}
-                <section className="rounded-xl border border-[#26282e] bg-[#18191c] p-5 sm:p-6 space-y-4">
-                  <div className="flex items-center gap-2 border-b border-[#24262b] pb-3">
-                    <GitBranch className="h-5 w-5 text-[#2f8be6]" />
-                    <h2 className="text-lg font-bold text-[#f5f6f8]">
-                      {dict.storyThreadTitle}
-                    </h2>
-                  </div>
-
-                  {!parent_cluster && followup_clusters.length === 0 ? (
-                    <p className="text-sm text-[#9aa0aa]">
-                      {dict.noRelatedClusters}
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      {parent_cluster && (
-                        <RelatedClusterCard
-                          item={parent_cluster}
-                          locale={locale}
-                          badgeLabel={dict.parentClusterLabel}
-                        />
+                      {!parent_cluster && followup_clusters.length === 0 ? (
+                        <p className="text-xs text-[var(--ink-secondary)]">
+                          {dict.noRelatedClusters}
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[var(--border-subtle)]">
+                          {parent_cluster && (
+                            <RelatedClusterLink
+                              item={parent_cluster}
+                              locale={locale}
+                              badgeLabel={dict.parentClusterLabel}
+                            />
+                          )}
+                          {followup_clusters.map((rel) => (
+                            <RelatedClusterLink
+                              key={rel.id}
+                              item={rel}
+                              locale={locale}
+                              badgeLabel={dict.followupClustersLabel}
+                            />
+                          ))}
+                        </div>
                       )}
-                      {followup_clusters.map((rel) => (
-                        <RelatedClusterCard
-                          key={rel.id}
-                          item={rel}
-                          locale={locale}
-                          badgeLabel={dict.followupClustersLabel}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </section>
+                    </section>
+                  </aside>
+                </div>
               </div>
             );
           })()

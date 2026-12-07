@@ -1,0 +1,187 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-07T19:25:00+06:00",
+  "title": "Design System: Aparajeyo News Intelligence Portal",
+  "extensions": {
+    "colorMeta": {
+      "brand-forest": {
+        "role": "primary",
+        "displayName": "Bengal Forest Ink",
+        "canonical": "#0e2b23",
+        "tonalRamp": ["#061410", "#0e2b23", "#145340", "#1f6e56", "#3b8f75", "#76b8a2", "#b7cec6", "#e6f0ec"]
+      },
+      "newsprint-canvas": {
+        "role": "neutral",
+        "displayName": "Warm Newsprint Canvas",
+        "canonical": "#f5f2eb",
+        "tonalRamp": ["#141816", "#3b4440", "#5c655f", "#8e897c", "#b8b1a1", "#d6cfc0", "#ede8dc", "#fcfbf8"]
+      },
+      "tier-1": {
+        "role": "secondary",
+        "displayName": "Tier 1 Record Cobalt",
+        "canonical": "#165b9e",
+        "tonalRamp": ["#092746", "#0f4377", "#165b9e", "#2b74bc", "#5496d6", "#8ab9e6", "#c4ddf5", "#e8f1fa"]
+      },
+      "tier-3": {
+        "role": "tertiary",
+        "displayName": "Press Vermilion",
+        "canonical": "#b93224",
+        "tonalRamp": ["#4c100a", "#8e2116", "#b93224", "#d2493b", "#e17064", "#eda097", "#f7cdc8", "#fcece9"]
+      },
+      "status-verified": {
+        "role": "secondary",
+        "displayName": "Original Reporting Emerald",
+        "canonical": "#0e6648",
+        "tonalRamp": ["#052b1e", "#0a4d36", "#0e6648", "#1a8460", "#40a583", "#7bc4ab", "#b8e1d3", "#e6f4ee"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Editorial Display Serif (Bitter + Tiro Bangla)",
+        "purpose": "Lead Dispatch and Story Dossier H1 headlines."
+      },
+      "headline": {
+        "displayName": "Section Headline Serif",
+        "purpose": "Category Spotlight headers and lead titles."
+      },
+      "title": {
+        "displayName": "Row Title Serif",
+        "purpose": "Scannable StoryRow and Blindspot headlines."
+      },
+      "body": {
+        "displayName": "Reading Sans (Public Sans + Anek Bangla)",
+        "purpose": "Attributed summary prose, quotes, and UI labels within 65–68ch measure."
+      },
+      "label": {
+        "displayName": "Tabular Mono (JetBrains Mono)",
+        "purpose": "BST timestamps, ADM P-codes, and percentage readouts."
+      }
+    },
+    "shadows": [
+      {
+        "name": "mobile-drawer-shadow",
+        "value": "0 12px 32px rgba(14, 43, 35, 0.28)",
+        "purpose": "Separates the slide-over forest-ink navigation drawer on viewports under 1024px."
+      }
+    ],
+    "motion": [
+      {
+        "name": "press-evidence-enter",
+        "value": "240ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Exponential ease-out reveal when switching active claims or outlet filters in ClaimEvidenceDrawer (disabled under prefers-reduced-motion)."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" },
+      { "name": "xl", "value": "1280px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Forest-Ink Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary action button for Map deep links, Search submit, and Local District CTA.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z\"/><circle cx=\"12\" cy=\"10\" r=\"3\"/></svg><span>View on Map</span></button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; gap: 6px; background: var(--brand-forest, #0e2b23); color: var(--rail-ink-primary, #f5f2eb); padding: 8px 16px; border: 1px solid transparent; border-radius: var(--radius-sm, 4px); font-size: 12px; font-weight: 700; cursor: pointer; transition: background-color 150ms ease; } .ds-btn-primary:hover { background: var(--brand-forest-accent, #145340); } .ds-btn-primary:focus-visible { outline: 2px solid var(--brand-forest-accent, #145340); outline-offset: 2px; }"
+    },
+    {
+      "name": "Archival Outline Button",
+      "kind": "button",
+      "refersTo": "button-outline",
+      "description": "Secondary broadsheet action button that inverts to forest-ink on hover.",
+      "html": "<a href=\"#\" class=\"ds-btn-outline\"><span>Explore Map</span><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M15 3h6v6\"/><path d=\"M10 14 21 3\"/><path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\"/></svg></a>",
+      "css": ".ds-btn-outline { display: inline-flex; align-items: center; gap: 6px; background: var(--bg-surface, #fcfbf8); color: var(--ink-primary, #141816); padding: 6px 14px; border: 1px solid var(--border-rule, #d6cfc0); border-radius: var(--radius-sm, 4px); font-size: 12px; font-weight: 700; text-decoration: none; transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease; } .ds-btn-outline:hover { background: var(--brand-forest, #0e2b23); color: var(--rail-ink-primary, #f5f2eb); border-color: var(--brand-forest, #0e2b23); } .ds-btn-outline:focus-visible { outline: 2px solid var(--brand-forest-accent, #145340); outline-offset: 2px; }"
+    },
+    {
+      "name": "Outlet Citation Chip",
+      "kind": "chip",
+      "refersTo": "chip-citation",
+      "description": "Interactive inline [Outlet] provenance chip inside AttributedSummary prose.",
+      "html": "<div style=\"display:flex;gap:8px;flex-wrap:wrap;\"><button type=\"button\" class=\"ds-chip-cite\" aria-pressed=\"false\"><span>bdnews24.com</span><span class=\"ds-chip-tier\">T1</span></button><button type=\"button\" class=\"ds-chip-cite ds-chip-cite-active\" aria-pressed=\"true\"><span>TBS</span><span class=\"ds-chip-tier\">T1</span></button></div>",
+      "css": ".ds-chip-cite { display: inline-flex; align-items: center; gap: 5px; background: var(--tier-1-tint, #e8f1fa); color: var(--tier-1-ink, #0f4377); border: 1px solid rgba(22, 91, 158, 0.4); border-radius: var(--radius-xs, 2px); padding: 2px 7px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease; } .ds-chip-cite:hover { background: var(--brand-forest-tint, #e6f0ec); color: var(--brand-forest, #0e2b23); border-color: var(--brand-forest, #0e2b23); } .ds-chip-tier { background: var(--tier-1, #165b9e); color: #ffffff; border-radius: 1px; padding: 0 4px; font-family: var(--font-mono, monospace); font-size: 10px; font-weight: 700; } .ds-chip-cite-active { background: var(--brand-forest, #0e2b23); color: var(--rail-ink-primary, #f5f2eb); border-color: var(--brand-forest, #0e2b23); } .ds-chip-cite-active .ds-chip-tier { background: var(--bg-canvas, #f5f2eb); color: var(--brand-forest, #0e2b23); }"
+    },
+    {
+      "name": "Archival Dossier Plate",
+      "kind": "card",
+      "refersTo": "plate-dossier",
+      "description": "Sharp-cornered editorial dossier container with a 2px strong top ink rule.",
+      "html": "<article class=\"ds-plate\"><h2 class=\"ds-plate-title\">Lead Verified Dispatch Headline</h2><p class=\"ds-plate-body\">Calm reading summary limited to 68ch on crisp archival paper.</p></article>",
+      "css": ".ds-plate { background: var(--bg-surface, #fcfbf8); color: var(--ink-primary, #141816); border: 1px solid var(--border-rule, #d6cfc0); border-top: 2px solid var(--border-strong, #1d2420); padding: 24px; } .ds-plate-title { margin: 0 0 8px 0; font-family: var(--font-editorial, Georgia, serif); font-size: 22px; font-weight: 700; line-height: 1.25; } .ds-plate-body { margin: 0; color: var(--ink-secondary, #4a524d); font-size: 14px; line-height: 1.65; max-width: 68ch; }"
+    },
+    {
+      "name": "Newsprint Search Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Search and filter field styled on warm newsprint ground.",
+      "html": "<input type=\"search\" class=\"ds-input\" placeholder=\"Search stories, districts, outlets...\" aria-label=\"Search stories\" />",
+      "css": ".ds-input { width: 100%; max-width: 340px; background: var(--bg-canvas, #f5f2eb); color: var(--ink-primary, #141816); border: 1px solid var(--border-rule, #d6cfc0); border-radius: var(--radius-sm, 4px); padding: 8px 12px; font-size: 13px; } .ds-input::placeholder { color: var(--ink-muted, #5c655f); } .ds-input:focus { outline: 2px solid var(--brand-forest-accent, #145340); outline-offset: 2px; border-color: var(--brand-forest-accent, #145340); }"
+    },
+    {
+      "name": "Forest-Ink Navigation Item",
+      "kind": "nav",
+      "description": "Primary rail navigation state inside the Bengal forest-ink sidebar.",
+      "html": "<nav class=\"ds-rail-nav\"><a href=\"#\" class=\"ds-rail-link ds-rail-link-active\" aria-current=\"page\">Briefing</a><a href=\"#\" class=\"ds-rail-link\">Blindspot</a></nav>",
+      "css": ".ds-rail-nav { display: flex; flex-direction: column; gap: 4px; background: var(--bg-rail, #0e2b23); padding: 12px; border-radius: var(--radius-sm, 4px); max-width: 220px; } .ds-rail-link { display: block; padding: 8px 10px; border-radius: var(--radius-sm, 4px); font-size: 13.5px; font-weight: 500; color: var(--rail-ink-secondary, #b7cec6); text-decoration: none; transition: background-color 150ms ease, color 150ms ease; } .ds-rail-link:hover { background: var(--bg-rail-hover, #13332a); color: var(--rail-ink-primary, #f5f2eb); } .ds-rail-link-active { background: var(--bg-rail-elevated, #163b31); color: var(--rail-ink-primary, #f5f2eb); font-weight: 600; box-shadow: inset 0 0 0 1px rgba(183, 206, 198, 0.3); }"
+    },
+    {
+      "name": "Source-Tier Spectrum Bar",
+      "kind": "custom",
+      "description": "Three-segment proportional coverage bar distinguishing Tier 3, Tier 2, and Tier 1 reporting.",
+      "html": "<div class=\"ds-tier-bar\" role=\"img\" aria-label=\"Tier 3: 20%, Tier 2: 30%, Tier 1: 50%\"><div class=\"ds-t3\" style=\"width:20%\">T3 20%</div><div class=\"ds-t2\" style=\"width:30%\">T2 30%</div><div class=\"ds-t1\" style=\"width:50%\">T1 50%</div></div>",
+      "css": ".ds-tier-bar { display: flex; height: 28px; width: 100%; overflow: hidden; border-radius: var(--radius-xs, 2px); background: var(--tier-track, #e3ddd0); box-shadow: inset 0 0 0 1px var(--border-rule, #d6cfc0); font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 600; color: #ffffff; } .ds-t3, .ds-t2, .ds-t1 { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; } .ds-t3 { background: var(--tier-3, #b93224); } .ds-t2 { background: var(--tier-2, #57615d); } .ds-t1 { background: var(--tier-1, #165b9e); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Dhaka Press Dossier & Archival Broadsheet",
+    "overview": "Aparajeyo frames bilingual (Bangla / English) Bangladesh news intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, source-tier ratios, and verbatim provenance carry the visual weight.\n\nEvery surface separates the authoritative frame (forest-ink rail, sticky BST edition bar, double-rule section openers, inked stamps) from the calm reading column (65–68ch prose measure, generous line height, clear hairline dividers). Readers can scan 30+ clustered incidents quickly on the homepage broadsheet, then step into a forensic Event Traceback workspace where clicking any [Outlet] citation isolates its verbatim source quote and revision trail.",
+    "keyCharacteristics": [
+      "Deep Bengal forest-ink persistent rail (244px) paired with warm stone newsprint ground and crisp archival paper surfaces.",
+      "Bilingual typographic pairing matching Tiro Bangla + Bitter editorial serifs with Anek Bangla + Public Sans UI/reading sans and JetBrains Mono BST datelines.",
+      "Broadsheet double-rule section openers (2px strong ink top rule + inner 1px hairline) establishing clear editorial rhythm without card clutter.",
+      "Semantic three-tier source spectrum (Tier 1 Cobalt, Tier 2 Slate, Tier 3 Press Vermilion) paired with Emerald verification stamps and non-color labels.",
+      "Heading-first hierarchy across every story row, blindspot card, and claim inspector, with zero decorative kickers or eyebrows above headings."
+    ],
+    "rules": [
+      {
+        "name": "The Data-Carries-Color Rule",
+        "body": "Saturated cobalt, emerald, and vermilion appear strictly on source-tier data, verification scores, Blindspot indicators, and Travel Alerts; structural chrome stays strictly forest-ink and warm newsprint.",
+        "section": "colors"
+      },
+      {
+        "name": "The Hue-Tinted Rail Rule",
+        "body": "Secondary text inside the forest-ink rail uses sage-tinted #b7cec6, never neutral gray.",
+        "section": "colors"
+      },
+      {
+        "name": "The Heading-First Rule",
+        "body": "Every story row, dispatch plate, blindspot card, and claim item opens directly with its headline or claim text; kickers or eyebrows above headings are banned.",
+        "section": "typography"
+      },
+      {
+        "name": "The Calm Column Rule",
+        "body": "Running summary and evidence prose never exceeds 68ch (max-w-[68ch]) and renders on solid archival paper with zero background patterns.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-Broadsheet Rule",
+        "body": "Static plates, story rows, and audit panels use zero box shadows; separation relies exclusively on paper-vs-newsprint contrast and crisp hairline rules.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do place the headline or claim first inside every card, row, and inspector panel, keeping category, district, and BST timestamps underneath.",
+      "Do preserve max-w-[68ch] measure and 1.75 line-height on attributed summaries and narrative prose for bilingual (bn / en) comfort.",
+      "Do pair every color-encoded trust score, tier badge, and travel alert with explicit text or icons and tabular-nums.",
+      "Do use sharp 0px corners whenever a container carries a 2px top accent rule (border-t-2)."
+    ],
+    "donts": [
+      "Don't add kickers, uppercase category eyebrows, or sequence numbers above headings.",
+      "Don't render synthetic SVG illustrations, decorative grid-line backgrounds, or fake news photography placeholders.",
+      "Don't place rounded corners on containers with thick single-side borders (border-l-4 or border-t-2 on rounded-xl).",
+      "Don't nest bordered cards inside bordered cards; use hairline dividers (#d6cfc0) between sibling entries."
+    ]
+  }
+}

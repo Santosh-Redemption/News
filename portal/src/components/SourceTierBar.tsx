@@ -6,9 +6,7 @@ interface SourceTierBarProps {
   breakdown: SourceTierBreakdown;
   locale: LanguageCode;
   variant?: "mini" | "hero" | "detailed";
-  /** Backward-compatible compact toggle for detailed mode */
   compact?: boolean;
-  /** Optional inline metadata shown beside the mini bar */
   trustScore?: number;
   sourceCount?: number;
 }
@@ -40,31 +38,33 @@ export function SourceTierBar({
     const wireCount = Math.max(0, breakdown.syndicated_duplicate_count);
 
     return (
-      <div className="flex flex-wrap items-center gap-2 text-xs text-[#9aa0aa]">
+      <div className="flex flex-wrap items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
         <div
-          className="flex h-1.5 w-[72px] shrink-0 overflow-hidden rounded-full bg-[#2a2d35]"
+          className="flex h-2 w-[80px] shrink-0 overflow-hidden rounded-[var(--radius-xs)] bg-[var(--tier-track)] ring-1 ring-inset ring-[var(--border-rule)]"
           role="img"
-          aria-label={`Tier 3: ${t3}, Tier 2: ${t2}, Tier 1: ${t1}`}
+          aria-label={`${dict.tier3Short}: ${t3}, ${dict.tier2Short}: ${t2}, ${dict.tier1Short}: ${t1}`}
           title={`${dict.tier3Short}: ${t3} · ${dict.tier2Short}: ${t2} · ${dict.tier1Short}: ${t1}`}
         >
           {w3 > 0 && (
-            <div style={{ width: `${w3}%` }} className="bg-[#e2573c]" />
+            <div style={{ width: `${w3}%` }} className="bg-[var(--tier-3)]" />
           )}
           {w2 > 0 && (
-            <div style={{ width: `${w2}%` }} className="bg-[#5e6470]" />
+            <div style={{ width: `${w2}%` }} className="bg-[var(--tier-2)]" />
           )}
           {w1 > 0 && (
-            <div style={{ width: `${w1}%` }} className="bg-[#2f8be6]" />
+            <div style={{ width: `${w1}%` }} className="bg-[var(--tier-1)]" />
           )}
         </div>
 
-        <span className="tabular-nums text-[11.5px] font-medium text-[#9aa0aa]">
+        <span className="tabular-nums text-[12px] font-medium text-[var(--ink-secondary)]">
           {typeof trustScore === "number" && (
             <>
-              <span className="font-semibold text-[#d5d8df]">
+              <span className="font-semibold text-[var(--ink-primary)]">
                 {Math.round(trustScore)}% {dict.trustWord}
               </span>
-              <span className="mx-1.5 text-[#4a4f5c]">·</span>
+              <span className="mx-1.5 text-[var(--border-rule)]" aria-hidden="true">
+                ·
+              </span>
             </>
           )}
           <span>
@@ -72,7 +72,9 @@ export function SourceTierBar({
           </span>
           {wireCount > 0 && (
             <>
-              <span className="mx-1.5 text-[#4a4f5c]">·</span>
+              <span className="mx-1.5 text-[var(--border-rule)]" aria-hidden="true">
+                ·
+              </span>
               <span>
                 {wireCount} {dict.wireShort}
               </span>
@@ -85,16 +87,16 @@ export function SourceTierBar({
 
   if (variant === "hero") {
     return (
-      <div className="w-full space-y-1.5">
+      <div className="w-full space-y-2">
         <div
-          className="flex h-6 sm:h-7 w-full overflow-hidden rounded-full bg-[#2a2d35] ring-1 ring-inset ring-white/10 text-[11px] font-bold tracking-tight"
+          className="flex h-7 w-full overflow-hidden rounded-[var(--radius-xs)] bg-[var(--tier-track)] ring-1 ring-inset ring-[var(--border-rule)] font-mono text-[11px] font-semibold tracking-tight"
           role="img"
-          aria-label={`Tier 3: ${pct3}%, Tier 2: ${pct2}%, Tier 1: ${pct1}%`}
+          aria-label={`${dict.tier3Short}: ${pct3}%, ${dict.tier2Short}: ${pct2}%, ${dict.tier1Short}: ${pct1}%`}
         >
           {w3 > 0 && (
             <div
               style={{ width: `${w3}%` }}
-              className="flex items-center justify-center bg-[#e2573c] px-1.5 text-[#111214] whitespace-nowrap overflow-hidden"
+              className="flex items-center justify-center bg-[var(--tier-3)] px-2 text-white whitespace-nowrap overflow-hidden"
               title={`${dict.tier3Short}: ${t3} (${pct3}%)`}
             >
               {w3 >= 16 ? `T3 ${pct3}%` : w3 >= 9 ? `${pct3}%` : null}
@@ -103,7 +105,7 @@ export function SourceTierBar({
           {w2 > 0 && (
             <div
               style={{ width: `${w2}%` }}
-              className="flex items-center justify-center bg-[#5e6470] px-1.5 text-[#f5f6f8] whitespace-nowrap overflow-hidden"
+              className="flex items-center justify-center bg-[var(--tier-2)] px-2 text-white whitespace-nowrap overflow-hidden"
               title={`${dict.tier2Short}: ${t2} (${pct2}%)`}
             >
               {w2 >= 16 ? `T2 ${pct2}%` : w2 >= 9 ? `${pct2}%` : null}
@@ -112,12 +114,41 @@ export function SourceTierBar({
           {w1 > 0 && (
             <div
               style={{ width: `${w1}%` }}
-              className="flex items-center justify-center bg-[#2f8be6] px-1.5 text-[#f5f6f8] whitespace-nowrap overflow-hidden"
+              className="flex items-center justify-center bg-[var(--tier-1)] px-2 text-white whitespace-nowrap overflow-hidden"
               title={`${dict.tier1Short}: ${t1} (${pct1}%)`}
             >
               {w1 >= 16 ? `T1 ${pct1}%` : w1 >= 9 ? `${pct1}%` : null}
             </div>
           )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--ink-secondary)]">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--tier-1)]" aria-hidden="true" />
+            <span>
+              {dict.tier1Short}:{" "}
+              <strong className="tabular-nums text-[var(--ink-primary)]">{t1}</strong>
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--tier-2)]" aria-hidden="true" />
+            <span>
+              {dict.tier2Short}:{" "}
+              <strong className="tabular-nums text-[var(--ink-primary)]">{t2}</strong>
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--tier-3)]" aria-hidden="true" />
+            <span>
+              {dict.tier3Short}:{" "}
+              <strong className="tabular-nums text-[var(--ink-primary)]">{t3}</strong>
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-verified-ink)] sm:ml-auto">
+            <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="tabular-nums">{breakdown.unique_original_count}</span>
+            <span>{dict.originalSources}</span>
+          </span>
         </div>
       </div>
     );
@@ -127,68 +158,68 @@ export function SourceTierBar({
   return (
     <div className={compact ? "space-y-2" : "space-y-3"}>
       <div
-        className="flex h-2.5 w-full overflow-hidden rounded-full bg-[#2a2d35] ring-1 ring-inset ring-[#323642]"
+        className="flex h-2.5 w-full overflow-hidden rounded-[var(--radius-xs)] bg-[var(--tier-track)] ring-1 ring-inset ring-[var(--border-rule)]"
         role="img"
-        aria-label={`Tier 3: ${t3}, Tier 2: ${t2}, Tier 1: ${t1}`}
+        aria-label={`${dict.tier3Short}: ${t3}, ${dict.tier2Short}: ${t2}, ${dict.tier1Short}: ${t1}`}
       >
         {w3 > 0 && (
           <div
             style={{ width: `${w3}%` }}
-            className="bg-[#e2573c] transition-all"
+            className="bg-[var(--tier-3)] transition-all"
             title={`${dict.tier3Short}: ${t3}`}
           />
         )}
         {w2 > 0 && (
           <div
             style={{ width: `${w2}%` }}
-            className="bg-[#5e6470] transition-all"
+            className="bg-[var(--tier-2)] transition-all"
             title={`${dict.tier2Short}: ${t2}`}
           />
         )}
         {w1 > 0 && (
           <div
             style={{ width: `${w1}%` }}
-            className="bg-[#2f8be6] transition-all"
+            className="bg-[var(--tier-1)] transition-all"
             title={`${dict.tier1Short}: ${t1}`}
           />
         )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs text-[#9aa0aa]">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs text-[var(--ink-secondary)]">
         <div className="flex flex-wrap items-center gap-3.5">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#e2573c]" />
+            <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--tier-3)]" aria-hidden="true" />
             <span>
               {dict.tier3Short}:{" "}
-              <strong className="tabular-nums text-[#f5f6f8]">{t3}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{t3}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#5e6470]" />
+            <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--tier-2)]" aria-hidden="true" />
             <span>
               {dict.tier2Short}:{" "}
-              <strong className="tabular-nums text-[#f5f6f8]">{t2}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{t2}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#2f8be6]" />
+            <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--tier-1)]" aria-hidden="true" />
             <span>
               {dict.tier1Short}:{" "}
-              <strong className="tabular-nums text-[#f5f6f8]">{t1}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{t1}</strong>
             </span>
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
-            <FileCheck2 className="h-3.5 w-3.5" />
+          <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-verified-ink)]">
+            <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="tabular-nums">
               {breakdown.unique_original_count}
             </span>{" "}
             <span>{dict.originalSources}</span>
           </span>
-          <span className="inline-flex items-center gap-1 text-[#9aa0aa]">
-            <Copy className="h-3.5 w-3.5" />
+          <span className="inline-flex items-center gap-1 text-[var(--ink-secondary)]">
+            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="tabular-nums">
               {breakdown.syndicated_duplicate_count}
             </span>{" "}

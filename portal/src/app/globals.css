@@ -1,55 +1,141 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #111214;
-  --bg-sidebar: #151619;
-  --bg-topbar: #141518;
-  --bg-card: #1b1c20;
-  --bg-card-elevated: #222429;
-  --ink-primary: #f5f6f8;
-  --ink-secondary: #9aa0aa;
-  --border-hairline: #26282e;
-  --tier-3: #e2573c;
-  --tier-2: #5e6470;
-  --tier-1: #2f8be6;
-  --tier-track: #2a2d35;
+  /* Newsprint & Forest-Ink Surface System */
+  --bg-canvas: #f5f2eb;
+  --bg-surface: #fcfbf8;
+  --bg-surface-subtle: #ede8dc;
+  --bg-surface-hover: #f1ece0;
+  --bg-rail: #0e2b23;
+  --bg-rail-elevated: #163b31;
+  --bg-rail-hover: #13332a;
+
+  /* Ink Hierarchy */
+  --ink-primary: #141816;
+  --ink-secondary: #4a524d;
+  --ink-muted: #5c655f;
+  --rail-ink-primary: #f5f2eb;
+  --rail-ink-secondary: #b7cec6;
+  --rail-ink-muted: #8faea4;
+
+  /* Borders & Broadsheet Rules */
+  --border-rule: #d6cfc0;
+  --border-subtle: #e5dfd2;
+  --border-strong: #1d2420;
+  --rail-border: #1f4a3e;
+
+  /* Brand & Source-Tier Semantic Signals */
+  --brand-forest: #0e2b23;
+  --brand-forest-accent: #145340;
+  --brand-forest-tint: #e6f0ec;
+  --tier-1: #165b9e;
+  --tier-1-tint: #e8f1fa;
+  --tier-1-ink: #0f4377;
+  --tier-2: #57615d;
+  --tier-2-tint: #eaeceb;
+  --tier-2-ink: #3b4440;
+  --tier-3: #b93224;
+  --tier-3-tint: #fcece9;
+  --tier-3-ink: #8e2116;
+  --status-verified: #0e6648;
+  --status-verified-tint: #e6f4ee;
+  --status-verified-ink: #0a4d36;
+  --tier-track: #e3ddd0;
+
+  /* Press Radii */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
 }
 
-html,
-body {
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
-  color-scheme: dark;
-  font-family:
-    "Noto Sans Bengali",
-    "Hind Siliguri",
-    "SolaimanLipi",
-    "Inter",
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    Roboto,
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
+@theme inline {
+  --font-sans: var(--font-latin-sans), var(--font-bn-sans), system-ui, -apple-system, sans-serif;
+  --font-editorial: var(--font-latin-serif), var(--font-bn-serif), Georgia, "Times New Roman", serif;
+  --font-mono: var(--font-mono-raw), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    scroll-behavior: smooth;
+  }
+
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-latin-sans), var(--font-bn-sans), system-ui, -apple-system, sans-serif;
+    caret-color: var(--brand-forest-accent);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--brand-forest);
+    color: var(--rail-ink-primary);
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--brand-forest-accent);
+    outline-offset: 2px;
+  }
+
+  /* Subtle warm-stone scrollbar */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--bg-canvas);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-rule);
+    border-radius: var(--radius-xs);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--ink-muted);
+  }
 }
 
 .font-editorial {
-  font-family:
-    "Noto Serif Bengali",
-    "Georgia",
-    "Cambria",
-    "Times New Roman",
-    serif;
+  font-family: var(--font-latin-serif), var(--font-bn-serif), Georgia, "Times New Roman", serif;
 }
 
-.halftone-grid {
-  background-image: radial-gradient(rgba(245, 246, 248, 0.14) 1px, transparent 1px);
-  background-size: 10px 10px;
+.font-mono {
+  font-family: var(--font-mono-raw), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.topo-grid {
-  background-image:
-    linear-gradient(to right, rgba(47, 139, 230, 0.08) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(47, 139, 230, 0.08) 1px, transparent 1px);
-  background-size: 20px 20px;
+/* Broadsheet Double-Rule Opener */
+.broadsheet-section-rule {
+  border-top: 2px solid var(--border-strong);
+  box-shadow: inset 0 3px 0 0 var(--bg-canvas), inset 0 4px 0 0 var(--border-rule);
+  padding-top: 0.875rem;
+}
+
+@keyframes pressEvidenceReveal {
+  from {
+    opacity: 0.35;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.press-evidence-enter {
+  animation: pressEvidenceReveal 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .press-evidence-enter {
+    animation: none;
+  }
 }
