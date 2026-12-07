@@ -7,6 +7,10 @@ Usage:
     # Evaluate the pipeline against a hand-labeled JSONL file:
     uv run python -m app.scripts.eval_pipeline --eval gold_labeled.jsonl
 
+    # Evaluate clustering pairs against a hand-labeled JSONL file:
+    uv run python -m app.scripts.eval_pipeline \\
+        --eval-clustering seed/gold_clustering_pairs.jsonl --use-embeddings
+
     # Smoke test against a built-in synthetic bilingual fixture (no DB or gold file required):
     uv run python -m app.scripts.eval_pipeline --smoke
 """
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import inspect
 import json
 import random
@@ -27,6 +32,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import numpy as np
+
 from app.pipeline.classifier import (
     NEWS_CATEGORIES,
     ClassificationResult,
@@ -36,7 +43,7 @@ from app.pipeline.classifier import (
 )
 from app.pipeline.event_time import extract_event_time_detailed
 from app.pipeline.geocoder import GeoGazetteer
-from app.pipeline.normalize import is_junk_section_page
+from app.pipeline.normalize import is_junk_section_page, normalize_bangla
 
 BST = ZoneInfo("Asia/Dhaka")
 EVENT_TIME_TOLERANCE_MINUTES = 30
@@ -790,6 +797,691 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+class _UnionFind:
+    """Disjoint-set structure for connected event components in B-Cubed evaluation."""
+
+    def __init__(self, items: Sequence[str]) -> None:
+        self.parent: dict[str, str] = {item: item for item in items}
+
+    def find(self, item: str) -> str:
+        root = item
+        while self.parent[root] != root:
+            root = self.parent[root]
+        curr = item
+        while self.parent[curr] != root:
+            nxt = self.parent[curr]
+            self.parent[curr] = root
+            curr = nxt
+        return root
+
+    def union(self, a: str, b: str) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+    def components(self) -> dict[str, set[str]]:
+        groups: dict[str, set[str]] = defaultdict(set)
+        for item in self.parent:
+            groups[self.find(item)].add(item)
+        return dict(groups)
+
+
+def compute_bcubed(
+    items: Sequence[str],
+    gold_edges: Sequence[tuple[str, str]],
+    pred_edges: Sequence[tuple[str, str]],
+) -> dict[str, float]:
+    """Compute Bagga & Baldwin (1998) B-Cubed Precision, Recall, and F1 over components."""
+    unique_items = list(dict.fromkeys(items))
+    if not unique_items:
+        return {"precision": 0.0, "recall": 0.0, "f1": 0.0, "items": 0.0}
+
+    uf_gold = _UnionFind(unique_items)
+    for a, b in gold_edges:
+        if a in uf_gold.parent and b in uf_gold.parent:
+            uf_gold.union(a, b)
+
+    uf_pred = _UnionFind(unique_items)
+    for a, b in pred_edges:
+        if a in uf_pred.parent and b in uf_pred.parent:
+            uf_pred.union(a, b)
+
+    gold_groups = uf_gold.components()
+    pred_groups = uf_pred.components()
+
+    p_sum = 0.0
+    r_sum = 0.0
+    for item in unique_items:
+        g_set = gold_groups[uf_gold.find(item)]
+        p_set = pred_groups[uf_pred.find(item)]
+        inter = len(g_set & p_set)
+        p_sum += _safe_div(inter, len(p_set))
+        r_sum += _safe_div(inter, len(g_set))
+
+    prec = _safe_div(p_sum, len(unique_items))
+    rec = _safe_div(r_sum, len(unique_items))
+    f1 = _safe_div(2.0 * prec * rec, prec + rec)
+    return {
+        "precision": prec,
+        "recall": rec,
+        "f1": f1,
+        "items": float(len(unique_items)),
+        "gold_components": float(len(gold_groups)),
+        "pred_components": float(len(pred_groups)),
+    }
+
+
+def _load_outlet_metadata() -> dict[str, dict[str, str]]:
+    """Load seed/outlets.json metadata keyed by outlet_id for headline cleaning."""
+    outlets_path = Path(__file__).resolve().parents[2] / "seed" / "outlets.json"
+    if not outlets_path.is_file():
+        return {}
+    raw = json.loads(outlets_path.read_text(encoding="utf-8"))
+    meta: dict[str, dict[str, str]] = {}
+    for item in raw:
+        oid = str(item.get("id", "")).strip()
+        if oid:
+            meta[oid] = {
+                "name_en": str(item.get("name_en") or ""),
+                "name_bn": str(item.get("name_bn") or ""),
+                "domain": str(item.get("domain") or ""),
+            }
+    return meta
+
+
+def _clean_title_for_clustering(
+    title: str,
+    outlet_id: str,
+    outlet_meta: dict[str, dict[str, str]],
+) -> str:
+    """Clean headline using normalize.clean_headline_for_matching when available."""
+    import app.pipeline.normalize as norm_mod
+
+    cleaner = getattr(norm_mod, "clean_headline_for_matching", None)
+    om = outlet_meta.get(outlet_id, {})
+    if callable(cleaner):
+        return str(
+            cleaner(
+                title,
+                outlet_name_en=om.get("name_en") or None,
+                outlet_name_bn=om.get("name_bn") or None,
+                domain=om.get("domain") or None,
+            )
+        )
+    return normalize_bangla(title)
+
+
+class _OfflineHashEmbedder:
+    """Fast deterministic word + char-3gram hashed unit-vector embedder for offline tests."""
+
+    dim: int = 1024
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for text in texts:
+            vec = np.zeros(self.dim, dtype=np.float32)
+            normed = normalize_bangla(text).lower()
+            words = [w for w in normed.split() if len(w) >= 2]
+            features: list[str] = list(words)
+            compact = " ".join(words)
+            for i in range(max(0, len(compact) - 2)):
+                features.append(f"c:{compact[i : i + 3]}")
+            if not features:
+                features = [normed or "empty"]
+            for feat in features:
+                digest = hashlib.sha256(feat.encode("utf-8")).digest()
+                idx = int.from_bytes(digest[:4], "little") % self.dim
+                sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+                weight = 1.0 if not feat.startswith("c:") else 0.35
+                vec[idx] += sign * weight
+            norm = float(np.linalg.norm(vec))
+            if norm > 0.0:
+                vec /= norm
+            else:
+                vec[0] = 1.0
+            out.append(vec.tolist())
+        return out
+
+
+def _article_key(side: dict[str, Any]) -> str:
+    aid = side.get("article_id")
+    if aid:
+        return str(aid)
+    raw = f"{side.get('outlet_id', '')}|{side.get('published_time', '')}|{side.get('title', '')}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _cosine_sim(v1: Sequence[float], v2: Sequence[float]) -> float:
+    a = np.asarray(v1, dtype=np.float32)
+    b = np.asarray(v2, dtype=np.float32)
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom <= 0.0:
+        return 0.0
+    return float(np.dot(a, b) / denom)
+
+
+def _is_snippet_side(side: dict[str, Any], title_clean: str, body_norm: str) -> bool:
+    bq = str(side.get("body_quality") or "").strip().lower()
+    if bq == "snippet":
+        return True
+    if len(body_norm) < 240:
+        return True
+    return len(body_norm) <= len(title_clean) + 25
+
+
+def _score_pair_clustering(
+    earlier: dict[str, Any],
+    newer: dict[str, Any],
+    *,
+    title_clean_earlier: str,
+    title_clean_newer: str,
+    body_norm_earlier: str,
+    body_norm_newer: str,
+    tvec_earlier: Sequence[float],
+    bvec_earlier: Sequence[float],
+    tvec_newer: Sequence[float],
+    bvec_newer: Sequence[float],
+    verifier: Any | None = None,
+) -> tuple[str, bool]:
+    """Predict pair decision ('SAME_EVENT' | 'FOLLOWUP' | 'DIFFERENT') and backward-link check.
+
+    Mirrors `find_matching_cluster_detailed` + `find_parent_cluster` from
+    `app.pipeline.dedup_cluster` and `app.pipeline.pair_verifier` directly.
+    Here `earlier` plays the role of an existing cluster and `newer` is the incoming article.
+    """
+    from app.pipeline.dedup_cluster import (
+        CLUSTER_AUTO_MERGE_CROSS,
+        CLUSTER_AUTO_MERGE_MONO,
+        CLUSTER_GREY_ZONE_CROSS,
+        CLUSTER_GREY_ZONE_MONO,
+        DHAKA_DISTRICT_ID,
+        PARENT_MIN_SCORE_CROSS_GEO_CROSS,
+        PARENT_MIN_SCORE_CROSS_GEO_MONO,
+        PARENT_MIN_SCORE_SAME_GEO_CROSS,
+        PARENT_MIN_SCORE_SAME_GEO_MONO,
+        compute_semantic_score,
+        is_cross_lingual_pair,
+    )
+    from app.pipeline.pair_verifier import (
+        PairContext,
+        RuleBasedPairVerifier,
+        compute_anchor_delta,
+        detect_stage_shift,
+        extract_entity_tokens,
+        extract_significant_numbers,
+        has_referral_cue,
+    )
+
+    pub_cl = _parse_iso_bst(str(earlier["published_time"]))
+    pub_art = _parse_iso_bst(str(newer["published_time"]))
+    is_causal = pub_cl <= pub_art
+
+    cos_title = _cosine_sim(tvec_earlier, tvec_newer)
+    cos_body = _cosine_sim(bvec_earlier, bvec_newer)
+
+    bq_art = (
+        "snippet"
+        if _is_snippet_side(newer, title_clean_newer, body_norm_newer)
+        else "full"
+    )
+    bq_cl = (
+        "snippet"
+        if _is_snippet_side(earlier, title_clean_earlier, body_norm_earlier)
+        else "full"
+    )
+    eff_bq = "snippet" if (bq_art == "snippet" or bq_cl == "snippet") else "full"
+    eff_body_len = min(len(body_norm_newer), len(body_norm_earlier))
+
+    sem_score = compute_semantic_score(
+        cos_body=cos_body,
+        cos_title=cos_title,
+        body_quality=eff_bq,
+        body_len=eff_body_len,
+    )
+    lang_art = str(newer.get("language", "bn"))
+    lang_cl = str(earlier.get("language", "bn"))
+    is_cross = is_cross_lingual_pair(lang_art, [lang_cl])
+
+    dist_art = newer.get("district_id")
+    dist_cl = earlier.get("district_id")
+    upz_art = newer.get("upazila_id")
+    upz_cl = earlier.get("upazila_id")
+    ext_art = list(newer.get("extracted_district_ids") or ([dist_art] if dist_art else []))
+    ment_cl = list(earlier.get("extracted_district_ids") or ([dist_cl] if dist_cl else []))
+
+    anchor_delta, reaction_mismatch = compute_anchor_delta(
+        title_a=title_clean_newer,
+        body_a=body_norm_newer,
+        district_a=dist_art,
+        extracted_districts_a=ext_art,
+        title_b=title_clean_earlier,
+        body_b=body_norm_earlier,
+        district_b=dist_cl,
+        mentioned_districts_b=ment_cl,
+    )
+    adj_score = sem_score + anchor_delta
+
+    auto_thresh = CLUSTER_AUTO_MERGE_CROSS if is_cross else CLUSTER_AUTO_MERGE_MONO
+    grey_thresh = CLUSTER_GREY_ZONE_CROSS if is_cross else CLUSTER_GREY_ZONE_MONO
+
+    # 1. Reaction / protest veto -> NEVER merge; link as follow-up only when causal.
+    if reaction_mismatch:
+        if adj_score >= max(0.65, grey_thresh - 0.03) and is_causal:
+            return "FOLLOWUP", False
+        # Still check Tier A / Tier B chronological parent below if causal
+        return _eval_parent_fallback(
+            is_causal=is_causal,
+            is_cross=is_cross,
+            sem_score=sem_score,
+            dist_art=dist_art,
+            dist_cl=dist_cl,
+            ext_art=ext_art,
+            ment_cl=ment_cl,
+            title_art=title_clean_newer,
+            body_art=body_norm_newer,
+            title_cl=title_clean_earlier,
+            body_cl=body_norm_earlier,
+            dhaka_id=DHAKA_DISTRICT_ID,
+            min_same_mono=PARENT_MIN_SCORE_SAME_GEO_MONO,
+            min_same_cross=PARENT_MIN_SCORE_SAME_GEO_CROSS,
+            min_cross_mono=PARENT_MIN_SCORE_CROSS_GEO_MONO,
+            min_cross_cross=PARENT_MIN_SCORE_CROSS_GEO_CROSS,
+            extract_entity_tokens_fn=extract_entity_tokens,
+            extract_significant_numbers_fn=extract_significant_numbers,
+        )
+
+    # 2. Geo conflict & referral relaxation guard (mirrors _passes_geo_guard).
+    is_multi_district = len(set(ext_art)) >= 3
+    upazila_conflict = upz_art is not None and upz_cl is not None and upz_art != upz_cl
+    district_conflict = (
+        not is_multi_district
+        and dist_art is not None
+        and dist_cl is not None
+        and dist_art != dist_cl
+    )
+    geo_ok = True
+    if upazila_conflict or district_conflict:
+        ext_set = set(ext_art) | ({dist_art} if dist_art else set())
+        ment_set = set(ment_cl) | ({dist_cl} if dist_cl else set())
+        shares_district = bool(ext_set & ment_set)
+        referral_relaxed = (
+            shares_district
+            and cos_title >= 0.83
+            and (
+                has_referral_cue(title_clean_newer, body_norm_newer)
+                or has_referral_cue(title_clean_earlier, body_norm_earlier)
+            )
+        )
+        if referral_relaxed:
+            geo_ok = True
+        elif upazila_conflict:
+            geo_ok = adj_score >= 0.88 and not district_conflict
+        else:
+            geo_ok = False
+
+    if geo_ok:
+        stage_shifted = (
+            adj_score < 0.88
+            and bool(title_clean_newer)
+            and bool(title_clean_earlier)
+            and detect_stage_shift(
+                title_clean_newer,
+                body_norm_newer,
+                pub_art,
+                title_clean_earlier,
+                body_norm_earlier,
+                pub_cl,
+            )
+        )
+        if adj_score >= auto_thresh and not stage_shifted:
+            return "SAME_EVENT", False
+
+        if adj_score >= grey_thresh:
+            rule_verifier = verifier if verifier is not None else RuleBasedPairVerifier()
+            ctx = PairContext(
+                title_a=title_clean_newer,
+                body_a=body_norm_newer,
+                lang_a=lang_art,
+                pub_a=pub_art,
+                district_a=dist_art,
+                extracted_districts_a=ext_art,
+                title_b=title_clean_earlier,
+                body_b=body_norm_earlier,
+                lang_b=lang_cl,
+                pub_b=pub_cl,
+                district_b=dist_cl,
+                mentioned_districts_b=ment_cl,
+                cos_title=cos_title,
+                cos_body=cos_body,
+                sem_score=sem_score,
+            )
+            if hasattr(rule_verifier, "decide_with_confidence"):
+                v_dec, _ = rule_verifier.decide_with_confidence(ctx)
+            else:
+                v_dec = asyncio.run(rule_verifier.verify(None, ctx))
+            if v_dec == "same_event":
+                return "SAME_EVENT", False
+            if v_dec == "followup" and is_causal:
+                return "FOLLOWUP", False
+
+    # 3. Chronological parent-cluster fallback (Tier A / Tier B).
+    return _eval_parent_fallback(
+        is_causal=is_causal,
+        is_cross=is_cross,
+        sem_score=sem_score,
+        dist_art=dist_art,
+        dist_cl=dist_cl,
+        ext_art=ext_art,
+        ment_cl=ment_cl,
+        title_art=title_clean_newer,
+        body_art=body_norm_newer,
+        title_cl=title_clean_earlier,
+        body_cl=body_norm_earlier,
+        dhaka_id=DHAKA_DISTRICT_ID,
+        min_same_mono=PARENT_MIN_SCORE_SAME_GEO_MONO,
+        min_same_cross=PARENT_MIN_SCORE_SAME_GEO_CROSS,
+        min_cross_mono=PARENT_MIN_SCORE_CROSS_GEO_MONO,
+        min_cross_cross=PARENT_MIN_SCORE_CROSS_GEO_CROSS,
+        extract_entity_tokens_fn=extract_entity_tokens,
+        extract_significant_numbers_fn=extract_significant_numbers,
+    )
+
+
+def _eval_parent_fallback(
+    *,
+    is_causal: bool,
+    is_cross: bool,
+    sem_score: float,
+    dist_art: str | None,
+    dist_cl: str | None,
+    ext_art: Sequence[str],
+    ment_cl: Sequence[str],
+    title_art: str,
+    body_art: str,
+    title_cl: str,
+    body_cl: str,
+    dhaka_id: str,
+    min_same_mono: float,
+    min_same_cross: float,
+    min_cross_mono: float,
+    min_cross_cross: float,
+    extract_entity_tokens_fn: Any,
+    extract_significant_numbers_fn: Any,
+) -> tuple[str, bool]:
+    """Mirror `find_parent_cluster` Tier A/Tier B causality & cross-district affinity."""
+    if not is_causal:
+        return "DIFFERENT", False
+
+    is_same_geo = (dist_art is None and dist_cl is None) or (
+        dist_art is not None and dist_art == dist_cl
+    )
+    if is_same_geo:
+        min_score = min_same_cross if is_cross else min_same_mono
+        if sem_score >= min_score:
+            return "FOLLOWUP", False
+        return "DIFFERENT", False
+
+    ext_set = set(ext_art) | ({dist_art} if dist_art else set())
+    ment_set = set(ment_cl) | ({dist_cl} if dist_cl else set())
+    district_overlap = bool(ext_set & ment_set)
+    dhaka_or_national_followup = dist_art in (None, dhaka_id) and dist_cl is not None
+    if not (district_overlap or dhaka_or_national_followup):
+        return "DIFFERENT", False
+
+    art_ents = extract_entity_tokens_fn(title_art, body_art[:200])
+    art_nums = extract_significant_numbers_fn(f"{title_art} {body_art[:200]}")
+    cl_ents = extract_entity_tokens_fn(title_cl, body_cl[:200])
+    cl_nums = extract_significant_numbers_fn(f"{title_cl} {body_cl[:200]}")
+    if not ((art_ents & cl_ents) or (art_nums & cl_nums)):
+        return "DIFFERENT", False
+
+    min_score = min_cross_cross if is_cross else min_cross_mono
+    if sem_score >= min_score:
+        return "FOLLOWUP", False
+    return "DIFFERENT", False
+
+
+def evaluate_clustering_pairs(
+    pairs: list[dict[str, Any]],
+    *,
+    use_embeddings: bool = False,
+    embedder: Any | None = None,
+) -> dict[str, Any]:
+    """Evaluate pairwise clustering & follow-up threading metrics on labeled pairs."""
+    from app.pipeline.dedup_cluster import BgeM3Embedder, build_embedding_text
+
+    outlet_meta = _load_outlet_metadata()
+
+    # Collect unique articles across all pairs for single batched encoding
+    unique_articles: dict[str, dict[str, Any]] = {}
+    for rec in pairs:
+        for side_name in ("a", "b"):
+            side = rec[side_name]
+            key = _article_key(side)
+            if key not in unique_articles:
+                unique_articles[key] = side
+
+    ordered_keys = list(unique_articles.keys())
+    cleaned_titles: dict[str, str] = {}
+    body_norms: dict[str, str] = {}
+    is_snippets: dict[str, bool] = {}
+
+    texts_to_encode: list[str] = []
+    title_slot: dict[str, int] = {}
+    body_slot: dict[str, int] = {}
+
+    for key in ordered_keys:
+        side = unique_articles[key]
+        t_clean = _clean_title_for_clustering(
+            str(side.get("title", "")),
+            str(side.get("outlet_id", "")),
+            outlet_meta,
+        )
+        b_norm = normalize_bangla(str(side.get("body", "")))
+        snip = _is_snippet_side(side, t_clean, b_norm)
+        cleaned_titles[key] = t_clean
+        body_norms[key] = b_norm
+        is_snippets[key] = snip
+
+        t_idx = len(texts_to_encode)
+        texts_to_encode.append(t_clean)
+        title_slot[key] = t_idx
+        if snip:
+            body_slot[key] = t_idx
+        else:
+            b_idx = len(texts_to_encode)
+            texts_to_encode.append(build_embedding_text(t_clean, b_norm))
+            body_slot[key] = b_idx
+
+    active_embedder = embedder
+    if active_embedder is None:
+        active_embedder = BgeM3Embedder() if use_embeddings else _OfflineHashEmbedder()
+
+    encoded = active_embedder.encode(texts_to_encode) if texts_to_encode else []
+
+    # Optionally instantiate deterministic RuleBasedPairVerifier if present
+    verifier = None
+    try:
+        from app.pipeline.pair_verifier import RuleBasedPairVerifier
+
+        verifier = RuleBasedPairVerifier()
+    except ImportError:
+        verifier = None
+
+    # Metric accumulators
+    slices = ("overall", "monolingual", "cross_lingual", "snippet_vs_full")
+    same_counts: dict[str, dict[str, int]] = {
+        s: {"tp": 0, "fp": 0, "fn": 0, "support": 0} for s in slices
+    }
+    fp_on_followup = 0
+    fp_on_different = 0
+    followup_total = 0
+    followup_pred_followup = 0
+    followup_pred_linked = 0
+    backward_links = 0
+    causality_checks = 0
+
+    gold_same_edges: list[tuple[str, str]] = []
+    pred_same_edges: list[tuple[str, str]] = []
+
+    for rec in pairs:
+        gold_label = str(rec["label"]).upper()
+        is_xl = bool(rec.get("is_cross_lingual", False))
+        is_sf = bool(rec.get("is_snippet_vs_full", False))
+        ka = _article_key(rec["a"])
+        kb = _article_key(rec["b"])
+
+        pred_label, backward_flag = _score_pair_clustering(
+            rec["a"],
+            rec["b"],
+            title_clean_earlier=cleaned_titles[ka],
+            title_clean_newer=cleaned_titles[kb],
+            body_norm_earlier=body_norms[ka],
+            body_norm_newer=body_norms[kb],
+            tvec_earlier=encoded[title_slot[ka]],
+            bvec_earlier=encoded[body_slot[ka]],
+            tvec_newer=encoded[title_slot[kb]],
+            bvec_newer=encoded[body_slot[kb]],
+            verifier=verifier,
+        )
+        if backward_flag:
+            backward_links += 1
+
+        # Also test temporal causality in reverse direction for non-zero dt pairs
+        pub_a = _parse_iso_bst(str(rec["a"]["published_time"]))
+        pub_b = _parse_iso_bst(str(rec["b"]["published_time"]))
+        if pub_b > pub_a:
+            causality_checks += 1
+            rev_pred, rev_backward = _score_pair_clustering(
+                rec["b"],
+                rec["a"],
+                title_clean_earlier=cleaned_titles[kb],
+                title_clean_newer=cleaned_titles[ka],
+                body_norm_earlier=body_norms[kb],
+                body_norm_newer=body_norms[ka],
+                tvec_earlier=encoded[title_slot[kb]],
+                bvec_earlier=encoded[body_slot[kb]],
+                tvec_newer=encoded[title_slot[ka]],
+                bvec_newer=encoded[body_slot[ka]],
+                verifier=verifier,
+            )
+            if rev_backward or rev_pred == "FOLLOWUP":
+                # Reverse order (pub_b > pub_a) must NOT produce a backward parent link
+                backward_links += 1
+
+        if gold_label == "SAME_EVENT":
+            gold_same_edges.append((ka, kb))
+        if pred_label == "SAME_EVENT":
+            pred_same_edges.append((ka, kb))
+
+        active_slices = ["overall", "cross_lingual" if is_xl else "monolingual"]
+        if is_sf:
+            active_slices.append("snippet_vs_full")
+
+        gold_is_same = gold_label == "SAME_EVENT"
+        pred_is_same = pred_label == "SAME_EVENT"
+        for sl in active_slices:
+            if gold_is_same:
+                same_counts[sl]["support"] += 1
+            if gold_is_same and pred_is_same:
+                same_counts[sl]["tp"] += 1
+            elif not gold_is_same and pred_is_same:
+                same_counts[sl]["fp"] += 1
+            elif gold_is_same and not pred_is_same:
+                same_counts[sl]["fn"] += 1
+
+        if pred_is_same and gold_label == "FOLLOWUP":
+            fp_on_followup += 1
+        elif pred_is_same and gold_label == "DIFFERENT":
+            fp_on_different += 1
+
+        if gold_label == "FOLLOWUP":
+            followup_total += 1
+            if pred_label == "FOLLOWUP":
+                followup_pred_followup += 1
+                followup_pred_linked += 1
+            elif pred_label == "SAME_EVENT":
+                followup_pred_linked += 1
+
+    same_metrics: dict[str, dict[str, float]] = {}
+    for sl in slices:
+        c = same_counts[sl]
+        p, r, f1 = _compute_binary_prf(c["tp"], c["fp"], c["fn"])
+        same_metrics[sl] = {
+            "precision": p,
+            "recall": r,
+            "f1": f1,
+            "tp": float(c["tp"]),
+            "fp": float(c["fp"]),
+            "fn": float(c["fn"]),
+            "support": float(c["support"]),
+        }
+
+    bcubed = compute_bcubed(ordered_keys, gold_same_edges, pred_same_edges)
+
+    return {
+        "total_pairs": len(pairs),
+        "unique_articles": len(ordered_keys),
+        "encoded_vectors": len(texts_to_encode),
+        "use_embeddings": use_embeddings,
+        "same_event": same_metrics,
+        "false_positives": {
+            "on_followup": fp_on_followup,
+            "on_different": fp_on_different,
+        },
+        "followup": {
+            "evaluated": followup_total,
+            "recall": _safe_div(followup_pred_followup, followup_total),
+            "linked_recall": _safe_div(followup_pred_linked, followup_total),
+            "causality_checks": causality_checks,
+            "backward_links": backward_links,
+            "backward_link_rate": _safe_div(backward_links, max(1, causality_checks)),
+        },
+        "bcubed": bcubed,
+    }
+
+
+def format_clustering_report(metrics: dict[str, Any]) -> str:
+    """Format clustering evaluation metrics into a concise readable report."""
+    mode = "bge-m3" if metrics["use_embeddings"] else "offline-hash"
+    lines: list[str] = [
+        f"=== Clustering Evaluation Report (pairs={metrics['total_pairs']}, "
+        f"articles={metrics['unique_articles']}, "
+        f"vectors={metrics['encoded_vectors']}, mode={mode}) ==="
+    ]
+    se = metrics["same_event"]
+    for label, key in (
+        ("SAME_EVENT overall     ", "overall"),
+        ("SAME_EVENT monolingual ", "monolingual"),
+        ("SAME_EVENT cross-ling  ", "cross_lingual"),
+        ("SAME_EVENT snip-vs-full", "snippet_vs_full"),
+    ):
+        row = se[key]
+        lines.append(
+            f"{label} (n={int(row['support']):>3}): "
+            f"P={row['precision']:.3f}  R={row['recall']:.3f}  F1={row['f1']:.3f}  "
+            f"(TP={int(row['tp'])}, FP={int(row['fp'])}, FN={int(row['fn'])})"
+        )
+    fp = metrics["false_positives"]
+    lines.append(
+        f"SAME_EVENT FP breakdown : on_FOLLOWUP={fp['on_followup']}  "
+        f"on_DIFFERENT={fp['on_different']}"
+    )
+    fu = metrics["followup"]
+    lines.append(
+        f"FOLLOWUP threading      (n={fu['evaluated']:>3}): "
+        f"R={fu['recall']:.3f}  backward_links={fu['backward_links']}/{fu['causality_checks']} "
+        f"({fu['backward_link_rate']:.3f})"
+    )
+    b3 = metrics["bcubed"]
+    lines.append(
+        f"B-Cubed components      (n={int(b3['items']):>3}): "
+        f"P={b3['precision']:.3f}  R={b3['recall']:.3f}  F1={b3['f1']:.3f}  "
+        f"(gold_c={int(b3['gold_components'])}, pred_c={int(b3['pred_components'])})"
+    )
+    return "\n".join(lines)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Step 0 gold dataset exporter and pipeline accuracy evaluator."
@@ -806,6 +1498,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="GOLD_JSONL",
         help="Evaluate event_time, geocoder, and classifier against a labeled JSONL file.",
+    )
+    mode.add_argument(
+        "--eval-clustering",
+        type=Path,
+        metavar="PAIRS_JSONL",
+        help="Evaluate pairwise clustering, follow-up causality, and B-Cubed F1 on labeled pairs.",
     )
     mode.add_argument(
         "--smoke",
@@ -885,6 +1583,12 @@ def main(argv: list[str] | None = None) -> int:
             f"full={summary['full_body']}, snippet={summary['snippet']}, "
             f"languages={summary['languages']}, outlets={summary['outlets']})"
         )
+        return 0
+
+    if args.eval_clustering is not None:
+        pairs = load_jsonl(args.eval_clustering)
+        c_metrics = evaluate_clustering_pairs(pairs, use_embeddings=args.use_embeddings)
+        print(format_clustering_report(c_metrics))
         return 0
 
     if args.smoke:

@@ -457,39 +457,68 @@ async def test_worker_skips_embedding_for_opinion_and_wire_duplicates_and_persis
         published_time=t3,
         rss_categories=["Opinion"],
     )
+    # 4. Snippet-only news where body == title -> dual-vector reuses a SINGLE encode!
+    t4 = datetime(2026, 11, 20, 10, 15, tzinfo=BST)
+    snip_title = f"সিলেটে বৃষ্টির কারণে নিচু এলাকায় জলাবদ্ধতা {tag}"
+    art_snippet = _make_article(
+        outlet_id="samakal",
+        url=f"https://news.google.com/rss/articles/test-snip-{tag}",
+        title=snip_title,
+        body=snip_title,
+        language="bn",
+        published_time=t4,
+        body_quality="snippet",
+    )
 
-    article_ids = [art_orig.id, art_wire.id, art_opinion.id]
+    article_ids = [art_orig.id, art_wire.id, art_opinion.id, art_snippet.id]
     cluster_ids: list[UUID] = []
     embedder = _CountingFakeEmbedder(vector_index=7)
 
     try:
         async with AsyncSessionLocal() as session:
-            session.add_all([art_orig, art_wire, art_opinion])
+            session.add_all([art_orig, art_wire, art_opinion, art_snippet])
             await session.commit()
 
         stats = await run_pipeline_once(embedder=embedder, ner=NullLocationNer())
-        assert stats["processed"] >= 3
+        assert stats["processed"] >= 4
         assert stats["failed"] == 0
 
-        # Embedder was called ONLY for the single original news article (not wire dup, not opinion)!
+        # Full-body original news encodes [title_clean, title+body] (2 encodes);
+        # snippet-only news where body == title reuses 1 encode; wire dup & opinion do 0 encodes!
         encoded_texts = [t for batch in embedder.calls for t in batch]
-        assert len(encoded_texts) == 1
-        assert art_orig.title_norm in encoded_texts[0]
+        assert len(encoded_texts) == 3
+        assert sum(1 for t in encoded_texts if art_orig.title_norm in t) == 2
+        assert sum(1 for t in encoded_texts if art_snippet.title_norm in t) == 1
+        assert all(art_opinion.title_norm not in t for t in encoded_texts)
 
         async with AsyncSessionLocal() as session:
             db_orig = await session.get(NewsArticle, art_orig.id)
             db_wire = await session.get(NewsArticle, art_wire.id)
             db_op = await session.get(NewsArticle, art_opinion.id)
-            assert db_orig is not None and db_wire is not None and db_op is not None
+            db_snip = await session.get(NewsArticle, art_snippet.id)
+            assert (
+                db_orig is not None
+                and db_wire is not None
+                and db_op is not None
+                and db_snip is not None
+            )
 
-            # Original news persisted thana locality + evidence + embedding
+            # Original news persisted thana locality + evidence + dual embeddings
             assert db_orig.is_wire_duplicate is False
             assert db_orig.dense_embedding is not None
+            assert db_orig.title_embedding is not None
             assert db_orig.extracted_locality_en == "Mirpur"
             assert db_orig.extracted_locality_bn == "মিরপুর"
             assert db_orig.extracted_event_time_evidence is not None
             assert db_orig.cluster_id is not None
             cluster_ids.append(db_orig.cluster_id)
+
+            # Snippet-only news reused its single encode for both embeddings
+            assert db_snip.is_wire_duplicate is False
+            assert db_snip.dense_embedding is not None
+            assert db_snip.title_embedding is not None
+            assert db_snip.cluster_id is not None
+            cluster_ids.append(db_snip.cluster_id)
 
             news_cluster = await session.get(NewsCluster, db_orig.cluster_id)
             assert news_cluster is not None
