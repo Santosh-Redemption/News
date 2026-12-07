@@ -8,7 +8,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-Contract_v2.1-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=nextdotjs&logoColor=white)
 ![ParadeDB PG 17](https://img.shields.io/badge/ParadeDB-PG_17-336791?style=flat-square&logo=postgresql&logoColor=white)
-![Tests 195 passed](https://img.shields.io/badge/tests-195_across_12_modules-2EA44F?style=flat-square)
+![Tests 200 passed](https://img.shields.io/badge/tests-200_across_13_modules-2EA44F?style=flat-square)
 ![Languages Bangla | English](https://img.shields.io/badge/languages-Bangla_%C2%B7_English-0A7E8C?style=flat-square)
 
 <p>
@@ -61,12 +61,17 @@ flowchart LR
 <summary>View full repository layout</summary>
 
 ```text
-news/
+News/
+├── .github/workflows/publish-api-image.yml   # Builds & pushes lean GHCR API image (ghcr.io/santosh-redemption/news-api)
 ├── docker-compose.yml                      # paradedb/paradedb:0.21.5-pg17 (5433:5432)
-├── .env.example                            # Environment template
+├── .env.example                            # Local environment template
+├── .env.railway.example                    # Local ML worker -> Railway ParadeDB TCP Proxy template
 ├── backend/
 │   ├── .python-version                     # 3.12
 │   ├── pyproject.toml                      # uv project (CPU-only PyTorch index, ruff, pytest)
+│   ├── requirements-api.txt                # Lean API-only + Alembic deps (zero ML packages)
+│   ├── Dockerfile.api                      # python:3.12-slim Railway FastAPI + SSE container (--workers 1)
+│   ├── railway.toml                        # Railway Dockerfile + /health config
 │   ├── alembic.ini
 │   ├── alembic/versions/
 │   │   ├── 0001_initial_schema.py          # Initial 10 tables, PostGIS/pgvector/BM25/trgm indexes
@@ -74,6 +79,7 @@ news/
 │   │   ├── 0003_adm4_unions_table.py       # ADM4 unions table with GiST centroid & FK indexes
 │   │   └── 0004_clustering_v22_dual_vectors.py # Dual-vector columns, HNSW title index, cluster_merges
 │   ├── seed/
+│   │   ├── geo_codes.json                  # Vendored HDX COD-AB v03 fallback lookup
 │   │   ├── outlets.json                    # 31 verified BD outlets (11 RSS, 9 Sitemap, 11 GNews) + 15 section_maps
 │   │   ├── landmarks_seed.json             # 4,189 landmarks (60 curated + 4,129 filtered OSM ODbL-1.0)
 │   │   ├── thanas_seed.json                # 80 metro thanas/localities across 7 City Corporations
@@ -81,7 +87,7 @@ news/
 │   │   ├── category_classifier_bge_m3.npz  # Trained pure-NumPy 1024-d ridge head over bge-m3
 │   │   └── gold_clustering_pairs.jsonl     # 205 stratified real pairs for clustering & threading eval
 │   ├── app/
-│   │   ├── config.py                       # Pydantic Settings (DATABASE_URL, EMBEDDER_BACKEND, GREY_ZONE_VERIFIER, CONTRACT_DIR, LLM & URLs)
+│   │   ├── config.py                       # Pydantic Settings (normalizes ASYNC_DATABASE_URL/PG_DSN, CONTRACT_DIR fallback)
 │   │   ├── main.py                         # FastAPI app, CORS (expose ETag), 400/404 handlers, LISTEN hub
 │   │   ├── worker.py                       # CLI (--once / --date / daemon), pre-embed LSH+classify, dual-vector batch encode, 48h consolidation, B5 consensus
 │   │   ├── api/
@@ -91,7 +97,7 @@ news/
 │   │   ├── db/
 │   │   │   ├── models.py                   # 12 SQLAlchemy/GeoAlchemy2/pgvector models (incl. UnionArea, ClusterMerge)
 │   │   │   ├── repositories.py             # Outbox, usage ledger, merge redirects, union & cluster query helpers
-│   │   │   └── session.py                  # Async engine & session factory
+│   │   │   └── session.py                  # Async engine (pool_pre_ping=True, pool_recycle=300) & session factory
 │   │   ├── schemas/
 │   │   │   ├── map_contract.py             # 1:1 Pydantic schemas matching Map contract v2.1 types.ts
 │   │   │   └── portal_api.py               # ClusterTraceResponse & portal query schemas
@@ -112,7 +118,7 @@ news/
 │   │       ├── train_category_classifier.py # 5-fold CV trainer for category_classifier_bge_m3.npz
 │   │       ├── eval_pipeline.py            # Gold Evaluation Harness (--export, --eval, --eval-clustering, --smoke, --use-embeddings)
 │   │       └── recluster_backfill.py       # Idempotent live DB cleaner, dual-vector backfill & consolidation CLI (--dry-run / --apply)
-│   └── tests/                              # conftest.py + 12 test suites (195 tests)
+│   └── tests/                              # conftest.py + 13 test suites (200 tests, incl. test_config_dsn.py)
 └── portal/
     ├── package.json
     └── src/
@@ -201,6 +207,27 @@ cd portal && pnpm install && pnpm build && pnpm start --port 3001
 ```
 
 Open **`http://localhost:3001/en`** (or **`http://localhost:3001/bn`**) for the editorial portal, and **`http://localhost:8000/docs`** for the OpenAPI explorer.
+
+---
+
+## Production Deployment (Railway + Vercel + Local Worker)
+
+The live deployment uses a hybrid topology so heavy ML inference (`BAAI/bge-m3`, `GLiNER`) runs on local hardware while serving stays fast and lightweight in the cloud:
+
+| Component | Host | Details |
+| :--- | :--- | :--- |
+| **ParadeDB PG 17** | Railway (`paradedb`) | `paradedb/paradedb:0.21.5-pg17` with persistent volume (`PGDATA=/var/lib/postgresql/data/pgdata`), private network (`paradedb.railway.internal:5432`), and TCP Proxy for local worker writes |
+| **FastAPI + SSE API** | Railway (`news-api`) | `https://news-api-production-217c6d84.up.railway.app` — lean [`backend/Dockerfile.api`](./backend/Dockerfile.api) (`--workers 1`, `PORT=8000`) built via [`.github/workflows/publish-api-image.yml`](./.github/workflows/publish-api-image.yml) (`ghcr.io/santosh-redemption/news-api:latest`) |
+| **News Portal** | Vercel (`aparajeyo-news-portal`) | `https://aparajeyo-news-portal.vercel.app` — `portal/` root directory wired via `NEXT_PUBLIC_NEWS_API_URL` and `NEXT_PUBLIC_MAP_BASE_URL=https://aparajeyobangla.live` |
+| **Interactive Map** | Vercel (`aparajeyo-bangla`) | `https://aparajeyobangla.live` — Contract v2.1 live News pins, SSE stream, and bidirectional deep links |
+
+To run the local ingestion/ML worker directly against Railway ParadeDB (create `.env.railway` from [`.env.railway.example`](./.env.railway.example); `.env.railway` is gitignored):
+
+```bash
+cd backend
+set -a && source ../.env.railway && set +a
+uv run python -m app.worker
+```
 
 ---
 
