@@ -111,10 +111,9 @@ export function LeftSidebar({
   };
 
   const navLinkClass = (active: boolean) =>
-    `flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-[13.5px] font-medium transition-colors ${
-      active
-        ? "bg-[var(--bg-rail-elevated)] text-[var(--rail-ink-primary)] font-semibold ring-1 ring-inset ring-[var(--rail-ink-secondary)]/30"
-        : "text-[var(--rail-ink-secondary)] hover:bg-[var(--bg-rail-hover)] hover:text-[var(--rail-ink-primary)]"
+    `flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-[13.5px] font-medium transition-colors ${active
+      ? "bg-[var(--bg-rail-elevated)] text-[var(--rail-ink-primary)] font-semibold ring-1 ring-inset ring-[var(--rail-ink-secondary)]/30"
+      : "text-[var(--rail-ink-secondary)] hover:bg-[var(--bg-rail-hover)] hover:text-[var(--rail-ink-primary)]"
     }`;
 
   const railContent = (
@@ -131,7 +130,7 @@ export function LeftSidebar({
               APARAJEYO
             </Link>
             <span className="mt-0.5 block text-[11px] font-medium text-[var(--rail-ink-secondary)] truncate">
-              {dict.bdEdition}
+              {dict.intelligence}
             </span>
           </div>
 
@@ -144,22 +143,20 @@ export function LeftSidebar({
               <Link
                 href={switchHrefBn}
                 onClick={onCloseMobile}
-                className={`rounded-[var(--radius-xs)] px-2 py-0.5 transition-colors ${
-                  locale === "bn"
+                className={`rounded-[var(--radius-xs)] px-2 py-0.5 transition-colors ${locale === "bn"
                     ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
                     : "text-[var(--rail-ink-secondary)] hover:text-white"
-                }`}
+                  }`}
               >
                 BN
               </Link>
               <Link
                 href={switchHrefEn}
                 onClick={onCloseMobile}
-                className={`rounded-[var(--radius-xs)] px-2 py-0.5 transition-colors ${
-                  locale === "en"
+                className={`rounded-[var(--radius-xs)] px-2 py-0.5 transition-colors ${locale === "en"
                     ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
                     : "text-[var(--rail-ink-secondary)] hover:text-white"
-                }`}
+                  }`}
               >
                 EN
               </Link>
@@ -269,11 +266,10 @@ export function LeftSidebar({
                       href={`/${locale}?category=${cat}`}
                       onClick={onCloseMobile}
                       aria-current={active ? "page" : undefined}
-                      className={`flex items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[13px] transition-colors ${
-                        active
+                      className={`flex items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[13px] transition-colors ${active
                           ? "bg-[var(--bg-rail-elevated)] text-[var(--rail-ink-primary)] font-semibold ring-1 ring-inset ring-[var(--rail-ink-secondary)]/30"
                           : "text-[var(--rail-ink-secondary)] hover:bg-[var(--bg-rail-hover)] hover:text-[var(--rail-ink-primary)]"
-                      }`}
+                        }`}
                     >
                       <Hash className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
                       <span className="truncate">

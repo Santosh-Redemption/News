@@ -20,6 +20,7 @@ import {
 import { FeedFilterBar } from "@/components/FeedFilterBar";
 import { HomepageFeedStream } from "@/components/HomepageFeedStream";
 import { HomepageFilterToggle } from "@/components/HomepageFilterToggle";
+import { LeadDispatchCarousel } from "@/components/LeadDispatchCarousel";
 import { LocalNewsWidget } from "@/components/LocalNewsWidget";
 import { MediaCoveragePulse } from "@/components/MediaCoveragePulse";
 import {
@@ -33,8 +34,6 @@ import {
 } from "@/components/RegionalDivisionDesk";
 import { SourceTierBar } from "@/components/SourceTierBar";
 import { StoryRow } from "@/components/StoryRow";
-import { TrustScoreBadge } from "@/components/TrustScoreBadge";
-import { ViewOnMapButton } from "@/components/ViewOnMapButton";
 import { fetchClusters } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
 import { DIVISIONS, getDistrictById, getDivisionById } from "@/lib/geo";
@@ -57,7 +56,6 @@ import type {
   LocationPrecision,
   NewsCategory,
   NewsPinDetail,
-  OutletTier,
 } from "@/types/contract";
 import type { ClusterSearchFilters, ContentType } from "@/types/trace";
 
@@ -186,16 +184,6 @@ function scoreLeadDispatch(item: NewsPinDetail): number {
     item.trust_score +
     (item.location_precision !== "National" ? 10 : 0)
   );
-}
-
-function tierChipClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1)] text-white";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2)] text-white";
-  }
-  return "bg-[var(--tier-3)] text-white";
 }
 
 function BlindspotDoubleCircleIcon() {
@@ -363,7 +351,7 @@ export default async function LocaleFeedPage({
         fetchClusters({
           min_trust_score: 75,
           content_type: "news",
-          limit: 10,
+          limit: 15,
         }),
         fetchClusters({ travel_alerts_only: true, limit: 5 }),
         fetchClusters({ content_type: "analysis", limit: 3 }),
@@ -674,13 +662,26 @@ export default async function LocaleFeedPage({
 
   const usedIds = new Set<string>();
 
-  // 1) Lead Dispatch: best corroborated story from verifiedPool, fallback to items
-  const leadCandidates = verifiedPool.length > 0 ? verifiedPool : items;
-  const sortedLeadCandidates = [...leadCandidates].sort(
+  // 1) Lead Dispatches: top 5 best corroborated unique stories from verifiedPool, fallback to items
+  const sortedVerifiedLead = [...verifiedPool].sort(
     (a, b) => scoreLeadDispatch(b) - scoreLeadDispatch(a),
   );
-  const leadHero = sortedLeadCandidates[0] ?? items[0];
-  usedIds.add(leadHero.id);
+  const sortedFallbackLead = [...items].sort(
+    (a, b) => scoreLeadDispatch(b) - scoreLeadDispatch(a),
+  );
+  const leadHeroes: NewsPinDetail[] = [];
+  for (const cand of [...sortedVerifiedLead, ...sortedFallbackLead]) {
+    if (leadHeroes.length >= 5) break;
+    if (!usedIds.has(cand.id)) {
+      leadHeroes.push(cand);
+      usedIds.add(cand.id);
+    }
+  }
+  if (leadHeroes.length === 0 && items[0]) {
+    leadHeroes.push(items[0]);
+    usedIds.add(items[0].id);
+  }
+  const leadHero = leadHeroes[0];
 
   // 2) Top Corroborated Stories (4 rows underneath Lead Dispatch, strictly unused)
   const corroboratedPool = [
@@ -850,23 +851,6 @@ export default async function LocaleFeedPage({
     0,
   );
 
-  const leadHeadline = cleanDisplayText(
-    locale === "bn" ? leadHero.headline_bn : leadHero.headline_en,
-  );
-  const leadSummary = cleanDisplayText(
-    locale === "bn" ? leadHero.summary_bn : leadHero.summary_en,
-  );
-  const leadLocation = getLocationLabel(leadHero, locale, dict.nationalScope);
-  const leadUniqueOutlets = leadHero.sources.filter(
-    (src, idx, arr) =>
-      arr.findIndex((s) => s.outlet_id === src.outlet_id) === idx,
-  );
-  const leadShownOutlets = leadUniqueOutlets.slice(0, 4);
-  const leadExtraOutlets = Math.max(
-    0,
-    leadUniqueOutlets.length - leadShownOutlets.length,
-  );
-
   const briefingHeadline = cleanDisplayText(
     locale === "bn" ? briefingLead.headline_bn : briefingLead.headline_en,
   );
@@ -944,104 +928,13 @@ export default async function LocaleFeedPage({
 
         {/* 2) Above-the-Fold 12-Column Broadsheet Grid */}
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
-          {/* Left Main Column (8 cols): Lead Verified Dispatch + Top Corroborated Rows */}
+          {/* Left Main Column (8 cols): 5-Story Lead Dispatch Carousel + Top Corroborated Rows */}
           <div className="xl:col-span-8 space-y-7">
-            <article className="border border-[var(--border-rule)] border-t-2 border-t-[var(--border-strong)] bg-[var(--bg-surface)] p-5 sm:p-7 space-y-4">
-              <Link
-                href={`/${locale}/cluster/${leadHero.id}`}
-                className="block group"
-              >
-                <h1 className="font-editorial text-2xl sm:text-[32px] font-bold leading-[1.2] tracking-[-0.015em] text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline transition-colors text-balance">
-                  {leadHeadline}
-                </h1>
-              </Link>
-
-              <p className="max-w-[68ch] text-[15px] leading-relaxed text-[var(--ink-secondary)] line-clamp-3">
-                {leadSummary}
-              </p>
-
-              {leadShownOutlets.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {leadShownOutlets.map((src) => (
-                    <span
-                      key={src.outlet_id}
-                      className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-primary)]"
-                    >
-                      <span>
-                        {locale === "bn"
-                          ? src.outlet_name_bn
-                          : src.outlet_name_en}
-                      </span>
-                      <span
-                        className={`rounded-[1px] px-1 font-mono text-[9.5px] font-bold ${tierChipClass(src.tier)}`}
-                      >
-                        T{src.tier}
-                      </span>
-                    </span>
-                  ))}
-                  {leadExtraOutlets > 0 && (
-                    <span className="font-mono text-[11px] font-semibold text-[var(--ink-secondary)] px-1">
-                      +{fmtNum(leadExtraOutlets)} {dict.moreOutletsSuffix}
-                    </span>
-                  )}
-                </div>
-              )}
-
-              <SourceTierBar
-                breakdown={leadHero.source_tier_breakdown}
-                locale={locale}
-                variant="hero"
-              />
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5 text-xs">
-                <div className="flex flex-wrap items-center gap-2 text-[var(--ink-secondary)]">
-                  <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-semibold text-[var(--ink-primary)]">
-                    {CATEGORY_LABELS[leadHero.category][locale]}
-                  </span>
-                  <span className="font-medium text-[var(--ink-primary)]">
-                    {leadLocation}
-                  </span>
-                  <TrustScoreBadge
-                    score={leadHero.trust_score}
-                    locale={locale}
-                    size="sm"
-                    showLabel={false}
-                  />
-                  {leadHero.is_travel_alert && (
-                    <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 font-bold text-[var(--tier-3-ink)]">
-                      <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                      <span>{dict.travelAlertBadge}</span>
-                    </span>
-                  )}
-                  <time
-                    dateTime={leadHero.event_time}
-                    title={formatDhakaDateTime(leadHero.event_time, locale)}
-                    className="font-mono text-[11px] tabular-nums"
-                  >
-                    {formatRelativeDhakaTime(
-                      leadHero.event_time,
-                      locale,
-                      referenceNowMs,
-                    )}
-                  </time>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <ViewOnMapButton
-                    cluster={leadHero}
-                    locale={locale}
-                    variant="outline"
-                  />
-                  <Link
-                    href={`/${locale}/cluster/${leadHero.id}`}
-                    className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--brand-forest)] px-3 py-1.5 text-xs font-bold text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)] transition-colors"
-                  >
-                    <span>{dict.fullStoryCta}</span>
-                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Link>
-                </div>
-              </div>
-            </article>
+            <LeadDispatchCarousel
+              items={leadHeroes}
+              locale={locale}
+              referenceNowMs={referenceNowMs}
+            />
 
             {/* Top Corroborated Stories */}
             {corroboratedRows.length > 0 && (
