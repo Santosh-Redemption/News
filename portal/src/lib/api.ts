@@ -18,6 +18,7 @@ function buildClustersQueryString(filters: ClusterSearchFilters): string {
   if (filters.district_id) params.set("district_id", filters.district_id);
   if (filters.upazila_id) params.set("upazila_id", filters.upazila_id);
   if (filters.category) params.set("category", filters.category);
+  if (filters.content_type) params.set("content_type", filters.content_type);
   if (
     typeof filters.min_trust_score === "number" &&
     !Number.isNaN(filters.min_trust_score)

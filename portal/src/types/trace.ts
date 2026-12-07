@@ -73,6 +73,8 @@ export interface ClusterTraceResponse {
   followup_clusters: RelatedClusterSummary[];
 }
 
+export type ContentType = "news" | "opinion" | "editorial" | "feature" | "analysis";
+
 export interface ClusterSearchFilters {
   precision?: LocationPrecision;
   date?: string;
@@ -80,6 +82,7 @@ export interface ClusterSearchFilters {
   district_id?: string;
   upazila_id?: string;
   category?: NewsCategory;
+  content_type?: ContentType;
   min_trust_score?: number;
   travel_alerts_only?: boolean;
   q?: string;

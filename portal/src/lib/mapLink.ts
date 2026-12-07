@@ -97,3 +97,40 @@ export function formatDhakaDateOnly(
     day: "numeric",
   }).format(parsed);
 }
+
+const bnNumFmt = new Intl.NumberFormat("bn-BD");
+
+export function formatRelativeDhakaTime(
+  isoString: string,
+  locale: "bn" | "en",
+  nowMs?: number,
+): string {
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return isoString;
+  }
+  const ref = typeof nowMs === "number" ? nowMs : Date.now();
+  const diffMs = ref - parsed.getTime();
+  if (diffMs < 0) {
+    return formatDhakaDateOnly(isoString, locale);
+  }
+  const diffMin = Math.max(1, Math.floor(diffMs / 60000));
+  if (diffMin < 60) {
+    return locale === "bn"
+      ? `${bnNumFmt.format(diffMin)} মি. আগে`
+      : `${diffMin}m ago`;
+  }
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) {
+    return locale === "bn"
+      ? `${bnNumFmt.format(diffHr)} ঘণ্টা আগে`
+      : `${diffHr}h ago`;
+  }
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) {
+    return locale === "bn"
+      ? `${bnNumFmt.format(diffDay)} দিন আগে`
+      : `${diffDay}d ago`;
+  }
+  return formatDhakaDateOnly(isoString, locale);
+}

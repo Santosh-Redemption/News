@@ -5,6 +5,7 @@ import type {
   NewsCategory,
   OutletTier,
 } from "@/types/contract";
+import type { ContentType } from "@/types/trace";
 
 export const SUPPORTED_LOCALES: readonly LanguageCode[] = ["bn", "en"] as const;
 
@@ -63,6 +64,14 @@ export const TIER_LABELS: Record<OutletTier, { bn: string; en: string }> = {
   1: { bn: "স্তর ১ (জাতীয়/শীর্ষ)", en: "Tier 1 (National Record)" },
   2: { bn: "স্তর ২ (সম্প্রচার/আঞ্চলিক)", en: "Tier 2 (Broadcast/Regional)" },
   3: { bn: "স্তর ৩ (স্থানীয়/অনলাইন)", en: "Tier 3 (Local/Online)" },
+};
+
+export const CONTENT_TYPE_LABELS: Record<ContentType, { bn: string; en: string }> = {
+  news: { bn: "সংবাদ", en: "News" },
+  analysis: { bn: "বিশ্লেষণ", en: "Analysis" },
+  editorial: { bn: "সম্পাদকীয়", en: "Editorial" },
+  opinion: { bn: "মতামত", en: "Opinion" },
+  feature: { bn: "ফিচার", en: "Feature" },
 };
 
 export interface Dictionary {
@@ -216,6 +225,35 @@ export interface Dictionary {
   citeApa: string;
   citeBibtex: string;
   citeBrief: string;
+  // Homepage UX Redesign
+  verifiedBriefingTitle: string;
+  seeAllVerified: string;
+  activeAlertsTitle: string;
+  viewAllAlerts: string;
+  verifiedStoriesStat: string;
+  travelAlertsStat: string;
+  moreOutletsSuffix: string;
+  streamTabAll: string;
+  streamTabVerified: string;
+  streamTabLocal: string;
+  streamTabBlindspot: string;
+  sortNewest: string;
+  sortHighestTrust: string;
+  sortMostSources: string;
+  toggleFiltersLabel: string;
+  noStreamMatches: string;
+  // Hybrid Broadsheet Lower Bands & Sticky Rail
+  showMoreInStream: string;
+  mediaPulseTitle: string;
+  topActiveOutlets: string;
+  divisionActivityTitle: string;
+  opinionDeskTitle: string;
+  opinionDeskSubtitle: string;
+  categoryDesksTitle: string;
+  regionalDeskTitle: string;
+  regionalDeskSubtitle: string;
+  viewDivisionFeed: string;
+  exploreDivisionMap: string;
 }
 
 const DICTIONARIES: Record<LanguageCode, Dictionary> = {
@@ -368,6 +406,33 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     citeApa: "APA তথ্যসূত্র",
     citeBibtex: "BibTeX এন্ট্রি",
     citeBrief: "সংক্ষিপ্ত নোট",
+    verifiedBriefingTitle: "শীর্ষ যাচাইকৃত সংবাদ",
+    seeAllVerified: "সব ৭৫+ দেখুন",
+    activeAlertsTitle: "সক্রিয় যাতায়াত ও নাগরিক সতর্কতা",
+    viewAllAlerts: "সব সতর্কতা দেখুন",
+    verifiedStoriesStat: "যাচাইকৃত",
+    travelAlertsStat: "সতর্কতা",
+    moreOutletsSuffix: "আরও",
+    streamTabAll: "সর্বশেষ সব",
+    streamTabVerified: "বহু-সূত্র যাচাইকৃত",
+    streamTabLocal: "স্থানীয়",
+    streamTabBlindspot: "ব্লাইন্ডস্পট",
+    sortNewest: "নতুন আগে",
+    sortHighestTrust: "সর্বোচ্চ আস্থা",
+    sortMostSources: "সর্বাধিক সূত্র",
+    toggleFiltersLabel: "উন্নত ফিল্টার",
+    noStreamMatches: "এই ফিল্টারে সাম্প্রতিক কোনো ঘটনা নেই।",
+    showMoreInStream: "আরও খবর দেখান",
+    mediaPulseTitle: "সংবাদমাধ্যম ও উৎস পালস",
+    topActiveOutlets: "সক্রিয় সংবাদমাধ্যম",
+    divisionActivityTitle: "বিভাগভিত্তিক সংবাদ প্রবাহ",
+    opinionDeskTitle: "মতামত, বিশ্লেষণ ও ফিচার",
+    opinionDeskSubtitle: "মূল সংবাদ প্রবাহের বাইরে সম্পাদকীয়, গভীর বিশ্লেষণ ও বিশেষ প্রতিবেদন।",
+    categoryDesksTitle: "বিভাগীয় ডেস্ক",
+    regionalDeskTitle: "আঞ্চলিক ডেস্ক — ৮ বিভাগ",
+    regionalDeskSubtitle: "যেকোনো বিভাগ নির্বাচন করে সেই অঞ্চলের সর্বশেষ যাচাইকৃত স্থানীয় প্রতিবেদন দেখুন।",
+    viewDivisionFeed: "এই বিভাগের সব খবর",
+    exploreDivisionMap: "মানচিত্রে বিভাগ দেখুন",
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
@@ -518,6 +583,33 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     citeApa: "APA Citation",
     citeBibtex: "BibTeX Entry",
     citeBrief: "Plain Brief",
+    verifiedBriefingTitle: "Top Corroborated Stories",
+    seeAllVerified: "See all 75+",
+    activeAlertsTitle: "Active Travel & Civic Alerts",
+    viewAllAlerts: "View all alerts",
+    verifiedStoriesStat: "Verified",
+    travelAlertsStat: "Alerts",
+    moreOutletsSuffix: "more",
+    streamTabAll: "All Latest",
+    streamTabVerified: "Multi-Source",
+    streamTabLocal: "Local",
+    streamTabBlindspot: "Blindspots",
+    sortNewest: "Newest",
+    sortHighestTrust: "Highest Trust",
+    sortMostSources: "Most Sources",
+    toggleFiltersLabel: "Filters",
+    noStreamMatches: "No recent stories match this view.",
+    showMoreInStream: "Show more",
+    mediaPulseTitle: "Media Coverage Pulse",
+    topActiveOutlets: "Most Active Outlets",
+    divisionActivityTitle: "8-Division Activity",
+    opinionDeskTitle: "Opinion, Analysis & Features",
+    opinionDeskSubtitle: "Editorials, deep-dive analyses, and long-form features separated from breaking news.",
+    categoryDesksTitle: "Topic Desks",
+    regionalDeskTitle: "Bangladesh Regional Desk",
+    regionalDeskSubtitle: "Select any of Bangladesh's 8 divisions to inspect its latest localized dispatches.",
+    viewDivisionFeed: "All division stories",
+    exploreDivisionMap: "View on Map",
   },
 };
 

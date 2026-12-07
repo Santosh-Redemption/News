@@ -5,6 +5,8 @@
  */
 
 const BOILERPLATE_PATTERNS: RegExp[] = [
+  // Wire slug prefixes like "BSS-95 " or "ZC ZC BFF-34 " at start of line
+  /^\s*(?:[A-Z]{2}\s+)*(?:BSS|BFF|UNB)-\d+\s+/gm,
   // Inline or multi-line English datestamps (e.g. "Published : 05 Dec 2026, 03:49 PM")
   /(?:^|\s)(?:Published|Updated)\s*:\s*\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}(?:,\s*\d{1,2}:\d{2}\s*(?:AM|PM))?(?:\s*(?:BST|UTC|GMT))?/gi,
   // Line-anchored English or Bangla publish/update metadata lines

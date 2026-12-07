@@ -1,7 +1,12 @@
 import Link from "next/link";
 import { AlertTriangle, MapPin } from "lucide-react";
+import { cleanDisplayText, detectTextScript } from "@/lib/editorialText";
 import { CATEGORY_LABELS, getDictionary, PRECISION_LABELS } from "@/lib/i18n";
-import { buildMapDeepLink, formatDhakaDateTime } from "@/lib/mapLink";
+import {
+  buildMapDeepLink,
+  formatDhakaDateTime,
+  formatRelativeDhakaTime,
+} from "@/lib/mapLink";
 import { SourceTierBar } from "./SourceTierBar";
 import { TrustScoreBadge } from "./TrustScoreBadge";
 import type { LanguageCode, NewsPinDetail } from "@/types/contract";
@@ -10,11 +15,23 @@ interface StoryRowProps {
   item: NewsPinDetail;
   locale: LanguageCode;
   compact?: boolean;
+  referenceNowMs?: number;
 }
 
-export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
+export function StoryRow({
+  item,
+  locale,
+  compact = false,
+  referenceNowMs,
+}: StoryRowProps) {
   const dict = getDictionary(locale);
-  const headline = locale === "bn" ? item.headline_bn : item.headline_en;
+  const headline = cleanDisplayText(
+    locale === "bn" ? item.headline_bn : item.headline_en,
+  );
+  const script = detectTextScript(headline);
+  const showCrossScriptTag =
+    (locale === "bn" && script === "en") ||
+    (locale === "en" && script === "bn");
 
   const districtName =
     item.location_precision === "National"
@@ -38,8 +55,26 @@ export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
       item.source_tier_breakdown.tier2_count +
       item.source_tier_breakdown.tier3_count;
 
+  const leadOutlet = item.sources[0]
+    ? locale === "bn"
+      ? item.sources[0].outlet_name_bn
+      : item.sources[0].outlet_name_en
+    : null;
+  const extraOutlets = Math.max(0, sourceCount - 1);
+  const extraOutletsFormatted =
+    locale === "bn"
+      ? new Intl.NumberFormat("bn-BD").format(extraOutlets)
+      : String(extraOutlets);
+
   const mapLabel =
     item.district_id !== null ? dict.viewOnMap : dict.viewNationalOnMap;
+
+  const exactBstTime = formatDhakaDateTime(item.event_time, locale);
+  const relTime = formatRelativeDhakaTime(
+    item.event_time,
+    locale,
+    referenceNowMs,
+  );
 
   return (
     <article
@@ -65,15 +100,40 @@ export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
             <span className="font-semibold text-[var(--ink-primary)]">
               {CATEGORY_LABELS[item.category][locale]}
             </span>
-            <span className="text-[var(--border-rule)]" aria-hidden="true">·</span>
+            <span className="text-[var(--border-rule)]" aria-hidden="true">
+              ·
+            </span>
             <span className="truncate">{locationLabel}</span>
-            {!compact && (
+            {leadOutlet && (
               <>
-                <span className="text-[var(--border-rule)]" aria-hidden="true">·</span>
-                <span className="font-mono text-[11px] tabular-nums text-[var(--ink-secondary)]">
-                  {formatDhakaDateTime(item.event_time, locale)}
+                <span className="text-[var(--border-rule)]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-semibold text-[var(--ink-primary)]">
+                  {leadOutlet}
+                  {extraOutlets > 0 && (
+                    <span className="font-normal text-[var(--ink-secondary)]">
+                      {" "}
+                      +{extraOutletsFormatted} {dict.moreOutletsSuffix}
+                    </span>
+                  )}
                 </span>
               </>
+            )}
+            <span className="text-[var(--border-rule)]" aria-hidden="true">
+              ·
+            </span>
+            <time
+              dateTime={item.event_time}
+              title={exactBstTime}
+              className="font-mono text-[11px] tabular-nums text-[var(--ink-secondary)]"
+            >
+              {relTime}
+            </time>
+            {showCrossScriptTag && (
+              <span className="rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-[var(--ink-secondary)]">
+                {script}
+              </span>
             )}
             {item.is_travel_alert && (
               <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--tier-3-ink)]">
@@ -100,8 +160,13 @@ export function StoryRow({ item, locale, compact = false }: StoryRowProps) {
               aria-label={mapLabel}
               className="inline-flex min-h-[34px] items-center gap-1 rounded-[var(--radius-xs)] border border-transparent px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--ink-secondary)] hover:border-[var(--border-rule)] hover:bg-[var(--bg-surface)] hover:text-[var(--brand-forest)] transition-colors"
             >
-              <MapPin className="h-3 w-3 text-[var(--tier-3)] shrink-0" aria-hidden="true" />
-              {!compact && <span className="hidden sm:inline">{dict.viewOnMap}</span>}
+              <MapPin
+                className="h-3 w-3 text-[var(--tier-3)] shrink-0"
+                aria-hidden="true"
+              />
+              {!compact && (
+                <span className="hidden sm:inline">{dict.viewOnMap}</span>
+              )}
             </a>
           </div>
         </div>
