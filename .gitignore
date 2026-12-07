@@ -49,3 +49,28 @@ Thumbs.db
 
 # Graphify
 graphify-out/
+
+# Local AI agent skill & hook installs
+.agent/
+.agents/
+.claude/
+.devin/
+.gemini/
+.grok/
+.hermes/
+.kiro/
+.opencode/
+.qoder/
+.rovodev/
+.vibe/
+
+# Impeccable local & runtime artifacts (keep PRODUCT.md, DESIGN.md, surfaces/, design.json)
+.impeccable/config.local.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/build/
+.impeccable/reference/
+.impeccable/critique/*
+!.impeccable/critique/ignore.md
+
