@@ -5,12 +5,12 @@ import {
   ArrowLeft,
   Clock,
   EyeOff,
-  GitBranch,
   Languages,
   MapPin,
   ServerOff,
 } from "lucide-react";
 import { CopyCitationMenu } from "@/components/CopyCitationMenu";
+import { EventEvolutionTimeline } from "@/components/EventEvolutionTimeline";
 import { PortalShell } from "@/components/PortalShell";
 import { SourceTierBar } from "@/components/SourceTierBar";
 import { StoryDossierWorkbench } from "@/components/StoryDossierWorkbench";
@@ -27,60 +27,11 @@ import {
 } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
 import type { LanguageCode } from "@/types/contract";
-import type { RelatedClusterSummary } from "@/types/trace";
 
 export const dynamic = "force-dynamic";
 
 interface ClusterDetailPageProps {
   params: Promise<{ locale: string; id: string }>;
-}
-
-function RelatedClusterLink({
-  item,
-  locale,
-  badgeLabel,
-}: {
-  item: RelatedClusterSummary;
-  locale: LanguageCode;
-  badgeLabel: string;
-}) {
-  const dict = getDictionary(locale);
-  const headline = cleanDisplayText(
-    locale === "bn" ? item.headline_bn : item.headline_en,
-  );
-  const district =
-    item.location_precision === "National"
-      ? dict.nationalScope
-      : (locale === "bn" ? item.district_name_bn : item.district_name_en) ||
-        PRECISION_LABELS[item.location_precision][locale];
-
-  return (
-    <Link
-      href={`/${locale}/cluster/${item.id}`}
-      className="block py-3 first:pt-0 last:pb-0 space-y-1.5 group hover:bg-[var(--bg-surface-hover)]/50 -mx-2 px-2 rounded-[var(--radius-xs)] transition-colors"
-    >
-      <h3 className="font-editorial text-[14.5px] font-bold text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline leading-snug">
-        {headline}
-      </h3>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-bold uppercase tracking-wider text-[var(--ink-primary)]">
-          {badgeLabel}
-        </span>
-        <TrustScoreBadge
-          score={item.trust_score}
-          locale={locale}
-          size="sm"
-          showLabel={false}
-        />
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
-        <span>{district}</span>
-        <span className="font-mono tabular-nums">
-          {formatDhakaDateTime(item.event_time, locale)}
-        </span>
-      </div>
-    </Link>
-  );
 }
 
 export default async function ClusterDetailPage({
@@ -221,6 +172,10 @@ export default async function ClusterDetailPage({
             const enArticles = all_articles.filter(
               (a) => a.language === "en",
             ).length;
+            const fmtNum = (n: number) =>
+              locale === "bn"
+                ? new Intl.NumberFormat("bn-BD").format(n)
+                : String(n);
 
             return (
               <div className="space-y-6">
@@ -284,14 +239,22 @@ export default async function ClusterDetailPage({
                       summary={summary}
                       sources={cluster.sources}
                       claims={fact_attributions_detailed}
-                      revisions={revisions}
                       articles={all_articles}
+                      parentCluster={parent_cluster}
+                      followupClusters={followup_clusters}
                       locale={locale}
                     />
                   </div>
 
-                  {/* Sticky Context Rail (4 cols) */}
-                  <aside className="xl:col-span-4 xl:sticky xl:top-16 space-y-5">
+                  {/* Right Context Rail (4 cols): Credibility -> Event Fact Sheet -> Revision Timeline */}
+                  <aside
+                    aria-label={
+                      locale === "bn"
+                        ? "যাচাইকরণ, তথ্যপত্র ও সংশোধন টাইমলাইন"
+                        : "Credibility, event fact sheet, and revision timeline"
+                    }
+                    className="xl:col-span-4 space-y-5"
+                  >
                     {/* 1) Credibility & Source Balance Plate */}
                     <section className="border border-[var(--border-rule)] border-t-2 border-t-[var(--border-strong)] bg-[var(--bg-surface)] p-5 space-y-4">
                       <div className="space-y-2.5">
@@ -401,43 +364,19 @@ export default async function ClusterDetailPage({
                             <span>{dict.languagesLabel}</span>
                           </dt>
                           <dd className="pl-5 font-mono text-[11.5px] tabular-nums text-[var(--ink-primary)]">
-                            {bnArticles} বাংলা · {enArticles} EN
+                            {fmtNum(bnArticles)} বাংলা · {fmtNum(enArticles)} EN
                           </dd>
                         </div>
                       </dl>
                     </section>
 
-                    {/* 3) Multi-Day Story Thread */}
-                    <section className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
-                      <h2 className="flex items-center gap-2 font-editorial text-base font-bold text-[var(--ink-primary)] border-b border-[var(--border-rule)] pb-2.5">
-                        <GitBranch className="h-4 w-4 text-[var(--brand-forest)]" aria-hidden="true" />
-                        <span>{dict.storyThreadTitle}</span>
-                      </h2>
-
-                      {!parent_cluster && followup_clusters.length === 0 ? (
-                        <p className="text-xs text-[var(--ink-secondary)]">
-                          {dict.noRelatedClusters}
-                        </p>
-                      ) : (
-                        <div className="divide-y divide-[var(--border-subtle)]">
-                          {parent_cluster && (
-                            <RelatedClusterLink
-                              item={parent_cluster}
-                              locale={locale}
-                              badgeLabel={dict.parentClusterLabel}
-                            />
-                          )}
-                          {followup_clusters.map((rel) => (
-                            <RelatedClusterLink
-                              key={rel.id}
-                              item={rel}
-                              locale={locale}
-                              badgeLabel={dict.followupClustersLabel}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </section>
+                    {/* 3) Revision Timeline (Right Rail, Contiguous Newest Source First) */}
+                    <EventEvolutionTimeline
+                      revisions={revisions}
+                      articles={all_articles}
+                      locale={locale}
+                      variant="rail"
+                    />
                   </aside>
                 </div>
               </div>

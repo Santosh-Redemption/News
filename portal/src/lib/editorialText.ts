@@ -40,8 +40,10 @@ export function splitSummaryIntoTakeaways(summary: string): string[] {
   const cleaned = cleanDisplayText(summary);
   if (!cleaned) return [];
 
-  const rawSegments = cleaned.split(/(?:\n+|(?<=\][.।?!]?)\s+(?=\S))/);
-  const takeaways = rawSegments
+  const rawSegments = cleaned.split(
+    /(?:\n+|(?<=\][.।?!])\s+(?!\[)|(?<=\])\s+(?=[^\s\[.।?!,;:]))/,
+  );
+  const segments = rawSegments
     .map((seg) =>
       seg
         .replace(/^[-•–*]+\s*/, "")
@@ -49,6 +51,16 @@ export function splitSummaryIntoTakeaways(summary: string): string[] {
         .trim(),
     )
     .filter((seg) => seg.length > 0);
+
+  const takeaways: string[] = [];
+  for (const seg of segments) {
+    const isCitationOnly = /^(?:\[[^\[\]]+\]\s*[.।?!,;:\-–]*\s*)+$/.test(seg);
+    if (isCitationOnly && takeaways.length > 0) {
+      takeaways[takeaways.length - 1] = `${takeaways[takeaways.length - 1]} ${seg}`;
+    } else {
+      takeaways.push(seg);
+    }
+  }
 
   if (takeaways.length === 0) {
     return [cleaned];

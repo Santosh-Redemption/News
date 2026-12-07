@@ -1,16 +1,18 @@
 "use client";
 
 import { useRef, useState, type KeyboardEvent } from "react";
-import { ArrowRight, ExternalLink, Quote, X } from "lucide-react";
-import { getDictionary, TIER_LABELS } from "@/lib/i18n";
+import Link from "next/link";
+import { ArrowRight, ExternalLink, GitBranch, Quote, X } from "lucide-react";
+import { cleanDisplayText } from "@/lib/editorialText";
+import { getDictionary, PRECISION_LABELS, TIER_LABELS } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
 import { AttributedSummary } from "./AttributedSummary";
 import { ClaimEvidenceDrawer } from "./ClaimEvidenceDrawer";
 import { CoverageComparator } from "./CoverageComparator";
-import { EventEvolutionTimeline } from "./EventEvolutionTimeline";
+import { TrustScoreBadge } from "./TrustScoreBadge";
 import type { ArticleSource, LanguageCode, OutletTier } from "@/types/contract";
 import type {
-  ClusterRevisionItem,
+  RelatedClusterSummary,
   TraceArticleItem,
   TraceFactAttribution,
 } from "@/types/trace";
@@ -19,12 +21,13 @@ interface StoryDossierWorkbenchProps {
   summary: string;
   sources: ArticleSource[];
   claims: TraceFactAttribution[];
-  revisions: ClusterRevisionItem[];
   articles: TraceArticleItem[];
+  parentCluster: RelatedClusterSummary | null;
+  followupClusters: RelatedClusterSummary[];
   locale: LanguageCode;
 }
 
-type WorkbenchTab = "coverage" | "evidence" | "timeline";
+type WorkbenchTab = "coverage" | "evidence" | "thread";
 
 function tierBadgeClass(tier: OutletTier): string {
   if (tier === 1) {
@@ -40,13 +43,14 @@ export function StoryDossierWorkbench({
   summary,
   sources,
   claims,
-  revisions,
   articles,
+  parentCluster,
+  followupClusters,
   locale,
 }: StoryDossierWorkbenchProps) {
   const dict = getDictionary(locale);
   const [activeOutletId, setActiveOutletId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<WorkbenchTab>("coverage");
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>("evidence");
   const [selectedClaimIndex, setSelectedClaimIndex] = useState<number | null>(
     claims.length > 0 ? 0 : null,
   );
@@ -80,10 +84,15 @@ export function StoryDossierWorkbench({
     ? articles.filter((a) => a.outlet_id === activeOutletId).slice(0, 2)
     : [];
 
+  const fmtNum = (n: number) =>
+    locale === "bn" ? new Intl.NumberFormat("bn-BD").format(n) : String(n);
+
+  const threadCount = (parentCluster ? 1 : 0) + followupClusters.length;
+
   const tabs: { id: WorkbenchTab; label: string; count: number }[] = [
-    { id: "coverage", label: dict.tabCoverage, count: articles.length },
     { id: "evidence", label: dict.tabEvidence, count: claims.length },
-    { id: "timeline", label: dict.tabTimeline, count: revisions.length },
+    { id: "thread", label: dict.linkedThreadCount, count: threadCount },
+    { id: "coverage", label: dict.tabCoverage, count: articles.length },
   ];
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -283,7 +292,7 @@ export function StoryDossierWorkbench({
                         : "bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)]"
                     }`}
                   >
-                    {tab.count}
+                    {fmtNum(tab.count)}
                   </span>
                 </button>
               );
@@ -312,12 +321,74 @@ export function StoryDossierWorkbench({
             />
           )}
 
-          {activeTab === "timeline" && (
-            <EventEvolutionTimeline
-              revisions={revisions}
-              locale={locale}
-              hideSectionHeader
-            />
+          {activeTab === "thread" && (
+            <div className="space-y-4">
+              {threadCount === 0 ? (
+                <div className="rounded-[var(--radius-sm)] border border-dashed border-[var(--border-rule)] bg-[var(--bg-surface)] p-8 text-center space-y-2">
+                  <GitBranch
+                    className="mx-auto h-5 w-5 text-[var(--ink-secondary)]"
+                    aria-hidden="true"
+                  />
+                  <p className="text-sm text-[var(--ink-secondary)]">
+                    {dict.noRelatedClusters}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {[
+                    ...(parentCluster
+                      ? [{ item: parentCluster, badge: dict.parentClusterLabel }]
+                      : []),
+                    ...followupClusters.map((rel) => ({
+                      item: rel,
+                      badge: dict.followupClustersLabel,
+                    })),
+                  ].map(({ item, badge }) => {
+                    const relHeadline = cleanDisplayText(
+                      locale === "bn" ? item.headline_bn : item.headline_en,
+                    );
+                    const district =
+                      item.location_precision === "National"
+                        ? dict.nationalScope
+                        : (locale === "bn"
+                            ? item.district_name_bn
+                            : item.district_name_en) ||
+                          PRECISION_LABELS[item.location_precision][locale];
+
+                    return (
+                      <Link
+                        key={item.id}
+                        href={`/${locale}/cluster/${item.id}`}
+                        className="flex flex-col justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-4 group hover:border-[var(--brand-forest)] hover:bg-[var(--bg-surface-hover)]/40 transition-colors"
+                      >
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-bold uppercase tracking-wider text-[var(--ink-primary)]">
+                              {badge}
+                            </span>
+                            <TrustScoreBadge
+                              score={item.trust_score}
+                              locale={locale}
+                              size="sm"
+                              showLabel={false}
+                            />
+                          </div>
+                          <h3 className="font-editorial text-[15px] font-bold text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline leading-snug line-clamp-3">
+                            {relHeadline}
+                          </h3>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--ink-secondary)]">
+                          <span>{district}</span>
+                          <span className="font-mono tabular-nums">
+                            {formatDhakaDateTime(item.event_time, locale)}
+                          </span>
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </section>

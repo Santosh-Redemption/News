@@ -254,6 +254,18 @@ export interface Dictionary {
   regionalDeskSubtitle: string;
   viewDivisionFeed: string;
   exploreDivisionMap: string;
+  latestRevisionBadge: string;
+  newSourceAddedPrefix: string;
+  initialSourcePrefix: string;
+  linkedThreadCount: string;
+  showOlderRevisions: string;
+  showLatestRevisions: string;
+  leadCarouselLabel: string;
+  prevLeadDispatch: string;
+  nextLeadDispatch: string;
+  pauseAutoShuffle: string;
+  resumeAutoShuffle: string;
+  goToDispatchPrefix: string;
 }
 
 const DICTIONARIES: Record<LanguageCode, Dictionary> = {
@@ -433,6 +445,18 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     regionalDeskSubtitle: "যেকোনো বিভাগ নির্বাচন করে সেই অঞ্চলের সর্বশেষ যাচাইকৃত স্থানীয় প্রতিবেদন দেখুন।",
     viewDivisionFeed: "এই বিভাগের সব খবর",
     exploreDivisionMap: "মানচিত্রে বিভাগ দেখুন",
+    latestRevisionBadge: "সর্বশেষ",
+    newSourceAddedPrefix: "নতুন সূত্র",
+    initialSourcePrefix: "প্রথম সূত্র",
+    linkedThreadCount: "সংযুক্ত ধারা",
+    showOlderRevisions: "পুরোনো সংস্করণ দেখুন",
+    showLatestRevisions: "সর্বশেষ ৫টি দেখুন",
+    leadCarouselLabel: "প্রধান যাচাইকৃত সংবাদ স্লাইডার",
+    prevLeadDispatch: "পূর্ববর্তী প্রধান সংবাদ",
+    nextLeadDispatch: "পরবর্তী প্রধান সংবাদ",
+    pauseAutoShuffle: "অটো-শাফল বিরতি",
+    resumeAutoShuffle: "অটো-শাফল চালু",
+    goToDispatchPrefix: "প্রধান সংবাদ",
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
@@ -610,6 +634,18 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     regionalDeskSubtitle: "Select any of Bangladesh's 8 divisions to inspect its latest localized dispatches.",
     viewDivisionFeed: "All division stories",
     exploreDivisionMap: "View on Map",
+    latestRevisionBadge: "Latest",
+    newSourceAddedPrefix: "New source",
+    initialSourcePrefix: "First source",
+    linkedThreadCount: "Story Thread",
+    showOlderRevisions: "Show older revisions",
+    showLatestRevisions: "Show latest 5",
+    leadCarouselLabel: "Lead dispatches carousel",
+    prevLeadDispatch: "Previous lead dispatch",
+    nextLeadDispatch: "Next lead dispatch",
+    pauseAutoShuffle: "Pause auto-shuffle",
+    resumeAutoShuffle: "Resume auto-shuffle",
+    goToDispatchPrefix: "Go to lead dispatch",
   },
 };
 
