@@ -2,7 +2,9 @@
 .env
 .env.local
 .env.*.local
+.env.railway
 !.env.example
+!.env.railway.example
 
 # Python / uv / pytest / ruff
 __pycache__/

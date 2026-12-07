@@ -1,0 +1,11 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+sqlalchemy[asyncio]>=2.0.36
+asyncpg>=0.30.0
+pydantic-settings>=2.7.0
+cachetools>=5.5.0
+geoalchemy2>=0.15.2
+shapely>=2.0.6
+pgvector>=0.3.6
+alembic>=1.14.0
+numpy>=1.26.4

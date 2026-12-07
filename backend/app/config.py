@@ -5,9 +5,18 @@ from pathlib import Path
 from pydantic import computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_DEFAULT_CONTRACT_DIR = (
-    Path(__file__).resolve().parents[3] / "master_plan" / "contracts" / "news_map"
-)
+
+def _resolve_default_contract_dir() -> Path:
+    """Resolve contract directory, falling back to backend/seed if master_plan is absent."""
+    resolved = Path(__file__).resolve()
+    if len(resolved.parents) > 3:
+        candidate = resolved.parents[3] / "master_plan" / "contracts" / "news_map"
+        if (candidate / "geo_codes.json").is_file():
+            return candidate
+    return resolved.parents[1] / "seed"
+
+
+_DEFAULT_CONTRACT_DIR = _resolve_default_contract_dir()
 _DEFAULT_EMBEDDER_ONNX_DIR = (
     Path.home() / ".cache" / "news-pipeline" / "bge-m3-onnx-int8"
 )
@@ -38,14 +47,24 @@ class Settings(BaseSettings):
     @computed_field
     @property
     def PG_DSN(self) -> str:
-        """Return raw asyncpg DSN without the SQLAlchemy +asyncpg driver suffix."""
-        return self.DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+        """Return raw asyncpg DSN normalized to the postgresql:// scheme."""
+        url = self.DATABASE_URL.strip()
+        if url.startswith("postgresql+asyncpg://"):
+            return f"postgresql://{url.removeprefix('postgresql+asyncpg://')}"
+        if url.startswith("postgres://"):
+            return f"postgresql://{url.removeprefix('postgres://')}"
+        return url
 
     @computed_field
     @property
     def ASYNC_DATABASE_URL(self) -> str:
-        """Alias for SQLAlchemy async engine URL."""
-        return self.DATABASE_URL
+        """Return SQLAlchemy async engine URL normalized to postgresql+asyncpg://."""
+        url = self.DATABASE_URL.strip()
+        if url.startswith("postgres://"):
+            return f"postgresql+asyncpg://{url.removeprefix('postgres://')}"
+        if url.startswith("postgresql://"):
+            return f"postgresql+asyncpg://{url.removeprefix('postgresql://')}"
+        return url
 
     @property
     def cors_origins_list(self) -> list[str]:
