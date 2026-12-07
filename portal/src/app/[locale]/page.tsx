@@ -5,12 +5,10 @@ import {
   ArrowRight,
   ChevronRight,
   ExternalLink,
-  EyeOff,
   Map as MapIcon,
   MapPin,
   Plus,
   ServerOff,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import {
@@ -19,7 +17,6 @@ import {
 } from "@/components/DivisionActivityPulse";
 import { FeedFilterBar } from "@/components/FeedFilterBar";
 import { HomepageFeedStream } from "@/components/HomepageFeedStream";
-import { HomepageFilterToggle } from "@/components/HomepageFilterToggle";
 import { LeadDispatchCarousel } from "@/components/LeadDispatchCarousel";
 import { LocalNewsWidget } from "@/components/LocalNewsWidget";
 import { MediaCoveragePulse } from "@/components/MediaCoveragePulse";
@@ -650,14 +647,8 @@ export default async function LocaleFeedPage({
   /* ======================================================================== */
   const items = result.data.items;
   const verifiedPool = verifiedResult?.ok ? verifiedResult.data.items : [];
-  const verifiedTotalCount = verifiedResult?.ok
-    ? verifiedResult.data.total_count
-    : items.filter((i) => i.trust_score >= 75).length;
 
   const travelPool = travelResult?.ok ? travelResult.data.items : [];
-  const travelTotalCount = travelResult?.ok
-    ? travelResult.data.total_count
-    : items.filter((i) => i.is_travel_alert).length;
   const travelAlerts = travelPool.slice(0, 3);
 
   const usedIds = new Set<string>();
@@ -869,64 +860,7 @@ export default async function LocaleFeedPage({
       switchHrefEn={switchHrefEn}
     >
       <div className="space-y-10">
-        {/* 1) Edition Pulse & 1-Tap Topic Ribbon */}
-        <section
-          aria-label={locale === "bn" ? "সংস্করণের সারসংক্ষেপ" : "Edition pulse"}
-          className="border-b border-[var(--border-rule)] pb-4 space-y-3"
-        >
-          <HomepageFilterToggle locale={locale}>
-            <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11.5px] font-semibold text-[var(--ink-primary)] tabular-nums">
-              {fmtNum(result.data.total_count)} {dict.storiesWord}
-            </span>
-
-            <Link
-              href={`/${locale}?min_trust_score=75`}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--status-verified)]/35 bg-[var(--status-verified-tint)] px-2.5 py-1 text-[11.5px] font-bold text-[var(--status-verified-ink)] hover:border-[var(--status-verified)] transition-colors tabular-nums"
-            >
-              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                {fmtNum(verifiedTotalCount)} {dict.verifiedStoriesStat}
-              </span>
-            </Link>
-
-            {travelTotalCount > 0 && (
-              <Link
-                href={`/${locale}?travel_alerts_only=true`}
-                className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2.5 py-1 text-[11.5px] font-bold text-[var(--tier-3-ink)] hover:border-[var(--tier-3)] transition-colors tabular-nums"
-              >
-                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>
-                  {fmtNum(travelTotalCount)} {dict.travelAlertsStat}
-                </span>
-              </Link>
-            )}
-
-            <Link
-              href={`/${locale}?view=blindspot`}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] px-2.5 py-1 text-[11.5px] font-bold text-[var(--tier-1-ink)] hover:border-[var(--tier-1)] transition-colors"
-            >
-              <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{dict.navBlindspot}</span>
-            </Link>
-          </HomepageFilterToggle>
-
-          <nav
-            aria-label={locale === "bn" ? "বিভাগীয় শর্টকাট" : "Category shortcuts"}
-            className="flex items-center gap-1.5 overflow-x-auto pb-1"
-          >
-            {ALL_CATEGORIES.map((cat) => (
-              <Link
-                key={cat}
-                href={`/${locale}?category=${cat}`}
-                className="shrink-0 rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-secondary)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest)] hover:text-[var(--rail-ink-primary)] transition-colors"
-              >
-                {CATEGORY_LABELS[cat][locale]}
-              </Link>
-            ))}
-          </nav>
-        </section>
-
-        {/* 2) Above-the-Fold 12-Column Broadsheet Grid */}
+        {/* 1) Above-the-Fold 12-Column Broadsheet Grid */}
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
           {/* Left Main Column (8 cols): 5-Story Lead Dispatch Carousel + Top Corroborated Rows */}
           <div className="xl:col-span-8 space-y-7">
