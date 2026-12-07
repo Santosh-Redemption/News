@@ -27,12 +27,13 @@ import zstandard as zstd
 from datasketch import MinHash
 from lxml import etree
 from lxml import html as lxml_html
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import NewsArticle, Outlet
 from app.pipeline.normalize import (
+    clean_headline_for_matching,
     is_junk_section_page,
     normalize_bangla,
     strip_article_boilerplate,
@@ -81,6 +82,13 @@ _ARTICLE_SITEMAP_RE = re.compile(r"(post|article|story|stories|content|daily)", 
 _DIGITS_RE = re.compile(r"(\d+)")
 _DATE_IN_URL_RE = re.compile(r"(20\d{2})[-_/]?(\d{2})?(?:[-_/]?(\d{2}))?")
 _URL_DEDUP_BATCH_SIZE = 500
+MAX_EDIT_RECHECKS_PER_OUTLET = 2
+_EDIT_RECHECK_JACCARD_THRESHOLD = 0.88
+_EDIT_LASTMOD_MIN_DELTA = timedelta(minutes=10)
+_EDIT_LASTMOD_WINDOW = timedelta(hours=48)
+_EDIT_HEADLINE_WINDOW = timedelta(hours=24)
+_BN_TO_EN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_NUMERIC_ANCHOR_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
 @dataclass(slots=True)
@@ -93,6 +101,7 @@ class _FeedCandidate:
     rss_snippet: str
     has_feed_date: bool = True
     rss_categories: list[str] = field(default_factory=list)
+    lastmod: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -111,6 +120,25 @@ class _FetchedArticle:
     minhash_sig: bytes
     body_quality: str = "full"
     rss_categories: list[str] = field(default_factory=list)
+    title_clean_norm: str = ""
+
+
+@dataclass(slots=True)
+class _EditableExistingCandidate:
+    """Stored article flagged for bounded same-URL in-place edit re-check."""
+
+    article_id: UUID
+    outlet_id: str
+    candidate: _FeedCandidate
+    stored_title: str
+    stored_title_clean_norm: str
+    stored_minhash_sig: bytes
+    stored_body_quality: str
+    stored_published_time: datetime
+    stored_content_updated_at: datetime | None
+    stored_update_count: int
+    cluster_id: UUID | None
+    reason: str
 
 
 @dataclass(slots=True)
@@ -406,7 +434,9 @@ def _sitemap_priority(
     return (not_excluded, kind_score, lastmod_ts, max(date_num, tail_num), -index)
 
 
-def _parse_sitemap_xml(content: bytes) -> tuple[str, list[tuple[str, datetime | None, str | None]]]:
+def _parse_sitemap_xml(
+    content: bytes,
+) -> tuple[str, list[tuple[str, datetime | None, str | None, datetime | None]]]:
     """Parse sitemapindex or urlset XML using safe lxml recovery parser."""
     raw = _maybe_gunzip(content)
     parser = etree.XMLParser(recover=True, resolve_entities=False, no_network=True)
@@ -416,7 +446,7 @@ def _parse_sitemap_xml(content: bytes) -> tuple[str, list[tuple[str, datetime | 
 
     root_tag = _local_name(root.tag)
     if root_tag == "sitemapindex":
-        entries: list[tuple[str, datetime | None, str | None]] = []
+        entries: list[tuple[str, datetime | None, str | None, datetime | None]] = []
         for child in root:
             if _local_name(child.tag) != "sitemap":
                 continue
@@ -429,11 +459,11 @@ def _parse_sitemap_xml(content: bytes) -> tuple[str, list[tuple[str, datetime | 
                 elif name == "lastmod" and sub.text:
                     lastmod = _try_parse_datetime_utc(sub.text.strip())
             if loc:
-                entries.append((loc, lastmod, None))
+                entries.append((loc, lastmod, None, lastmod))
         return ("sitemapindex", entries)
 
     if root_tag == "urlset":
-        urls: list[tuple[str, datetime | None, str | None]] = []
+        urls: list[tuple[str, datetime | None, str | None, datetime | None]] = []
         for child in root:
             if _local_name(child.tag) != "url":
                 continue
@@ -455,7 +485,7 @@ def _parse_sitemap_xml(content: bytes) -> tuple[str, list[tuple[str, datetime | 
                         elif nname == "publication_date" and nchild.text:
                             news_pub = _try_parse_datetime_utc(nchild.text.strip())
             if loc:
-                urls.append((loc, news_pub or lastmod, news_title))
+                urls.append((loc, news_pub or lastmod, news_title, lastmod))
         return ("urlset", urls)
 
     return ("unknown", [])
@@ -632,7 +662,7 @@ async def _collect_outlet_candidates(
 
     if outlet.feed_type == "sitemap":
         kind, entries = await asyncio.to_thread(_parse_sitemap_xml, resp.content)
-        url_entries: list[tuple[str, datetime | None, str | None]] = []
+        url_entries: list[tuple[str, datetime | None, str | None, datetime | None]] = []
 
         if kind == "sitemapindex":
             scored = sorted(
@@ -640,7 +670,7 @@ async def _collect_outlet_candidates(
                 key=lambda pair: _sitemap_priority(pair[1][0], pair[1][1], pair[0]),
                 reverse=True,
             )
-            for _idx, (sub_url, _sub_lastmod, _) in scored[:3]:
+            for _idx, (sub_url, _sub_lastmod, _, _) in scored[:3]:
                 try:
                     sub_resp = await _rate_limited_get(
                         client,
@@ -665,7 +695,7 @@ async def _collect_outlet_candidates(
             return (True, new_etag, new_last_mod, [])
 
         # Prefer dated/latest URLs when lastmod or news publication_date is present.
-        if any(dt is not None for _, dt, _ in url_entries):
+        if any(dt is not None for _, dt, _, _ in url_entries):
             url_entries.sort(
                 key=lambda item: item[1].timestamp() if item[1] is not None else 0.0,
                 reverse=True,
@@ -674,7 +704,7 @@ async def _collect_outlet_candidates(
         now_utc = datetime.now(UTC)
         candidates = []
         seen_urls: set[str] = set()
-        for url, dt, news_title in url_entries:
+        for url, dt, news_title, entry_lastmod in url_entries:
             parsed_url = urlparse(url)
             if not parsed_url.scheme.startswith("http") or parsed_url.path in ("", "/"):
                 continue
@@ -686,6 +716,11 @@ async def _collect_outlet_candidates(
             if pub_dt > now_utc + timedelta(hours=24):
                 pub_dt = now_utc
                 has_feed_date = False
+            safe_lastmod = (
+                entry_lastmod
+                if entry_lastmod is not None and entry_lastmod <= now_utc + timedelta(hours=24)
+                else None
+            )
             candidates.append(
                 _FeedCandidate(
                     url=url,
@@ -694,6 +729,7 @@ async def _collect_outlet_candidates(
                     rss_snippet="",
                     has_feed_date=has_feed_date,
                     rss_categories=[],
+                    lastmod=safe_lastmod,
                 )
             )
             if len(candidates) >= max_candidates:
@@ -702,6 +738,124 @@ async def _collect_outlet_candidates(
 
     logger.warning("Unknown feed_type %r for outlet %s", outlet.feed_type, outlet.id)
     return (False, outlet.last_etag, outlet.last_modified, [])
+
+
+def _clean_rss_snippet(snippet: str, title: str, outlet: Outlet) -> str:
+    """Strip leading/trailing outlet names, domains, and duplicate titles from RSS snippets."""
+    cleaned = re.sub(r"\s+", " ", (snippet or "")).strip(" -–—|:\u00a0")
+    if not cleaned:
+        return ""
+
+    raw_domain = (outlet.domain or "").strip()
+    bare_domain = raw_domain.lower().removeprefix("www.")
+    outlet_markers = [
+        m
+        for m in dict.fromkeys(
+            (
+                outlet.name_en.strip() if outlet.name_en else "",
+                outlet.name_bn.strip() if outlet.name_bn else "",
+                normalize_bangla(outlet.name_bn) if outlet.name_bn else "",
+                raw_domain,
+                bare_domain,
+            )
+        )
+        if m
+    ]
+    outlet_norm_set = {normalize_bangla(m).casefold() for m in outlet_markers}
+
+    title_clean = clean_headline_for_matching(
+        title,
+        outlet_name_en=outlet.name_en,
+        outlet_name_bn=outlet.name_bn,
+        domain=outlet.domain,
+    )
+    title_variants = [
+        v for v in dict.fromkeys((title.strip(), normalize_bangla(title), title_clean)) if v
+    ]
+    title_norm_set = {normalize_bangla(v).casefold() for v in title_variants}
+
+    # Strip repeated leading/trailing title or publisher masthead tokens left by RSS/GNews.
+    for _ in range(4):
+        before = cleaned
+        cleaned_norm = normalize_bangla(cleaned)
+        cleaned_cf = cleaned_norm.casefold()
+        if not cleaned_cf or cleaned_cf in outlet_norm_set or cleaned_cf in title_norm_set:
+            return ""
+
+        for prefix_candidate in (*title_variants, *outlet_markers):
+            p_norm = normalize_bangla(prefix_candidate)
+            if not p_norm:
+                continue
+            pat_lead = re.compile(
+                rf"^{re.escape(p_norm)}(?:\s*[-–—|:]\s*|\s+|$)",
+                re.IGNORECASE | re.UNICODE,
+            )
+            m_lead = pat_lead.match(cleaned_norm)
+            if m_lead and m_lead.end() > 0:
+                cleaned = cleaned_norm[m_lead.end() :].strip(" -–—|:\u00a0")
+                break
+        else:
+            for suffix_candidate in (*outlet_markers, *title_variants):
+                s_norm = normalize_bangla(suffix_candidate)
+                if not s_norm:
+                    continue
+                pat_trail = re.compile(
+                    rf"(?:^|\s*[-–—|:]\s*|\s+){re.escape(s_norm)}$",
+                    re.IGNORECASE | re.UNICODE,
+                )
+                m_trail = pat_trail.search(cleaned_norm)
+                if m_trail:
+                    cleaned = cleaned_norm[: m_trail.start()].strip(" -–—|:\u00a0")
+                    break
+
+        if cleaned == before:
+            break
+
+    final_norm = normalize_bangla(cleaned)
+    final_cf = final_norm.casefold()
+    if not final_cf or final_cf in outlet_norm_set or final_cf in title_norm_set:
+        return ""
+    if any(final_cf in t_cf for t_cf in title_norm_set):
+        return ""
+    return final_norm
+
+
+def _extract_headline_numbers(text: str) -> set[str]:
+    """Extract canonical numeric anchors from a headline, excluding calendar years."""
+    if not text:
+        return set()
+    ascii_text = text.translate(_BN_TO_EN_DIGITS)
+    anchors: set[str] = set()
+    for raw_num in _NUMERIC_ANCHOR_RE.findall(ascii_text):
+        if raw_num.isdigit() and len(raw_num) == 4 and 2020 <= int(raw_num) <= 2035:
+            continue
+        anchors.add(raw_num.lstrip("0") or "0")
+    return anchors
+
+
+def _is_material_inplace_edit(
+    editable: _EditableExistingCandidate,
+    refetched: _FetchedArticle,
+) -> bool:
+    """Return True if a re-fetched existing URL shows a material content or numeric edit."""
+    if editable.stored_body_quality == "full" and refetched.body_quality == "snippet":
+        return False
+    old_mh = minhash_from_bytes(editable.stored_minhash_sig)
+    new_mh = minhash_from_bytes(refetched.minhash_sig)
+    if float(old_mh.jaccard(new_mh)) < _EDIT_RECHECK_JACCARD_THRESHOLD:
+        return True
+    old_nums = _extract_headline_numbers(
+        editable.stored_title_clean_norm or editable.stored_title
+    )
+    new_nums = _extract_headline_numbers(refetched.title_clean_norm or refetched.title)
+    return old_nums != new_nums
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Ensure datetime is timezone-aware UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 async def _fetch_and_build_article(
@@ -768,11 +922,11 @@ async def _fetch_and_build_article(
     # Clean RSS/Google News snippet fallback when direct HTML is blocked/JS-gated/too short.
     if (blocked_or_failed or len(body) < 80) and outlet.feed_type in ("rss", "gnews_rss"):
         body_quality = "snippet"
-        fallback_parts = [part for part in (cand.rss_snippet.strip(), cand.title.strip()) if part]
-        if cand.rss_snippet.strip() and len(cand.rss_snippet.strip()) >= 40:
-            body = cand.rss_snippet.strip()
-        elif fallback_parts:
-            body = " — ".join(dict.fromkeys(fallback_parts))
+        cleaned_snippet = _clean_rss_snippet(cand.rss_snippet, title, outlet)
+        if len(cleaned_snippet) >= 40:
+            body = cleaned_snippet
+        else:
+            body = title
         if blocked_or_failed:
             html_bytes = None
 
@@ -790,6 +944,16 @@ async def _fetch_and_build_article(
     body_norm = normalize_bangla(body)
     if not title_norm or not body_norm:
         return None
+
+    title_clean_norm = (
+        clean_headline_for_matching(
+            title,
+            outlet_name_en=outlet.name_en,
+            outlet_name_bn=outlet.name_bn,
+            domain=outlet.domain,
+        )
+        or title_norm
+    )
 
     raw_html_zstd = (
         await asyncio.to_thread(_compress_html_zstd, html_bytes) if html_bytes is not None else None
@@ -809,6 +973,7 @@ async def _fetch_and_build_article(
         minhash_sig=minhash_sig,
         body_quality=body_quality,
         rss_categories=list(cand.rss_categories),
+        title_clean_norm=title_clean_norm,
     )
 
 
@@ -830,6 +995,136 @@ async def _fetch_existing_urls(
         )
         existing.update(res.scalars().all())
     return existing
+
+
+async def _find_editable_existing_candidates(
+    session: AsyncSession,
+    candidates: Sequence[_FeedCandidate],
+    *,
+    outlets_by_url: Mapping[str, Outlet] | None = None,
+    now_utc: datetime | None = None,
+    max_per_outlet: int = MAX_EDIT_RECHECKS_PER_OUTLET,
+    batch_size: int = _URL_DEDUP_BATCH_SIZE,
+) -> list[_EditableExistingCandidate]:
+    """Find stored URLs eligible for bounded same-URL in-place edit re-check.
+
+    Triggers only when:
+      1. cand.lastmod >= coalesce(content_updated_at, published_time) + 10m within 48h, OR
+      2. cand.title is non-empty and its cleaned headline differs from stored title within 24h.
+    Capped at max_per_outlet (default 2) per outlet per poll.
+    """
+    cand_by_url: dict[str, _FeedCandidate] = {}
+    for cand in candidates:
+        if cand.url and cand.url not in cand_by_url:
+            cand_by_url[cand.url] = cand
+    if not cand_by_url or max_per_outlet <= 0:
+        return []
+
+    now = _as_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+    cutoff_48h = now - _EDIT_LASTMOD_WINDOW
+    cutoff_24h = now - _EDIT_HEADLINE_WINDOW
+
+    urls = list(cand_by_url.keys())
+    per_outlet_counts: dict[str, int] = defaultdict(int)
+    editable: list[_EditableExistingCandidate] = []
+
+    for start in range(0, len(urls), batch_size):
+        chunk = urls[start : start + batch_size]
+        stmt = select(
+            NewsArticle.url,
+            NewsArticle.id,
+            NewsArticle.outlet_id,
+            NewsArticle.title,
+            NewsArticle.title_clean_norm,
+            NewsArticle.published_time,
+            NewsArticle.content_updated_at,
+            NewsArticle.minhash_sig,
+            NewsArticle.body_quality,
+            NewsArticle.update_count,
+            NewsArticle.cluster_id,
+        ).where(
+            NewsArticle.url.in_(chunk),
+            NewsArticle.published_time >= cutoff_48h,
+        )
+        res = await session.execute(stmt)
+        for row in res.all():
+            # Guard against minimal test mocks returning scalar URL strings.
+            if isinstance(row, str) or not isinstance(row, Sequence) or len(row) < 11:
+                continue
+            (
+                url,
+                article_id,
+                outlet_id,
+                stored_title,
+                stored_title_clean_norm,
+                stored_pub,
+                stored_updated,
+                stored_minhash_sig,
+                stored_body_quality,
+                stored_update_count,
+                cluster_id,
+            ) = row[:11]
+
+            if per_outlet_counts[outlet_id] >= max_per_outlet:
+                continue
+
+            cand = cand_by_url.get(url)
+            if cand is None or stored_pub is None:
+                continue
+
+            pub_utc = _as_utc(stored_pub)
+            if pub_utc < cutoff_48h:
+                continue
+
+            baseline_ts = _as_utc(stored_updated) if stored_updated is not None else pub_utc
+            outlet = outlets_by_url.get(url) if outlets_by_url else None
+
+            reason: str | None = None
+            if cand.lastmod is not None:
+                lastmod_utc = _as_utc(cand.lastmod)
+                if lastmod_utc >= baseline_ts + _EDIT_LASTMOD_MIN_DELTA:
+                    reason = "lastmod"
+
+            if reason is None and cand.title.strip() and pub_utc >= cutoff_24h:
+                cand_clean = clean_headline_for_matching(
+                    cand.title,
+                    outlet_name_en=outlet.name_en if outlet else None,
+                    outlet_name_bn=outlet.name_bn if outlet else None,
+                    domain=outlet.domain if outlet else None,
+                )
+                stored_clean = stored_title_clean_norm or clean_headline_for_matching(
+                    stored_title,
+                    outlet_name_en=outlet.name_en if outlet else None,
+                    outlet_name_bn=outlet.name_bn if outlet else None,
+                    domain=outlet.domain if outlet else None,
+                )
+                if cand_clean and stored_clean and cand_clean != stored_clean:
+                    reason = "headline_changed"
+
+            if reason is None:
+                continue
+
+            per_outlet_counts[outlet_id] += 1
+            editable.append(
+                _EditableExistingCandidate(
+                    article_id=article_id,
+                    outlet_id=outlet_id,
+                    candidate=cand,
+                    stored_title=stored_title,
+                    stored_title_clean_norm=stored_title_clean_norm or "",
+                    stored_minhash_sig=stored_minhash_sig,
+                    stored_body_quality=stored_body_quality or "full",
+                    stored_published_time=pub_utc,
+                    stored_content_updated_at=(
+                        _as_utc(stored_updated) if stored_updated is not None else None
+                    ),
+                    stored_update_count=int(stored_update_count or 0),
+                    cluster_id=cluster_id,
+                    reason=reason,
+                )
+            )
+
+    return editable
 
 
 async def _fetch_outlet_articles(
@@ -1028,7 +1323,27 @@ async def poll_due_outlets(
         # Phase 2: Query ONLY candidate URLs against DB in batches.
         existing_urls = await _fetch_existing_urls(session, candidate_urls)
 
-        # Phase 3: Fetch article HTML concurrently only for new candidate URLs.
+        # Phase 2b: Check existing URLs for bounded in-place edits (max 2/outlet/poll).
+        editable_candidates: list[_EditableExistingCandidate] = []
+        if existing_urls and target_date is None:
+            existing_cands: list[_FeedCandidate] = []
+            outlets_by_url: dict[str, Outlet] = {}
+            for feed_res in feed_results:
+                if not feed_res.succeeded:
+                    continue
+                for cand in feed_res.candidates:
+                    if cand.url in existing_urls and cand.url not in outlets_by_url:
+                        existing_cands.append(cand)
+                        outlets_by_url[cand.url] = feed_res.outlet
+            if existing_cands:
+                editable_candidates = await _find_editable_existing_candidates(
+                    session,
+                    existing_cands,
+                    outlets_by_url=outlets_by_url,
+                    now_utc=now_utc,
+                )
+
+        # Phase 3: Fetch article HTML concurrently for new URLs + bounded edit re-checks.
         poll_outputs = await asyncio.gather(
             *(
                 _fetch_outlet_articles(
@@ -1044,12 +1359,37 @@ async def poll_due_outlets(
             return_exceptions=True,
         )
 
-    outlet_by_id = {o.id: o for o in due_outlets}
+        outlet_by_id = {o.id: o for o in due_outlets}
+        refetched_edits: list[tuple[_EditableExistingCandidate, _FetchedArticle]] = []
+        if editable_candidates:
+            edit_fetch_outputs = await asyncio.gather(
+                *(
+                    _fetch_and_build_article(
+                        client,
+                        limiter,
+                        outlet_by_id[ec.outlet_id],
+                        ec.candidate,
+                    )
+                    for ec in editable_candidates
+                    if ec.outlet_id in outlet_by_id
+                ),
+                return_exceptions=True,
+            )
+            valid_edit_cands = [
+                ec for ec in editable_candidates if ec.outlet_id in outlet_by_id
+            ]
+            for ec, fetched in zip(valid_edit_cands, edit_fetch_outputs, strict=False):
+                if isinstance(fetched, Exception) or fetched is None:
+                    continue
+                refetched_edits.append((ec, fetched))
+
     inserted_ids: list[UUID] = []
+    updated_count = 0
     batch_seen_urls: set[str] = set(existing_urls)
     polled_ts = datetime.now(UTC)
     has_body_quality = hasattr(NewsArticle, "body_quality")
     has_rss_categories = hasattr(NewsArticle, "rss_categories")
+    has_title_clean_norm = hasattr(NewsArticle, "title_clean_norm")
 
     for result in poll_outputs:
         if isinstance(result, Exception):
@@ -1089,6 +1429,17 @@ async def poll_due_outlets(
                 insert_values["body_quality"] = art.body_quality
             if has_rss_categories:
                 insert_values["rss_categories"] = art.rss_categories
+            if has_title_clean_norm:
+                insert_values["title_clean_norm"] = (
+                    art.title_clean_norm
+                    or clean_headline_for_matching(
+                        art.title,
+                        outlet_name_en=outlet.name_en,
+                        outlet_name_bn=outlet.name_bn,
+                        domain=outlet.domain,
+                    )
+                    or art.title_norm
+                )
 
             stmt = (
                 pg_insert(NewsArticle)
@@ -1101,10 +1452,47 @@ async def poll_due_outlets(
             if created_id is not None:
                 inserted_ids.append(created_id)
 
+    for ec, refetched in refetched_edits:
+        if not _is_material_inplace_edit(ec, refetched):
+            continue
+        outlet = outlet_by_id[ec.outlet_id]
+        clean_title = (
+            refetched.title_clean_norm
+            or clean_headline_for_matching(
+                refetched.title,
+                outlet_name_en=outlet.name_en,
+                outlet_name_bn=outlet.name_bn,
+                domain=outlet.domain,
+            )
+            or refetched.title_norm
+        )
+        update_values: dict[str, Any] = {
+            "title": refetched.title,
+            "title_norm": refetched.title_norm,
+            "title_clean_norm": clean_title,
+            "body": refetched.body,
+            "body_norm": refetched.body_norm,
+            "body_quality": refetched.body_quality,
+            "minhash_sig": refetched.minhash_sig,
+            "content_updated_at": polled_ts,
+            "update_count": NewsArticle.update_count + 1,
+            "pipeline_status": "ingested",
+        }
+        if refetched.raw_html_zstd is not None:
+            update_values["raw_html_zstd"] = refetched.raw_html_zstd
+        await session.execute(
+            update(NewsArticle)
+            .where(NewsArticle.id == ec.article_id)
+            .values(**update_values)
+        )
+        inserted_ids.append(ec.article_id)
+        updated_count += 1
+
     await session.flush()
     logger.info(
-        "Polling finished: %d new articles inserted across %d outlets.",
-        len(inserted_ids),
+        "Polling finished: %d new articles inserted, %d in-place edits updated across %d outlets.",
+        len(inserted_ids) - updated_count,
+        updated_count,
         len(due_outlets),
     )
     return inserted_ids

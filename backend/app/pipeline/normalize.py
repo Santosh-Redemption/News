@@ -49,12 +49,148 @@ _TRAILING_FOOTER_PUB_RE = re.compile(
     r"\n\s*(?:প্রকাশিত|আপডেট(?:েড)?)\s*:\s*[^\n]*(?:\n|$)",
     re.UNICODE,
 )
+def _precompose_nuktas(text: str) -> str:
+    """Replace decomposed Bangla nukta sequences with precomposed codepoints."""
+    for decomposed, precomposed in _NUKTA_MAP:
+        text = text.replace(decomposed, precomposed)
+    return text
+
+
 _JUNK_TITLE_RE = re.compile(
-    r"(?:^\s*(?:জাতীয়|জাতীয়|সারাদেশ|খেলা|বিনোদন|আন্তর্জাতিক|অর্থনীতি|রাজনীতি)\s*[-–—|]\s*[a-z0-9.-]+\.[a-z]{2,}\s*$|"
-    r"(?:ইপেপার|e-?paper)\s*$|"
-    r"সর্বশেষ\s+খবর\s*\|\s*|"
-    r"\bPage\s*:\s*\d+\b)",
+    _precompose_nuktas(
+        r"(?:^\s*(?:জাতীয়|সারাদেশ|খেলা|বিনোদন|আন্তর্জাতিক|অর্থনীতি|রাজনীতি)\s*[-–—|]\s*[a-z0-9.-]+\.[a-z]{2,}\s*$|"
+        r"(?:ইপেপার|e-?paper)\s*$|"
+        r"সর্বশেষ\s+খবর\s*\|\s*|"
+        r"\bPage\s*:\s*\d+\b|"
+        r"^\s*পত্রিকা\s+(?:20\d{2}|২০[০-৯]{2})(?:[-/]\d{1,2}[-/]\d{1,2})?\b|"
+        r"^\s*(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+        r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+\d{1,2},?\s+20\d{2}\s*$|"
+        r"^\s*\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+        r"\s*,?\s*20\d{2}\s*$|"
+        r"^\s*20\d{2}[-/]\d{2}[-/]\d{2}\s*$|"
+        r"(?:[-–—|:]\s*আর্কাইভ\s*$|^\s*আর্কাইভ\s*[-–—|:]|[-–—|:]\s*Archive\s*$)|"
+        r"^\s*(?:Video\s+Gallery|Photo\s+Gallery|ভিডিও\s+গ্যালারি|ফটো\s+গ্যালারি)\b|"
+        r"^\s*(?:Prayer\s+Timings?|নামাজের\s+সময়সূচি)\b|"
+        r"^\s*WEEKENDER\b)"
+    ),
     re.IGNORECASE | re.UNICODE,
+)
+
+_TRAILING_CMS_ID_RE = re.compile(r"\s*(?:\|\|?|::)\s*[0-9০-৯]{5,}\s*$")
+_TRAILING_MEDIA_PAREN_RE = re.compile(
+    r"\s*[\(\[]\s*(?:video|videos|ভিডিও|photo|photos|ছবি)\s*[\)\]]\s*$",
+    re.IGNORECASE | re.UNICODE,
+)
+_TRAILING_SEP_RE = re.compile(
+    r"(?:\s*(?:\|\|?|::|—|–)\s*|\s+-\s+|\s*:\s+|\s+:\s*)"
+)
+_STANDALONE_MEDIA_TAG_RE = re.compile(
+    r"^(?:video|videos|ভিডিও|photo|photos|photo\s+gallery|video\s+gallery|ছবি|"
+    r"live|লাইভ|breaking(?:\s+news)?|e-?paper|ইপেপার|online|অনলাইন)$",
+    re.IGNORECASE | re.UNICODE,
+)
+_DOMAIN_FULL_RE = re.compile(
+    r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$",
+    re.IGNORECASE,
+)
+_MASTHEAD_LEADING_PREFIX_RE = re.compile(
+    r"^(?:the\s+daily\s+|the\s+|daily\s+|দৈনিক\s+)",
+    re.IGNORECASE | re.UNICODE,
+)
+_MASTHEAD_TRAILING_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:online|অনলাইন|news|নিউজ|bangla|বাংলা|english|tv|টিভি|bd|com)|\.(?:com|net|org|tv|news|bd))+$",
+    re.IGNORECASE | re.UNICODE,
+)
+_PAREN_CONTENT_RE = re.compile(r"\(([^)]+)\)")
+
+_RAW_KNOWN_MASTHEADS = (
+    "prothom alo",
+    "প্রথম আলো",
+    "the daily star",
+    "daily star",
+    "দ্য ডেইলি স্টার",
+    "tbs",
+    "tbs news",
+    "the business standard",
+    "টিবিএস",
+    "bdnews24",
+    "bdnews24.com",
+    "bdnews24 bangla",
+    "বিডিনিউজ২৪",
+    "বিডিনিউজ২৪ বাংলা",
+    "dhaka tribune",
+    "ঢাকা ট্রিবিউন",
+    "jugantor",
+    "যুগান্তর",
+    "daily ittefaq",
+    "ittefaq",
+    "দৈনিক ইত্তেফাক",
+    "ইত্তেফাক",
+    "samakal",
+    "সমকাল",
+    "kaler kantho",
+    "কালের কণ্ঠ",
+    "the financial express",
+    "financial express",
+    "দ্য ফিন্যান্সিয়াল এক্সপ্রেস",
+    "ফিন্যান্সিয়াল এক্সপ্রেস",
+    "bbc bangla",
+    "bbc news bangla",
+    "bbc news বাংলা",
+    "বিবিসি বাংলা",
+    "bss",
+    "bss news",
+    "বাসস",
+    "unb",
+    "ইউএনবি",
+    "bonik barta",
+    "বণিক বার্তা",
+    "new age",
+    "নিউ এজ",
+    "somoy news",
+    "somoy tv",
+    "সময় নিউজ",
+    "সময় টিভি",
+    "jago news 24",
+    "jago news",
+    "jagonews24",
+    "জাগো নিউজ ২৪",
+    "জাগো নিউজ",
+    "জাগোনিউজ২৪",
+    "sylhetview24",
+    "সিলেটভিউ২৪",
+    "bangla tribune",
+    "বাংলা ট্রিবিউন",
+    "bangladesh pratidin",
+    "bd pratidin",
+    "bd-pratidin",
+    "বাংলাদেশ প্রতিদিন",
+    "daily sun",
+    "ডেইলি সান",
+    "jamuna tv",
+    "যমুনা টিভি",
+    "channel i online",
+    "channel i",
+    "চ্যানেল আই অনলাইন",
+    "চ্যানেল আই",
+    "ekattor tv",
+    "একাত্তর টিভি",
+    "dhaka post",
+    "ঢাকা পোস্ট",
+    "desh rupantor",
+    "দেশ রূপান্তর",
+    "naya diganta",
+    "daily naya diganta",
+    "দৈনিক নয়া দিগন্ত",
+    "নয়া দিগন্ত",
+    "risingbd",
+    "rising bd",
+    "রাইজিংবিডি",
+    "kalbela",
+    "কালবেলা",
+    "manabzamin",
+    "manab zamin",
+    "মানবজমিন",
 )
 
 
@@ -65,6 +201,154 @@ def normalize_bangla(text: str) -> str:
         s = s.replace(decomposed, precomposed)
     s = _ZW_RE.sub("", s)
     return _WS_RE.sub(" ", s).strip()
+
+
+def _strip_masthead_affixes(val: str) -> str:
+    """Strip common leading/trailing masthead affixes for exact publisher comparison."""
+    s = _WS_RE.sub(" ", val).strip(" .,-–—|:\"'()[]")
+    s = _MASTHEAD_LEADING_PREFIX_RE.sub("", s).strip()
+    s = _MASTHEAD_TRAILING_SUFFIX_RE.sub("", s).strip(" .,-–—|:")
+    return s
+
+
+_KNOWN_MASTHEAD_KEYS: frozenset[str] = frozenset(
+    key
+    for raw in _RAW_KNOWN_MASTHEADS
+    for norm in (normalize_bangla(raw).casefold(),)
+    for key in (norm, _strip_masthead_affixes(norm))
+    if key
+)
+
+
+def _build_dynamic_masthead_keys(
+    outlet_name_en: str | None,
+    outlet_name_bn: str | None,
+    domain: str | None,
+) -> tuple[set[str], set[str]]:
+    """Build normalized publisher name keys and domain tokens from optional outlet hints."""
+    name_keys: set[str] = set()
+    domain_keys: set[str] = set()
+    for raw in (outlet_name_en, outlet_name_bn):
+        if raw and raw.strip():
+            norm = normalize_bangla(raw).casefold()
+            name_keys.add(norm)
+            stripped = _strip_masthead_affixes(norm)
+            if stripped:
+                name_keys.add(stripped)
+    if domain and domain.strip():
+        clean_dom = domain.strip().lower().removeprefix("www.")
+        domain_keys.add(clean_dom)
+        name_keys.add(clean_dom)
+        root = clean_dom.split(".", 1)[0]
+        if len(root) >= 4:
+            name_keys.add(root)
+            name_keys.add(root.replace("-", " "))
+            name_keys.add(root.replace("-", ""))
+    return name_keys, domain_keys
+
+
+def _is_masthead_or_media_suffix(
+    tail: str,
+    *,
+    extra_name_keys: set[str],
+    extra_domain_keys: set[str],
+) -> bool:
+    """Return True when a trailing headline segment is an outlet masthead, domain, or media tag."""
+    t_norm = normalize_bangla(tail).strip(" .,-–—|:")
+    if not t_norm:
+        return True
+    if len(t_norm) > 85:
+        return False
+    if _STANDALONE_MEDIA_TAG_RE.fullmatch(t_norm):
+        return True
+
+    t_low = t_norm.casefold()
+    if _DOMAIN_FULL_RE.fullmatch(t_low):
+        return True
+    if any(dom in t_low for dom in extra_domain_keys) and len(t_norm) <= 65:
+        return True
+
+    all_keys = _KNOWN_MASTHEAD_KEYS | extra_name_keys
+
+    def _matches_known(candidate: str) -> bool:
+        c = _WS_RE.sub(" ", candidate).strip(" .,-–—|:\"'()[]")
+        if not c:
+            return False
+        if c in all_keys:
+            return True
+        stripped = _strip_masthead_affixes(c)
+        return bool(stripped and stripped in all_keys)
+
+    if _matches_known(t_low):
+        return True
+
+    # Handle bilingual parenthetical mastheads like "Daily Naya Diganta (দৈনিক নয়া দিগন্ত)".
+    outer = _PAREN_CONTENT_RE.sub(" ", t_low)
+    outer_clean = _WS_RE.sub(" ", outer).strip()
+    if outer_clean and _matches_known(outer_clean):
+        return True
+
+    for inner in _PAREN_CONTENT_RE.findall(t_low):
+        if _matches_known(inner) and len(outer_clean.split()) <= 5:
+            return True
+
+    return False
+
+
+def clean_headline_for_matching(
+    title: str,
+    *,
+    outlet_name_en: str | None = None,
+    outlet_name_bn: str | None = None,
+    domain: str | None = None,
+) -> str:
+    """Normalize headline and strip trailing outlet mastheads, media tags, and CMS IDs.
+
+    Preserves raw Bangla/ASCII digits and never mutates the original title stored for UI.
+    """
+    text = normalize_bangla(title)
+    if not text:
+        return ""
+
+    extra_name_keys, extra_domain_keys = _build_dynamic_masthead_keys(
+        outlet_name_en, outlet_name_bn, domain
+    )
+
+    for _ in range(5):
+        changed = False
+
+        # 1. Trailing CMS IDs like "|1334515" or ":: 1334515"
+        m_cms = _TRAILING_CMS_ID_RE.search(text)
+        if m_cms and m_cms.start() >= 6:
+            text = text[: m_cms.start()].strip()
+            changed = True
+            continue
+
+        # 2. Trailing parenthetical media tag like "(Video)" or "[ভিডিও]"
+        m_paren = _TRAILING_MEDIA_PAREN_RE.search(text)
+        if m_paren and m_paren.start() >= 6:
+            text = text[: m_paren.start()].strip()
+            changed = True
+            continue
+
+        # 3. Trailing masthead / domain / media tag after |, ::, :, —, –, or " - "
+        matches = list(_TRAILING_SEP_RE.finditer(text))
+        if matches:
+            last = matches[-1]
+            head = text[: last.start()].strip()
+            tail = text[last.end() :].strip()
+            if len(head) >= 6 and _is_masthead_or_media_suffix(
+                tail,
+                extra_name_keys=extra_name_keys,
+                extra_domain_keys=extra_domain_keys,
+            ):
+                text = head
+                changed = True
+
+        if not changed:
+            break
+
+    return _WS_RE.sub(" ", text).strip()
 
 
 def strip_article_boilerplate(body: str) -> str:
@@ -124,11 +408,15 @@ def strip_article_boilerplate(body: str) -> str:
 
 
 def is_junk_section_page(title: str, body: str) -> bool:
-    """Return True for scraper/Google News section, e-paper, or tag landing pages."""
+    """Return True for scraper/Google News section, e-paper, date, archive, or utility pages."""
     t_norm = normalize_bangla(title)
     b_norm = normalize_bangla(body)
     if not t_norm:
         return True
-    if _JUNK_TITLE_RE.search(t_norm) and len(b_norm) < 260:
-        return True
+    if len(b_norm) < 350:
+        if _JUNK_TITLE_RE.search(t_norm):
+            return True
+        t_clean = clean_headline_for_matching(t_norm)
+        if t_clean and t_clean != t_norm and _JUNK_TITLE_RE.search(t_clean):
+            return True
     return False
