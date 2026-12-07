@@ -31,6 +31,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.db.models import NewsArticle, Outlet
 from app.pipeline.normalize import (
     clean_headline_for_matching,
@@ -956,7 +957,9 @@ async def _fetch_and_build_article(
     )
 
     raw_html_zstd = (
-        await asyncio.to_thread(_compress_html_zstd, html_bytes) if html_bytes is not None else None
+        await asyncio.to_thread(_compress_html_zstd, html_bytes)
+        if settings.STORE_RAW_HTML and html_bytes is not None
+        else None
     )
     minhash_sig = compute_minhash_bytes(title_norm, body_norm)
 

@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     EMBEDDER_ONNX_DIR: Path = _DEFAULT_EMBEDDER_ONNX_DIR
     GREY_ZONE_VERIFIER: str = "hybrid"
     GREY_ZONE_LLM_ENABLED: bool = True
+    STORE_RAW_HTML: bool = False
+    PRUNE_ARTICLE_RETENTION_HOURS: int = 72
+    PRUNE_OUTBOX_RETENTION_HOURS: int = 48
+    PRUNE_CLUSTER_VECTOR_RETENTION_DAYS: int = 30
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

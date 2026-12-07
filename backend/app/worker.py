@@ -15,10 +15,11 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import NewsArticle, NewsCluster, Outlet
+from app.config import settings
+from app.db.models import NewsArticle, NewsCluster, Outlet, RealtimeOutbox
 from app.db.repositories import (
     insert_outbox_event,
     list_cluster_articles,
@@ -1304,6 +1305,77 @@ async def consolidate_recent_clusters(
     return merged_count
 
 
+async def prune_stale_storage(
+    session: AsyncSession,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, int]:
+    """Prune expired HTML archives, stale embeddings/bodies, and old outbox frames."""
+    ref_now = now_utc or datetime.now(UTC)
+    article_cutoff = ref_now - timedelta(hours=max(1, settings.PRUNE_ARTICLE_RETENTION_HOURS))
+    outbox_cutoff = ref_now - timedelta(hours=max(1, settings.PRUNE_OUTBOX_RETENTION_HOURS))
+    cluster_cutoff = ref_now - timedelta(
+        days=max(1, settings.PRUNE_CLUSTER_VECTOR_RETENTION_DAYS)
+    )
+
+    cleared_html = 0
+    if not settings.STORE_RAW_HTML:
+        html_res = await session.execute(
+            update(NewsArticle)
+            .where(NewsArticle.raw_html_zstd.is_not(None))
+            .values(raw_html_zstd=None)
+        )
+        cleared_html = int(html_res.rowcount or 0)
+
+    art_res = await session.execute(
+        update(NewsArticle)
+        .where(
+            NewsArticle.pipeline_status == "completed",
+            NewsArticle.published_time < article_cutoff,
+            or_(
+                NewsArticle.dense_embedding.is_not(None),
+                NewsArticle.title_embedding.is_not(None),
+                NewsArticle.body != "",
+                NewsArticle.body_norm != "",
+                NewsArticle.minhash_sig != b"",
+            ),
+        )
+        .values(
+            dense_embedding=None,
+            title_embedding=None,
+            body="",
+            body_norm="",
+            minhash_sig=b"",
+        )
+    )
+
+    outbox_res = await session.execute(
+        delete(RealtimeOutbox).where(RealtimeOutbox.created_at < outbox_cutoff)
+    )
+
+    cluster_res = await session.execute(
+        update(NewsCluster)
+        .where(
+            NewsCluster.published_time < cluster_cutoff,
+            or_(
+                NewsCluster.centroid_embedding.is_not(None),
+                NewsCluster.title_centroid_embedding.is_not(None),
+            ),
+        )
+        .values(centroid_embedding=None, title_centroid_embedding=None)
+    )
+
+    summary = {
+        "cleared_html": cleared_html,
+        "pruned_articles": int(art_res.rowcount or 0),
+        "deleted_outbox": int(outbox_res.rowcount or 0),
+        "pruned_cluster_vectors": int(cluster_res.rowcount or 0),
+    }
+    if any(summary.values()):
+        logger.info("Storage pruning summary: %s", summary)
+    return summary
+
+
 async def run_pipeline_once(
     *,
     force_all: bool = False,
@@ -1570,6 +1642,14 @@ async def run_pipeline_once(
             except Exception:
                 await session.rollback()
                 logger.exception("End-of-tick cluster consolidation failed.")
+
+        if target_date is None:
+            try:
+                await prune_stale_storage(session)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                logger.exception("End-of-tick storage pruning failed.")
 
     logger.info("Worker pass complete: %s", stats)
     return stats
