@@ -4,10 +4,12 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
+    ClusterMerge,
     ClusterRevision,
     District,
     Division,
@@ -212,3 +214,65 @@ async def touch_cluster_updated_at(
         text("UPDATE news_clusters SET updated_at = :ts WHERE id = :cid"),
         {"ts": updated_at, "cid": cluster_id},
     )
+
+
+async def resolve_merged_cluster_id(
+    session: AsyncSession,
+    cluster_id: UUID,
+    *,
+    max_hops: int = 5,
+) -> UUID:
+    """Follow cluster_merges redirects up to max_hops safely (cycle-protected)."""
+    current = cluster_id
+    visited: set[UUID] = {current}
+    for _ in range(max(0, max_hops)):
+        res = await session.execute(
+            select(ClusterMerge.survivor_cluster_id).where(
+                ClusterMerge.absorbed_cluster_id == current
+            )
+        )
+        next_id = res.scalar_one_or_none()
+        if next_id is None or next_id in visited:
+            break
+        visited.add(next_id)
+        current = next_id
+    return current
+
+
+async def record_cluster_merge(
+    session: AsyncSession,
+    absorbed_id: UUID,
+    survivor_id: UUID,
+) -> ClusterMerge:
+    """Record absorbed_id -> survivor_id merge and reparent prior redirects safely."""
+    resolved_survivor = await resolve_merged_cluster_id(session, survivor_id)
+    if absorbed_id == resolved_survivor:
+        raise ValueError(f"Cannot merge cluster {absorbed_id} into itself.")
+
+    # Reparent any earlier absorbed clusters pointing at absorbed_id so deleting
+    # absorbed_id from news_clusters does not cascade-delete transitive redirects.
+    await session.execute(
+        update(ClusterMerge)
+        .where(ClusterMerge.survivor_cluster_id == absorbed_id)
+        .values(survivor_cluster_id=resolved_survivor)
+    )
+
+    stmt = (
+        pg_insert(ClusterMerge)
+        .values(
+            absorbed_cluster_id=absorbed_id,
+            survivor_cluster_id=resolved_survivor,
+        )
+        .on_conflict_do_update(
+            index_elements=[ClusterMerge.absorbed_cluster_id],
+            set_={
+                "survivor_cluster_id": resolved_survivor,
+                "merged_at": func.now(),
+            },
+        )
+        .returning(ClusterMerge)
+    )
+    res = await session.execute(stmt)
+    row = res.scalar_one()
+    await session.flush()
+    return row

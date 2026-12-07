@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     CONTRACT_DIR: Path = _DEFAULT_CONTRACT_DIR
     EMBEDDER_BACKEND: str = "auto"
     EMBEDDER_ONNX_DIR: Path = _DEFAULT_EMBEDDER_ONNX_DIR
+    GREY_ZONE_VERIFIER: str = "hybrid"
+    GREY_ZONE_LLM_ENABLED: bool = True
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

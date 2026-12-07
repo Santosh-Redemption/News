@@ -273,6 +273,13 @@ class NewsCluster(Base):
     source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
     centroid_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    title_centroid_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    cluster_languages: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
+    mentioned_district_ids: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
     is_seeded_mock: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false"
     )
@@ -315,6 +322,7 @@ class NewsArticle(Base):
     url: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     title_norm: Mapped[str] = mapped_column(Text, nullable=False)
+    title_clean_norm: Mapped[str | None] = mapped_column(Text, nullable=True)
     body: Mapped[str] = mapped_column(Text, nullable=False)
     body_norm: Mapped[str] = mapped_column(Text, nullable=False)
     body_quality: Mapped[str] = mapped_column(
@@ -334,6 +342,13 @@ class NewsArticle(Base):
     )
     minhash_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     dense_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    title_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    content_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    update_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     extracted_district_ids: Mapped[list[str]] = mapped_column(
         ARRAY(Text), nullable=False, server_default="{}"
     )
@@ -404,6 +419,24 @@ class ClusterRevision(Base):
     source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ClusterMerge(Base):
+    """Redirect/audit mapping from absorbed split clusters to their surviving cluster."""
+
+    __tablename__ = "cluster_merges"
+
+    absorbed_cluster_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True
+    )
+    survivor_cluster_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("news_clusters.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    merged_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

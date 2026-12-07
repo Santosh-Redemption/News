@@ -24,7 +24,7 @@ from app.api import (
     today_bst,
 )
 from app.db.models import ClusterRevision, District, NewsArticle, NewsCluster, Outlet
-from app.db.repositories import list_cluster_revisions
+from app.db.repositories import list_cluster_revisions, resolve_merged_cluster_id
 from app.db.session import get_db
 from app.pipeline.normalize import normalize_bangla
 from app.schemas.map_contract import (
@@ -424,6 +424,13 @@ async def get_cluster_trace(
     row = (
         await session.execute(cluster_detail_select().where(NewsCluster.id == cid))
     ).first()
+    if row is None:
+        resolved_cid = await resolve_merged_cluster_id(session, cid)
+        if resolved_cid != cid:
+            cid = resolved_cid
+            row = (
+                await session.execute(cluster_detail_select().where(NewsCluster.id == cid))
+            ).first()
     if row is None:
         raise ApiException(
             status_code=404,

@@ -20,6 +20,7 @@ from app.api import (
     to_epoch,
 )
 from app.db.models import NewsCluster
+from app.db.repositories import resolve_merged_cluster_id
 from app.db.session import get_db
 from app.schemas.map_contract import (
     GeoJsonPoint,
@@ -154,6 +155,14 @@ async def get_news_pin_detail(
     cid = parse_uuid(cluster_id)
     stmt = cluster_detail_select().where(NewsCluster.id == cid)
     row = (await session.execute(stmt)).first()
+    if row is None:
+        resolved_cid = await resolve_merged_cluster_id(session, cid)
+        if resolved_cid != cid:
+            row = (
+                await session.execute(
+                    cluster_detail_select().where(NewsCluster.id == resolved_cid)
+                )
+            ).first()
     if row is None:
         raise ApiException(
             status_code=404,
