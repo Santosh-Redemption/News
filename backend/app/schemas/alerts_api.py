@@ -129,3 +129,45 @@ class AlertListResponse(BaseModel):
     timezone: Literal["Asia/Dhaka"] = "Asia/Dhaka"
     total_count: int
     items: list[AlertDetail]
+
+
+class AlertUpsertedPayload(BaseModel):
+    """SSE payload for alert_upserted events matching Contract v2.2 types.ts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    source_id: str
+    external_id: str
+    alert_category: AlertCategory
+    severity: AlertSeverity
+    urgency: AlertUrgency
+    certainty: AlertCertainty
+    is_high_priority: bool
+    headline_en: str
+    headline_bn: str
+    summary_en: str
+    summary_bn: str
+    instruction_en: str | None = None
+    instruction_bn: str | None = None
+    source_url: str | None = None
+    district_id: str | None = None
+    affected_district_ids: list[str]
+    location_precision: AlertLocationPrecision
+    coordinates: LngLat | None = None
+    issued_at: str
+    expires_at: str | None = None
+    is_active: bool
+
+
+class AlertExpiredPayload(BaseModel):
+    """SSE payload for alert_expired events matching Contract v2.2 types.ts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    source_id: str
+    alert_category: AlertCategory
+    severity: AlertSeverity
+    is_high_priority: bool
+    district_id: str | None = None

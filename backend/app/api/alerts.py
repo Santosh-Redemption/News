@@ -131,6 +131,7 @@ async def build_alerts_overlay_response(
         district_id=norm_district,
         alert_category=norm_category,
         severity=norm_severity,
+        exclude_national=True,
         limit=200,
     )
 

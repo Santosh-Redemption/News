@@ -56,7 +56,7 @@ export function buildMapDeepLink(cluster: MapDeepLinkTarget): string {
   params.set("date", date);
   params.set("time", time);
 
-  if (cluster.district_id !== null) {
+  if (cluster.district_id) {
     params.set("district", cluster.district_id);
     params.set("pin", cluster.id);
   }
@@ -81,7 +81,7 @@ export function buildAlertMapDeepLink(alert: AlertMapDeepLinkTarget): string {
 
   if (
     alert.location_precision !== "National" &&
-    alert.primary_district_id !== null
+    alert.primary_district_id
   ) {
     params.set("district", alert.primary_district_id);
   }

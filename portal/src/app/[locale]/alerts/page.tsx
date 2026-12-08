@@ -73,7 +73,9 @@ export default async function AlertsPage({
 
   const switchHrefBn = buildLocaleAlertsHref("bn", rawQuery);
   const switchHrefEn = buildLocaleAlertsHref("en", rawQuery);
-  const mapAlertsUrl = `${getMapBaseUrl()}/?overlay=alerts`;
+  const mapAlertsUrl = initialDistrictId
+    ? `${getMapBaseUrl()}/?overlay=alerts&district=${encodeURIComponent(initialDistrictId)}`
+    : `${getMapBaseUrl()}/?overlay=alerts`;
 
   const result = await fetchAlerts({ limit: 100 });
   const referenceNowMs = Date.now();

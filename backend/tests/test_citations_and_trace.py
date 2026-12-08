@@ -501,6 +501,11 @@ async def test_map_content_scope_excludes_opinion_from_pins_and_national_banner(
         pin_ids = {f["id"] for f in pins_resp.json()["features"]}
         assert str(loc_op_id) not in pin_ids
 
+        # 1b. /api/v1/pins/news/{id} excludes non-news (opinion/editorial) clusters
+        pin_detail_op = await client.get(f"/api/v1/pins/news/{loc_op_id}")
+        assert pin_detail_op.status_code == 404
+        assert pin_detail_op.json()["error"]["code"] == "CLUSTER_NOT_FOUND"
+
         # 2. /api/v1/news/clusters?precision=National defaults to content_type=news
         nat_resp = await client.get(
             "/api/v1/news/clusters",

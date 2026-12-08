@@ -140,6 +140,7 @@ async def list_active_alerts(
     district_id: str | None = None,
     alert_category: str | None = None,
     severity: str | None = None,
+    exclude_national: bool = False,
     limit: int = 100,
 ) -> list[tuple[Alert, AlertSource, float | None, float | None]]:
     """Return active alerts joined with source metadata and extracted coordinates."""
@@ -147,6 +148,11 @@ async def list_active_alerts(
         Alert.is_active.is_(True),
         AlertSource.is_active.is_(True),
     )
+    if exclude_national:
+        stmt = stmt.where(
+            Alert.location_precision != "National",
+            Alert.geom.is_not(None),
+        )
     if high_priority_only:
         stmt = stmt.where(Alert.is_high_priority.is_(True))
     if district_id:

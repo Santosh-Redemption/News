@@ -172,14 +172,20 @@ async def get_news_pin_detail(
 ) -> Response:
     """Return full Rich Pin Card payload (NewsPinDetail) for a news cluster."""
     cid = parse_uuid(cluster_id)
-    stmt = cluster_detail_select().where(NewsCluster.id == cid)
+    stmt = cluster_detail_select().where(
+        NewsCluster.id == cid,
+        NewsCluster.content_type == "news",
+    )
     row = (await session.execute(stmt)).first()
     if row is None:
         resolved_cid = await resolve_merged_cluster_id(session, cid)
         if resolved_cid != cid:
             row = (
                 await session.execute(
-                    cluster_detail_select().where(NewsCluster.id == resolved_cid)
+                    cluster_detail_select().where(
+                        NewsCluster.id == resolved_cid,
+                        NewsCluster.content_type == "news",
+                    )
                 )
             ).first()
     if row is None:

@@ -24,8 +24,10 @@ from app.db.session import AsyncSessionLocal
 from app.main import app
 from app.schemas.alerts_api import (
     AlertDetail,
+    AlertExpiredPayload,
     AlertListResponse,
     AlertOverlayFeatureCollection,
+    AlertUpsertedPayload,
 )
 
 
@@ -328,9 +330,19 @@ async def test_alerts_list_and_detail_endpoints_and_errors(
     national_id = seeded_alerts["national_id"]
 
     # Default GET /api/v1/alerts has high_priority_only=false and includes National alerts
-    resp_list = await client.get("/api/v1/alerts")
+    resp_list = await client.get(
+        "/api/v1/alerts", headers={"Origin": "http://localhost:3000"}
+    )
     assert resp_list.status_code == 200
-    assert "ETag" in resp_list.headers
+    list_etag = resp_list.headers.get("ETag")
+    assert list_etag is not None
+    assert "ETag" in resp_list.headers.get("Access-Control-Expose-Headers", "")
+    resp_list_304 = await client.get(
+        "/api/v1/alerts",
+        headers={"Origin": "http://localhost:3000", "If-None-Match": list_etag},
+    )
+    assert resp_list_304.status_code == 304
+    assert resp_list_304.headers.get("ETag") == list_etag
     parsed_list = AlertListResponse.model_validate(resp_list.json())
     assert parsed_list.timezone == "Asia/Dhaka"
 
@@ -678,3 +690,41 @@ async def test_sse_alert_channel_isolation_and_cache_eviction(
         alerts_cache = getattr(app.state, "alerts_overlay_cache", None)
         if alerts_cache is not None:
             alerts_cache.clear()
+
+
+async def test_alert_outbox_payloads_match_contract_v22_schemas(
+    seeded_alerts: dict[str, str],
+) -> None:
+    """poller outbox payload builders produce valid Contract v2.2 SSE payloads."""
+    from app.pipeline.alerts.poller import (
+        _build_expired_outbox_payload,
+        _build_upserted_outbox_payload,
+    )
+
+    high_id = seeded_alerts["high_id"]
+    national_id = seeded_alerts["national_id"]
+    async with AsyncSessionLocal() as session:
+        high_alert = await session.get(Alert, high_id)
+        nat_alert = await session.get(Alert, national_id)
+        assert high_alert is not None
+        assert nat_alert is not None
+
+        loc_upserted = AlertUpsertedPayload.model_validate(
+            _build_upserted_outbox_payload(high_alert, [91.7832, 22.3569])
+        )
+        assert loc_upserted.district_id == "BD2015"
+        assert loc_upserted.coordinates == (91.7832, 22.3569)
+        assert loc_upserted.issued_at.endswith("+06:00")
+
+        nat_upserted = AlertUpsertedPayload.model_validate(
+            _build_upserted_outbox_payload(nat_alert, None)
+        )
+        assert nat_upserted.district_id is None
+        assert nat_upserted.coordinates is None
+        assert nat_upserted.location_precision == "National"
+
+        expired = AlertExpiredPayload.model_validate(
+            _build_expired_outbox_payload(high_alert)
+        )
+        assert expired.id == high_id
+        assert expired.is_high_priority is True

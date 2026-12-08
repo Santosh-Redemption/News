@@ -78,7 +78,7 @@ def parse_uuid(raw_id: str) -> UUID:
         raise ApiException(
             status_code=400,
             code="INVALID_ID",
-            message=f"Invalid cluster UUID '{raw_id}'.",
+            message=f"Invalid UUID '{raw_id}'.",
         ) from exc
 
 
