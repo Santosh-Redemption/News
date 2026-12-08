@@ -1479,6 +1479,8 @@ async def run_pipeline_once(
                 cand_body_quality,
                 cand_body_norm,
             ) in (await session.execute(completed_stmt)).all():
+                if not cand_sig:
+                    continue
                 resolved_cand_title = (
                     cand_title_clean
                     or clean_headline_for_matching(cand_title_norm or "")

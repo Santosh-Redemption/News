@@ -565,7 +565,7 @@ async def check_wire_duplicate(
         .order_by(NewsArticle.published_time.asc(), Outlet.tier.asc())
     )
     rows = (await session.execute(stmt)).all()
-    if not rows:
+    if not rows or not article.minhash_sig:
         return None
 
     target_mh = minhash_from_bytes(article.minhash_sig)
@@ -605,6 +605,8 @@ async def check_wire_duplicate(
                 or ""
             )
 
+        if not cand_sig:
+            continue
         cand_mh = minhash_from_bytes(cand_sig)
         sim = float(target_mh.jaccard(cand_mh))
         is_same_outlet = bool(
