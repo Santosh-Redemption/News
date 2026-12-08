@@ -38,7 +38,9 @@ from app.pipeline.normalize import (
     normalize_bangla,
 )
 from app.pipeline.pair_verifier import ClusterPairVerifierProtocol, build_pair_verifier
+from app.pipeline.scope_filter import check_article_scope
 from app.worker import (
+    _mark_article_filtered,
     _process_single_article,
     _should_reuse_title_embedding,
     consolidate_recent_clusters,
@@ -610,8 +612,19 @@ async def run_backfill(
                 rss_categories=art.rss_categories,
                 outlet_id=art.outlet_id,
             )
-            pre_cls_by_id[art.id] = cls_res
+            scope_dec = check_article_scope(
+                art.title,
+                art.body,
+                url=art.url,
+                rss_categories=art.rss_categories,
+                outlet_id=art.outlet_id,
+                classification=cls_res,
+            )
+            if not scope_dec.in_scope:
+                await _mark_article_filtered(session, art, cls_res)
+                continue
 
+            pre_cls_by_id[art.id] = cls_res
             dup_of_id = await check_wire_duplicate(session, art, lsh_index=lsh_index)
             if dup_of_id is not None:
                 while dup_of_id in pre_dup_of_by_id:
@@ -670,13 +683,16 @@ async def run_backfill(
             if done % (batch_size * 10) == 0 or done == len(encode_jobs):
                 logger.info("Encoded %d/%d texts...", done, len(encode_jobs))
 
+        await session.commit()
+
         # Re-cluster chronologically with periodic commits.
+        in_scope_ids = [aid for aid in ordered_ids if aid in pre_cls_by_id]
         processed = 0
         failed = 0
-        total = len(ordered_ids)
-        for idx, art_id in enumerate(ordered_ids, start=1):
+        total = len(in_scope_ids)
+        for idx, art_id in enumerate(in_scope_ids, start=1):
             article = await session.get(NewsArticle, art_id)
-            if article is None:
+            if article is None or article.pipeline_status == "filtered":
                 continue
             try:
                 async with session.begin_nested():

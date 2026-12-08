@@ -71,6 +71,7 @@ _JUNK_TITLE_RE = re.compile(
         r"(?:[-–—|:]\s*আর্কাইভ\s*$|^\s*আর্কাইভ\s*[-–—|:]|[-–—|:]\s*Archive\s*$)|"
         r"^\s*(?:Video\s+Gallery|Photo\s+Gallery|ভিডিও\s+গ্যালারি|ফটো\s+গ্যালারি)\b|"
         r"^\s*(?:Prayer\s+Timings?|নামাজের\s+সময়সূচি)\b|"
+        r"^\s*পুরোনো\s+সংখ্যা\b|"
         r"^\s*WEEKENDER\b)"
     ),
     re.IGNORECASE | re.UNICODE,

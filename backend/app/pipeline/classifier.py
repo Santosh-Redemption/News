@@ -949,7 +949,7 @@ _ANALYSIS_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 _FEATURE_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(normalize_bangla(pat), re.IGNORECASE)
     for pat in (
-        r"(?:^\s*(?:\[\s*)?(?:ফিচার|বিশেষ\s+প্রতিবেদন|feature|special\s+report)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:ফিচার|feature)\s*$)",
+        r"(?:^\s*(?:\[\s*)?(?:ফিচার|বিশেষ\s+(?:প্রতিবেদন|সংবাদ|আয়োজন)|feature|special\s+report)(?:\s*[:|\-—–\]]|\s*$)|[:|\-—–]\s*(?:ফিচার|feature|বিশেষ\s+(?:সংবাদ|প্রতিবেদন))\s*$)",
         r"(?:সরেজমিনে|হারিয়ে\s+যাচ্ছে|স্বপ্ন\s+দেখছেন|উপাখ্যান|সংসার\s+চালাচ্ছেন|সংগ্রহশালা|দুর্দশার\s+জীবন|কীভাবে\s+ছড়ায়|অর্থ\s+ও\s+দাবি|একঝলক|যেভাবে\s+.+\s+থাকবেন|সতর্ক\s+থাকবেন\s+যেভাবে|জেনে\s+নিন|হেলথ\s+প্লাস|ট্রেনভ্রমণ!|কীভাবে\s+.+\s+করবেন|\bbuzzes\s+with\b|\bstories\s+from\b|\bvs\s+.+:\s+which\b)",
     )
 )
@@ -1107,6 +1107,8 @@ _RAW_SECTION_TOPIC_MAP: dict[str, tuple[str, str | None]] = {
     "tech": ("other", "technology"),
     "technology": ("other", "technology"),
     "tech-startup": ("other", "technology"),
+    "tech-and-gadget": ("other", "technology"),
+    "gadgets-and-tech": ("other", "technology"),
     "sci-tech": ("other", "technology"),
     "science-tech": ("other", "technology"),
     "science-technology": ("other", "technology"),
@@ -1118,6 +1120,12 @@ _RAW_SECTION_TOPIC_MAP: dict[str, tuple[str, str | None]] = {
     "প্রযুক্তি": ("other", "technology"),
     "তথ্যপ্রযুক্তি": ("other", "technology"),
     "বিজ্ঞান ও প্রযুক্তি": ("other", "technology"),
+    "travel": ("other", "travel"),
+    "tourism": ("other", "travel"),
+    "bhromon": ("other", "travel"),
+    "tour": ("other", "travel"),
+    "ভ্রমণ": ("other", "travel"),
+    "পর্যটন": ("other", "travel"),
 }
 
 _RAW_SECTION_CONTENT_TYPE_MAP: dict[str, tuple[str, str | None]] = {
@@ -1155,19 +1163,69 @@ _RAW_SECTION_CONTENT_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "feature": ("feature", None),
     "features": ("feature", None),
     "special-report": ("feature", None),
+    "special-reports": ("feature", None),
+    "special-news": ("feature", None),
+    "special_report": ("feature", None),
+    "special_news": ("feature", None),
+    "slow-reads": ("feature", None),
     "weekend": ("feature", None),
     "long-read": ("feature", None),
     "media_bn": ("feature", None),
     "media-en": ("feature", None),
     "photo": ("feature", None),
+    "gallery": ("feature", None),
+    "photo-gallery": ("feature", None),
+    "video-gallery": ("feature", None),
     "glimpse": ("feature", None),
     "lifestyle": ("feature", None),
     "life-style": ("feature", None),
+    "horoscope": ("feature", None),
+    "rashifal": ("feature", None),
+    "astrology": ("feature", None),
+    "recipe": ("feature", None),
+    "recipes": ("feature", None),
+    "food-recipe": ("feature", None),
+    "religion": ("feature", None),
+    "islam": ("feature", None),
+    "dhormo": ("feature", None),
+    "literature": ("feature", None),
+    "sahitya": ("feature", None),
+    "books": ("feature", None),
+    "book-review": ("feature", None),
+    "art-and-literature": ("feature", None),
+    "jobs": ("feature", None),
+    "career": ("feature", None),
+    "chakri": ("feature", None),
+    "beauty": ("feature", None),
+    "fashion": ("feature", None),
+    "decor": ("feature", None),
+    "relationship": ("feature", None),
+    "parenting": ("feature", None),
+    "health-plus": ("feature", None),
+    "wellness": ("feature", None),
+    "fitness": ("feature", None),
+    "nutrition": ("feature", None),
     "tube": ("feature", None),
     "special": ("feature", None),
     "specials": ("feature", None),
     "ফিচার": ("feature", None),
     "বিশেষ প্রতিবেদন": ("feature", None),
+    "বিশেষ সংবাদ": ("feature", None),
+    "বিশেষ আয়োজন": ("feature", None),
+    "জীবনযাপন": ("feature", None),
+    "লাইফস্টাইল": ("feature", None),
+    "রাশিফল": ("feature", None),
+    "ধর্ম": ("feature", None),
+    "ধর্ম ও জীবন": ("feature", None),
+    "ইসলাম": ("feature", None),
+    "সাহিত্য": ("feature", None),
+    "রেসিপি": ("feature", None),
+    "রান্নাবান্না": ("feature", None),
+    "রূপচর্চা": ("feature", None),
+    "চাকরি": ("feature", None),
+    "ছবি": ("feature", None),
+    "ফটো গ্যালারি": ("feature", None),
+    "ভিডিও গ্যালারি": ("feature", None),
 }
 
 _SECTION_TOPIC_MAP: dict[str, tuple[str, str | None]] = {
@@ -1448,6 +1506,9 @@ def _match_section_tokens(
             if topic_sub is not None and subcategory is None:
                 subcategory = topic_sub
 
+    if subcategory == "travel" and content_type == "feature":
+        content_type = "news"
+
     return category, subcategory, content_type
 
 
@@ -1501,12 +1562,17 @@ def _classify_from_url_and_sections_detailed(
 
     if content_type in ("opinion", "editorial") and subcategory is None:
         subcategory = "opinion"
+    elif subcategory == "travel" and content_type == "feature":
+        content_type = "news"
 
     source: str | None = None
     if url_cat is not None or (url_ct is not None and url_ct != "news"):
         source = "url_section"
     elif rss_cat is not None or (rss_ct is not None and rss_ct != "news"):
         source = "rss_section"
+
+    if subcategory == "travel" and content_type == "feature":
+        content_type = "news"
 
     return category, subcategory, content_type, source
 
@@ -1520,6 +1586,9 @@ def classify_from_url_and_sections(
     category, subcategory, content_type, _ = _classify_from_url_and_sections_detailed(
         url, rss_categories, outlet_id=outlet_id
     )
+    if subcategory == "travel" and content_type == "feature":
+        content_type = "news"
+
     return category, subcategory, content_type
 
 
@@ -1621,6 +1690,8 @@ def classify_article(
     subcategory = sec_sub
     if content_type in ("opinion", "editorial") and subcategory is None:
         subcategory = "opinion"
+    elif subcategory == "travel" and content_type == "feature":
+        content_type = "news"
 
     # High-precision outlet URL/RSS topic section takes precedence over keyword heuristics,
     # except /world/ / /international/ sections which can still belong to politics/crime/economy.

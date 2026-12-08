@@ -19,7 +19,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+from app.db.models import ClusterMerge, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
 from app.db.repositories import (
     insert_outbox_event,
     list_cluster_articles,
@@ -65,6 +65,7 @@ from app.pipeline.pair_verifier import (
     ClusterPairVerifierProtocol,
     build_pair_verifier,
 )
+from app.pipeline.scope_filter import check_article_scope
 from app.pipeline.summarizer import (
     SummarySynthesisResult,
     apply_cluster_summary_and_emit,
@@ -526,6 +527,91 @@ async def _recompute_cluster_consensus(
     return max_cls_conf
 
 
+async def _mark_article_filtered(
+    session: AsyncSession,
+    article: NewsArticle,
+    cls_res: ClassificationResult,
+) -> None:
+    """Convert an out-of-scope article into a lightweight filtered URL tombstone."""
+    old_cluster_id = article.cluster_id
+    if old_cluster_id is not None:
+        article.cluster_id = None
+    await session.execute(
+        update(NewsArticle)
+        .where(NewsArticle.duplicate_of_article_id == article.id)
+        .values(duplicate_of_article_id=None)
+    )
+    await session.flush()
+
+    if old_cluster_id is not None:
+        remaining_cnt = int(
+            (
+                await session.execute(
+                    select(func.count(NewsArticle.id)).where(
+                        NewsArticle.cluster_id == old_cluster_id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if remaining_cnt == 0:
+            old_cluster = await session.get(NewsCluster, old_cluster_id)
+            if old_cluster is not None and not old_cluster.is_seeded_mock:
+                await session.execute(
+                    update(NewsCluster)
+                    .where(NewsCluster.parent_cluster_id == old_cluster_id)
+                    .values(parent_cluster_id=None)
+                )
+                await session.execute(
+                    delete(ClusterMerge).where(
+                        or_(
+                            ClusterMerge.absorbed_cluster_id == old_cluster_id,
+                            ClusterMerge.survivor_cluster_id == old_cluster_id,
+                        )
+                    )
+                )
+                if (
+                    old_cluster.content_type == "news"
+                    and old_cluster.location_precision != "National"
+                ):
+                    evt_bst = (
+                        old_cluster.event_time.astimezone(BST)
+                        if old_cluster.event_time.tzinfo
+                        else old_cluster.event_time.replace(tzinfo=BST)
+                    )
+                    await insert_outbox_event(
+                        session,
+                        event_type="cluster_removed",
+                        district_id=old_cluster.district_id,
+                        affected_dates=compute_affected_dates(old_cluster.event_time),
+                        payload={
+                            "id": str(old_cluster.id),
+                            "merged_into_id": None,
+                            "date": evt_bst.strftime("%Y-%m-%d"),
+                        },
+                    )
+                await session.delete(old_cluster)
+
+    article.pipeline_status = "filtered"
+    article.content_type = cls_res.content_type
+    article.subcategory = cls_res.subcategory
+    article.body = ""
+    article.body_norm = ""
+    article.raw_html_zstd = None
+    article.minhash_sig = b""
+    article.dense_embedding = None
+    article.title_embedding = None
+    article.is_wire_duplicate = False
+    article.duplicate_of_article_id = None
+    article.extracted_district_ids = []
+    article.primary_district_id = None
+    article.primary_upazila_id = None
+    article.primary_landmark_id = None
+    article.extracted_locality_en = None
+    article.extracted_locality_bn = None
+    await session.flush()
+
+
 async def _process_single_article(
     session: AsyncSession,
     article: NewsArticle,
@@ -559,6 +645,18 @@ async def _process_single_article(
     )
     article.content_type = cls_res.content_type
     article.subcategory = cls_res.subcategory
+
+    scope_dec = check_article_scope(
+        article.title,
+        article.body,
+        url=article.url,
+        rss_categories=article.rss_categories,
+        outlet_id=article.outlet_id,
+        classification=cls_res,
+    )
+    if not scope_dec.in_scope:
+        await _mark_article_filtered(session, article, cls_res)
+        return
 
     if is_inplace_edit:
         dup_of_id: UUID | None = None
@@ -745,6 +843,17 @@ async def _process_single_article(
         cls_res = _maybe_fuse_embedding_cls(cls_res, vec, emb_classifier)
         article.content_type = cls_res.content_type
         article.subcategory = cls_res.subcategory
+        post_emb_scope = check_article_scope(
+            article.title,
+            article.body,
+            url=article.url,
+            rss_categories=article.rss_categories,
+            outlet_id=article.outlet_id,
+            classification=cls_res,
+        )
+        if not post_emb_scope.in_scope:
+            await _mark_article_filtered(session, article, cls_res)
+            return
 
     article.extracted_district_ids = geo_res.extracted_district_ids
     article.primary_district_id = geo_res.district_id
@@ -1381,11 +1490,19 @@ async def prune_stale_storage(
         .values(centroid_embedding=None, title_centroid_embedding=None)
     )
 
+    filtered_del = await session.execute(
+        delete(NewsArticle).where(
+            NewsArticle.pipeline_status == "filtered",
+            NewsArticle.published_time < article_cutoff,
+        )
+    )
+
     summary = {
         "cleared_html": cleared_html,
         "pruned_articles": int(art_res.rowcount or 0),
         "deleted_outbox": int(outbox_res.rowcount or 0),
         "pruned_cluster_vectors": int(cluster_res.rowcount or 0),
+        "deleted_filtered": int(filtered_del.rowcount or 0),
     }
     if any(summary.values()):
         logger.info("Storage pruning summary: %s", summary)
@@ -1430,6 +1547,7 @@ async def run_pipeline_once(
     stats: dict[str, int] = {
         "ingested": 0,
         "processed": 0,
+        "filtered": 0,
         "failed": 0,
         "consolidated": 0,
         "alerts_polled": 0,
@@ -1580,6 +1698,17 @@ async def run_pipeline_once(
                 )
                 pre_cls_by_id[art.id] = cls_res
 
+                scope_dec = check_article_scope(
+                    art.title,
+                    art.body,
+                    url=art.url,
+                    rss_categories=art.rss_categories,
+                    outlet_id=art.outlet_id,
+                    classification=cls_res,
+                )
+                if not scope_dec.in_scope:
+                    continue
+
                 is_inplace_edit = art.cluster_id is not None and (art.update_count or 0) > 0
                 if not is_inplace_edit:
                     dup_of_id = await check_wire_duplicate(session, art, lsh_index=lsh_index)
@@ -1656,7 +1785,7 @@ async def run_pipeline_once(
 
         for idx, article_id in enumerate(pending_ids, start=1):
             article = await session.get(NewsArticle, article_id)
-            if article is None or article.pipeline_status == "completed":
+            if article is None or article.pipeline_status in ("completed", "filtered"):
                 continue
             try:
                 async with session.begin_nested():
@@ -1678,7 +1807,10 @@ async def run_pipeline_once(
                         verifier=active_verifier,
                     )
                 await session.commit()
-                stats["processed"] += 1
+                if article.pipeline_status == "filtered":
+                    stats["filtered"] += 1
+                else:
+                    stats["processed"] += 1
                 if (
                     article.cluster_id is not None
                     and article.content_type == "news"

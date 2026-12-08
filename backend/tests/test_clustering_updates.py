@@ -1039,7 +1039,11 @@ async def test_worker_inplace_edit_reembeds_and_appends_cluster_revision(
     async def _no_poll(*args: object, **kwargs: object) -> list[UUID]:
         return []
 
+    async def _no_prune(*args: object, **kwargs: object) -> dict[str, int]:
+        return {}
+
     monkeypatch.setattr("app.worker.poll_due_outlets", _no_poll)
+    monkeypatch.setattr("app.worker.prune_stale_storage", _no_prune)
 
     t1 = datetime(2026, 12, 5, 10, 0, tzinfo=BST)
     tag = uuid4().hex[:8]

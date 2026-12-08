@@ -451,7 +451,7 @@ class NewsArticle(Base):
     __tablename__ = "news_articles"
     __table_args__ = (
         CheckConstraint(
-            "pipeline_status IN ('ingested','embedded','completed','failed')",
+            "pipeline_status IN ('ingested','embedded','completed','failed','filtered')",
             name="ck_news_articles_pipeline_status",
         ),
         CheckConstraint(

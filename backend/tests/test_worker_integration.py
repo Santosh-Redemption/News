@@ -323,7 +323,11 @@ async def test_pending_duplicates_do_not_shadow_completed_original_in_lsh(
     async def _no_poll(*args: object, **kwargs: object) -> list[UUID]:
         return []
 
+    async def _no_prune(*args: object, **kwargs: object) -> dict[str, int]:
+        return {}
+
     monkeypatch.setattr("app.worker.poll_due_outlets", _no_poll)
+    monkeypatch.setattr("app.worker.prune_stale_storage", _no_prune)
 
     tag = uuid4().hex[:8]
     t_a = datetime(2026, 11, 23, 10, 0, tzinfo=BST)
@@ -418,7 +422,11 @@ async def test_worker_skips_embedding_for_opinion_and_wire_duplicates_and_persis
     async def _no_poll(*args: object, **kwargs: object) -> list[UUID]:
         return []
 
+    async def _no_prune(*args: object, **kwargs: object) -> dict[str, int]:
+        return {}
+
     monkeypatch.setattr("app.worker.poll_due_outlets", _no_poll)
+    monkeypatch.setattr("app.worker.prune_stale_storage", _no_prune)
 
     t1 = datetime(2026, 11, 20, 10, 0, tzinfo=BST)
     t2 = datetime(2026, 11, 20, 10, 5, tzinfo=BST)
@@ -480,7 +488,8 @@ async def test_worker_skips_embedding_for_opinion_and_wire_duplicates_and_persis
             await session.commit()
 
         stats = await run_pipeline_once(embedder=embedder, ner=NullLocationNer())
-        assert stats["processed"] >= 4
+        assert stats["processed"] >= 3
+        assert stats["filtered"] >= 1
         assert stats["failed"] == 0
 
         # Full-body original news encodes [title_clean, title+body] (2 encodes);
@@ -534,27 +543,12 @@ async def test_worker_skips_embedding_for_opinion_and_wire_duplicates_and_persis
             assert db_wire.dense_embedding is None
             assert db_wire.cluster_id == db_orig.cluster_id
 
-            # Opinion stored as standalone National cluster with NO embedding and NO Map SSE event
+            # Opinion filtered as lightweight tombstone with NO cluster, embedding, or outbox event
             assert db_op.content_type == "opinion"
+            assert db_op.pipeline_status == "filtered"
+            assert db_op.body == ""
             assert db_op.dense_embedding is None
-            assert db_op.cluster_id is not None
-            assert db_op.cluster_id != db_orig.cluster_id
-            cluster_ids.append(db_op.cluster_id)
-
-            op_cluster = await session.get(NewsCluster, db_op.cluster_id)
-            assert op_cluster is not None
-            assert op_cluster.location_precision == "National"
-            assert op_cluster.content_type == "opinion"
-            assert op_cluster.centroid_embedding is None
-
-            op_outbox = (
-                await session.execute(
-                    select(RealtimeOutbox).where(
-                        RealtimeOutbox.payload["id"].astext == str(op_cluster.id)
-                    )
-                )
-            ).scalars().all()
-            assert op_outbox == []
+            assert db_op.cluster_id is None
     finally:
         await _cleanup_articles_and_clusters(article_ids, cluster_ids)
         await engine.dispose()

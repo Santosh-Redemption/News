@@ -33,12 +33,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import NewsArticle, Outlet
+from app.pipeline.classifier import classify_article
 from app.pipeline.normalize import (
     clean_headline_for_matching,
     is_junk_section_page,
     normalize_bangla,
     strip_article_boilerplate,
 )
+from app.pipeline.scope_filter import check_article_scope, check_candidate_scope
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +124,10 @@ class _FetchedArticle:
     body_quality: str = "full"
     rss_categories: list[str] = field(default_factory=list)
     title_clean_norm: str = ""
+    is_filtered: bool = False
+    content_type: str = "news"
+    subcategory: str | None = None
+    filter_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -841,6 +847,8 @@ def _is_material_inplace_edit(
     """Return True if a re-fetched existing URL shows a material content or numeric edit."""
     if editable.stored_body_quality == "full" and refetched.body_quality == "snippet":
         return False
+    if refetched.is_filtered:
+        return True
     old_mh = minhash_from_bytes(editable.stored_minhash_sig)
     new_mh = minhash_from_bytes(refetched.minhash_sig)
     if float(old_mh.jaccard(new_mh)) < _EDIT_RECHECK_JACCARD_THRESHOLD:
@@ -956,6 +964,42 @@ async def _fetch_and_build_article(
         or title_norm
     )
 
+    cls_res = classify_article(
+        title,
+        body,
+        url=cand.url,
+        rss_categories=cand.rss_categories,
+        outlet_id=outlet.id,
+    )
+    scope = check_article_scope(
+        title,
+        body,
+        url=cand.url,
+        rss_categories=cand.rss_categories,
+        outlet_id=outlet.id,
+        classification=cls_res,
+    )
+    if not scope.in_scope:
+        return _FetchedArticle(
+            outlet_id=outlet.id,
+            url=cand.url,
+            title=title,
+            title_norm=title_norm,
+            body="",
+            body_norm="",
+            raw_html_zstd=None,
+            language=outlet.language,
+            published_time=published_time,
+            minhash_sig=b"",
+            body_quality=body_quality,
+            rss_categories=list(cand.rss_categories),
+            title_clean_norm=title_clean_norm,
+            is_filtered=True,
+            content_type=cls_res.content_type,
+            subcategory=cls_res.subcategory,
+            filter_reason=scope.reason,
+        )
+
     raw_html_zstd = (
         await asyncio.to_thread(_compress_html_zstd, html_bytes)
         if settings.STORE_RAW_HTML and html_bytes is not None
@@ -977,6 +1021,8 @@ async def _fetch_and_build_article(
         body_quality=body_quality,
         rss_categories=list(cand.rss_categories),
         title_clean_norm=title_clean_norm,
+        content_type=cls_res.content_type,
+        subcategory=cls_res.subcategory,
     )
 
 
@@ -1048,6 +1094,7 @@ async def _find_editable_existing_candidates(
         ).where(
             NewsArticle.url.in_(chunk),
             NewsArticle.published_time >= cutoff_48h,
+            NewsArticle.pipeline_status != "filtered",
         )
         res = await session.execute(stmt)
         for row in res.all():
@@ -1150,9 +1197,24 @@ async def _fetch_outlet_articles(
             articles=[],
         )
 
-    fresh_candidates = [c for c in feed_result.candidates if c.url not in existing_urls][
-        :max_articles_per_outlet
-    ]
+    unseen_candidates = [c for c in feed_result.candidates if c.url not in existing_urls]
+    fresh_candidates: list[_FeedCandidate] = []
+    gate1_skipped = 0
+    for cand in unseen_candidates:
+        if not check_candidate_scope(
+            cand.url, cand.title, cand.rss_categories, outlet_id=outlet.id
+        ).in_scope:
+            gate1_skipped += 1
+            continue
+        fresh_candidates.append(cand)
+        if len(fresh_candidates) >= max_articles_per_outlet:
+            break
+    if gate1_skipped:
+        logger.debug(
+            "Gate 1 skipped %d out-of-scope candidate(s) for outlet %s.",
+            gate1_skipped,
+            outlet.id,
+        )
     if not fresh_candidates:
         return _OutletPollResult(
             outlet_id=outlet.id,
@@ -1387,12 +1449,15 @@ async def poll_due_outlets(
                 refetched_edits.append((ec, fetched))
 
     inserted_ids: list[UUID] = []
+    filtered_count = 0
     updated_count = 0
     batch_seen_urls: set[str] = set(existing_urls)
     polled_ts = datetime.now(UTC)
     has_body_quality = hasattr(NewsArticle, "body_quality")
     has_rss_categories = hasattr(NewsArticle, "rss_categories")
     has_title_clean_norm = hasattr(NewsArticle, "title_clean_norm")
+    has_content_type = hasattr(NewsArticle, "content_type")
+    has_subcategory = hasattr(NewsArticle, "subcategory")
 
     for result in poll_outputs:
         if isinstance(result, Exception):
@@ -1420,18 +1485,22 @@ async def poll_due_outlets(
                 "url": art.url,
                 "title": art.title,
                 "title_norm": art.title_norm,
-                "body": art.body,
-                "body_norm": art.body_norm,
-                "raw_html_zstd": art.raw_html_zstd,
+                "body": "" if art.is_filtered else art.body,
+                "body_norm": "" if art.is_filtered else art.body_norm,
+                "raw_html_zstd": None if art.is_filtered else art.raw_html_zstd,
                 "language": art.language,
                 "published_time": art.published_time,
-                "minhash_sig": art.minhash_sig,
-                "pipeline_status": "ingested",
+                "minhash_sig": b"" if art.is_filtered else art.minhash_sig,
+                "pipeline_status": "filtered" if art.is_filtered else "ingested",
             }
             if has_body_quality:
                 insert_values["body_quality"] = art.body_quality
             if has_rss_categories:
                 insert_values["rss_categories"] = art.rss_categories
+            if has_content_type:
+                insert_values["content_type"] = art.content_type
+            if has_subcategory:
+                insert_values["subcategory"] = art.subcategory
             if has_title_clean_norm:
                 insert_values["title_clean_norm"] = (
                     art.title_clean_norm
@@ -1453,7 +1522,10 @@ async def poll_due_outlets(
             res = await session.execute(stmt)
             created_id = res.scalar_one_or_none()
             if created_id is not None:
-                inserted_ids.append(created_id)
+                if art.is_filtered:
+                    filtered_count += 1
+                else:
+                    inserted_ids.append(created_id)
 
     for ec, refetched in refetched_edits:
         if not _is_material_inplace_edit(ec, refetched):
@@ -1473,15 +1545,21 @@ async def poll_due_outlets(
             "title": refetched.title,
             "title_norm": refetched.title_norm,
             "title_clean_norm": clean_title,
-            "body": refetched.body,
-            "body_norm": refetched.body_norm,
+            "body": "" if refetched.is_filtered else refetched.body,
+            "body_norm": "" if refetched.is_filtered else refetched.body_norm,
             "body_quality": refetched.body_quality,
-            "minhash_sig": refetched.minhash_sig,
+            "minhash_sig": b"" if refetched.is_filtered else refetched.minhash_sig,
             "content_updated_at": polled_ts,
             "update_count": NewsArticle.update_count + 1,
             "pipeline_status": "ingested",
         }
-        if refetched.raw_html_zstd is not None:
+        if has_content_type:
+            update_values["content_type"] = refetched.content_type
+        if has_subcategory:
+            update_values["subcategory"] = refetched.subcategory
+        if refetched.is_filtered:
+            update_values["raw_html_zstd"] = None
+        elif refetched.raw_html_zstd is not None:
             update_values["raw_html_zstd"] = refetched.raw_html_zstd
         await session.execute(
             update(NewsArticle)
@@ -1493,8 +1571,10 @@ async def poll_due_outlets(
 
     await session.flush()
     logger.info(
-        "Polling finished: %d new articles inserted, %d in-place edits updated across %d outlets.",
+        "Polling finished: %d new articles inserted, %d filtered tombstones, "
+        "%d in-place edits updated across %d outlets.",
         len(inserted_ids) - updated_count,
+        filtered_count,
         updated_count,
         len(due_outlets),
     )
