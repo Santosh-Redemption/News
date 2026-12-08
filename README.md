@@ -8,7 +8,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-Contract_v2.1-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=nextdotjs&logoColor=white)
 ![ParadeDB PG 17](https://img.shields.io/badge/ParadeDB-PG_17-336791?style=flat-square&logo=postgresql&logoColor=white)
-![Tests 227 across 19 modules](https://img.shields.io/badge/tests-227_across_19_modules-2EA44F?style=flat-square)
+![Tests 230 across 19 modules](https://img.shields.io/badge/tests-230_across_19_modules-2EA44F?style=flat-square)
 ![Languages Bangla | English](https://img.shields.io/badge/languages-Bangla_%C2%B7_English-0A7E8C?style=flat-square)
 
 <p>
@@ -28,11 +28,11 @@
 
 ## Features
 
-- **Two-Phase Multi-Format Ingestion & Same-URL Edit Detection:** Polls **135 curated Bangladeshi outlets** (**54** National + **81** Local across **37** districts; **65** direct RSS/Atom, **30** XML sitemaps with `<lastmod>`, **40** Google News RSS; **13** with per-outlet `section_map` regexes) using conditional GETs (`ETag` / `If-Modified-Since`), batched candidate URL dedup (`IN` chunks of `500`), `Trafilatura` + `Newspaper4k` extraction with HTML publish-date fallback, masthead/CMS-ID headline cleaning (`clean_headline_for_matching`), publisher-free snippet fallback (`_clean_rss_snippet`), expanded boilerplate/e-paper/archive filtering, bounded same-URL in-place edit re-checking (`<= 2`/outlet/poll), and `zstd` raw HTML archival.
+- **Two-Phase Multi-Format Ingestion & Same-URL Edit Detection:** Polls **91 active** out of **135 curated Bangladeshi outlets** (**54** National / **29** active + **81** Local / **62** active across **37** districts; active feeds: **42** direct RSS/Atom, **21** XML sitemaps with `<lastmod>`, **28** Google News RSS; **13** with per-outlet `section_map` regexes) using conditional GETs (`ETag` / `If-Modified-Since`), batched candidate URL dedup (`IN` chunks of `500`), `Trafilatura` + `Newspaper4k` extraction with HTML publish-date fallback, masthead/CMS-ID headline cleaning (`clean_headline_for_matching`), publisher-free snippet fallback (`_clean_rss_snippet`), expanded boilerplate/e-paper/archive filtering, bounded same-URL in-place edit re-checking (`<= 2`/outlet/poll), and `zstd` raw HTML archival.
 - **Outlet-Aware Pre-Embedding Wire Dedup & Content Routing:** Normalizes Bangla Unicode (`NFC` first, precomposed nukta map second, digits untouched) and collapses syndicated wire copies (`48h` `MinHashLSH`, 128-perm: cross-outlet `Jaccard >= 0.75` or snippet-vs-full containment `>= 0.85` with clean title Jaccard `>= 0.80`; same-outlet duplicate `>= 0.90` so developing updates pass through) before dense embedding, while keeping non-news pieces (`opinion` / `editorial` / `feature` / `analysis`) out of dense clustering and Map pins.
 - **Dual-Vector Cross-Lingual Clustering, 3-Way Grey-Zone Verifier, Threading & Consolidation:** Encodes `title_embedding` + `dense_embedding` via `BAAI/bge-m3` (`max_seq_length=512`, lazy `onnxruntime` QInt8 inference with PyTorch fallback; single encode reused on matching snippets), searches top `20` clusters across `[-72h, +12h]` (`min(body_dist, title_dist) <= 0.32`) with snippet/language-aware scoring (`0.80` monolingual / `0.74` `bn↔en` auto-merge), numeric/entity anchor boosts, reaction/protest veto (`followup`), referral-aware `upazila_id`/`district_id` conflict guards (`cos_title >= 0.83`), and pluggable `pair_verifier` (`RuleBasedPairVerifier` + `HybridLlmPairVerifier`). Links strictly chronological `30d` cross-district follow-ups via `parent_cluster_id`, and runs an end-of-tick `48h` `consolidate_recent_clusters` pass recording `cluster_merges`.
-- **Aho-Corasick Bangladesh Geocoder, Local-Outlet Prior & BST Event Time:** Resolves coverage across `Exact` → `Upazila` (`locality_name_en/bn`) → `District-wide` → `National` against **HDX COD-AB v03** P-codes (**8** divisions, **64** districts, **507** upazilas/city corporations, **80** metro thanas, **4,540** ADM4 unions) plus **4,189** landmarks (**60** curated + **4,129** OSM `ODbL-1.0`), applies a soft `outlet_district_id` fallback prior for `scope='local'` outlets before defaulting to `National`, and pairs locations with scored `Asia/Dhaka` (`UTC+06:00`) event-time extraction and verbatim evidence spans.
-- **Official Public-Safety Alerts Overlay & 4-Adapter Poller:** Polls **16 curated official alert sources** (**9** active, **7** inactive templates) across `cap_xml` (WMO/OASIS CAP v1.2), `json_api` (USGS GeoJSON & generic JSON), `rss_alert`, and `html_bulletin` adapters, normalizes severity/urgency/certainty (`is_high_priority`), geocodes multi-district impacts, expires stale alerts, and emits `alert_upserted`/`alert_expired` SSE events to `alerts:high` and `alerts:all` channels.
+- **Aho-Corasick Bangladesh Geocoder, Local-Outlet Prior & BST Event Time:** Resolves coverage across `Exact` → `Upazila` (`locality_name_en/bn`) → `District-wide` → `National` against **HDX COD-AB v03** P-codes (**8** divisions, **64** districts, **507** upazilas/city corporations, **80** metro thanas, **4,540** ADM4 unions) plus **4,189** landmarks (**60** curated + **4,129** OSM `ODbL-1.0`), applies `outlet_district_id` for `scope='local'` outlets both as a soft disambiguation tie-breaker (e.g. `সদর উপজেলা`, common-noun upazilas like `বন্দর`, thanas, unions, and tied landmarks) and as a fallback prior when text has no Bangladesh place hits, and pairs locations with scored `Asia/Dhaka` (`UTC+06:00`) event-time extraction and verbatim evidence spans.
+- **Official Public-Safety Alerts Overlay & 4-Adapter Poller:** Polls **17 curated official alert sources** (**4** active: `bmd-cap`, `bmd-usf-weather`, `bamis-ag-alerts`, `usgs-bd-quakes`; **13** inactive templates) across `cap_xml` (WMO/OASIS CAP v1.2), `json_api` (`usf_bmd` district warnings, `usgs_geojson` quakes & generic JSON), `rss_alert`, and `html_bulletin` adapters, normalizes severity/urgency/certainty (`is_high_priority`), geocodes multi-district & 7-district Haor-region impacts (`primary_district_id` populated from `affected_district_ids[0]`), expires stale rows, filters disabled sources out of `/api/v1/alerts` and `overlay=alerts`, and emits `alert_upserted`/`alert_expired` SSE events to `alerts:high` and `alerts:all` channels.
 - **O(T) Classifier, Ridge Fusion, Trust Score & Update-Aware Synthesis:** Combines an O(T) Bangla stem/phrase matcher, per-outlet `section_map` + URL/RSS rules, and a calibrated pure-NumPy `bge-m3` ridge head (`seed/category_classifier_bge_m3.npz`) with deterministic `0–100` source-tier Trust Scoring and daily-capped `Instructor` + `LiteLLM` synthesis (`on_synthesis` low-confidence verification, novelty-gated same-outlet & in-place `ClusterRevision` triggers, and offline extractive fallback).
 - **Contract v2.1 API & Bilingual Portal:** Serves an ML/ONNX-free `FastAPI` HTTP + SSE backend (`ETag`/`304`, ParadeDB BM25 + `pg_trgm` + gazetteer RRF search, append-only `cluster_revisions`, transparent `cluster_merges` `B → A` redirects on `/pins/news/{id}` and `/news/clusters/{id}/trace`, plus `/api/v1/pins?overlay=alerts` and `/api/v1/alerts`) alongside a dark-themed `Next.js 16` Ground-News-style portal (`/bn`, `/en`, `BLINDSPOT` cards, Interactive Claim Evidence Drawer, and `Asia/Dhaka` Map deep links).
 
@@ -42,8 +42,8 @@
 
 ```mermaid
 flowchart LR
-  Feeds["135 BD News Outlets\n(54 National · 81 Local\nRSS · Sitemap · GNews RSS)"] --> Worker["Python Worker\n(app.worker / APScheduler)"]
-  AlertFeeds["16 Official Alert Sources\n(9 Active · 7 Templates\nCAP XML · JSON · RSS · HTML)"] --> Worker
+  Feeds["135 Curated BD Outlets\n(91 Active: 29 National · 62 Local\nRSS · Sitemap · GNews RSS)"] --> Worker["Python Worker\n(app.worker / APScheduler)"]
+  AlertFeeds["17 Official Alert Sources\n(4 Active · 13 Inactive Templates\nCAP XML · JSON · RSS · HTML)"] --> Worker
   Worker -->|"MinHash · bge-m3 · Geocoder\nAlert Normalizer · Gemini / Extractive"| DB[("ParadeDB PG 17\nPostGIS · pgvector · pg_search · pg_trgm\nlocalhost:5433")]
   DB -->|"LISTEN news_events\nCache Eviction + Outbox"| API["FastAPI HTTP & SSE Server\n(app.main — Zero ML Imports)\nlocalhost:8000"]
   API -->|"JSON + SSE"| Portal["Next.js 16 Portal\n(/bn · /en · /cluster/:id)\nlocalhost:3001"]
@@ -84,8 +84,8 @@ News/
 │   │   └── 0006_outlet_scope_and_alerts.py     # outlets.scope/district/division, alert_sources, alerts, outbox alert types
 │   ├── seed/
 │   │   ├── geo_codes.json                  # Vendored HDX COD-AB v03 fallback lookup
-│   │   ├── outlets.json                    # 135 curated BD outlets (54 National, 81 Local; 65 RSS, 30 Sitemap, 40 GNews) + 13 section_maps
-│   │   ├── alert_sources.json              # 16 official alert sources (9 active, 7 inactive templates across 4 adapter types)
+│   │   ├── outlets.json                    # 135 curated BD outlets (91 active: 29 National, 62 Local across 37 districts) + 13 section_maps
+│   │   ├── alert_sources.json              # 17 official alert sources (4 active, 13 inactive templates across 4 adapter types)
 │   │   ├── landmarks_seed.json             # 4,189 landmarks (60 curated + 4,129 filtered OSM ODbL-1.0)
 │   │   ├── thanas_seed.json                # 80 metro thanas/localities across 7 City Corporations
 │   │   ├── unions_seed.json                # 4,540 ADM4 unions mapped to geo_codes.json
@@ -120,14 +120,14 @@ News/
 │   │   │   ├── trust_score.py              # Deterministic tier-weighted Trust Score (0-100)
 │   │   │   └── summarizer.py               # Multi-source & update-aware LLM + on_synthesis hook + offline fallback + revisions + v2.1 outbox
 │   │   └── scripts/
-│   │       ├── seed_all.py                 # Idempotent seeder (geo_codes, 4,540 unions, 135 outlets + 3 legacy mocks, 16 alert sources, 4,189 landmarks, 7 mocks)
+│   │       ├── seed_all.py                 # Idempotent seeder (geo_codes, 4,540 unions, 135 outlets + 3 legacy mocks, 17 alert sources, 4,189 landmarks, 7 mocks)
 │   │       ├── probe_curated_sources.py    # Parses curatedList.md, probes live RSS/sitemap/GNews feeds, generates seed/outlets.json
 │   │       ├── fetch_adm4_and_osm.py       # Fetch COD-AB ADM4 unions & filtered OSM Overpass landmarks
 │   │       ├── export_bge_m3_onnx.py       # Export BAAI/bge-m3 to QInt8 ONNX + --benchmark cosine/throughput check
 │   │       ├── train_category_classifier.py # 5-fold CV trainer for category_classifier_bge_m3.npz
 │   │       ├── eval_pipeline.py            # Gold Evaluation Harness (--export, --eval, --eval-clustering, --smoke, --use-embeddings)
 │   │       └── recluster_backfill.py       # Idempotent live DB cleaner, dual-vector backfill & consolidation CLI (--dry-run / --apply)
-│   └── tests/                              # conftest.py + 19 test modules (227 tests)
+│   └── tests/                              # conftest.py + 19 test modules (230 tests)
 └── portal/
     ├── package.json
     └── src/
@@ -194,7 +194,7 @@ uv run alembic upgrade head
 uv run python -m app.scripts.seed_all
 ```
 
-`alembic upgrade head` applies `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table` → `0004_clustering_v22_dual_vectors` → `0005_drop_article_dense_hnsw` → `0006_outlet_scope_and_alerts`. `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and loads **8** divisions, **64** districts, **507** upazilas/city corporations, **4,540** ADM4 unions (`seed/unions_seed.json`), **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **135** active curated outlets (`seed/outlets.json`, plus **3** inactive legacy contract-mock outlets `somoy-news`, `risingbd`, `sylhetview24`), **16** official alert sources (`seed/alert_sources.json`: **9** active, **7** inactive templates), and **7** contract mock clusters, while runtime geocoding also loads **80** metro thanas (`seed/thanas_seed.json`).
+`alembic upgrade head` applies `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table` → `0004_clustering_v22_dual_vectors` → `0005_drop_article_dense_hnsw` → `0006_outlet_scope_and_alerts`. `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and loads **8** divisions, **64** districts, **507** upazilas/city corporations, **4,540** ADM4 unions (`seed/unions_seed.json`), **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **135** curated outlets (`seed/outlets.json`: **91** active, **44** inactive, plus inactive legacy contract-mock outlets `somoy-news`, `risingbd`, `sylhetview24`), **17** official alert sources (`seed/alert_sources.json`: **4** active, **13** inactive templates), and **7** contract mock clusters, while runtime geocoding also loads **80** metro thanas (`seed/thanas_seed.json`).
 
 ### 3. Launch the Services
 
@@ -283,31 +283,31 @@ All endpoints speak Contract v2.1 `snake_case` JSON with `Asia/Dhaka` (`+06:00`)
 
 ### Curated News Outlets (`backend/seed/outlets.json`)
 
-Generated from [`curatedList.md`](./curatedList.md) via [`probe_curated_sources.py`](./backend/app/scripts/probe_curated_sources.py) and stored in [`backend/seed/outlets.json`](./backend/seed/outlets.json): **135 active outlets** (**54** `national` + **81** `local` covering **37** districts; **65** direct `rss`, **30** direct `sitemap`, **40** `gnews_rss`; **16** Tier 1, **20** Tier 2, **99** Tier 3; **13** with per-outlet `section_map` regexes). To keep the 7 seeded Contract v2.1 mock clusters valid without polling legacy/superseded feeds, `seed_all.py` preserves **3** legacy mock outlet IDs (`somoy-news`, `risingbd`, `sylhetview24`) with `is_active = false`.
+Generated from [`curatedList.md`](./curatedList.md) via [`probe_curated_sources.py`](./backend/app/scripts/probe_curated_sources.py) and stored in [`backend/seed/outlets.json`](./backend/seed/outlets.json): **135 curated outlets** (**91 active** after trimming: **29** `national` + **62** `local` covering **37** districts; active feeds: **42** `rss`, **21** `sitemap`, **28** `gnews_rss`; **12** Tier 1, **12** Tier 2, **67** Tier 3; **13** with per-outlet `section_map` regexes; **44** inactive in `outlets.json`). To keep the 7 seeded Contract v2.1 mock clusters valid without polling legacy/superseded feeds, `seed_all.py` preserves **3** legacy mock outlet IDs (`somoy-news`, `risingbd`, `sylhetview24`) with `is_active = false`.
 
 <details>
-<summary>View Tier 1 &amp; sample National / Local breakdown (135 outlets)</summary>
+<summary>View Tier 1 &amp; sample National / Local breakdown (135 curated, 91 active)</summary>
 
-- **Tier 1 (`16` National):** Prothom Alo (`bn`, RSS), The Daily Star (`en`, Sitemap), TBS (`en`, RSS), bdnews24.com (`en`, Sitemap), bdnews24 Bangla (`bn`, Sitemap), Dhaka Tribune (`en`, Sitemap), Jugantor (`bn`, RSS), Daily Ittefaq (`bn`, RSS), Samakal (`bn`, RSS), Kaler Kantho (`bn`, Sitemap), The Financial Express (`en`, GNews RSS), BBC Bangla (`bn`, RSS), DW Bengali (`bn`, RSS), BSS News (`en`, RSS), UNB (`en`, GNews RSS), Bonik Barta (`bn`, GNews RSS).
-- **Tier 2 (`20` National):** New Age (`en`, Sitemap), Jago News 24 (`bn`, RSS), Bangla Tribune (`bn`, RSS), Bangladesh Pratidin (`bn`, Sitemap), Daily Sun (`en`, GNews RSS), Dhaka Post (`bn`, RSS), Desh Rupantor (`bn`, RSS), Naya Diganta (`bn`, GNews RSS), Barta 24, Dhaka Mail, BanglaNews24, Daily Amar Desh, Daily Inqilab, Dainik Amader Shomoy, Daily Janakantha, Ajker Patrika, Protidiner Bangladesh, Daily Observer, Share Biz, Sarabangla.
-- **Tier 3 (`99`: `18` National + `81` Local across `37` districts):** Includes regional dailies and local portals (e.g., Dainik Azadi & Daily Purbokone in Chattogram, Sylhet Mirror & SylhetView24 in Sylhet, Daily Gramer Kagoj in Jashore, Daily Karatoa in Bogura, etc.) tagged with `scope = "local"`, `district_id`, and `division_id` for the geocoder's soft local-outlet district prior.
+- **Tier 1 (`16` total / `12` active National):** Prothom Alo (`bn`, RSS), The Daily Star (`en`, Sitemap), TBS (`en`, RSS), bdnews24.com (`en`, Sitemap), bdnews24 Bangla (`bn`, Sitemap), Dhaka Tribune (`en`, Sitemap), Jugantor (`bn`, RSS), Daily Ittefaq (`bn`, RSS), Samakal (`bn`, RSS), Kaler Kantho (`bn`, Sitemap), The Financial Express (`en`, GNews RSS), BBC Bangla (`bn`, RSS), DW Bengali (`bn`, RSS), BSS News (`en`, RSS), UNB (`en`, GNews RSS), Bonik Barta (`bn`, GNews RSS).
+- **Tier 2 (`20` total / `12` active National):** New Age (`en`, Sitemap), Jago News 24 (`bn`, RSS), Bangla Tribune (`bn`, RSS), Bangladesh Pratidin (`bn`, Sitemap), Daily Sun (`en`, GNews RSS), Dhaka Post (`bn`, RSS), Desh Rupantor (`bn`, RSS), Naya Diganta (`bn`, GNews RSS), Barta 24, Dhaka Mail, BanglaNews24, Daily Amar Desh, Daily Inqilab, Dainik Amader Shomoy, Daily Janakantha, Ajker Patrika, Protidiner Bangladesh, Daily Observer, Share Biz, Sarabangla.
+- **Tier 3 (`99` total / `67` active: `5` National + `62` Local across `37` districts):** Includes regional dailies and local portals (e.g., Dainik Azadi & Daily Purbokone in Chattogram, Sylhet Mirror & SylhetView24 in Sylhet, Daily Gramer Kagoj in Jashore, Daily Karatoa in Bogura, etc.) tagged with `scope = "local"`, `district_id`, and `division_id` for the geocoder's soft local-outlet disambiguation & fallback prior.
 
 </details>
 
 ### Official Alert Sources (`backend/seed/alert_sources.json`)
 
-Configured in [`backend/seed/alert_sources.json`](./backend/seed/alert_sources.json) across **16 official public-safety sources** (**9 active** polling live endpoints + **7 inactive templates** retained for future activation):
+Configured in [`backend/seed/alert_sources.json`](./backend/seed/alert_sources.json) across **17 official public-safety sources** (**4 active** polling live endpoints + **13 inactive** trimmed/template entries):
 
-| Adapter Type | Active | Inactive Templates | Sources |
+| Adapter Type | Active | Inactive | Sources |
 | :--- | :---: | :---: | :--- |
-| `cap_xml` | 1 | 0 | `bmd-cap` (BMD WMO/OASIS CAP v1.2 RSS-linked XML) |
-| `json_api` | 1 | 0 | `usgs-bd-quakes` (USGS FDSNWS Bangladesh GeoJSON M≥3.5) |
-| `rss_alert` | 4 | 1 | Active: `dmp-traffic-alerts`, `rumor-scanner`, `dismislab`, `fact-watch`; Inactive: `gdacs-bd` (WAF-blocked) |
-| `html_bulletin` | 3 | 6 | Active: `bmd-weather-warning`, `bamis-ag-alerts`, `cirt-cyber-alerts`; Inactive: `ddm-rapid` (SPA), `ffwc-flood` (SPA), `iedcr-health`, `doe-aqi`, `pgcb-grid`, `biwta-waterways` (upstream TLS/502) |
+| `cap_xml` | 1 | 0 | Active: `bmd-cap` (BMD WMO/OASIS CAP v1.2 RSS-linked XML) |
+| `json_api` | 2 | 0 | Active: `bmd-usf-weather` (`usf_bmd` district Rainfall/Heatwave/Coldwave/Wind API), `usgs-bd-quakes` (`usgs_geojson` M≥3.5) |
+| `rss_alert` | 0 | 5 | Inactive: `dmp-traffic-alerts`, `rumor-scanner`, `dismislab`, `fact-watch`, `gdacs-bd` (WAF-blocked) |
+| `html_bulletin` | 1 | 8 | Active: `bamis-ag-alerts` (with 7-district Haor region mapping); Inactive: `bmd-weather-warning`, `cirt-cyber-alerts`, `ddm-rapid` (SPA), `ffwc-flood` (SPA), `iedcr-health`, `doe-aqi`, `pgcb-grid`, `biwta-waterways` (upstream TLS/502) |
 
 ### Trimming News & Alert Sources
 
-`seed_all.py` upserts rows from `seed/outlets.json` and `seed/alert_sources.json` and **automatically sets `is_active = false`** on any existing database row omitted from those JSON files (preserving foreign-key history on `news_articles` and `alerts`, plus the 3 inactive legacy contract-mock outlets). To trim or toggle sources:
+`seed_all.py` upserts rows from `seed/outlets.json` and `seed/alert_sources.json`, **automatically sets `is_active = false`** on any existing database row omitted from those JSON files (preserving foreign-key history on `news_articles` and `alerts`), and deactivates any existing `alerts` belonging to disabled/removed `alert_sources` (`list_active_alerts` also filters `AlertSource.is_active = True`). To trim or toggle sources:
 
 1. Edit [`backend/seed/outlets.json`](./backend/seed/outlets.json) or [`backend/seed/alert_sources.json`](./backend/seed/alert_sources.json) — either remove an entry or set `"is_active": false` on it.
 2. Re-run the idempotent seeder (and optionally re-probe feeds from `curatedList.md` first):
@@ -326,7 +326,7 @@ Configured in [`backend/seed/alert_sources.json`](./backend/seed/alert_sources.j
 Run all commands relative to the `news/` project root:
 
 ```bash
-# Backend lint & full test suite (227 tests across 19 modules)
+# Backend lint & full test suite (230 tests across 19 modules)
 cd backend
 uv run ruff check .
 uv run pytest -v
@@ -351,16 +351,16 @@ pnpm exec tsc --noEmit && pnpm build
 ```
 
 <details>
-<summary>Test suite breakdown (227 tests across 19 modules)</summary>
+<summary>Test suite breakdown (230 tests across 19 modules)</summary>
 
 | Test Suite | Tests | Coverage |
 | :--- | :---: | :--- |
 | [`tests/test_contract_parity.py`](./backend/tests/test_contract_parity.py) | 10 | `app.main` ML/ONNX isolation, 100% parity against Map contract mocks, hybrid `?q=` search, `/trace`, `ETag`/`304`, CORS `ETag`, `400`/`404` envelopes, and SSE replay |
 | [`tests/test_trust_score.py`](./backend/tests/test_trust_score.py) | 4 | Tier weighting formula, Tier-3 `45.0` cap, monotonicity, and wire-duplicate immunity |
-| [`tests/test_geocoder.py`](./backend/tests/test_geocoder.py) | 19 | Single-pass Aho-Corasick matcher, nukta normalization, institutional stop-phrases, positional/admin-cue weighting, competing landmarks, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks, hospital/foreign-title guards, `ambiguous_upazilas`, and `outlet_district_id` soft local-outlet prior |
+| [`tests/test_geocoder.py`](./backend/tests/test_geocoder.py) | 20 | Single-pass Aho-Corasick matcher, nukta normalization, institutional stop-phrases, positional/admin-cue weighting, competing landmarks, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks, hospital/foreign-title guards, `ambiguous_upazilas`, and `outlet_district_id` local-outlet disambiguation + fallback prior |
 | [`tests/test_event_time.py`](./backend/tests/test_event_time.py) | 24 | Taka/count, outlet-masthead, header & forecast guards, candidate scoring, Bangla/English weekdays, Gregorian & Bangla calendar dates, fractional/after-midnight hours, verbatim `evidence`, snippet cap, and cluster consensus |
 | [`tests/test_classifier.py`](./backend/tests/test_classifier.py) | 69 | O(T) Bangla stem/phrase matcher, import-time nukta/ZWJ normalization, URL/RSS + per-outlet `section_map`, `content_type`, `subcategory`, travel alerts, numpy `EmbeddingCategoryClassifier` (`.npz` + fusion), and cluster vote |
-| [`tests/test_outlets_feeds.py`](./backend/tests/test_outlets_feeds.py) | 23 | Validates `seed/outlets.json` entries (135 outlets, scope/district/division), per-outlet `section_map` compilation, `probe_curated_sources.py` parsing, and `outlet_id` routing with `/world/` keyword fallback |
+| [`tests/test_outlets_feeds.py`](./backend/tests/test_outlets_feeds.py) | 23 | Validates `seed/outlets.json` entries (135 curated outlets, scope/district/division), per-outlet `section_map` compilation, `probe_curated_sources.py` parsing, and `outlet_id` routing with `/world/` keyword fallback |
 | [`tests/test_ingest_dedup.py`](./backend/tests/test_ingest_dedup.py) | 12 | HTML publish-date fallback, `body_quality` & `rss_categories`, batched URL lookup (`IN`), `WireDedupIndex` (`MinHashLSH`), and `find_matching_cluster` (`.limit(10)` & `last_article_time`) |
 | [`tests/test_onnx_embedder.py`](./backend/tests/test_onnx_embedder.py) | 6 | `EMBEDDER_BACKEND` resolution (`auto`/`onnx_int8`/`pytorch`), missing-dir PyTorch fallback, lazy imports, and live ONNX-INT8 vs PyTorch cosine parity |
 | [`tests/test_eval_pipeline.py`](./backend/tests/test_eval_pipeline.py) | 3 | `--targeted` + `--holdout` + `--exclude` sampling, `_infer_body_quality`, and `--split` CLI filtering |
@@ -370,10 +370,10 @@ pnpm exec tsc --noEmit && pnpm build
 | [`tests/test_config_dsn.py`](./backend/tests/test_config_dsn.py) | 5 | `DATABASE_URL` / `PG_DSN` normalization and `CONTRACT_DIR` fallback resolution |
 | [`tests/test_storage_pruning.py`](./backend/tests/test_storage_pruning.py) | 3 | Migration `0005` drop-index parity and storage pruning behavior |
 | [`tests/test_alerts_schema.py`](./backend/tests/test_alerts_schema.py) | 2 | Migration `0006` outlet scope/location columns, `alert_sources`, `alerts`, and `realtime_outbox` event-type checks |
-| [`tests/test_alert_sources_seed.py`](./backend/tests/test_alert_sources_seed.py) | 2 | Validates `seed/alert_sources.json` (16 sources: 9 active, 7 inactive templates) and `seed_alert_sources` deactivation of omitted rows |
-| [`tests/test_alert_adapters.py`](./backend/tests/test_alert_adapters.py) | 7 | `cap_xml`, `json_api`, `rss_alert`, and `html_bulletin` adapters + conditional GET headers |
-| [`tests/test_worker_alerts_integration.py`](./backend/tests/test_worker_alerts_integration.py) | 7 | Alert normalization, priority scoring, geocoding, stale expiry, `alert_upserted`/`alert_expired` outbox emission, and `--alerts-only` / `--skip-alerts` worker flags |
-| [`tests/test_alerts_api.py`](./backend/tests/test_alerts_api.py) | 4 | `GET /api/v1/pins?overlay=alerts`, `GET /api/v1/alerts`, `GET /api/v1/alerts/{id}`, and SSE `alerts:high` / `alerts:all` channel filtering |
+| [`tests/test_alert_sources_seed.py`](./backend/tests/test_alert_sources_seed.py) | 2 | Validates `seed/alert_sources.json` (17 sources) and `seed_alert_sources` deactivation of omitted sources & their alerts |
+| [`tests/test_alert_adapters.py`](./backend/tests/test_alert_adapters.py) | 8 | `cap_xml`, `json_api` (`usgs_geojson` & `usf_bmd`), `rss_alert`, and `html_bulletin` adapters + multi-district/Haor normalization + poller idempotency/expiry |
+| [`tests/test_worker_alerts_integration.py`](./backend/tests/test_worker_alerts_integration.py) | 7 | `--alerts-only` / `--skip-alerts` worker flags, isolated `alert_pipeline_tick` daemon job, and `outlet_district_id` worker integration |
+| [`tests/test_alerts_api.py`](./backend/tests/test_alerts_api.py) | 5 | `GET /api/v1/pins?overlay=alerts`, `GET /api/v1/alerts`, `GET /api/v1/alerts/{id}`, disabled-source filtering, and SSE `alerts:high` / `alerts:all` channel isolation |
 
 </details>
 

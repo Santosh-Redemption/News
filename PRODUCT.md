@@ -13,7 +13,7 @@ web
 
 ## Product Purpose
 
-Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news intelligence portal that turns multi-outlet reporting from 31 Bangladeshi sources into single-event clusters with transparent source-tier credibility, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
+Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news intelligence portal that turns multi-outlet reporting from curated national and district-level Bangladeshi sources (`135` curated / `91` active across national & `37` local districts) into single-event clusters with transparent source-tier credibility, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
 
 ## Positioning
 
@@ -41,7 +41,7 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 
 ## Evidence on Hand
 
-- 31 verified Bangladeshi outlets (`backend/seed/outlets.json`), HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
+- 135 curated Bangladeshi outlets (`91` active across `29` national and `62` local outlets in `37` districts via `backend/seed/outlets.json`), 17 official alert sources (`4` active via `backend/seed/alert_sources.json`), and HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
 - Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/clusters/:id/trace`).
 - **Absence to respect:** `NewsPinDetail` contains no `image_url` or editorial photography field. The UI must not invent or depend on fake news photos; visual structure comes from real data, typography, source-tier graphics, and geographic metadata.
 
