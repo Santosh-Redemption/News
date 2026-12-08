@@ -67,8 +67,12 @@
       "item_xpath": "//table[contains(@class,'table')]//tbody//tr",
       "title_xpath": "./td[1]",
       "link_xpath": "./td[2]//a/@href",
+      "pdf_link_xpath": "//a[contains(@href,'.pdf')]/@href | //iframe[contains(@src,'.pdf')]/@src | //embed[contains(@src,'.pdf')]/@src",
       "date_regex": "(\\d{2}\\.\\d{2}\\.\\d{4})",
       "date_format": "%d.%m.%Y",
+      "ttl_days": 14,
+      "max_age_days": 14,
+      "require_date": true,
       "max_items": 15
     },
     "notes": "Verified server-rendered HTML table with 100 special crop-weather alert bulletins linking to /page/<id>."

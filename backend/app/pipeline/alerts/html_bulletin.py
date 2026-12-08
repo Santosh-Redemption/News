@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
-from datetime import UTC, datetime
+import shutil
+import subprocess
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin
 
@@ -15,6 +18,7 @@ from lxml import html as lxml_html
 
 from app.db.models import AlertSource
 from app.pipeline.alerts import (
+    BST,
     DEFAULT_REQUEST_HEADERS,
     AdapterFetchResult,
     RawAlertItem,
@@ -29,8 +33,10 @@ from app.pipeline.alerts import (
 logger = logging.getLogger(__name__)
 
 _MAX_DETAIL_CONCURRENCY = 4
+_MAX_PDF_BYTES = 5_000_000
 _DEFAULT_ITEM_XPATH = "//article | //table//tbody//tr | //ul/li[a]"
 _BANGLA_SCRIPT_RE = re.compile(r"[\u0980-\u09ff]")
+_PDF_URL_DATE_RE = re.compile(r"/(\d{4})/(\d{2})/(\d{2})/")
 
 
 def _css_segment_to_xpath(segment: str) -> str:
@@ -186,6 +192,56 @@ def _extract_date_from_candidates(
     return None, ""
 
 
+def _extract_pdf_url_date(url: str) -> datetime | None:
+    """Parse /YYYY/MM/DD/ date segments from embedded PDF paths as midnight BST -> UTC."""
+    if not url:
+        return None
+    m = _PDF_URL_DATE_RE.search(url)
+    if not m:
+        return None
+    try:
+        dt_bst = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=BST)
+    except ValueError:
+        return None
+    return dt_bst.astimezone(UTC)
+
+
+def _extract_pdf_text(pdf_bytes: bytes, *, max_chars: int = 800) -> str:
+    """Extract normalized plain text from PDF bytes using pypdf or pdftotext."""
+    if not pdf_bytes or not pdf_bytes.lstrip().startswith(b"%PDF"):
+        return ""
+
+    raw_text = ""
+    try:
+        import pypdf  # type: ignore[import-not-found]
+
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        raw_text = "\n".join(page.extract_text() or "" for page in reader.pages[:3])
+    except Exception:
+        pdftotext_bin = shutil.which("pdftotext")
+        if pdftotext_bin:
+            try:
+                proc = subprocess.run(
+                    [pdftotext_bin, "-layout", "-", "-"],
+                    input=pdf_bytes,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    raw_text = proc.stdout.decode("utf-8", errors="replace")
+            except Exception:
+                raw_text = ""
+
+    cleaned = strip_html_and_normalize(raw_text.replace("\ufffd", " "))
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+    return f"{truncated or cleaned[:max_chars]}…"
+
+
 async def _fetch_detail_fields(
     client: httpx.AsyncClient,
     sem: asyncio.Semaphore,
@@ -194,8 +250,9 @@ async def _fetch_detail_fields(
     detail_title_xpath: str | None,
     detail_body_xpath: str | None,
     detail_date_xpath: str | None,
-) -> tuple[str, str, str]:
-    """Fetch a linked bulletin detail page and extract title, body, and date strings."""
+    pdf_link_xpath: str | None = None,
+) -> tuple[str, str, str, str]:
+    """Fetch a linked bulletin detail page and extract title, body, date, and PDF URL."""
     async with sem:
         resp = await client.get(link, headers=DEFAULT_REQUEST_HEADERS)
         resp.raise_for_status()
@@ -203,7 +260,27 @@ async def _fetch_detail_fields(
     d_title = _eval_xpath_text(doc, detail_title_xpath)
     d_body = _eval_xpath_text(doc, detail_body_xpath)
     d_date = _eval_xpath_text(doc, detail_date_xpath)
-    return d_title, d_body, d_date
+    raw_pdf = _eval_xpath_href(doc, pdf_link_xpath)
+    pdf_url = urljoin(link, raw_pdf) if raw_pdf else ""
+    return d_title, d_body, d_date, pdf_url
+
+
+async def _fetch_pdf_summary(
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+    pdf_url: str,
+) -> str:
+    """Download an embedded bulletin PDF (capped at 5MB) and extract summary text."""
+    async with sem:
+        resp = await client.get(pdf_url, headers=DEFAULT_REQUEST_HEADERS)
+        resp.raise_for_status()
+    content_type = resp.headers.get("content-type", "").lower()
+    raw_bytes = resp.content
+    if len(raw_bytes) > _MAX_PDF_BYTES:
+        return ""
+    if "pdf" not in content_type and not raw_bytes.lstrip().startswith(b"%PDF"):
+        return ""
+    return await asyncio.to_thread(_extract_pdf_text, raw_bytes)
 
 
 class HtmlBulletinAdapter:
@@ -270,11 +347,22 @@ class HtmlBulletinAdapter:
         detail_date_xpath = _resolve_selector(
             cfg, "detail_date_xpath", ("detail_date_selector",), relative=False
         )
-        fetch_detail = bool(detail_title_xpath or detail_body_xpath or cfg.get("fetch_detail"))
+        pdf_link_xpath = _resolve_selector(
+            cfg, "pdf_link_xpath", ("pdf_link_selector",), relative=False
+        )
+        fetch_detail = bool(
+            detail_title_xpath or detail_body_xpath or pdf_link_xpath or cfg.get("fetch_detail")
+        )
 
         date_regex = str(cfg["date_regex"]) if cfg.get("date_regex") else None
         date_format = str(cfg["date_format"]) if cfg.get("date_format") else None
         default_area = strip_html_and_normalize(str(cfg.get("default_area_name") or ""))
+        ttl_days = int(cfg["ttl_days"]) if cfg.get("ttl_days") else None
+        max_age_days = int(cfg["max_age_days"]) if cfg.get("max_age_days") else None
+        require_date = bool(cfg.get("require_date", False))
+
+        now_utc = datetime.now(UTC)
+        age_cutoff = now_utc - timedelta(days=max_age_days) if max_age_days else None
 
         doc = _parse_html_tree(resp.content, resp.text)
         raw_nodes = doc.xpath(item_xpath) if item_xpath else []
@@ -294,6 +382,17 @@ class HtmlBulletinAdapter:
             urg_raw = _eval_xpath_text(node, urgency_xpath)
             area_raw = _eval_xpath_text(node, area_xpath)
 
+            row_candidates: list[str] = []
+            if date_text:
+                row_candidates.append(date_text)
+            if not date_text and date_regex:
+                row_candidates.extend([title, node_text, summary])
+            row_issued_at, row_date_anchor = _extract_date_from_candidates(
+                row_candidates,
+                date_regex=date_regex,
+                date_format=date_format,
+            )
+
             extracted_rows.append(
                 {
                     "title": title,
@@ -304,18 +403,25 @@ class HtmlBulletinAdapter:
                     "severity_raw": sev_raw,
                     "urgency_raw": urg_raw,
                     "area_raw": area_raw,
+                    "row_issued_at": row_issued_at,
+                    "row_date_anchor": row_date_anchor,
                 }
             )
             if len(extracted_rows) >= max_items:
                 break
 
-        detail_results: dict[int, tuple[str, str, str]] = {}
+        detail_results: dict[int, tuple[str, str, str, str]] = {}
+        sem = asyncio.Semaphore(_MAX_DETAIL_CONCURRENCY)
         if fetch_detail and extracted_rows:
-            sem = asyncio.Semaphore(_MAX_DETAIL_CONCURRENCY)
             detail_jobs = [
                 (idx, row["link"])
                 for idx, row in enumerate(extracted_rows)
                 if row["link"]
+                and not (
+                    age_cutoff is not None
+                    and row["row_issued_at"] is not None
+                    and row["row_issued_at"] < age_cutoff
+                )
             ]
             if detail_jobs:
                 fetched = await asyncio.gather(
@@ -327,6 +433,7 @@ class HtmlBulletinAdapter:
                             detail_title_xpath=detail_title_xpath,
                             detail_body_xpath=detail_body_xpath,
                             detail_date_xpath=detail_date_xpath,
+                            pdf_link_xpath=pdf_link_xpath,
                         )
                         for _, link in detail_jobs
                     ),
@@ -340,17 +447,54 @@ class HtmlBulletinAdapter:
                         continue
                     detail_results[idx] = res
 
+        # Fetch PDF text only for fresh bulletins lacking an HTML detail body
+        pdf_jobs: list[tuple[int, str]] = []
+        for idx, row in enumerate(extracted_rows):
+            detail_tuple = detail_results.get(idx)
+            if not detail_tuple:
+                continue
+            _, d_body, d_date, pdf_url = detail_tuple
+            if not pdf_url or d_body:
+                continue
+            cand_issued = row["row_issued_at"]
+            if cand_issued is None and d_date:
+                cand_issued, _ = _extract_date_from_candidates(
+                    [d_date], date_regex=date_regex, date_format=date_format
+                )
+            if cand_issued is None:
+                cand_issued = _extract_pdf_url_date(pdf_url)
+            if age_cutoff is not None and cand_issued is not None and cand_issued < age_cutoff:
+                continue
+            if require_date and cand_issued is None:
+                continue
+            pdf_jobs.append((idx, pdf_url))
+
+        pdf_summaries: dict[int, str] = {}
+        if pdf_jobs:
+            pdf_fetched = await asyncio.gather(
+                *(_fetch_pdf_summary(client, sem, pdf_url) for _, pdf_url in pdf_jobs),
+                return_exceptions=True,
+            )
+            for (idx, pdf_url), res in zip(pdf_jobs, pdf_fetched, strict=True):
+                if isinstance(res, Exception):
+                    logger.warning(
+                        "PDF summary fetch failed for %s (%s): %s", source.id, pdf_url, res
+                    )
+                    continue
+                if res:
+                    pdf_summaries[idx] = res
+
         items: list[RawAlertItem] = []
         seen_ids: set[str] = set()
-        now_utc = datetime.now(UTC)
 
         for idx, row in enumerate(extracted_rows):
             title = row["title"]
             summary = row["summary"]
             detail_date = ""
+            pdf_url = ""
             extra_payload: dict[str, Any] = {}
             if idx in detail_results:
-                d_title, d_body, d_date = detail_results[idx]
+                d_title, d_body, d_date, pdf_url = detail_results[idx]
                 if d_title:
                     if _BANGLA_SCRIPT_RE.search(d_title) and not _BANGLA_SCRIPT_RE.search(title):
                         extra_payload["headline_en"] = title
@@ -363,24 +507,39 @@ class HtmlBulletinAdapter:
                 if d_date:
                     detail_date = d_date
 
+            if idx in pdf_summaries and pdf_summaries[idx]:
+                summary = pdf_summaries[idx]
+
             if not summary:
                 summary = title
 
-            date_candidates: list[str] = []
-            if row["date_text"]:
-                date_candidates.append(row["date_text"])
-            if detail_date:
-                date_candidates.append(detail_date)
-            if not row["date_text"] and date_regex:
-                date_candidates.extend([title, row["node_text"], summary])
+            issued_at: datetime | None = row["row_issued_at"]
+            date_anchor = row["row_date_anchor"]
+            if issued_at is None:
+                date_candidates: list[str] = []
+                if detail_date:
+                    date_candidates.append(detail_date)
+                if not row["date_text"] and date_regex:
+                    date_candidates.extend([title, summary])
+                issued_at, date_anchor = _extract_date_from_candidates(
+                    date_candidates,
+                    date_regex=date_regex,
+                    date_format=date_format,
+                )
+            if issued_at is None and pdf_url:
+                issued_at = _extract_pdf_url_date(pdf_url)
+                if issued_at is not None:
+                    date_anchor = issued_at.astimezone(BST).strftime("%Y-%m-%d")
 
-            issued_at, date_anchor = _extract_date_from_candidates(
-                date_candidates,
-                date_regex=date_regex,
-                date_format=date_format,
-            )
+            has_explicit_date = issued_at is not None
             if issued_at is None:
                 issued_at = now_utc
+
+            expires_at: datetime | None = None
+            if require_date and not has_explicit_date:
+                expires_at = now_utc - timedelta(seconds=1)
+            elif ttl_days is not None:
+                expires_at = issued_at + timedelta(days=ttl_days)
 
             link = row["link"]
             if link:
@@ -406,7 +565,7 @@ class HtmlBulletinAdapter:
                     instruction=None,
                     source_url=link or source.source_url,
                     issued_at=issued_at,
-                    expires_at=None,
+                    expires_at=expires_at,
                     severity=normalize_severity(row["severity_raw"], source.default_severity),
                     urgency=normalize_urgency(
                         row["urgency_raw"],
@@ -417,6 +576,7 @@ class HtmlBulletinAdapter:
                     coordinates=None,
                     raw_payload={
                         "link": link or None,
+                        "pdf_url": pdf_url or None,
                         "date_raw": date_anchor or row["date_text"] or None,
                         "index_title": row["title"],
                         **extra_payload,
