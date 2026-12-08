@@ -1,4 +1,4 @@
-"""Idempotent seeder for geo_codes.json, outlets.json, landmarks, and 7 mock clusters."""
+"""Idempotent seeder for geo codes, outlets, alert sources, landmarks, and mock clusters."""
 
 import asyncio
 import json
@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import (
+    AlertSource,
     ClusterRevision,
     District,
     Division,
@@ -302,6 +303,67 @@ async def seed_outlets(session: AsyncSession) -> dict[str, dict[str, Any]]:
         deactivate_stmt = deactivate_stmt.where(Outlet.id.not_in(known_ids))
     await session.execute(deactivate_stmt)
     return outlet_map
+
+
+async def seed_alert_sources(session: AsyncSession) -> dict[str, dict[str, Any]]:
+    """Upsert alert sources from seed/alert_sources.json and deactivate omitted rows."""
+    sources_path = _SEED_DIR / "alert_sources.json"
+    with sources_path.open("r", encoding="utf-8") as fh:
+        sources = json.load(fh)
+
+    source_map: dict[str, dict[str, Any]] = {}
+    for item in sources:
+        source_map[item["id"]] = item
+        stmt = pg_insert(AlertSource).values(
+            id=item["id"],
+            name_en=item["name_en"],
+            name_bn=item["name_bn"],
+            agency_en=item["agency_en"],
+            agency_bn=item["agency_bn"],
+            domain=item["domain"],
+            source_url=item["source_url"],
+            adapter_type=item["adapter_type"],
+            alert_category=item["alert_category"],
+            priority_tier=item["priority_tier"],
+            default_severity=item["default_severity"],
+            language=item["language"],
+            poll_interval_minutes=item.get("poll_interval_minutes", 15),
+            rate_limit_rpm=item.get("rate_limit_rpm", 10),
+            adapter_config=item.get("adapter_config", {}),
+            is_active=item.get("is_active", True),
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[AlertSource.id],
+            set_={
+                "name_en": stmt.excluded.name_en,
+                "name_bn": stmt.excluded.name_bn,
+                "agency_en": stmt.excluded.agency_en,
+                "agency_bn": stmt.excluded.agency_bn,
+                "domain": stmt.excluded.domain,
+                "source_url": stmt.excluded.source_url,
+                "adapter_type": stmt.excluded.adapter_type,
+                "alert_category": stmt.excluded.alert_category,
+                "priority_tier": stmt.excluded.priority_tier,
+                "default_severity": stmt.excluded.default_severity,
+                "language": stmt.excluded.language,
+                "poll_interval_minutes": stmt.excluded.poll_interval_minutes,
+                "rate_limit_rpm": stmt.excluded.rate_limit_rpm,
+                "adapter_config": stmt.excluded.adapter_config,
+                "is_active": stmt.excluded.is_active,
+            },
+        )
+        await session.execute(stmt)
+
+    known_ids = list(source_map.keys())
+    deactivate_stmt = (
+        update(AlertSource)
+        .values(is_active=False)
+        .execution_options(synchronize_session="fetch")
+    )
+    if known_ids:
+        deactivate_stmt = deactivate_stmt.where(AlertSource.id.not_in(known_ids))
+    await session.execute(deactivate_stmt)
+    return source_map
 
 
 async def seed_landmarks(session: AsyncSession) -> None:
@@ -1439,6 +1501,7 @@ async def seed_all() -> dict[str, int]:
             await seed_geo_codes(session, contract_dir)
             await seed_unions(session)
             outlet_map = await seed_outlets(session)
+            await seed_alert_sources(session)
             _validate_citations(_build_mock_cluster_bundles(contract_dir, outlet_map), outlet_map)
             await seed_landmarks(session)
             await seed_mock_clusters(session, contract_dir, outlet_map)
