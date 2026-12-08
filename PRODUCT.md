@@ -21,9 +21,9 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 
 ## Operating Context
 
-- Standalone `Next.js 16` App Router portal (`news/portal`, port `3001`, `force-dynamic`) consuming the `FastAPI` Contract v2.1 API (`news/backend`, port `8000`) backed by ParadeDB PostgreSQL 17 (`5433`).
+- Standalone `Next.js 16` App Router portal (`news/portal`, port `3001`, `force-dynamic`) consuming the `FastAPI` Contract v2.3 API (`news/backend`, port `8000`) backed by ParadeDB PostgreSQL 17 (`5433`).
 - Paired with sibling Product B (**Aparajeyo Bangla** interactive map at `NEXT_PUBLIC_MAP_BASE_URL`, default `http://localhost:3000`) via strict `Asia/Dhaka` (`BST`) deep links.
-- Bilingual routes: `/` redirects to `/bn`; `/cluster/[id]` redirects to `/bn/cluster/[id]`; primary surfaces are `/[locale]` (default briefing + filtered/search/blindspot/local views) and `/[locale]/cluster/[id]` (story detail + Event Traceback workspace).
+- Bilingual routes: `/` redirects to `/bn`; `/alerts` redirects to `/bn/alerts`; `/cluster/[id]` redirects to `/bn/cluster/[id]`; primary surfaces are `/[locale]` (default briefing + filtered/search/blindspot/local views), `/[locale]/alerts` (Official Public-Safety Alerts board), and `/[locale]/cluster/[id]` (story detail + Event Traceback workspace).
 
 ## Capabilities and Constraints
 
@@ -31,7 +31,7 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 - 4-level Bangladesh geographic precision (`Exact`, `Upazila`, `District-wide`, `National`), plus optional `locality_name_en/bn`, `resolved_landmark`, `coordinates`, `event_time_evidence`, and `is_travel_alert`.
 - Hybrid search & multi-facet filtering (`q`, `division_id`, `district_id`, `upazila_id`, `precision`, `category`, `min_trust_score`, `date`, `travel_alerts_only`, cursor pagination).
 - Interactive Event Traceback: clickable `[Outlet]` citations in `AttributedSummary`, linked `ClaimEvidenceDrawer` with verbatim quotes, `EventEvolutionTimeline` with trust-score deltas and snapshots, `WireAuditSection` separating originals from syndicated duplicates, and multi-day `parent_cluster` / `followup_clusters` story threads.
-- Must preserve Contract v2.1 types (`portal/src/types/contract.ts`, `portal/src/types/trace.ts`), all existing routes/query params, `buildMapDeepLink`, `Asia/Dhaka` (`BST`) time formatting, and resilient API-offline / 404 / empty states.
+- Must preserve Contract v2.3 types (`portal/src/types/contract.ts`, `portal/src/types/trace.ts`), all existing routes/query params, `buildMapDeepLink` / `buildAlertsMapDeepLink`, `Asia/Dhaka` (`BST`) time formatting, and resilient API-offline / 404 / empty states.
 - Must never fabricate headlines, quotes, outlets, or commercial claims.
 
 ## Brand Commitments
@@ -41,8 +41,8 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 
 ## Evidence on Hand
 
-- 135 curated Bangladeshi outlets (`91` active across `29` national and `62` local outlets in `37` districts via `backend/seed/outlets.json`), 17 official alert sources (`4` active via `backend/seed/alert_sources.json`), and HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
-- Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/clusters/:id/trace`).
+- 135 curated Bangladeshi outlets (`91` active across `29` national and `62` local outlets in `37` districts via `backend/seed/outlets.json`), 18 official & news-derived alert sources (`10` active via `backend/seed/alert_sources.json`, including BMD CAP/USF weather, USGS quakes, BAMIS PDF-extracted bulletins with 14-day expiry, DMP traffic, BGD e-GOV CIRT cyber, Rumor Scanner/Dismislab/FactWatch fact-checks, and `news-incident-alerts` for `unrest`/`law_enforcement`/`transport`), and HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
+- Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/clusters/:id/trace`, `GET /api/v1/alerts`, `GET /api/v1/alerts/:id`, `GET /api/v1/pins?overlay=alerts`).
 - **Absence to respect:** `NewsPinDetail` contains no `image_url` or editorial photography field. The UI must not invent or depend on fake news photos; visual structure comes from real data, typography, source-tier graphics, and geographic metadata.
 
 ## Product Principles
