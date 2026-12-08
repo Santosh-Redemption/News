@@ -1423,7 +1423,7 @@ async def run_pipeline_once(
     ner: LocationNerProtocol | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
     verifier: ClusterPairVerifierProtocol | None = None,
-    run_alerts: bool = True,
+    run_alerts: bool = False,
     alerts_only: bool = False,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
