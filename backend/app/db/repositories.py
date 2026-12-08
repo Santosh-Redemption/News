@@ -1,14 +1,16 @@
 """Core database repository helpers for geo lookups, outlets, clusters, and ledger."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
+    Alert,
+    AlertSource,
     ClusterMerge,
     ClusterRevision,
     District,
@@ -62,6 +64,175 @@ async def list_active_outlets(session: AsyncSession) -> list[Outlet]:
         select(Outlet).where(Outlet.is_active.is_(True)).order_by(Outlet.tier, Outlet.id)
     )
     return list(result.scalars().all())
+
+
+_ALERT_CHANGE_FIELDS = (
+    "alert_category",
+    "severity",
+    "urgency",
+    "certainty",
+    "is_high_priority",
+    "headline_en",
+    "headline_bn",
+    "summary_en",
+    "summary_bn",
+    "instruction_en",
+    "instruction_bn",
+    "source_url",
+    "affected_district_ids",
+    "primary_district_id",
+    "location_precision",
+    "expires_at",
+    "is_active",
+)
+
+
+def _alert_join_select() -> Any:
+    """Build base SELECT joining Alert with AlertSource and extracting lon/lat."""
+    return select(
+        Alert,
+        AlertSource,
+        func.ST_X(Alert.geom),
+        func.ST_Y(Alert.geom),
+    ).join(AlertSource, Alert.source_id == AlertSource.id)
+
+
+def _format_alert_row(row: Any) -> tuple[Alert, AlertSource, float | None, float | None]:
+    """Convert an alert query row to (Alert, AlertSource, lon, lat)."""
+    alert, source, lon, lat = row
+    return (
+        alert,
+        source,
+        float(lon) if lon is not None else None,
+        float(lat) if lat is not None else None,
+    )
+
+
+def _alert_field_changed(existing_val: Any, new_val: Any) -> bool:
+    """Compare stored vs incoming alert fields normalizing tz-aware datetimes and lists."""
+    if isinstance(existing_val, datetime) and isinstance(new_val, datetime):
+        ex_utc = (
+            existing_val if existing_val.tzinfo else existing_val.replace(tzinfo=UTC)
+        ).astimezone(UTC)
+        new_utc = (
+            new_val if new_val.tzinfo else new_val.replace(tzinfo=UTC)
+        ).astimezone(UTC)
+        return ex_utc != new_utc
+    if isinstance(existing_val, list) or isinstance(new_val, list):
+        return list(existing_val or []) != list(new_val or [])
+    return bool(existing_val != new_val)
+
+
+async def list_active_alert_sources(session: AsyncSession) -> list[AlertSource]:
+    """Return all active alert sources ordered by priority tier and id."""
+    result = await session.execute(
+        select(AlertSource)
+        .where(AlertSource.is_active.is_(True))
+        .order_by(AlertSource.priority_tier.asc(), AlertSource.id.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def list_active_alerts(
+    session: AsyncSession,
+    *,
+    high_priority_only: bool = True,
+    district_id: str | None = None,
+    alert_category: str | None = None,
+    severity: str | None = None,
+    limit: int = 100,
+) -> list[tuple[Alert, AlertSource, float | None, float | None]]:
+    """Return active alerts joined with source metadata and extracted coordinates."""
+    stmt = _alert_join_select().where(
+        Alert.is_active.is_(True),
+        AlertSource.is_active.is_(True),
+    )
+    if high_priority_only:
+        stmt = stmt.where(Alert.is_high_priority.is_(True))
+    if district_id:
+        stmt = stmt.where(
+            or_(
+                Alert.primary_district_id == district_id,
+                Alert.affected_district_ids.contains([district_id]),
+            )
+        )
+    if alert_category:
+        stmt = stmt.where(Alert.alert_category == alert_category)
+    if severity:
+        stmt = stmt.where(Alert.severity == severity)
+    stmt = stmt.order_by(
+        Alert.is_high_priority.desc(),
+        Alert.issued_at.desc(),
+        Alert.id.asc(),
+    ).limit(limit)
+    result = await session.execute(stmt)
+    return [_format_alert_row(row) for row in result.all()]
+
+
+async def get_alert_by_id(
+    session: AsyncSession, alert_id: UUID
+) -> tuple[Alert, AlertSource, float | None, float | None] | None:
+    """Fetch a single alert by UUID joined with its AlertSource and coordinates."""
+    result = await session.execute(_alert_join_select().where(Alert.id == alert_id))
+    row = result.first()
+    if row is None:
+        return None
+    return _format_alert_row(row)
+
+
+async def upsert_alert(
+    session: AsyncSession, payload: dict[str, Any]
+) -> tuple[Alert, bool]:
+    """Insert or idempotently update an alert keyed on (source_id, external_id)."""
+    source_id = payload["source_id"]
+    external_id = payload["external_id"]
+    result = await session.execute(
+        select(Alert).where(
+            Alert.source_id == source_id,
+            Alert.external_id == external_id,
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if existing is None:
+        alert = Alert(**payload)
+        session.add(alert)
+        await session.flush()
+        return (alert, True)
+
+    changed = any(
+        field in payload and _alert_field_changed(getattr(existing, field), payload[field])
+        for field in _ALERT_CHANGE_FIELDS
+    )
+    if not changed:
+        return (existing, False)
+
+    for key, value in payload.items():
+        if key not in ("id", "source_id", "external_id", "created_at"):
+            setattr(existing, key, value)
+    existing.updated_at = datetime.now(UTC)
+    await session.flush()
+    return (existing, True)
+
+
+async def expire_stale_alerts(
+    session: AsyncSession, now_utc: datetime
+) -> list[Alert]:
+    """Deactivate active alerts with expires_at <= now_utc and return expired rows."""
+    stmt = (
+        update(Alert)
+        .where(
+            Alert.is_active.is_(True),
+            Alert.expires_at.is_not(None),
+            Alert.expires_at <= now_utc,
+        )
+        .values(is_active=False, updated_at=now_utc)
+        .returning(Alert)
+        .execution_options(populate_existing=True)
+    )
+    result = await session.execute(stmt)
+    expired = list(result.scalars().all())
+    await session.flush()
+    return expired
 
 
 async def get_cluster_by_id(
@@ -179,6 +350,8 @@ async def get_table_counts(session: AsyncSession) -> dict[str, int]:
         "unions",
         "gazetteer_landmarks",
         "outlets",
+        "alert_sources",
+        "alerts",
         "news_articles",
         "news_clusters",
         "cluster_revisions",

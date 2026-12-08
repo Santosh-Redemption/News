@@ -1,0 +1,447 @@
+"""Worker integration tests for alert polling isolation, CLI flags, daemon job, and local prior."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from typing import Any
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.db.models import NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+from app.db.session import AsyncSessionLocal, engine
+from app.pipeline.geocoder import GeocodeResult, GeoGazetteer, NullLocationNer
+from app.pipeline.ingest import compute_minhash_bytes
+from app.pipeline.normalize import normalize_bangla
+from app.worker import (
+    _async_main,
+    _parse_args,
+    run_alert_pipeline_once,
+    run_daemon,
+    run_pipeline_once,
+)
+
+BST = ZoneInfo("Asia/Dhaka")
+
+
+class _DistinctFakeEmbedder:
+    """Deterministic unit-norm 1024-dim embedder producing distinct orthogonal vectors."""
+
+    def __init__(self) -> None:
+        self._counter = 100
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for _ in texts:
+            vec = [0.0] * 1024
+            vec[self._counter % 1024] = 1.0
+            self._counter += 1
+            out.append(vec)
+        return out
+
+
+def _make_article(
+    *,
+    outlet_id: str,
+    url: str,
+    title: str,
+    body: str,
+    language: str,
+    published_time: datetime,
+    body_quality: str = "full",
+) -> NewsArticle:
+    title_norm = normalize_bangla(title)
+    body_norm = normalize_bangla(body)
+    return NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet_id,
+        url=url,
+        title=title,
+        title_norm=title_norm,
+        body=body,
+        body_norm=body_norm,
+        body_quality=body_quality,
+        rss_categories=[],
+        language=language,
+        published_time=published_time,
+        minhash_sig=compute_minhash_bytes(title_norm, body_norm),
+        pipeline_status="ingested",
+    )
+
+
+async def _cleanup_articles_and_clusters(article_ids: list[UUID]) -> None:
+    async with AsyncSessionLocal() as session:
+        cluster_ids: list[UUID] = []
+        if article_ids:
+            cluster_ids = list(
+                (
+                    await session.execute(
+                        select(NewsArticle.cluster_id).where(
+                            NewsArticle.id.in_(article_ids),
+                            NewsArticle.cluster_id.is_not(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if cluster_ids:
+            str_ids = [str(cid) for cid in cluster_ids]
+            await session.execute(
+                delete(RealtimeOutbox).where(RealtimeOutbox.payload["id"].astext.in_(str_ids))
+            )
+        if article_ids:
+            await session.execute(delete(NewsArticle).where(NewsArticle.id.in_(article_ids)))
+        if cluster_ids:
+            await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(cluster_ids)))
+        await session.commit()
+
+
+def test_parse_args_alert_flags() -> None:
+    """_parse_args supports --alerts-only and --skip-alerts as mutually exclusive flags."""
+    alerts_only_args = _parse_args(["--once", "--alerts-only"])
+    assert alerts_only_args.once is True
+    assert alerts_only_args.alerts_only is True
+    assert alerts_only_args.skip_alerts is False
+
+    skip_alerts_args = _parse_args(["--once", "--skip-alerts"])
+    assert skip_alerts_args.once is True
+    assert skip_alerts_args.alerts_only is False
+    assert skip_alerts_args.skip_alerts is True
+
+    default_args = _parse_args(["--once"])
+    assert default_args.once is True
+    assert default_args.alerts_only is False
+    assert default_args.skip_alerts is False
+
+    with pytest.raises(SystemExit):
+        _parse_args(["--once", "--alerts-only", "--skip-alerts"])
+
+
+@pytest.mark.asyncio
+async def test_async_main_forwards_alert_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_async_main forwards --alerts-only and --skip-alerts to run_pipeline_once."""
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_run_pipeline_once(**kwargs: Any) -> dict[str, int]:
+        calls.append(kwargs)
+        return {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
+
+    monkeypatch.setattr("app.worker.run_pipeline_once", _fake_run_pipeline_once)
+
+    await _async_main(_parse_args(["--once", "--alerts-only"]))
+    await _async_main(_parse_args(["--once", "--skip-alerts"]))
+
+    assert len(calls) == 2
+    assert calls[0]["alerts_only"] is True
+    assert calls[0]["run_alerts"] is True
+    assert calls[1]["alerts_only"] is False
+    assert calls[1]["run_alerts"] is False
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_once_polls_and_commits(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_alert_pipeline_once runs poll_due_alert_sources and returns its stats."""
+    seen_force_all: list[bool] = []
+
+    async def _fake_poll_alerts(
+        session: Any,
+        *,
+        gazetteer: GeoGazetteer | None = None,
+        force_all: bool = False,
+        client_factory: Any = None,
+    ) -> dict[str, int]:
+        seen_force_all.append(force_all)
+        return {
+            "polled_sources": 3,
+            "succeeded_sources": 3,
+            "failed_sources": 0,
+            "not_modified_sources": 1,
+            "upserted_alerts": 4,
+            "changed_alerts": 2,
+            "expired_alerts": 1,
+        }
+
+    monkeypatch.setattr("app.worker.poll_due_alert_sources", _fake_poll_alerts)
+    stats = await run_alert_pipeline_once(force_all=True)
+
+    assert seen_force_all == [True]
+    assert stats["polled_sources"] == 3
+    assert stats["upserted_alerts"] == 4
+    assert stats["changed_alerts"] == 2
+    assert stats["expired_alerts"] == 1
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_alerts_only_skips_news_ingestion(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_pipeline_once(alerts_only=True) polls alerts without calling poll_due_outlets."""
+    alert_calls: list[bool] = []
+
+    async def _fake_poll_alerts(
+        session: Any,
+        *,
+        gazetteer: GeoGazetteer | None = None,
+        force_all: bool = False,
+        client_factory: Any = None,
+    ) -> dict[str, int]:
+        alert_calls.append(force_all)
+        return {
+            "polled_sources": 2,
+            "succeeded_sources": 2,
+            "failed_sources": 0,
+            "not_modified_sources": 0,
+            "upserted_alerts": 3,
+            "changed_alerts": 2,
+            "expired_alerts": 1,
+        }
+
+    async def _fail_if_called(*args: Any, **kwargs: Any) -> list[UUID]:
+        raise AssertionError("poll_due_outlets must not be called when alerts_only=True")
+
+    monkeypatch.setattr("app.worker.poll_due_alert_sources", _fake_poll_alerts)
+    monkeypatch.setattr("app.worker.poll_due_outlets", _fail_if_called)
+
+    try:
+        stats = await run_pipeline_once(alerts_only=True)
+        assert alert_calls == [False]
+        assert stats["ingested"] == 0
+        assert stats["processed"] == 0
+        assert stats["failed"] == 0
+        assert stats["alerts_polled"] == 2
+        assert stats["alerts_upserted"] == 3
+        assert stats["alerts_changed"] == 2
+        assert stats["alerts_expired"] == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_isolates_alert_poller_exception(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_pipeline_once(run_alerts=True) isolates alert errors so news finishes cleanly."""
+    monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
+
+    async def _failing_alert_poll(*args: Any, **kwargs: Any) -> dict[str, int]:
+        raise RuntimeError("simulated alert source crash")
+
+    async def _no_news_poll(*args: Any, **kwargs: Any) -> list[UUID]:
+        return []
+
+    monkeypatch.setattr("app.worker.poll_due_alert_sources", _failing_alert_poll)
+    monkeypatch.setattr("app.worker.poll_due_outlets", _no_news_poll)
+
+    tag = uuid4().hex[:8]
+    now_bst = datetime.now(BST)
+    art = _make_article(
+        outlet_id="prothom-alo",
+        url=f"https://www.prothomalo.com/bangladesh/test-alert-iso-{tag}",
+        title=f"সিলেটে জলাবদ্ধতা নিরসনে উদ্যোগ {tag}",
+        body=(
+            "সিলেট নগরীর নিচু এলাকায় জলাবদ্ধতা নিরসনে খাল খনন ও ড্রেনেজ সংস্কার কাজ "
+            "শুরু হয়েছে বলে জানিয়েছেন সংশ্লিষ্ট কর্মকর্তারা।"
+        ),
+        language="bn",
+        published_time=now_bst,
+    )
+    article_ids = [art.id]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(art)
+            await session.commit()
+
+        stats = await run_pipeline_once(
+            embedder=_DistinctFakeEmbedder(),
+            ner=NullLocationNer(),
+            run_alerts=True,
+        )
+        assert stats["processed"] >= 1
+        assert stats["failed"] == 0
+
+        async with AsyncSessionLocal() as session:
+            db_art = await session.get(NewsArticle, art.id)
+            assert db_art is not None
+            assert db_art.pipeline_status == "completed"
+            assert db_art.cluster_id is not None
+    finally:
+        await _cleanup_articles_and_clusters(article_ids)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_local_outlet_passes_district_prior_to_geocoder(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local outlets pass outlet_district_id to geocode and persist District-wide fallback."""
+    monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
+
+    async def _no_alerts(*args: Any, **kwargs: Any) -> dict[str, int]:
+        return {
+            "polled_sources": 0,
+            "succeeded_sources": 0,
+            "failed_sources": 0,
+            "not_modified_sources": 0,
+            "upserted_alerts": 0,
+            "changed_alerts": 0,
+            "expired_alerts": 0,
+        }
+
+    async def _no_news_poll(*args: Any, **kwargs: Any) -> list[UUID]:
+        return []
+
+    monkeypatch.setattr("app.worker.poll_due_alert_sources", _no_alerts)
+    monkeypatch.setattr("app.worker.poll_due_outlets", _no_news_poll)
+
+    observed_priors: list[tuple[str, str | None]] = []
+    orig_geocode = GeoGazetteer.geocode
+
+    def _spy_geocode(
+        self: GeoGazetteer,
+        title: str,
+        body: str,
+        *,
+        language: str = "bn",
+        ner: Any = None,
+        outlet_district_id: str | None = None,
+    ) -> GeocodeResult:
+        observed_priors.append((title, outlet_district_id))
+        return orig_geocode(
+            self,
+            title,
+            body,
+            language=language,
+            ner=ner,
+            outlet_district_id=outlet_district_id,
+        )
+
+    monkeypatch.setattr(GeoGazetteer, "geocode", _spy_geocode)
+
+    tag = uuid4().hex[:8]
+    now_bst = datetime.now(BST)
+
+    async with AsyncSessionLocal() as session:
+        local_outlet = await session.get(Outlet, "dainik-majlumer-kantha")
+        assert local_outlet is not None
+        assert local_outlet.scope == "local"
+        assert local_outlet.district_id == "BD3093"
+
+        national_outlet = await session.get(Outlet, "prothom-alo")
+        assert national_outlet is not None
+        assert national_outlet.scope == "national"
+
+    local_title = f"বাজারে নিত্যপণ্যের দাম বৃদ্ধি, ক্রেতাদের ভোগান্তি {tag}"
+    local_art = _make_article(
+        outlet_id="dainik-majlumer-kantha",
+        url=f"https://www.mozlumerkontha.com/news/test-local-prior-{tag}",
+        title=local_title,
+        body="ব্যবসায়ীরা জানিয়েছেন সরবরাহ কম থাকায় নিত্যপ্রয়োজনীয় পণ্যের দাম বেড়েছে।",
+        language="bn",
+        published_time=now_bst,
+    )
+    national_title = f"জাতীয় অর্থনীতিতে রপ্তানি আয়ে নতুন গতি {tag}"
+    national_art = _make_article(
+        outlet_id="prothom-alo",
+        url=f"https://www.prothomalo.com/business/test-national-prior-{tag}",
+        title=national_title,
+        body="সংশ্লিষ্ট বিশ্লেষকরা জানিয়েছেন রপ্তানি খাতে প্রবৃদ্ধির ধারা বজায় রয়েছে।",
+        language="bn",
+        published_time=now_bst,
+    )
+    article_ids = [local_art.id, national_art.id]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add_all([local_art, national_art])
+            await session.commit()
+
+        stats = await run_pipeline_once(
+            embedder=_DistinctFakeEmbedder(),
+            ner=NullLocationNer(),
+            run_alerts=True,
+        )
+        assert stats["processed"] >= 2
+        assert stats["failed"] == 0
+
+        assert (local_title, "BD3093") in observed_priors
+        assert (national_title, None) in observed_priors
+
+        async with AsyncSessionLocal() as session:
+            db_local = await session.get(NewsArticle, local_art.id)
+            assert db_local is not None
+            assert db_local.pipeline_status == "completed"
+            assert db_local.primary_district_id == "BD3093"
+            assert db_local.extracted_district_ids == ["BD3093"]
+            assert db_local.cluster_id is not None
+
+            local_cluster = await session.get(NewsCluster, db_local.cluster_id)
+            assert local_cluster is not None
+            assert local_cluster.location_precision == "District-wide"
+            assert local_cluster.district_id == "BD3093"
+            assert local_cluster.geom is not None
+
+            db_nat = await session.get(NewsArticle, national_art.id)
+            assert db_nat is not None
+            assert db_nat.primary_district_id is None
+            assert db_nat.cluster_id is not None
+
+            nat_cluster = await session.get(NewsCluster, db_nat.cluster_id)
+            assert nat_cluster is not None
+            assert nat_cluster.location_precision == "National"
+            assert nat_cluster.district_id is None
+    finally:
+        await _cleanup_articles_and_clusters(article_ids)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_registers_independent_alert_pipeline_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_daemon registers both news_pipeline_tick and alert_pipeline_tick APScheduler jobs."""
+    recorded_jobs: dict[str, dict[str, Any]] = {}
+
+    class _FakeScheduler:
+        def add_job(self, func: Any, trigger: str, **kwargs: Any) -> None:
+            recorded_jobs[kwargs["id"]] = {"func": func, "trigger": trigger, **kwargs}
+
+        def start(self) -> None:
+            return None
+
+        def shutdown(self, wait: bool = False) -> None:
+            return None
+
+    async def _noop_news(*args: Any, **kwargs: Any) -> dict[str, int]:
+        return {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
+
+    async def _noop_alerts(*args: Any, **kwargs: Any) -> dict[str, int]:
+        return {"polled_sources": 0}
+
+    async def _immediate_wait(self: asyncio.Event) -> bool:
+        return True
+
+    monkeypatch.setattr("app.worker.BgeM3Embedder", lambda *a, **kw: object())
+    monkeypatch.setattr("app.worker.LazyTransformerLocationNer", lambda *a, **kw: object())
+    monkeypatch.setattr("app.worker.AsyncIOScheduler", _FakeScheduler)
+    monkeypatch.setattr("app.worker.run_pipeline_once", _noop_news)
+    monkeypatch.setattr("app.worker.run_alert_pipeline_once", _noop_alerts)
+    monkeypatch.setattr(asyncio.Event, "wait", _immediate_wait)
+
+    await run_daemon(interval_minutes=5)
+
+    assert "news_pipeline_tick" in recorded_jobs
+    assert "alert_pipeline_tick" in recorded_jobs
+    assert recorded_jobs["alert_pipeline_tick"]["func"] is _noop_alerts
+    assert recorded_jobs["news_pipeline_tick"]["kwargs"]["run_alerts"] is False

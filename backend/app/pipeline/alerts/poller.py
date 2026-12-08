@@ -1,0 +1,349 @@
+"""Async alert source poller with conditional GET, error isolation, outbox, and expiry."""
+
+from __future__ import annotations
+
+import inspect
+import logging
+from collections.abc import Callable
+from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.db.models import Alert, AlertSource
+from app.db.repositories import (
+    expire_stale_alerts,
+    insert_outbox_event,
+    list_active_alert_sources,
+    upsert_alert,
+)
+from app.pipeline.alerts import (
+    BST,
+    DEFAULT_REQUEST_HEADERS,
+    AdapterFetchResult,
+    RawAlertItem,
+    get_adapter,
+)
+from app.pipeline.alerts.normalizer import (
+    maybe_translate_alert_payload,
+    normalize_and_geocode_alert,
+)
+from app.pipeline.geocoder import GeoGazetteer
+
+logger = logging.getLogger(__name__)
+
+_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
+
+
+def _compute_affected_dates(*timestamps: datetime | None) -> list[str]:
+    """Compute Asia/Dhaka affected dates, adding D+1 whenever BST hour >= 22."""
+    dates: list[str] = []
+    seen: set[str] = set()
+    for ts in timestamps:
+        if ts is None:
+            continue
+        dt_bst = ts.astimezone(BST) if ts.tzinfo else ts.replace(tzinfo=BST)
+        d_str = dt_bst.strftime("%Y-%m-%d")
+        if d_str not in seen:
+            seen.add(d_str)
+            dates.append(d_str)
+        if dt_bst.hour >= 22:
+            next_str = (dt_bst.date() + timedelta(days=1)).strftime("%Y-%m-%d")
+            if next_str not in seen:
+                seen.add(next_str)
+                dates.append(next_str)
+    return dates
+
+
+def _to_bst_iso(dt: datetime) -> str:
+    """Format datetime as Asia/Dhaka ISO 8601 string."""
+    dt_bst = dt.astimezone(BST) if dt.tzinfo else dt.replace(tzinfo=BST)
+    return dt_bst.isoformat(timespec="seconds")
+
+
+def _extract_coords_from_wkt(geom_val: Any) -> list[float] | None:
+    """Extract [lon, lat] from EWKT POINT string when available."""
+    if not isinstance(geom_val, str):
+        return None
+    prefix = "POINT("
+    idx = geom_val.find(prefix)
+    if idx == -1:
+        return None
+    inner = geom_val[idx + len(prefix) :].rstrip(")")
+    parts = inner.split()
+    if len(parts) < 2:
+        return None
+    try:
+        return [float(parts[0]), float(parts[1])]
+    except ValueError:
+        return None
+
+
+def _build_client(
+    client_factory: Callable[..., httpx.AsyncClient] | None,
+    *,
+    verify_ssl: bool,
+) -> httpx.AsyncClient:
+    """Build an httpx.AsyncClient respecting per-source verify_ssl and optional custom factory."""
+    if client_factory is None:
+        return httpx.AsyncClient(
+            headers=DEFAULT_REQUEST_HEADERS,
+            timeout=_HTTP_TIMEOUT,
+            follow_redirects=True,
+            verify=verify_ssl,
+        )
+
+    sig = inspect.signature(client_factory)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "verify" in params:
+        kwargs["verify"] = verify_ssl
+    if "headers" in params:
+        kwargs["headers"] = DEFAULT_REQUEST_HEADERS
+    if "timeout" in params:
+        kwargs["timeout"] = _HTTP_TIMEOUT
+    if "follow_redirects" in params:
+        kwargs["follow_redirects"] = True
+    return client_factory(**kwargs)
+
+
+def _is_source_due(source: AlertSource, now_utc: datetime, *, force_all: bool) -> bool:
+    """Return True if an active alert source should be polled in this tick."""
+    if force_all or source.last_polled_at is None:
+        return True
+    last_polled = (
+        source.last_polled_at.astimezone(UTC)
+        if source.last_polled_at.tzinfo is not None
+        else source.last_polled_at.replace(tzinfo=UTC)
+    )
+    interval_min = max(1, int(source.poll_interval_minutes or 15))
+    return now_utc >= last_polled + timedelta(minutes=interval_min)
+
+
+async def _fetch_source_items(
+    client: httpx.AsyncClient,
+    source: AlertSource,
+) -> AdapterFetchResult:
+    """Invoke adapter, preserving fetch() mockability while capturing cache headers."""
+    adapter = get_adapter(source.adapter_type)
+    if "fetch" in getattr(adapter, "__dict__", {}) or not hasattr(adapter, "fetch_result"):
+        items = await adapter.fetch(client, source)
+        return AdapterFetchResult(
+            items=items,
+            etag=source.last_etag,
+            last_modified=source.last_modified,
+            not_modified=False,
+        )
+    return await adapter.fetch_result(client, source)  # type: ignore[attr-defined]
+
+
+def _build_upserted_outbox_payload(alert: Alert, coords: list[float] | None) -> dict[str, Any]:
+    """Build alert_upserted SSE outbox payload with required filter attributes."""
+    return {
+        "id": str(alert.id),
+        "source_id": alert.source_id,
+        "external_id": alert.external_id,
+        "alert_category": alert.alert_category,
+        "severity": alert.severity,
+        "urgency": alert.urgency,
+        "certainty": alert.certainty,
+        "is_high_priority": bool(alert.is_high_priority),
+        "headline_en": alert.headline_en,
+        "headline_bn": alert.headline_bn,
+        "summary_en": alert.summary_en,
+        "summary_bn": alert.summary_bn,
+        "instruction_en": alert.instruction_en,
+        "instruction_bn": alert.instruction_bn,
+        "source_url": alert.source_url,
+        "district_id": alert.primary_district_id,
+        "affected_district_ids": list(alert.affected_district_ids or []),
+        "location_precision": alert.location_precision,
+        "coordinates": coords,
+        "issued_at": _to_bst_iso(alert.issued_at),
+        "expires_at": _to_bst_iso(alert.expires_at) if alert.expires_at else None,
+        "is_active": bool(alert.is_active),
+    }
+
+
+def _build_expired_outbox_payload(alert: Alert) -> dict[str, Any]:
+    """Build alert_expired SSE outbox payload with required filter attributes."""
+    return {
+        "id": str(alert.id),
+        "source_id": alert.source_id,
+        "alert_category": alert.alert_category,
+        "severity": alert.severity,
+        "is_high_priority": bool(alert.is_high_priority),
+        "district_id": alert.primary_district_id,
+    }
+
+
+async def poll_due_alert_sources(
+    session: AsyncSession,
+    *,
+    gazetteer: GeoGazetteer | None = None,
+    force_all: bool = False,
+    client_factory: Callable[..., httpx.AsyncClient] | None = None,
+) -> dict[str, int]:
+    """Poll active due alert sources, upsert alerts, emit outbox events, and expire stale rows."""
+    now_utc = datetime.now(UTC)
+    stats: dict[str, int] = {
+        "polled_sources": 0,
+        "succeeded_sources": 0,
+        "failed_sources": 0,
+        "not_modified_sources": 0,
+        "upserted_alerts": 0,
+        "changed_alerts": 0,
+        "expired_alerts": 0,
+    }
+
+    active_sources = await list_active_alert_sources(session)
+    due_sources = [
+        src for src in active_sources if _is_source_due(src, now_utc, force_all=force_all)
+    ]
+
+    active_gazetteer = gazetteer
+    if active_gazetteer is None and due_sources:
+        loaded = await GeoGazetteer.from_db(session)
+        active_gazetteer = loaded if loaded.districts else GeoGazetteer.from_json()
+
+    if due_sources and active_gazetteer is not None:
+        async with AsyncExitStack() as stack:
+            clients_by_verify: dict[bool, httpx.AsyncClient] = {}
+
+            for source in due_sources:
+                stats["polled_sources"] += 1
+                cfg = source.adapter_config or {}
+                verify_ssl = bool(cfg.get("verify_ssl", True))
+                client = clients_by_verify.get(verify_ssl)
+                if client is None:
+                    client = await stack.enter_async_context(
+                        _build_client(client_factory, verify_ssl=verify_ssl)
+                    )
+                    clients_by_verify[verify_ssl] = client
+
+                try:
+                    fetch_res = await _fetch_source_items(client, source)
+                    async with session.begin_nested():
+                        if fetch_res.not_modified:
+                            stats["not_modified_sources"] += 1
+                        else:
+                            await _persist_source_items(
+                                session,
+                                source,
+                                fetch_res.items,
+                                active_gazetteer,
+                                stats=stats,
+                            )
+                    source.last_polled_at = now_utc
+                    source.consecutive_failures = 0
+                    if fetch_res.etag:
+                        source.last_etag = fetch_res.etag
+                    if fetch_res.last_modified:
+                        source.last_modified = fetch_res.last_modified
+                    stats["succeeded_sources"] += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Alert source poll failed for %s (%s): %s",
+                        source.id,
+                        source.source_url,
+                        exc,
+                    )
+                    source.last_polled_at = now_utc
+                    source.consecutive_failures = int(source.consecutive_failures or 0) + 1
+                    stats["failed_sources"] += 1
+
+    expired = await expire_stale_alerts(session, now_utc)
+    for exp_alert in expired:
+        stats["expired_alerts"] += 1
+        await insert_outbox_event(
+            session,
+            event_type="alert_expired",
+            district_id=exp_alert.primary_district_id,
+            affected_dates=_compute_affected_dates(
+                exp_alert.issued_at, exp_alert.expires_at
+            ),
+            payload=_build_expired_outbox_payload(exp_alert),
+        )
+
+    await session.flush()
+    return stats
+
+
+async def _persist_source_items(
+    session: AsyncSession,
+    source: AlertSource,
+    items: list[RawAlertItem],
+    gazetteer: GeoGazetteer,
+    *,
+    stats: dict[str, int],
+) -> None:
+    """Normalize, optionally translate, upsert alerts, and emit alert_upserted outbox rows."""
+    llm_enabled = bool(settings.LLM_API_KEY.strip())
+    for raw_item in items:
+        payload = normalize_and_geocode_alert(raw_item, source, gazetteer)
+        coords = _extract_coords_from_wkt(payload.get("geom"))
+
+        existing_was_active: bool | None = None
+        existing_row = (
+            await session.execute(
+                select(
+                    Alert.is_active,
+                    Alert.headline_en,
+                    Alert.headline_bn,
+                    Alert.summary_en,
+                    Alert.summary_bn,
+                ).where(
+                    Alert.source_id == source.id,
+                    Alert.external_id == payload["external_id"],
+                )
+            )
+        ).first()
+        if existing_row is not None:
+            existing_was_active = bool(existing_row[0])
+            src_hl = "headline_bn" if source.language == "bn" else "headline_en"
+            src_sum = "summary_bn" if source.language == "bn" else "summary_en"
+            tgt_hl = "headline_en" if source.language == "bn" else "headline_bn"
+            tgt_sum = "summary_en" if source.language == "bn" else "summary_bn"
+            stored_hl = existing_row[2] if source.language == "bn" else existing_row[1]
+            stored_sum = existing_row[4] if source.language == "bn" else existing_row[3]
+            stored_tgt_hl = existing_row[1] if source.language == "bn" else existing_row[2]
+            stored_tgt_sum = existing_row[3] if source.language == "bn" else existing_row[4]
+            if payload[src_hl] == stored_hl and payload[src_sum] == stored_sum:
+                payload[tgt_hl] = stored_tgt_hl
+                payload[tgt_sum] = stored_tgt_sum
+
+        if llm_enabled and payload["is_active"] and existing_was_active is None:
+            payload = await maybe_translate_alert_payload(
+                session, payload, source_language=source.language
+            )
+
+        alert, changed = await upsert_alert(session, payload)
+        stats["upserted_alerts"] += 1
+        if not changed:
+            continue
+
+        stats["changed_alerts"] += 1
+        if alert.is_active:
+            await insert_outbox_event(
+                session,
+                event_type="alert_upserted",
+                district_id=alert.primary_district_id,
+                affected_dates=_compute_affected_dates(alert.issued_at),
+                payload=_build_upserted_outbox_payload(alert, coords),
+            )
+        elif existing_was_active is True:
+            stats["expired_alerts"] += 1
+            await insert_outbox_event(
+                session,
+                event_type="alert_expired",
+                district_id=alert.primary_district_id,
+                affected_dates=_compute_affected_dates(alert.issued_at, alert.expires_at),
+                payload=_build_expired_outbox_payload(alert),
+            )

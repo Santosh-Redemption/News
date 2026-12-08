@@ -19,6 +19,7 @@ from app.api import (
     to_bst_iso,
     to_epoch,
 )
+from app.api.alerts import build_alerts_overlay_response
 from app.db.models import NewsCluster
 from app.db.repositories import resolve_merged_cluster_id
 from app.db.session import get_db
@@ -41,14 +42,32 @@ async def get_pins_day_slice(
     date: str | None = Query(default=None),
     district_id: str | None = Query(default=None),
     travel_alerts_only: bool = Query(default=False),
+    high_priority_only: bool = Query(default=True),
+    category: str | None = Query(default=None),
+    severity: str | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
 ) -> Response:
-    """Return 24h BST day_slice GeoJSON FeatureCollection with 2h lookback buffer."""
+    """Return 24h BST day_slice GeoJSON FeatureCollection for news or active alerts overlay."""
+    if overlay == "alerts":
+        if mode != "day_slice":
+            raise ApiException(
+                status_code=400,
+                code="INVALID_PARAMETER",
+                message=f"Unsupported mode '{mode}'. Expected 'day_slice'.",
+            )
+        return await build_alerts_overlay_response(
+            request=request,
+            session=session,
+            high_priority_only=high_priority_only,
+            district_id=district_id,
+            category=category,
+            severity=severity,
+        )
     if overlay != "news":
         raise ApiException(
             status_code=400,
             code="INVALID_PARAMETER",
-            message=f"Unsupported overlay '{overlay}'. Expected 'news'.",
+            message=f"Unsupported overlay '{overlay}'. Expected 'news' or 'alerts'.",
         )
     if mode != "day_slice":
         raise ApiException(

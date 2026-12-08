@@ -1,4 +1,4 @@
-"""Idempotent seeder for geo_codes.json, outlets.json, landmarks, and 7 mock clusters."""
+"""Idempotent seeder for geo codes, outlets, alert sources, landmarks, and mock clusters."""
 
 import asyncio
 import json
@@ -11,12 +11,14 @@ from uuid import UUID
 
 import numpy as np
 from datasketch import MinHash
-from sqlalchemy import func
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import (
+    Alert,
+    AlertSource,
     ClusterRevision,
     District,
     Division,
@@ -185,8 +187,99 @@ async def seed_unions(session: AsyncSession) -> None:
         await session.execute(stmt)
 
 
+_CONTRACT_MOCK_LEGACY_OUTLETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "somoy-news",
+        "name_en": "Somoy News",
+        "name_bn": "সময় নিউজ",
+        "domain": "www.somoynews.tv",
+        "feed_url": "https://news.google.com/rss/search?q=site:somoynews.tv+when:2d&hl=bn&gl=BD&ceid=BD:bn",
+        "feed_type": "gnews_rss",
+        "tier": 2,
+        "language": "bn",
+        "scope": "national",
+        "district_id": None,
+        "division_id": None,
+        "poll_interval_minutes": 15,
+        "rate_limit_rpm": 10,
+        "is_active": False,
+    },
+    {
+        "id": "risingbd",
+        "name_en": "RisingBD",
+        "name_bn": "রাইজিংবিডি",
+        "domain": "www.risingbd.com",
+        "feed_url": "https://www.risingbd.com/sitemap/news-sitemap.xml",
+        "feed_type": "sitemap",
+        "tier": 3,
+        "language": "bn",
+        "scope": "national",
+        "district_id": None,
+        "division_id": None,
+        "poll_interval_minutes": 30,
+        "rate_limit_rpm": 8,
+        "is_active": False,
+    },
+    {
+        "id": "sylhetview24",
+        "name_en": "SylhetView24",
+        "name_bn": "সিলেটভিউ২৪",
+        "domain": "www.sylhetview24.news",
+        "feed_url": "https://news.google.com/rss/search?q=site:sylhetview24.news+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+        "feed_type": "gnews_rss",
+        "tier": 3,
+        "language": "bn",
+        "scope": "local",
+        "district_id": "BD6091",
+        "division_id": "BD60",
+        "poll_interval_minutes": 60,
+        "rate_limit_rpm": 6,
+        "is_active": False,
+    },
+)
+
+
+async def _upsert_outlet(session: AsyncSession, item: dict[str, Any]) -> None:
+    """Upsert a single Outlet row including scope, district_id, and division_id."""
+    stmt = pg_insert(Outlet).values(
+        id=item["id"],
+        name_en=item["name_en"],
+        name_bn=item["name_bn"],
+        domain=item["domain"],
+        feed_url=item["feed_url"],
+        feed_type=item["feed_type"],
+        tier=item["tier"],
+        language=item["language"],
+        scope=item.get("scope", "national"),
+        district_id=item.get("district_id"),
+        division_id=item.get("division_id"),
+        poll_interval_minutes=item["poll_interval_minutes"],
+        rate_limit_rpm=item["rate_limit_rpm"],
+        is_active=item["is_active"],
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[Outlet.id],
+        set_={
+            "name_en": stmt.excluded.name_en,
+            "name_bn": stmt.excluded.name_bn,
+            "domain": stmt.excluded.domain,
+            "feed_url": stmt.excluded.feed_url,
+            "feed_type": stmt.excluded.feed_type,
+            "tier": stmt.excluded.tier,
+            "language": stmt.excluded.language,
+            "scope": stmt.excluded.scope,
+            "district_id": stmt.excluded.district_id,
+            "division_id": stmt.excluded.division_id,
+            "poll_interval_minutes": stmt.excluded.poll_interval_minutes,
+            "rate_limit_rpm": stmt.excluded.rate_limit_rpm,
+            "is_active": stmt.excluded.is_active,
+        },
+    )
+    await session.execute(stmt)
+
+
 async def seed_outlets(session: AsyncSession) -> dict[str, dict[str, Any]]:
-    """Upsert all 12 Bangladeshi outlets from seed/outlets.json."""
+    """Upsert outlets from outlets.json, keep legacy mock outlets, and deactivate omitted rows."""
     outlets_path = _SEED_DIR / "outlets.json"
     with outlets_path.open("r", encoding="utf-8") as fh:
         outlets = json.load(fh)
@@ -194,36 +287,93 @@ async def seed_outlets(session: AsyncSession) -> dict[str, dict[str, Any]]:
     outlet_map: dict[str, dict[str, Any]] = {}
     for item in outlets:
         outlet_map[item["id"]] = item
-        stmt = pg_insert(Outlet).values(
+        await _upsert_outlet(session, item)
+
+    for legacy_item in _CONTRACT_MOCK_LEGACY_OUTLETS:
+        if legacy_item["id"] not in outlet_map:
+            outlet_map[legacy_item["id"]] = legacy_item
+            await _upsert_outlet(session, legacy_item)
+
+    known_ids = list(outlet_map.keys())
+    deactivate_stmt = (
+        update(Outlet)
+        .values(is_active=False)
+        .execution_options(synchronize_session="fetch")
+    )
+    if known_ids:
+        deactivate_stmt = deactivate_stmt.where(Outlet.id.not_in(known_ids))
+    await session.execute(deactivate_stmt)
+    return outlet_map
+
+
+async def seed_alert_sources(session: AsyncSession) -> dict[str, dict[str, Any]]:
+    """Upsert alert sources from seed/alert_sources.json and deactivate omitted rows."""
+    sources_path = _SEED_DIR / "alert_sources.json"
+    with sources_path.open("r", encoding="utf-8") as fh:
+        sources = json.load(fh)
+
+    source_map: dict[str, dict[str, Any]] = {}
+    for item in sources:
+        source_map[item["id"]] = item
+        stmt = pg_insert(AlertSource).values(
             id=item["id"],
             name_en=item["name_en"],
             name_bn=item["name_bn"],
+            agency_en=item["agency_en"],
+            agency_bn=item["agency_bn"],
             domain=item["domain"],
-            feed_url=item["feed_url"],
-            feed_type=item["feed_type"],
-            tier=item["tier"],
+            source_url=item["source_url"],
+            adapter_type=item["adapter_type"],
+            alert_category=item["alert_category"],
+            priority_tier=item["priority_tier"],
+            default_severity=item["default_severity"],
             language=item["language"],
-            poll_interval_minutes=item["poll_interval_minutes"],
-            rate_limit_rpm=item["rate_limit_rpm"],
-            is_active=item["is_active"],
+            poll_interval_minutes=item.get("poll_interval_minutes", 15),
+            rate_limit_rpm=item.get("rate_limit_rpm", 10),
+            adapter_config=item.get("adapter_config", {}),
+            is_active=item.get("is_active", True),
         )
         stmt = stmt.on_conflict_do_update(
-            index_elements=[Outlet.id],
+            index_elements=[AlertSource.id],
             set_={
                 "name_en": stmt.excluded.name_en,
                 "name_bn": stmt.excluded.name_bn,
+                "agency_en": stmt.excluded.agency_en,
+                "agency_bn": stmt.excluded.agency_bn,
                 "domain": stmt.excluded.domain,
-                "feed_url": stmt.excluded.feed_url,
-                "feed_type": stmt.excluded.feed_type,
-                "tier": stmt.excluded.tier,
+                "source_url": stmt.excluded.source_url,
+                "adapter_type": stmt.excluded.adapter_type,
+                "alert_category": stmt.excluded.alert_category,
+                "priority_tier": stmt.excluded.priority_tier,
+                "default_severity": stmt.excluded.default_severity,
                 "language": stmt.excluded.language,
                 "poll_interval_minutes": stmt.excluded.poll_interval_minutes,
                 "rate_limit_rpm": stmt.excluded.rate_limit_rpm,
+                "adapter_config": stmt.excluded.adapter_config,
                 "is_active": stmt.excluded.is_active,
             },
         )
         await session.execute(stmt)
-    return outlet_map
+
+    known_ids = list(source_map.keys())
+    deactivate_stmt = (
+        update(AlertSource)
+        .values(is_active=False)
+        .execution_options(synchronize_session="fetch")
+    )
+    if known_ids:
+        deactivate_stmt = deactivate_stmt.where(AlertSource.id.not_in(known_ids))
+    await session.execute(deactivate_stmt)
+
+    # Also deactivate previously ingested alerts belonging to disabled/removed sources.
+    inactive_source_ids = select(AlertSource.id).where(AlertSource.is_active.is_(False))
+    await session.execute(
+        update(Alert)
+        .where(Alert.is_active.is_(True), Alert.source_id.in_(inactive_source_ids))
+        .values(is_active=False)
+        .execution_options(synchronize_session="fetch")
+    )
+    return source_map
 
 
 async def seed_landmarks(session: AsyncSession) -> None:
@@ -1361,6 +1511,7 @@ async def seed_all() -> dict[str, int]:
             await seed_geo_codes(session, contract_dir)
             await seed_unions(session)
             outlet_map = await seed_outlets(session)
+            await seed_alert_sources(session)
             _validate_citations(_build_mock_cluster_bundles(contract_dir, outlet_map), outlet_map)
             await seed_landmarks(session)
             await seed_mock_clusters(session, contract_dir, outlet_map)

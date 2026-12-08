@@ -22,6 +22,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -150,6 +151,12 @@ class GazetteerLandmark(Base):
     )
 
 
+_ALERT_CATEGORY_CHECK = (
+    "alert_category IN ('weather_cyclone','flood','earthquake','agriculture',"
+    "'health','cyber','power','transport','fact_check','multi_hazard')"
+)
+
+
 class Outlet(Base):
     """Bangladeshi news outlet metadata and poller state."""
 
@@ -161,6 +168,7 @@ class Outlet(Base):
         ),
         CheckConstraint("tier IN (1,2,3)", name="ck_outlets_tier"),
         CheckConstraint("language IN ('bn','en')", name="ck_outlets_language"),
+        CheckConstraint("scope IN ('national','local')", name="ck_outlets_scope"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -171,11 +179,20 @@ class Outlet(Base):
     feed_type: Mapped[str] = mapped_column(String(16), nullable=False)
     tier: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
+    scope: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="national", server_default="national"
+    )
+    district_id: Mapped[str | None] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=True
+    )
+    division_id: Mapped[str | None] = mapped_column(
+        String(4), ForeignKey("divisions.id"), nullable=True
+    )
     poll_interval_minutes: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default="15"
+        Integer, nullable=False, default=15, server_default="15"
     )
     rate_limit_rpm: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default="10"
+        Integer, nullable=False, default=10, server_default="10"
     )
     last_polled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -183,10 +200,144 @@ class Outlet(Base):
     last_etag: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_modified: Mapped[str | None] = mapped_column(Text, nullable=True)
     consecutive_failures: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default="0"
+        Integer, nullable=False, default=0, server_default="0"
     )
     is_active: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default="true"
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+
+
+class AlertSource(Base):
+    """Official alert feed/bulletin registry and conditional polling state."""
+
+    __tablename__ = "alert_sources"
+    __table_args__ = (
+        CheckConstraint(
+            "adapter_type IN ('cap_xml','json_api','rss_alert','html_bulletin')",
+            name="ck_alert_sources_adapter_type",
+        ),
+        CheckConstraint(
+            _ALERT_CATEGORY_CHECK,
+            name="ck_alert_sources_alert_category",
+        ),
+        CheckConstraint("priority_tier IN (1,2,3)", name="ck_alert_sources_priority_tier"),
+        CheckConstraint(
+            "default_severity IN ('extreme','severe','moderate','minor')",
+            name="ck_alert_sources_default_severity",
+        ),
+        CheckConstraint("language IN ('bn','en')", name="ck_alert_sources_language"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name_en: Mapped[str] = mapped_column(Text, nullable=False)
+    name_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    agency_en: Mapped[str] = mapped_column(Text, nullable=False)
+    agency_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    domain: Mapped[str] = mapped_column(Text, nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    adapter_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    alert_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    priority_tier: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    default_severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    language: Mapped[str] = mapped_column(String(2), nullable=False)
+    poll_interval_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=15, server_default="15"
+    )
+    rate_limit_rpm: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=10, server_default="10"
+    )
+    adapter_config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    last_polled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_etag: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(Text, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+
+
+class Alert(Base):
+    """Normalized official disaster, civic, cyber, or fact-check alert."""
+
+    __tablename__ = "alerts"
+    __table_args__ = (
+        UniqueConstraint("source_id", "external_id", name="uq_alerts_source_external"),
+        CheckConstraint(
+            _ALERT_CATEGORY_CHECK,
+            name="ck_alerts_alert_category",
+        ),
+        CheckConstraint(
+            "severity IN ('extreme','severe','moderate','minor')",
+            name="ck_alerts_severity",
+        ),
+        CheckConstraint(
+            "urgency IN ('immediate','expected','future','past','unknown')",
+            name="ck_alerts_urgency",
+        ),
+        CheckConstraint(
+            "certainty IN ('observed','likely','possible','unlikely','unknown')",
+            name="ck_alerts_certainty",
+        ),
+        CheckConstraint(
+            "location_precision IN ('Exact','District-wide','National')",
+            name="ck_alerts_location_precision",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    source_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("alert_sources.id"), nullable=False
+    )
+    external_id: Mapped[str] = mapped_column(Text, nullable=False)
+    alert_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    urgency: Mapped[str] = mapped_column(String(16), nullable=False)
+    certainty: Mapped[str] = mapped_column(String(16), nullable=False)
+    is_high_priority: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    headline_en: Mapped[str] = mapped_column(Text, nullable=False)
+    headline_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_en: Mapped[str] = mapped_column(Text, nullable=False)
+    summary_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    instruction_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    instruction_bn: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    affected_district_ids: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
+    primary_district_id: Mapped[str | None] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=True
+    )
+    location_precision: Mapped[str] = mapped_column(String(20), nullable=False)
+    geom: Mapped[Any | None] = mapped_column(
+        Geometry("POINT", srid=4326, spatial_index=False), nullable=True
+    )
+    issued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    raw_payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 
@@ -447,7 +598,8 @@ class RealtimeOutbox(Base):
     __tablename__ = "realtime_outbox"
     __table_args__ = (
         CheckConstraint(
-            "event_type IN ('cluster_upserted','national_cluster_upserted','cluster_removed')",
+            "event_type IN ('cluster_upserted','national_cluster_upserted',"
+            "'cluster_removed','alert_upserted','alert_expired')",
             name="ck_realtime_outbox_event_type",
         ),
     )

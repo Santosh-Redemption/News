@@ -1126,6 +1126,10 @@ class GeoGazetteer:
             relaxed = _bn_relaxed_key(upz.name_bn_norm)
             if upz not in self._upz_bn[relaxed]:
                 self._upz_bn[relaxed].append(upz)
+            if en_clean.endswith(" sadar") and upz not in self._upz_en["sadar"]:
+                self._upz_en["sadar"].append(upz)
+            if relaxed.endswith(" সদর") and upz not in self._upz_bn["সদর"]:
+                self._upz_bn["সদর"].append(upz)
 
         # Index metro thanas by normalized/relaxed alias.
         self._thana_by_alias: dict[str, list[int]] = defaultdict(list)
@@ -1475,6 +1479,9 @@ class GeoGazetteer:
                 # Skip bare upazila names identical to a district (e.g. Sherpur, Faridpur,
                 # Kishoreganj) unless explicitly qualified with an upazila admin cue.
                 continue
+            if payload.kind == "upazila" and pat in ("সদর", "sadar") and cue != "upazila":
+                # Skip bare "সদর"/"sadar" (e.g. সদর দপ্তর, সদর হাসপাতাল) unless explicit upazila cue.
+                continue
             if (
                 payload.kind == "union"
                 and (payload.also_district or payload.is_common_word)
@@ -1579,6 +1586,7 @@ class GeoGazetteer:
         *,
         language: str = "bn",
         ner: LocationNerProtocol | None = None,
+        outlet_district_id: str | None = None,
     ) -> GeocodeResult:
         """Resolve article text to Exact, Upazila, District-wide, or National."""
         title_clean = strip_leading_dateline(normalize_bangla(title))
@@ -1734,6 +1742,11 @@ class GeoGazetteer:
         filtered_upazila_hits = [h for h in upazila_hits if h[3] not in drop_upz_spans]
         filtered_thana_hits = [h for h in thana_hits if h[3] not in drop_thana_spans]
 
+        valid_prior = (
+            outlet_district_id
+            if (outlet_district_id and outlet_district_id in self.districts)
+            else None
+        )
         district_scores: Counter[str] = Counter(base_district_scores)
         ambiguous_upazilas: list[str] = []
 
@@ -1750,6 +1763,8 @@ class GeoGazetteer:
                 valid_entries = [
                     u for u in entries if base_district_scores.get(u.district_id, 0) > 0
                 ]
+                if not valid_entries and valid_prior is not None and not base_district_scores:
+                    valid_entries = [u for u in entries if u.district_id == valid_prior]
                 if not valid_entries:
                     continue
                 entries = valid_entries
@@ -1780,6 +1795,13 @@ class GeoGazetteer:
                     if len(div_matches) == 1:
                         resolved_upazilas[div_matches[0].id] += weight
                         district_scores[div_matches[0].district_id] += weight
+                    elif valid_prior is not None and not base_district_scores:
+                        prior_matches = [u for u in entries if u.district_id == valid_prior]
+                        if len(prior_matches) == 1:
+                            resolved_upazilas[prior_matches[0].id] += weight
+                            district_scores[prior_matches[0].district_id] += weight
+                        else:
+                            _record_ambiguous(entries[0].name_en)
                     else:
                         _record_ambiguous(entries[0].name_en)
 
@@ -1807,6 +1829,16 @@ class GeoGazetteer:
                     )
                     resolved_thanas[chosen] += weight
                     district_scores[self.thanas[chosen].district_id] += weight
+                elif valid_prior is not None and not base_district_scores:
+                    prior_t = [
+                        i for i in t_indices if self.thanas[i].district_id == valid_prior
+                    ]
+                    if len(prior_t) == 1:
+                        chosen = prior_t[0]
+                        resolved_thanas[chosen] += weight
+                        district_scores[self.thanas[chosen].district_id] += weight
+                    else:
+                        _record_ambiguous(self.thanas[t_indices[0]].name_en)
                 else:
                     _record_ambiguous(self.thanas[t_indices[0]].name_en)
 
@@ -1838,11 +1870,20 @@ class GeoGazetteer:
                         ]
                         if len({u.upazila_id for u in dist_matches_u}) == 1:
                             chosen_union = dist_matches_u[0]
+                        elif valid_prior is not None and not base_district_scores:
+                            prior_u = [u for u in entries if u.district_id == valid_prior]
+                            if len({u.upazila_id for u in prior_u}) == 1:
+                                chosen_union = prior_u[0]
             elif len(unique_upz_ids) == 1:
                 cand = entries[0]
                 if (
                     base_district_scores.get(cand.district_id, 0) > 0
                     or cand.upazila_id in direct_upazila_ids
+                    or (
+                        valid_prior is not None
+                        and not base_district_scores
+                        and cand.district_id == valid_prior
+                    )
                 ):
                     chosen_union = cand
             if chosen_union is not None:
@@ -1915,6 +1956,13 @@ class GeoGazetteer:
                 key=lambda i: (
                     landmark_scores[i],
                     landmark_max_alias_len[i],
+                    1
+                    if (
+                        valid_prior
+                        and not base_district_scores
+                        and self.landmarks[i].district_id == valid_prior
+                    )
+                    else 0,
                     -landmark_first_order[i],
                 ),
             )
@@ -2052,7 +2100,21 @@ class GeoGazetteer:
                 ambiguous_upazilas=ambiguous_upazilas,
             )
 
-        # 5. National fallback (no localized place outside dateline)
+        # 5. Soft local-outlet district prior before National fallback
+        if outlet_district_id and outlet_district_id in self.districts:
+            prior_dist = self.districts[outlet_district_id]
+            return GeocodeResult(
+                location_precision="District-wide",
+                district_id=prior_dist.id,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=prior_dist.dc_coordinates,
+                extracted_district_ids=[prior_dist.id],
+                ambiguous_upazilas=ambiguous_upazilas,
+            )
+
+        # 6. National fallback (no localized place outside dateline)
         return GeocodeResult(
             location_precision="National",
             district_id=None,

@@ -1,13 +1,20 @@
-"""Tests for seed/outlets.json direct feeds and per-outlet section_map classification."""
+"""Tests for curated source parsing, rebuilt seed/outlets.json, and section_map rules."""
 
 from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
+import httpx
 import pytest
+from sqlalchemy import select
 
+from app.config import settings
+from app.db.models import NewsArticle, Outlet
+from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.classifier import (
     CONTENT_TYPES,
     NEWS_CATEGORIES,
@@ -15,8 +22,11 @@ from app.pipeline.classifier import (
     classify_article,
     classify_from_url_and_sections,
 )
+from app.scripts.seed_all import seed_geo_codes, seed_outlets
 
-_SEED_OUTLETS_PATH = Path(__file__).resolve().parents[1] / "seed" / "outlets.json"
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
+_SEED_OUTLETS_PATH = _BACKEND_DIR / "seed" / "outlets.json"
+_CURATED_LIST_PATH = _BACKEND_DIR.parent / "curatedList.md"
 
 _REQUIRED_SECTION_MAP_OUTLETS = (
     "prothom-alo",
@@ -30,31 +40,31 @@ _REQUIRED_SECTION_MAP_OUTLETS = (
     "the-daily-star",
     "samakal",
     "bangla-tribune",
-    "jamuna-tv",
     "dhaka-post",
-    "risingbd",
     "bss-news",
 )
 
 
 class TestOutletsSeedAndSectionMaps:
-    """Validate seed/outlets.json feed types, URLs, and section_map schemas."""
+    """Validate rebuilt seed/outlets.json schema, P-codes, feeds, and section_map rules."""
 
-    def test_outlets_json_schema_and_feed_counts(self) -> None:
+    def test_outlets_json_schema_scope_and_district_pcodes(self) -> None:
         outlets = json.loads(_SEED_OUTLETS_PATH.read_text(encoding="utf-8"))
-        assert len(outlets) == 31
+        geo = json.loads((settings.CONTRACT_DIR / "geo_codes.json").read_text(encoding="utf-8"))
+        valid_districts = {d["id"]: d["division_id"] for d in geo["districts"]}
 
+        assert len(outlets) >= 40
+        scopes = {"national": 0, "local": 0}
         seen_ids: set[str] = set()
-        counts: dict[str, int] = {"rss": 0, "sitemap": 0, "gnews_rss": 0}
         for outlet in outlets:
             oid = outlet["id"]
             assert oid not in seen_ids
             seen_ids.add(oid)
+            assert outlet["scope"] in scopes
+            scopes[outlet["scope"]] += 1
 
             ft = outlet["feed_type"]
-            assert ft in counts
-            counts[ft] += 1
-
+            assert ft in ("rss", "sitemap", "gnews_rss")
             feed_url = outlet["feed_url"]
             assert feed_url.startswith("https://")
             if ft == "gnews_rss":
@@ -64,8 +74,27 @@ class TestOutletsSeedAndSectionMaps:
 
             assert outlet["language"] in ("bn", "en")
             assert outlet["tier"] in (1, 2, 3)
+            assert isinstance(outlet["poll_interval_minutes"], int)
+            assert outlet["poll_interval_minutes"] > 0
+            assert isinstance(outlet["rate_limit_rpm"], int)
+            assert outlet["rate_limit_rpm"] > 0
+            assert isinstance(outlet["is_active"], bool)
 
-        assert counts == {"rss": 11, "sitemap": 9, "gnews_rss": 11}
+            if outlet["scope"] == "national":
+                assert outlet.get("district_id") is None
+                assert outlet.get("division_id") is None
+            else:
+                dist_id = outlet.get("district_id")
+                assert dist_id in valid_districts
+                assert outlet.get("division_id") == valid_districts[dist_id]
+                assert outlet["domain"] and "." in outlet["domain"]
+
+        # Legacy mock-only IDs must not live in curated outlets.json.
+        assert "somoy-news" not in seen_ids
+        assert "risingbd" not in seen_ids
+
+        assert scopes["national"] >= 20
+        assert scopes["local"] >= 20
 
     def test_section_map_entries_are_valid_regex_and_labels(self) -> None:
         outlets = json.loads(_SEED_OUTLETS_PATH.read_text(encoding="utf-8"))
@@ -96,6 +125,238 @@ class TestOutletsSeedAndSectionMaps:
         for oid in _REQUIRED_SECTION_MAP_OUTLETS:
             assert oid in loaded_first
             assert len(loaded_first[oid]) > 0
+
+
+class TestCuratedSourceParserAndProbe:
+    """Offline tests for parsing curatedList.md, district exonyms, and feed probing."""
+
+    def test_parse_curated_markdown_handles_national_and_district_exonyms(self) -> None:
+        from app.scripts.probe_curated_sources import (
+            parse_curated_outlets_markdown,
+            resolve_district_record,
+        )
+
+        geo = json.loads((settings.CONTRACT_DIR / "geo_codes.json").read_text(encoding="utf-8"))
+
+        # Verify all tricky spelling variants against geo_codes.json.
+        exonyms = {
+            "Chattogram": "BD2015",
+            "Chittagong": "BD2015",
+            "Cumilla": "BD2019",
+            "Comilla": "BD2019",
+            "Barishal": "BD1006",
+            "Barisal": "BD1006",
+            "Jashore": "BD4041",
+            "Jessore": "BD4041",
+            "Bogura": "BD5010",
+            "Bogra": "BD5010",
+            "Cox's Bazar": "BD2022",
+            "Chapainawabganj": "BD5070",
+            "Nawabganj": "BD5070",
+            "Jhalokati": "BD1042",
+            "Jhalakathi": "BD1042",
+            "Netrokona": "BD4572",
+            "Netrakona": "BD4572",
+        }
+        for raw_name, expected_id in exonyms.items():
+            dist = resolve_district_record(raw_name, geo)
+            assert dist is not None, f"Failed to resolve district {raw_name}"
+            assert dist["id"] == expected_id
+
+        candidates = parse_curated_outlets_markdown(
+            _CURATED_LIST_PATH.read_text(encoding="utf-8"),
+            geo,
+        )
+        assert len(candidates) >= 40
+        national = [c for c in candidates if c.scope == "national"]
+        local = [c for c in candidates if c.scope == "local"]
+        assert len(national) >= 20
+        assert len(local) >= 20
+        assert len({c.id for c in candidates}) == len(candidates)
+        assert all(c.district_id and c.division_id for c in local)
+        # Dhaka has zero print-only backticked local domains so none should appear as Dhaka local.
+        assert not any(c.district_id == "BD3026" for c in local)
+        # Chapainawabganj and Sylhet local sites must resolve properly.
+        assert any(c.district_id == "BD5070" for c in local)
+        assert any(c.district_id == "BD6091" for c in local)
+
+    async def test_probe_outlet_feed_detects_rss_sitemap_and_gnews_fallback(self) -> None:
+        from app.scripts.probe_curated_sources import (
+            CuratedOutletCandidate,
+            probe_outlet_feed,
+        )
+
+        rss_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b"<rss version=\"2.0\"><channel><title>Local</title>"
+            b"<item><title>Test News</title><link>https://rss.example.com/1</link></item>"
+            b"</channel></rss>"
+        )
+        sitemap_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            b"<url><loc>https://site.example.com/news/1</loc></url>"
+            b"</urlset>"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            if host == "rss.example.com" and path == "/feed":
+                return httpx.Response(
+                    200, content=rss_xml, headers={"content-type": "application/xml"}
+                )
+            if host == "site.example.com" and path == "/sitemap.xml":
+                return httpx.Response(
+                    200, content=sitemap_xml, headers={"content-type": "application/xml"}
+                )
+            if host == "gnews.example.com":
+                return httpx.Response(
+                    200, text="<html>Not XML</html>", headers={"content-type": "text/html"}
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+            c_rss = CuratedOutletCandidate(
+                id="rss-local",
+                name_en="RSS Local",
+                name_bn="RSS Local",
+                domain="rss.example.com",
+                alternate_domains=(),
+                scope="local",
+                district_id="BD3093",
+                division_id="BD30",
+                language="bn",
+                tier=3,
+                poll_interval_minutes=45,
+                rate_limit_rpm=6,
+                section_map={"^/crime(/|$)": ["crime", None, "news"]},
+            )
+            res_rss = await probe_outlet_feed(client, c_rss)
+            assert res_rss["feed_type"] == "rss"
+            assert res_rss["feed_url"] == "https://rss.example.com/feed"
+            assert res_rss["section_map"] == {"^/crime(/|$)": ["crime", None, "news"]}
+
+            c_sitemap = CuratedOutletCandidate(
+                id="site-local",
+                name_en="Site Local",
+                name_bn="Site Local",
+                domain="site.example.com",
+                alternate_domains=(),
+                scope="local",
+                district_id="BD6091",
+                division_id="BD60",
+                language="bn",
+                tier=3,
+                poll_interval_minutes=45,
+                rate_limit_rpm=6,
+            )
+            res_sitemap = await probe_outlet_feed(client, c_sitemap)
+            assert res_sitemap["feed_type"] == "sitemap"
+            assert res_sitemap["feed_url"] == "https://site.example.com/sitemap.xml"
+
+            c_gnews = CuratedOutletCandidate(
+                id="gnews-en",
+                name_en="GNews EN",
+                name_bn="GNews EN",
+                domain="gnews.example.com",
+                alternate_domains=(),
+                scope="national",
+                district_id=None,
+                division_id=None,
+                language="en",
+                tier=2,
+                poll_interval_minutes=20,
+                rate_limit_rpm=8,
+            )
+            res_gnews = await probe_outlet_feed(client, c_gnews)
+            assert res_gnews["feed_type"] == "gnews_rss"
+            assert res_gnews["feed_url"].startswith(
+                "https://news.google.com/rss/search?q=site:gnews.example.com+when:3d"
+            )
+            assert "hl=en-US&gl=BD&ceid=BD:en" in res_gnews["feed_url"]
+
+
+class TestSeedOutletsSyncBehavior:
+    """Verify seed_outlets persists scope, deactivates omitted rows, and keeps mock outlets."""
+
+    async def test_seed_outlets_deactivates_removed_rows_and_preserves_mock_outlets(self) -> None:
+        omitted_id = f"removed-outlet-{uuid4().hex[:8]}"
+        article_id = uuid4()
+        try:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await seed_geo_codes(session, settings.CONTRACT_DIR)
+
+                    # Insert a legacy outlet referenced by news_articles (absent from outlets.json).
+                    session.add(
+                        Outlet(
+                            id=omitted_id,
+                            name_en="Removed Outlet",
+                            name_bn="বাতিল মাধ্যম",
+                            domain="removed.example.com",
+                            feed_url="https://removed.example.com/feed",
+                            feed_type="rss",
+                            tier=3,
+                            language="bn",
+                            scope="local",
+                            district_id="BD3093",
+                            division_id="BD30",
+                            is_active=True,
+                        )
+                    )
+                    await session.flush()
+                    session.add(
+                        NewsArticle(
+                            id=article_id,
+                            outlet_id=omitted_id,
+                            url=f"https://removed.example.com/news/{article_id}",
+                            title="Test article",
+                            title_norm="Test article",
+                            body="Test body",
+                            body_norm="Test body",
+                            language="bn",
+                            published_time=datetime.now(UTC),
+                            minhash_sig=b"\x00" * 1024,
+                            pipeline_status="completed",
+                        )
+                    )
+                    await session.flush()
+
+                    outlet_map = await seed_outlets(session)
+
+                    # Omitted outlet is kept for FK safety, with is_active flipped to False.
+                    omitted_row = (
+                        await session.execute(select(Outlet).where(Outlet.id == omitted_id))
+                    ).scalar_one()
+                    assert omitted_row.is_active is False
+
+                    # Contract mock legacy outlets exist with is_active=False and scope='national'.
+                    for legacy_id in ("somoy-news", "risingbd"):
+                        assert legacy_id in outlet_map
+                        legacy_row = (
+                            await session.execute(select(Outlet).where(Outlet.id == legacy_id))
+                        ).scalar_one()
+                        assert legacy_row.is_active is False
+                        assert legacy_row.scope == "national"
+
+                    # Curated local outlet persists district_id & division_id.
+                    local_sample = next(
+                        item for item in outlet_map.values() if item.get("scope") == "local"
+                    )
+                    local_row = (
+                        await session.execute(
+                            select(Outlet).where(Outlet.id == local_sample["id"])
+                        )
+                    ).scalar_one()
+                    assert local_row.scope == "local"
+                    assert local_row.district_id == local_sample["district_id"]
+                    assert local_row.division_id == local_sample["division_id"]
+
+                    await session.rollback()
+        finally:
+            await engine.dispose()
 
 
 class TestPerOutletSectionClassification:
@@ -170,19 +431,9 @@ class TestPerOutletSectionClassification:
                 (None, "opinion", "opinion"),
             ),
             (
-                "jamuna-tv",
-                "https://www.jamuna.tv/economy/669257",
-                ("economy", None, "news"),
-            ),
-            (
                 "dhaka-post",
                 "https://www.dhakapost.com/weather/503300",
                 ("weather_disaster", None, "news"),
-            ),
-            (
-                "risingbd",
-                "https://www.risingbd.com/law-crime/news/674260",
-                ("crime", None, "news"),
             ),
             (
                 "bss-news",
