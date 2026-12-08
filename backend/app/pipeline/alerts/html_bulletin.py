@@ -15,6 +15,7 @@ from lxml import html as lxml_html
 
 from app.db.models import AlertSource
 from app.pipeline.alerts import (
+    DEFAULT_REQUEST_HEADERS,
     AdapterFetchResult,
     RawAlertItem,
     fetch_source_response,
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_DETAIL_CONCURRENCY = 4
 _DEFAULT_ITEM_XPATH = "//article | //table//tbody//tr | //ul/li[a]"
+_BANGLA_SCRIPT_RE = re.compile(r"[\u0980-\u09ff]")
 
 
 def _css_segment_to_xpath(segment: str) -> str:
@@ -195,7 +197,7 @@ async def _fetch_detail_fields(
 ) -> tuple[str, str, str]:
     """Fetch a linked bulletin detail page and extract title, body, and date strings."""
     async with sem:
-        resp = await client.get(link)
+        resp = await client.get(link, headers=DEFAULT_REQUEST_HEADERS)
         resp.raise_for_status()
     doc = _parse_html_tree(resp.content, resp.text)
     d_title = _eval_xpath_text(doc, detail_title_xpath)
@@ -346,9 +348,15 @@ class HtmlBulletinAdapter:
             title = row["title"]
             summary = row["summary"]
             detail_date = ""
+            extra_payload: dict[str, Any] = {}
             if idx in detail_results:
                 d_title, d_body, d_date = detail_results[idx]
                 if d_title:
+                    if _BANGLA_SCRIPT_RE.search(d_title) and not _BANGLA_SCRIPT_RE.search(title):
+                        extra_payload["headline_en"] = title
+                        extra_payload["headline_bn"] = d_title
+                        if not d_body and not summary:
+                            summary = f"{title} — {d_title}"
                     title = d_title
                 if d_body:
                     summary = d_body
@@ -411,6 +419,7 @@ class HtmlBulletinAdapter:
                         "link": link or None,
                         "date_raw": date_anchor or row["date_text"] or None,
                         "index_title": row["title"],
+                        **extra_payload,
                     },
                 )
             )

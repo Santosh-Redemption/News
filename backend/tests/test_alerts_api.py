@@ -16,9 +16,9 @@ from uuid import uuid4
 import httpx
 import pytest
 import uvicorn
-from sqlalchemy import text
+from sqlalchemy import delete, text
 
-from app.db.models import AlertSource
+from app.db.models import Alert, AlertSource
 from app.db.repositories import insert_outbox_event, upsert_alert
 from app.db.session import AsyncSessionLocal
 from app.main import app
@@ -394,6 +394,75 @@ async def test_alerts_list_and_detail_endpoints_and_errors(
     missing = await client.get("/api/v1/alerts/00000000-0000-0000-0000-000000000999")
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "ALERT_NOT_FOUND"
+
+
+async def test_disabled_alert_source_excluded_from_api_and_pins(
+    client: httpx.AsyncClient,
+) -> None:
+    """Alerts belonging to AlertSource(is_active=False) must not appear in overlay or list API."""
+    src_id = f"disabled-src-{uuid4().hex[:8]}"
+    alert_id = uuid4()
+    now_utc = datetime.now(UTC)
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    AlertSource(
+                        id=src_id,
+                        name_en="Disabled Agency",
+                        name_bn="নিষ্ক্রিয় সংস্থা",
+                        agency_en="Disabled",
+                        agency_bn="নিষ্ক্রিয়",
+                        domain="disabled.gov.bd",
+                        source_url="https://disabled.gov.bd/",
+                        adapter_type="html_bulletin",
+                        alert_category="cyber",
+                        priority_tier=1,
+                        default_severity="severe",
+                        language="en",
+                        is_active=False,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    Alert(
+                        id=alert_id,
+                        source_id=src_id,
+                        external_id="disabled-alert-1",
+                        alert_category="cyber",
+                        severity="severe",
+                        urgency="immediate",
+                        certainty="observed",
+                        is_high_priority=True,
+                        headline_en="Should be hidden",
+                        headline_bn="লুকানো থাকা উচিত",
+                        summary_en="Hidden summary",
+                        summary_bn="লুকানো সারাংশ",
+                        source_url="https://disabled.gov.bd/1",
+                        affected_district_ids=["BD3026"],
+                        primary_district_id="BD3026",
+                        location_precision="District-wide",
+                        geom="SRID=4326;POINT(90.4125 23.8103)",
+                        issued_at=now_utc,
+                        is_active=True,
+                    )
+                )
+
+        resp_list = await client.get("/api/v1/alerts")
+        assert resp_list.status_code == 200
+        assert str(alert_id) not in {item["id"] for item in resp_list.json()["items"]}
+
+        resp_pins = await client.get(
+            "/api/v1/pins",
+            params={"overlay": "alerts", "high_priority_only": "false"},
+        )
+        assert resp_pins.status_code == 200
+        assert str(alert_id) not in {f["id"] for f in resp_pins.json()["features"]}
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(Alert).where(Alert.id == alert_id))
+                await session.execute(delete(AlertSource).where(AlertSource.id == src_id))
 
 
 async def test_sse_alert_channel_isolation_and_cache_eviction(

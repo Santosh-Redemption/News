@@ -11,12 +11,13 @@ from uuid import UUID
 
 import numpy as np
 from datasketch import MinHash
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import (
+    Alert,
     AlertSource,
     ClusterRevision,
     District,
@@ -363,6 +364,15 @@ async def seed_alert_sources(session: AsyncSession) -> dict[str, dict[str, Any]]
     if known_ids:
         deactivate_stmt = deactivate_stmt.where(AlertSource.id.not_in(known_ids))
     await session.execute(deactivate_stmt)
+
+    # Also deactivate previously ingested alerts belonging to disabled/removed sources.
+    inactive_source_ids = select(AlertSource.id).where(AlertSource.is_active.is_(False))
+    await session.execute(
+        update(Alert)
+        .where(Alert.is_active.is_(True), Alert.source_id.in_(inactive_source_ids))
+        .values(is_active=False)
+        .execution_options(synchronize_session="fetch")
+    )
     return source_map
 
 

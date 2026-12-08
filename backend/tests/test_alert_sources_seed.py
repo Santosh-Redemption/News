@@ -50,7 +50,7 @@ def test_alert_sources_json_schema_and_adapters() -> None:
     assert adapters == {"cap_xml", "json_api", "rss_alert", "html_bulletin"}
     active_count = sum(1 for item in items if item["is_active"])
     inactive_count = sum(1 for item in items if not item["is_active"])
-    assert active_count >= 6
+    assert active_count >= 2
     assert inactive_count >= 1
 
 
@@ -107,6 +107,15 @@ async def test_seed_alert_sources_deactivates_removed_rows() -> None:
                     )
                 ).scalar_one()
                 assert refreshed.is_active is False
+                orphan_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "removed-test-alert-source",
+                            Alert.external_id == "orphan-alert-1",
+                        )
+                    )
+                ).scalar_one()
+                assert orphan_alert.is_active is False
                 bmd_cap = (
                     await session.execute(
                         select(AlertSource).where(AlertSource.id == "bmd-cap")

@@ -253,6 +253,126 @@ async def test_json_api_adapter_parses_usgs_geojson() -> None:
 
 
 @pytest.mark.asyncio
+async def test_json_api_adapter_usf_bmd_preset() -> None:
+    """JSON API adapter usf_bmd preset filters No Alert rows and maps district P-codes."""
+    usf_by_param = {
+        "1": {
+            "status": True,
+            "result": [
+                {
+                    "forecast_date": "2026-12-08",
+                    "step_start": "2026-12-08",
+                    "step_end": "2026-12-12",
+                    "val_min": "0.0",
+                    "val_avg": "0.1",
+                    "val_max": "0.3",
+                    "ADM2_PCODE": "1004",
+                    "district": "Barguna",
+                    "alert": 1,
+                    "category": "No Alert",
+                    "threshold": "0",
+                    "unit": "mm",
+                }
+            ],
+        },
+        "22": {
+            "status": True,
+            "result": [
+                {
+                    "forecast_date": "2026-12-08",
+                    "step_start": "2026-12-08",
+                    "step_end": "2026-12-12",
+                    "val_min": "8.51",
+                    "val_avg": "16.78",
+                    "val_max": "25.98",
+                    "ADM2_PCODE": "6058",
+                    "district": "Maulvibazar",
+                    "alert": 3,
+                    "category": "Moderate",
+                    "threshold": "6.1-8",
+                    "unit": "°C",
+                },
+                {
+                    "forecast_date": "2026-12-08",
+                    "step_start": "2026-12-08",
+                    "step_end": "2026-12-12",
+                    "val_min": "9.72",
+                    "val_avg": "17.37",
+                    "val_max": "25.91",
+                    "ADM2_PCODE": "6091",
+                    "district": "Sylhet",
+                    "alert": 2,
+                    "category": "Mild",
+                    "threshold": "8.1-10",
+                    "unit": "°C",
+                },
+            ],
+        },
+        "9": {
+            "status": True,
+            "result": [
+                {
+                    "forecast_date": "2026-12-08",
+                    "step_start": "2026-12-08",
+                    "step_end": "2026-12-12",
+                    "val_min": "2.88",
+                    "val_avg": "15.74",
+                    "val_max": "41.45",
+                    "ADM2_PCODE": "2022",
+                    "district": "Cox's Bazar",
+                    "alert": 2,
+                    "category": "Moderate",
+                    "threshold": "41-60",
+                    "unit": "km/h",
+                }
+            ],
+        },
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        parts = str(req.url).rstrip("/").split("/")
+        param_id = parts[-2]
+        return httpx.Response(200, json=usf_by_param.get(param_id, {"result": []}), request=req)
+
+    adapter = get_adapter("json_api")
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        usf_source = _make_source(
+            source_id="bmd-usf-weather",
+            adapter_type="json_api",
+            alert_category="weather_cyclone",
+            priority_tier=1,
+            source_url="https://usf.bmd.gov.bd/api/common/instantalert/weatheralert",
+            adapter_config={"preset": "usf_bmd", "params": [1, 22, 9], "min_alert_level": 2},
+        )
+        items = await adapter.fetch(client, usf_source)
+        assert len(items) == 3
+        by_id = {item.external_id: item for item in items}
+        assert "usf-22-2026-12-08-BD6058" in by_id
+        assert "usf-22-2026-12-08-BD6091" in by_id
+        assert "usf-9-2026-12-08-BD2022" in by_id
+        assert by_id["usf-22-2026-12-08-BD6058"].severity == "moderate"
+        assert by_id["usf-22-2026-12-08-BD6091"].severity == "minor"
+        assert by_id["usf-9-2026-12-08-BD2022"].severity == "moderate"
+
+        try:
+            async with AsyncSessionLocal() as session:
+                gazetteer = await GeoGazetteer.from_db(session)
+        finally:
+            await engine.dispose()
+        norm_mod = normalize_and_geocode_alert(
+            by_id["usf-22-2026-12-08-BD6058"], usf_source, gazetteer
+        )
+        assert norm_mod["primary_district_id"] == "BD6058"
+        assert norm_mod["is_high_priority"] is True
+        norm_mild = normalize_and_geocode_alert(
+            by_id["usf-22-2026-12-08-BD6091"], usf_source, gazetteer
+        )
+        assert norm_mild["primary_district_id"] == "BD6091"
+        assert norm_mild["is_high_priority"] is False
+
+
+@pytest.mark.asyncio
 async def test_rss_alert_adapter_filters_by_keywords_and_parses_dates() -> None:
     """RSS adapter filters entries by include_keywords/keywords_any and parses pubDates."""
     decomposed_road = "স\u09a1\u09bcক"  # স + ড + ় + ক (decomposed nukta)
@@ -626,6 +746,52 @@ def test_normalizer_high_priority_and_multidistrict_geocoding() -> None:
     assert eq_payload["location_precision"] == "Exact"
     assert eq_payload["primary_district_id"] == "BD6091"
     assert eq_payload["geom"] == "SRID=4326;POINT(91.9512 24.9804)"
+
+    # Multi-district CAP alert (5 districts + polygon coords) keeps primary_district_id != None
+    five_dist_raw = RawAlertItem(
+        external_id="cap-five-dist",
+        title=(
+            "Heavy Rainfall Warning for Cox's Bazar, Bandarban, "
+            "Rangamati, Khagrachhari and Chattogram"
+        ),
+        summary="Heavy rainfall warning over five southeastern districts.",
+        issued_at=datetime(2026, 12, 8, 5, 0, tzinfo=UTC),
+        severity="severe",
+        urgency="immediate",
+        certainty="observed",
+        area_names=["Cox's Bazar, Bandarban, Rangamati, Khagrachhari, Chattogram"],
+        coordinates=(92.0720, 21.4446),
+    )
+    five_payload = normalize_and_geocode_alert(five_dist_raw, source, gazetteer)
+    assert five_payload["location_precision"] == "Exact"
+    assert len(five_payload["affected_district_ids"]) >= 4
+    assert five_payload["primary_district_id"] == five_payload["affected_district_ids"][0]
+
+    # Haor flash-flood alert without explicit district names maps to 7 Haor districts + geom
+    bamis_source = _make_source(
+        source_id="bamis-ag-alerts",
+        adapter_type="html_bulletin",
+        alert_category="agriculture",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+    )
+    haor_raw = RawAlertItem(
+        external_id="bamis-haor-1",
+        title="Special Bulletin for Haor Flash Flood updated 30.04.2026",
+        summary="হাওরাঞ্চলে আগাম বন্যার ঝুঁকি মোকাবেলায় বিশেষ কৃষি আবহাওয়া পরামর্শ।",
+        issued_at=datetime(2026, 12, 8, 5, 0, tzinfo=UTC),
+        severity="moderate",
+        urgency="expected",
+        certainty="observed",
+    )
+    haor_payload = normalize_and_geocode_alert(haor_raw, bamis_source, gazetteer)
+    assert haor_payload["location_precision"] == "District-wide"
+    assert set(haor_payload["affected_district_ids"]) >= {
+        "BD6090", "BD6091", "BD6036", "BD6058", "BD3048", "BD4572", "BD2012"
+    }
+    assert haor_payload["primary_district_id"] == haor_payload["affected_district_ids"][0]
+    assert haor_payload["geom"] is not None and haor_payload["geom"].startswith("SRID=4326;POINT(")
 
 
 @pytest.mark.asyncio

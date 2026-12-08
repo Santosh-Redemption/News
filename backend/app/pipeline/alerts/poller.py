@@ -291,16 +291,33 @@ async def _persist_source_items(
         coords = _extract_coords_from_wkt(payload.get("geom"))
 
         existing_was_active: bool | None = None
-        if llm_enabled or not payload["is_active"]:
-            existing_row = (
-                await session.execute(
-                    select(Alert.is_active).where(
-                        Alert.source_id == source.id,
-                        Alert.external_id == payload["external_id"],
-                    )
+        existing_row = (
+            await session.execute(
+                select(
+                    Alert.is_active,
+                    Alert.headline_en,
+                    Alert.headline_bn,
+                    Alert.summary_en,
+                    Alert.summary_bn,
+                ).where(
+                    Alert.source_id == source.id,
+                    Alert.external_id == payload["external_id"],
                 )
-            ).scalar_one_or_none()
-            existing_was_active = existing_row
+            )
+        ).first()
+        if existing_row is not None:
+            existing_was_active = bool(existing_row[0])
+            src_hl = "headline_bn" if source.language == "bn" else "headline_en"
+            src_sum = "summary_bn" if source.language == "bn" else "summary_en"
+            tgt_hl = "headline_en" if source.language == "bn" else "headline_bn"
+            tgt_sum = "summary_en" if source.language == "bn" else "summary_bn"
+            stored_hl = existing_row[2] if source.language == "bn" else existing_row[1]
+            stored_sum = existing_row[4] if source.language == "bn" else existing_row[3]
+            stored_tgt_hl = existing_row[1] if source.language == "bn" else existing_row[2]
+            stored_tgt_sum = existing_row[3] if source.language == "bn" else existing_row[4]
+            if payload[src_hl] == stored_hl and payload[src_sum] == stored_sum:
+                payload[tgt_hl] = stored_tgt_hl
+                payload[tgt_sum] = stored_tgt_sum
 
         if llm_enabled and payload["is_active"] and existing_was_active is None:
             payload = await maybe_translate_alert_payload(

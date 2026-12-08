@@ -143,7 +143,10 @@ async def list_active_alerts(
     limit: int = 100,
 ) -> list[tuple[Alert, AlertSource, float | None, float | None]]:
     """Return active alerts joined with source metadata and extracted coordinates."""
-    stmt = _alert_join_select().where(Alert.is_active.is_(True))
+    stmt = _alert_join_select().where(
+        Alert.is_active.is_(True),
+        AlertSource.is_active.is_(True),
+    )
     if high_priority_only:
         stmt = stmt.where(Alert.is_high_priority.is_(True))
     if district_id:

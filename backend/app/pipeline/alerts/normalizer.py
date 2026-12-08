@@ -26,6 +26,15 @@ from app.pipeline.normalize import normalize_bangla
 logger = logging.getLogger(__name__)
 
 _BANGLA_SCRIPT_RE = re.compile(r"[\u0980-\u09ff]")
+_HAOR_DISTRICT_IDS: tuple[str, ...] = (
+    "BD6090",  # Sunamganj
+    "BD6091",  # Sylhet
+    "BD6036",  # Habiganj
+    "BD6058",  # Moulvibazar
+    "BD3048",  # Kishoreganj
+    "BD4572",  # Netrakona
+    "BD2012",  # Brahmanbaria
+)
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
 
@@ -102,7 +111,7 @@ def normalize_and_geocode_alert(
     area_text = ", ".join(dict.fromkeys(a for a in area_tokens if a))
     geo_title = f"{title_norm} — {area_text}" if area_text else title_norm
     geo_body = f"{area_text}\n{summary_norm}".strip() if area_text else summary_norm
-    default_district_id = cfg.get("default_district_id")
+    default_district_id = raw_payload.get("explicit_district_id") or cfg.get("default_district_id")
 
     geo_res = gazetteer.geocode(
         geo_title,
@@ -112,9 +121,16 @@ def normalize_and_geocode_alert(
     )
 
     affected_ids = list(dict.fromkeys(d for d in geo_res.extracted_district_ids if d))
+    if not affected_ids:
+        combined_geo_lower = f"{geo_title}\n{geo_body}".lower()
+        if "haor" in combined_geo_lower or "হাওর" in combined_geo_lower:
+            affected_ids = [d_id for d_id in _HAOR_DISTRICT_IDS if d_id in gazetteer.districts]
+
     primary_district_id = geo_res.district_id
     if primary_district_id and primary_district_id not in affected_ids:
         affected_ids.insert(0, primary_district_id)
+    elif primary_district_id is None and affected_ids:
+        primary_district_id = affected_ids[0]
 
     if raw.coordinates is not None:
         coords: tuple[float, float] | None = (
@@ -131,6 +147,19 @@ def normalize_and_geocode_alert(
             location_precision = raw_precision
         else:
             location_precision = "National"
+
+        if location_precision == "National" and affected_ids:
+            dist_coords = [
+                gazetteer.districts[d_id].dc_coordinates
+                for d_id in affected_ids
+                if d_id in gazetteer.districts
+            ]
+            if dist_coords:
+                coords = (
+                    sum(c[0] for c in dist_coords) / len(dist_coords),
+                    sum(c[1] for c in dist_coords) / len(dist_coords),
+                )
+                location_precision = "District-wide"
 
     if location_precision == "National" and raw.coordinates is None:
         primary_district_id = None

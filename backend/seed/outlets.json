@@ -46,7 +46,7 @@
     "division_id": null,
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true,
+    "is_active": false,
     "section_map": {
       "^/opinion(/|$)": [
         null,
@@ -119,7 +119,7 @@
     "division_id": null,
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
-    "is_active": true,
+    "is_active": false,
     "section_map": {
       "^/opinion(/|$)": [
         null,
@@ -213,7 +213,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true,
+    "is_active": false,
     "section_map": {
       "^/business(/|$)": [
         "economy",
@@ -761,7 +761,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "ajker-patrika",
@@ -777,7 +777,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "bangla-tribune",
@@ -866,7 +866,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "barta-24",
@@ -882,7 +882,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "bd-pratidin",
@@ -898,7 +898,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "daily-amader-shomoy",
@@ -1026,7 +1026,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dhaka-post",
@@ -1120,7 +1120,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 10,
-    "is_active": true,
+    "is_active": false,
     "section_map": {
       "^/opinion(/|$)": [
         null,
@@ -1204,7 +1204,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true,
+    "is_active": false,
     "section_map": {
       "^/post/editorial(/|$)": [
         null,
@@ -1293,7 +1293,7 @@
     "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "the-daily-observer",
@@ -1325,7 +1325,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "bangladesh-post",
@@ -1373,7 +1373,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "daily-manobkantha",
@@ -1405,7 +1405,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-bangla",
@@ -1421,7 +1421,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dhaka-times-24",
@@ -1437,7 +1437,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "kalbela",
@@ -1453,7 +1453,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "khaborer-kagoj",
@@ -1469,7 +1469,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "manabzamin",
@@ -1501,7 +1501,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "protidiner-sangbad",
@@ -1517,7 +1517,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "rupali-bangladesh",
@@ -1533,7 +1533,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "the-asian-age",
@@ -1549,7 +1549,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "the-bangladesh-today",
@@ -1581,7 +1581,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "the-sangbad",
@@ -1597,7 +1597,7 @@
     "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "barguna-news-24",
@@ -1645,7 +1645,7 @@
     "division_id": "BD10",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "barishal-times",
@@ -1661,7 +1661,7 @@
     "division_id": "BD10",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-ajker-barishal",
@@ -1693,7 +1693,7 @@
     "division_id": "BD10",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-matobad",
@@ -1773,7 +1773,7 @@
     "division_id": "BD20",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "ctg-times",
@@ -1789,7 +1789,7 @@
     "division_id": "BD20",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-azadi",
@@ -1853,7 +1853,7 @@
     "division_id": "BD20",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "suprobhat-bangladesh",
@@ -1869,7 +1869,7 @@
     "division_id": "BD20",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "daily-amader-comilla",
@@ -2013,7 +2013,7 @@
     "division_id": "BD20",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "parbatta-news",
@@ -2173,7 +2173,7 @@
     "division_id": "BD30",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-mathabhanga",
@@ -2237,7 +2237,7 @@
     "division_id": "BD40",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-khulnanchal",
@@ -2253,7 +2253,7 @@
     "division_id": "BD40",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-probaha",
@@ -2301,7 +2301,7 @@
     "division_id": "BD40",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-desh-tathya",
@@ -2477,7 +2477,7 @@
     "division_id": "BD50",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "chapainawabganj-news",
@@ -2589,7 +2589,7 @@
     "division_id": "BD50",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "silkcity-news",
@@ -2797,7 +2797,7 @@
     "division_id": "BD60",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-sylhet",
@@ -2813,7 +2813,7 @@
     "division_id": "BD60",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "dainik-sylheter-dak",
@@ -2845,7 +2845,7 @@
     "division_id": "BD60",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "sylhet-express",
@@ -2861,7 +2861,7 @@
     "division_id": "BD60",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "sylhet-mirror",
@@ -2877,7 +2877,7 @@
     "division_id": "BD60",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "sylhetview24",

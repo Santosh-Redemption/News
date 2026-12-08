@@ -37,7 +37,7 @@
     "language": "en",
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true,
+    "is_active": false,
     "adapter_config": {
       "item_xpath": "//div[contains(@class,'resource-card')]//ul[contains(@class,'link-list')]/li",
       "title_xpath": ".//a",
@@ -72,6 +72,35 @@
       "max_items": 15
     },
     "notes": "Verified server-rendered HTML table with 100 special crop-weather alert bulletins linking to /page/<id>."
+  },
+  {
+    "id": "bmd-usf-weather",
+    "name_en": "BMD Multi-Hazard Instant Weather Alerts (USF)",
+    "name_bn": "বিএমডি জেলা-ভিত্তিক তাৎক্ষণিক আবহাওয়া সতর্কতা",
+    "agency_en": "Bangladesh Meteorological Department (USF / DDM AWARE)",
+    "agency_bn": "বাংলাদেশ আবহাওয়া অধিদপ্তর (ইউএসএফ / ডিডিএম)",
+    "domain": "usf.bmd.gov.bd",
+    "source_url": "https://usf.bmd.gov.bd/api/common/instantalert/weatheralert",
+    "adapter_type": "json_api",
+    "alert_category": "weather_cyclone",
+    "priority_tier": 1,
+    "default_severity": "moderate",
+    "language": "en",
+    "poll_interval_minutes": 30,
+    "rate_limit_rpm": 12,
+    "is_active": true,
+    "adapter_config": {
+      "preset": "usf_bmd",
+      "params": [
+        1,
+        21,
+        22,
+        9
+      ],
+      "min_alert_level": 2,
+      "max_items": 200
+    },
+    "notes": "Live 64-district JSON API backing rapid.ddm.gov.bd (param 1=Rainfall, 21=Heatwave, 22=Coldwave, 9=Wind); replaces static bmd-weather-warning and ddm-rapid SPA."
   },
   {
     "id": "usgs-bd-quakes",
@@ -109,7 +138,7 @@
     "language": "en",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true,
+    "is_active": false,
     "adapter_config": {
       "item_xpath": "//div[contains(@class,'post-item')]",
       "title_xpath": ".//a[contains(@class,'post-title')]",
@@ -136,7 +165,7 @@
     "language": "bn",
     "poll_interval_minutes": 30,
     "rate_limit_rpm": 8,
-    "is_active": true,
+    "is_active": false,
     "adapter_config": {
       "default_district_id": "BD3026",
       "keywords_any": [
@@ -170,7 +199,7 @@
     "language": "bn",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true,
+    "is_active": false,
     "adapter_config": {
       "max_items": 10
     },
@@ -191,7 +220,7 @@
     "language": "bn",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true,
+    "is_active": false,
     "adapter_config": {
       "max_items": 10
     },
@@ -212,7 +241,7 @@
     "language": "bn",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": true,
+    "is_active": false,
     "adapter_config": {
       "max_items": 10
     },

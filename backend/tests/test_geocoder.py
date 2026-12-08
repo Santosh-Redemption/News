@@ -788,3 +788,45 @@ def test_local_outlet_district_prior_fallback_only_when_no_text_place_matched(
     )
     assert res_unknown.location_precision == "National"
     assert res_unknown.district_id is None
+
+
+def test_local_outlet_district_prior_disambiguates_ambiguous_localities(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Use outlet_district_id to disambiguate Sadar/common-noun upazilas without overriding text."""
+    # 1. Tangail local outlet writing 'সদর উপজেলায়' -> Tangail Sadar (BD30930095)
+    res_sadar = gazetteer.geocode(
+        "সদর উপজেলায় সড়ক দুর্ঘটনায় নিহত ২",
+        "আজ সকালে সদর উপজেলার প্রধান সড়কে দুর্ঘটনা ঘটে।",
+        language="bn",
+        outlet_district_id="BD3093",
+    )
+    assert res_sadar.location_precision == "Upazila"
+    assert res_sadar.district_id == "BD3093"
+    assert res_sadar.upazila_id is not None
+    assert gazetteer.upazilas[res_sadar.upazila_id].district_id == "BD3093"
+    assert "sadar" in gazetteer.upazilas[res_sadar.upazila_id].name_en.lower()
+
+    # 2. Narayanganj local outlet writing common-noun 'বন্দর' -> Bandar Upazila (BD3067)
+    res_bandar = gazetteer.geocode(
+        "বন্দর এলাকায় সংঘর্ষে আহত ৫",
+        "স্থানীয় বাজারে দুই পক্ষের সংঘর্ষ হয়।",
+        language="bn",
+        outlet_district_id="BD3067",
+    )
+    assert res_bandar.location_precision == "Upazila"
+    assert res_bandar.district_id == "BD3067"
+    assert res_bandar.upazila_id is not None
+    assert gazetteer.upazilas[res_bandar.upazila_id].name_en.lower() == "bandar"
+
+    # 3. Explicit text district MUST win over local outlet prior
+    res_override = gazetteer.geocode(
+        "সিলেটের সদর উপজেলায় বন্যার পানি বেড়েছে",
+        "সিলেট সদর উপজেলার নিচু এলাকা প্লাবিত হয়েছে।",
+        language="bn",
+        outlet_district_id="BD3093",
+    )
+    assert res_override.location_precision == "Upazila"
+    assert res_override.district_id == "BD6091"
+    assert res_override.upazila_id is not None
+    assert gazetteer.upazilas[res_override.upazila_id].district_id == "BD6091"

@@ -9,6 +9,8 @@ import httpx
 
 from app.db.models import AlertSource
 from app.pipeline.alerts import (
+    BST,
+    DEFAULT_REQUEST_HEADERS,
     AdapterFetchResult,
     RawAlertItem,
     fetch_source_response,
@@ -19,6 +21,13 @@ from app.pipeline.alerts import (
     sha256_external_id,
     strip_html_and_normalize,
 )
+
+_USF_PARAM_LABELS: dict[int, str] = {
+    1: "Rainfall",
+    9: "Wind Speed",
+    21: "Heatwave",
+    22: "Coldwave",
+}
 
 
 def _get_by_path(obj: Any, path: str | None) -> Any:
@@ -299,13 +308,152 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
     return parsed
 
 
+def _map_usf_severity(category: str, alert_level: int, default: str) -> str:
+    """Map BMD USF hazard category and numeric alert level to Alert severity."""
+    cat = category.strip().lower()
+    if "very severe" in cat or "extreme" in cat or alert_level >= 5:
+        return "extreme"
+    if "severe" in cat or "very heavy" in cat or "heavy" in cat or alert_level >= 4:
+        return "severe"
+    if "moderate" in cat:
+        return "moderate"
+    if "mild" in cat or "light" in cat or alert_level <= 2:
+        return "minor"
+    return normalize_severity(None, default)
+
+
+def _parse_usf_bmd_records(
+    param_id: int,
+    data: dict[str, Any],
+    source: AlertSource,
+    *,
+    min_alert_level: int,
+    max_items: int,
+) -> list[RawAlertItem]:
+    """Parse one usf.bmd.gov.bd weatheralert/{param}/{date} JSON payload."""
+    rows = data.get("result")
+    if not isinstance(rows, list):
+        return []
+
+    hazard_label = _USF_PARAM_LABELS.get(param_id, f"Weather Hazard {param_id}")
+    items: list[RawAlertItem] = []
+    for rec in rows:
+        if not isinstance(rec, dict):
+            continue
+        try:
+            alert_level = int(rec.get("alert") or 1)
+        except (TypeError, ValueError):
+            alert_level = 1
+        cat_label = strip_html_and_normalize(str(rec.get("category") or ""))
+        if alert_level < min_alert_level or cat_label.lower() in {"no alert", "no rain"}:
+            continue
+
+        district = strip_html_and_normalize(str(rec.get("district") or ""))
+        pcode_raw = str(rec.get("ADM2_PCODE") or "").strip()
+        explicit_district_id = f"BD{pcode_raw.zfill(4)}" if pcode_raw.isdigit() else None
+        forecast_date = str(rec.get("forecast_date") or datetime.now(BST).date().isoformat())
+        step_start = str(rec.get("step_start") or forecast_date)
+        step_end = str(rec.get("step_end") or step_start)
+
+        severity = _map_usf_severity(cat_label, alert_level, source.default_severity)
+        urgency = "immediate" if severity in {"extreme", "severe"} else "expected"
+        title = f"{hazard_label} {cat_label} Alert — {district}".strip(" —")
+
+        unit = strip_html_and_normalize(str(rec.get("unit") or ""))
+        threshold = strip_html_and_normalize(str(rec.get("threshold") or ""))
+        val_min = rec.get("val_min")
+        val_avg = rec.get("val_avg")
+        val_max = rec.get("val_max")
+        summary = (
+            f"BMD forecast ({step_start} to {step_end}) for {district}: "
+            f"{cat_label} {hazard_label.lower()} warning "
+            f"(min {val_min} {unit}, avg {val_avg} {unit}, max {val_max} {unit}; "
+            f"threshold {threshold} {unit})."
+        )
+
+        issued_at = parse_datetime_utc(forecast_date) or datetime.now(UTC)
+        exp_dt = parse_datetime_utc(step_end)
+        expires_at = (
+            exp_dt + timedelta(hours=23, minutes=59, seconds=59)
+            if exp_dt is not None
+            else issued_at + timedelta(days=1)
+        )
+
+        ext_key = explicit_district_id or district or str(len(items))
+        raw_copy = dict(rec)
+        if explicit_district_id:
+            raw_copy["explicit_district_id"] = explicit_district_id
+
+        items.append(
+            RawAlertItem(
+                external_id=f"usf-{param_id}-{forecast_date}-{ext_key}",
+                title=title,
+                summary=summary,
+                instruction=None,
+                source_url=f"{source.source_url.rstrip('/')}/{param_id}/{forecast_date}",
+                issued_at=issued_at,
+                expires_at=expires_at,
+                severity=severity,
+                urgency=urgency,
+                certainty="likely",
+                area_names=[district] if district else [],
+                coordinates=None,
+                raw_payload=raw_copy,
+            )
+        )
+        if len(items) >= max_items:
+            break
+
+    items.sort(key=lambda item: (item.severity != "extreme", item.severity != "severe", item.title))
+    return items
+
+
 class JsonApiAdapter:
     """Adapter for structured JSON/GeoJSON alert APIs."""
+
+    async def _fetch_usf_bmd(
+        self, client: httpx.AsyncClient, source: AlertSource
+    ) -> AdapterFetchResult:
+        """Fetch district-level Rainfall/Heatwave/Coldwave/Wind alerts from usf.bmd.gov.bd."""
+        cfg = source.adapter_config or {}
+        raw_params = cfg.get("params") or [1, 21, 22, 9]
+        params = [int(p) for p in raw_params]
+        min_alert_level = int(cfg.get("min_alert_level", 2))
+        max_items = max(1, int(cfg.get("max_items", 200)))
+        today_bst = datetime.now(BST).date().isoformat()
+
+        base = source.source_url.rstrip("/")
+        for suffix in ("/{param}/{date}", "/{param}"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+
+        collected: list[RawAlertItem] = []
+        for param_id in params:
+            url = f"{base}/{param_id}/{today_bst}"
+            resp = await client.get(url, headers=DEFAULT_REQUEST_HEADERS)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict):
+                collected.extend(
+                    _parse_usf_bmd_records(
+                        param_id,
+                        data,
+                        source,
+                        min_alert_level=min_alert_level,
+                        max_items=max_items,
+                    )
+                )
+        return AdapterFetchResult(items=collected[:max_items], not_modified=False)
 
     async def fetch_result(
         self, client: httpx.AsyncClient, source: AlertSource
     ) -> AdapterFetchResult:
-        """Fetch JSON feed and parse via USGS GeoJSON preset or generic path extraction."""
+        """Fetch JSON feed and parse via usf_bmd, usgs_geojson, or generic path extraction."""
+        cfg = source.adapter_config or {}
+        preset = str(cfg.get("preset") or "").strip().lower()
+        if preset == "usf_bmd":
+            return await self._fetch_usf_bmd(client, source)
+
         resp, new_etag, new_last_mod, not_modified = await fetch_source_response(client, source)
         if not_modified or resp is None:
             return AdapterFetchResult(
@@ -316,8 +464,6 @@ class JsonApiAdapter:
             )
 
         data = resp.json()
-        cfg = source.adapter_config or {}
-        preset = str(cfg.get("preset") or "").strip().lower()
         if preset == "usgs_geojson" or (
             isinstance(data, dict)
             and data.get("type") == "FeatureCollection"
