@@ -3,6 +3,8 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
+from typing import Any
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import StreamingResponse
@@ -15,6 +17,19 @@ from app.db.session import AsyncSessionLocal
 router = APIRouter(prefix="/api/v1/events", tags=["stream"])
 
 _HEARTBEAT_INTERVAL_SECONDS = 25.0
+_NEWS_CLUSTER_EVENT_TYPES = frozenset(
+    {"cluster_upserted", "national_cluster_upserted", "cluster_removed"}
+)
+
+
+@dataclass(frozen=True)
+class ChannelSubscription:
+    """Parsed SSE channel subscription flags and district filters."""
+
+    has_breaking: bool
+    districts: frozenset[str]
+    has_alerts_high: bool
+    has_alerts_all: bool
 
 
 def parse_last_event_id(raw: str | None) -> int | None:
@@ -27,34 +42,78 @@ def parse_last_event_id(raw: str | None) -> int | None:
     return None
 
 
-def _parse_channels(raw_channels: str) -> tuple[bool, set[str]]:
-    """Parse comma-separated channels into (has_breaking, district_pcodes)."""
+def _parse_channels(raw_channels: str) -> ChannelSubscription:
+    """Parse comma-separated channels into news/district and alert subscriptions."""
     tokens = [tok.strip() for tok in raw_channels.split(",") if tok.strip()]
     if not tokens:
-        return True, set()
+        return ChannelSubscription(
+            has_breaking=True,
+            districts=frozenset(),
+            has_alerts_high=False,
+            has_alerts_all=False,
+        )
 
     has_breaking = False
     districts: set[str] = set()
+    has_alerts_high = False
+    has_alerts_all = False
     for tok in tokens:
         if tok == "news:breaking":
             has_breaking = True
         elif tok.startswith("district:") and len(tok) > len("district:"):
             districts.add(tok.split(":", 1)[1])
+        elif tok == "alerts:high":
+            has_alerts_high = True
+        elif tok == "alerts:all":
+            has_alerts_all = True
         else:
             raise ApiException(
                 status_code=400,
                 code="INVALID_PARAMETER",
                 message=f"Unsupported SSE channel '{tok}'.",
             )
-    return has_breaking, districts
+    return ChannelSubscription(
+        has_breaking=has_breaking,
+        districts=frozenset(districts),
+        has_alerts_high=has_alerts_high,
+        has_alerts_all=has_alerts_all,
+    )
+
+
+def _extract_is_high_priority(payload: dict[str, Any] | str | None) -> bool:
+    """Extract boolean is_high_priority flag from an alert_upserted payload."""
+    if isinstance(payload, dict):
+        return payload.get("is_high_priority") is True
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return False
+        if isinstance(parsed, dict):
+            return parsed.get("is_high_priority") is True
+    return False
 
 
 def _matches_channel(
-    district_id: str | None, has_breaking: bool, district_filters: set[str]
+    event_type: str,
+    district_id: str | None,
+    payload: dict[str, Any] | str | None,
+    subs: ChannelSubscription,
 ) -> bool:
-    if has_breaking:
-        return True
-    return district_id is not None and district_id in district_filters
+    """Match an outbox or live SSE event strictly against subscribed channels."""
+    if event_type in _NEWS_CLUSTER_EVENT_TYPES:
+        if subs.has_breaking:
+            return True
+        return district_id is not None and district_id in subs.districts
+    if event_type == "alert_expired":
+        return subs.has_alerts_all or subs.has_alerts_high
+    if event_type == "alert_upserted":
+        if subs.has_alerts_all:
+            return True
+        if subs.has_alerts_high:
+            return _extract_is_high_priority(payload)
+        return False
+    return False
 
 
 def _format_sse_frame(seq: int, event_type: str, payload_json: str) -> str:
@@ -67,8 +126,8 @@ async def stream_events(
     channels: str = Query(default="news:breaking"),
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ) -> StreamingResponse:
-    """Stream real-time News/Map SSE events with replay and 25s heartbeats."""
-    has_breaking, district_filters = _parse_channels(channels)
+    """Stream real-time News/Map and Official Alerts SSE events with replay and heartbeats."""
+    subs = _parse_channels(channels)
     last_seq = parse_last_event_id(last_event_id)
     hub: SseHub | None = getattr(request.app.state, "sse_hub", None)
 
@@ -89,7 +148,7 @@ async def stream_events(
                     for row in res.scalars().all():
                         if row.seq in seen_seqs:
                             continue
-                        if _matches_channel(row.district_id, has_breaking, district_filters):
+                        if _matches_channel(row.event_type, row.district_id, row.payload, subs):
                             seen_seqs.add(row.seq)
                             payload_json = json.dumps(
                                 row.payload, separators=(",", ":"), ensure_ascii=False
@@ -109,7 +168,9 @@ async def stream_events(
 
                 if event.seq in seen_seqs:
                     continue
-                if _matches_channel(event.district_id, has_breaking, district_filters):
+                if _matches_channel(
+                    event.event_type, event.district_id, event.payload_json, subs
+                ):
                     seen_seqs.add(event.seq)
                     yield _format_sse_frame(event.seq, event.event_type, event.payload_json)
         except asyncio.CancelledError:

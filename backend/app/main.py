@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import ApiException, SseHub, SseOutboxEvent
+from app.api.alerts import router as alerts_router
 from app.api.clusters import router as clusters_router
 from app.api.pins import router as pins_router
 from app.api.stream import router as stream_router
@@ -101,11 +102,17 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
                             payload_val, separators=(",", ":"), ensure_ascii=False
                         )
 
-                    _evict_day_slice_cache(app.state.day_slice_cache, affected_dates)
+                    event_type = row["event_type"]
+                    if event_type in ("alert_upserted", "alert_expired"):
+                        alerts_cache = getattr(app.state, "alerts_overlay_cache", None)
+                        if alerts_cache is not None:
+                            alerts_cache.clear()
+                    else:
+                        _evict_day_slice_cache(app.state.day_slice_cache, affected_dates)
                     app.state.sse_hub.publish(
                         SseOutboxEvent(
                             seq=seq,
-                            event_type=row["event_type"],
+                            event_type=event_type,
                             district_id=row["district_id"],
                             affected_dates=affected_dates,
                             payload_json=payload_json,
@@ -125,8 +132,9 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialize day_slice TTLCache, SSE hub, and asyncpg LISTEN background task."""
+    """Initialize day_slice/alerts TTLCaches, SSE hub, and asyncpg LISTEN background task."""
     app.state.day_slice_cache = TTLCache(maxsize=256, ttl=60)
+    app.state.alerts_overlay_cache = TTLCache(maxsize=128, ttl=60)
     app.state.sse_hub = SseHub()
     listener_task = asyncio.create_task(_outbox_listener_loop(app))
     try:
@@ -210,5 +218,6 @@ async def health_check() -> dict[str, str]:
 
 
 app.include_router(pins_router)
+app.include_router(alerts_router)
 app.include_router(clusters_router)
 app.include_router(stream_router)
