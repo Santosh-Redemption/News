@@ -26,6 +26,7 @@ from app.db.repositories import (
     record_cluster_merge,
 )
 from app.db.session import AsyncSessionLocal, engine
+from app.pipeline.alerts.poller import poll_due_alert_sources
 from app.pipeline.classifier import (
     NEWS_CATEGORIES,
     ClassificationResult,
@@ -87,6 +88,15 @@ _PRECISION_RANK: dict[str, int] = {
 _VALID_NEWS_CATEGORIES = frozenset(NEWS_CATEGORIES)
 _LLM_CLASSIFIER_CONF_THRESHOLD = 0.5
 _CONSOLIDATION_PREFILTER_MIN_COS = 0.65
+_EMPTY_ALERT_STATS: dict[str, int] = {
+    "polled_sources": 0,
+    "succeeded_sources": 0,
+    "failed_sources": 0,
+    "not_modified_sources": 0,
+    "upserted_alerts": 0,
+    "changed_alerts": 0,
+    "expired_alerts": 0,
+}
 
 
 def _point_wkt(coords: tuple[float, float] | None) -> str | None:
@@ -688,12 +698,18 @@ async def _process_single_article(
             )
         return
 
+    outlet_district_id = (
+        outlet_obj.district_id
+        if outlet_obj is not None and outlet_obj.scope == "local"
+        else None
+    )
     geo_res: GeocodeResult = await asyncio.to_thread(
         gazetteer.geocode,
         article.title,
         article.body,
         language=article.language,
         ner=ner,
+        outlet_district_id=outlet_district_id,
     )
 
     if precomputed_vec is not None:
@@ -1376,6 +1392,28 @@ async def prune_stale_storage(
     return summary
 
 
+async def run_alert_pipeline_once(
+    *,
+    force_all: bool = False,
+    gazetteer: GeoGazetteer | None = None,
+) -> dict[str, int]:
+    """Execute one isolated official alert-source poll, normalization, and expiry pass."""
+    async with AsyncSessionLocal() as session:
+        try:
+            alert_stats = await poll_due_alert_sources(
+                session,
+                gazetteer=gazetteer,
+                force_all=force_all,
+            )
+            await session.commit()
+            logger.info("Alert pipeline pass complete: %s", alert_stats)
+            return alert_stats
+        except Exception:
+            await session.rollback()
+            logger.exception("Alert pipeline pass failed.")
+            return dict(_EMPTY_ALERT_STATS)
+
+
 async def run_pipeline_once(
     *,
     force_all: bool = False,
@@ -1385,9 +1423,39 @@ async def run_pipeline_once(
     ner: LocationNerProtocol | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
     verifier: ClusterPairVerifierProtocol | None = None,
+    run_alerts: bool = True,
+    alerts_only: bool = False,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
-    stats = {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
+    stats: dict[str, int] = {
+        "ingested": 0,
+        "processed": 0,
+        "failed": 0,
+        "consolidated": 0,
+        "alerts_polled": 0,
+        "alerts_succeeded": 0,
+        "alerts_failed": 0,
+        "alerts_upserted": 0,
+        "alerts_changed": 0,
+        "alerts_expired": 0,
+    }
+    if run_alerts or alerts_only:
+        try:
+            alert_stats = await run_alert_pipeline_once(force_all=force_all)
+        except Exception:
+            logger.exception("Alert polling wrapper failed; continuing news pipeline.")
+            alert_stats = dict(_EMPTY_ALERT_STATS)
+        stats["alerts_polled"] = alert_stats.get("polled_sources", 0)
+        stats["alerts_succeeded"] = alert_stats.get("succeeded_sources", 0)
+        stats["alerts_failed"] = alert_stats.get("failed_sources", 0)
+        stats["alerts_upserted"] = alert_stats.get("upserted_alerts", 0)
+        stats["alerts_changed"] = alert_stats.get("changed_alerts", 0)
+        stats["alerts_expired"] = alert_stats.get("expired_alerts", 0)
+
+    if alerts_only:
+        logger.info("Worker alerts-only pass complete: %s", stats)
+        return stats
+
     active_embedder: EmbedderProtocol = embedder or BgeM3Embedder()
     active_ner: LocationNerProtocol = ner if ner is not None else LazyTransformerLocationNer()
     active_verifier: ClusterPairVerifierProtocol = (
@@ -1657,35 +1725,68 @@ async def run_pipeline_once(
     return stats
 
 
-async def run_daemon(interval_minutes: int = 5) -> None:
+async def run_daemon(
+    interval_minutes: int = 5,
+    *,
+    alert_interval_minutes: int = 5,
+    run_alerts: bool = True,
+    alerts_only: bool = False,
+) -> None:
     """Run continuous APScheduler worker loop until SIGINT/SIGTERM."""
-    shared_embedder = BgeM3Embedder()
-    shared_ner = LazyTransformerLocationNer()
     scheduler = AsyncIOScheduler()
-    scheduler.add_job(
-        run_pipeline_once,
-        "interval",
-        minutes=interval_minutes,
-        id="news_pipeline_tick",
-        max_instances=1,
-        coalesce=True,
-        kwargs={
-            "force_all": False,
-            "max_articles_per_outlet": 10,
-            "embedder": shared_embedder,
-            "ner": shared_ner,
-        },
-    )
-    scheduler.start()
-    logger.info("Worker scheduler started (interval=%dm).", interval_minutes)
+    shared_embedder: BgeM3Embedder | None = None
+    shared_ner: LazyTransformerLocationNer | None = None
 
-    # Run an immediate initial pass on startup
-    await run_pipeline_once(
-        force_all=False,
-        max_articles_per_outlet=10,
-        embedder=shared_embedder,
-        ner=shared_ner,
+    if not alerts_only:
+        shared_embedder = BgeM3Embedder()
+        shared_ner = LazyTransformerLocationNer()
+        scheduler.add_job(
+            run_pipeline_once,
+            "interval",
+            minutes=interval_minutes,
+            id="news_pipeline_tick",
+            max_instances=1,
+            coalesce=True,
+            kwargs={
+                "force_all": False,
+                "max_articles_per_outlet": 10,
+                "embedder": shared_embedder,
+                "ner": shared_ner,
+                "run_alerts": False,
+            },
+        )
+
+    if run_alerts or alerts_only:
+        scheduler.add_job(
+            run_alert_pipeline_once,
+            "interval",
+            minutes=alert_interval_minutes,
+            id="alert_pipeline_tick",
+            max_instances=1,
+            coalesce=True,
+            kwargs={"force_all": False},
+        )
+
+    scheduler.start()
+    logger.info(
+        "Worker scheduler started (news=%dm, alerts=%dm, run_alerts=%s, alerts_only=%s).",
+        interval_minutes,
+        alert_interval_minutes,
+        run_alerts,
+        alerts_only,
     )
+
+    # Run immediate initial pass(es) on startup
+    if run_alerts or alerts_only:
+        await run_alert_pipeline_once(force_all=False)
+    if not alerts_only:
+        await run_pipeline_once(
+            force_all=False,
+            max_articles_per_outlet=10,
+            embedder=shared_embedder,
+            ner=shared_ner,
+            run_alerts=False,
+        )
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1707,6 +1808,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--once",
         action="store_true",
         help="Run a single full pipeline pass across due/all outlets and exit.",
+    )
+    alert_group = parser.add_mutually_exclusive_group()
+    alert_group.add_argument(
+        "--alerts-only",
+        action="store_true",
+        help="Poll only official alert sources (skip news outlet ingestion & NLP).",
+    )
+    alert_group.add_argument(
+        "--skip-alerts",
+        action="store_true",
+        help="Skip official alert-source polling during this run.",
     )
     parser.add_argument(
         "--interval-minutes",
@@ -1731,15 +1843,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def _async_main(args: argparse.Namespace) -> None:
     target_date = date.fromisoformat(args.date) if args.date else None
+    run_alerts = not args.skip_alerts
     try:
         if args.once:
             await run_pipeline_once(
                 force_all=True,
                 max_articles_per_outlet=args.max_articles,
                 target_date=target_date,
+                run_alerts=run_alerts,
+                alerts_only=args.alerts_only,
             )
         else:
-            await run_daemon(interval_minutes=args.interval_minutes)
+            await run_daemon(
+                interval_minutes=args.interval_minutes,
+                run_alerts=run_alerts,
+                alerts_only=args.alerts_only,
+            )
     finally:
         await engine.dispose()
 
