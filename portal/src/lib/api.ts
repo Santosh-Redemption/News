@@ -1,3 +1,8 @@
+import type {
+  AlertDetail,
+  AlertListResponse,
+  AlertSearchFilters,
+} from "@/types/alerts";
 import type { NewsClusterListResponse } from "@/types/contract";
 import type { ClusterSearchFilters, ClusterTraceResponse } from "@/types/trace";
 
@@ -98,6 +103,39 @@ export async function fetchClusters(
   const qs = buildClustersQueryString(filters);
   return safeFetchJson<NewsClusterListResponse>(
     `${getNewsApiBaseUrl()}/api/v1/news/clusters${qs}`,
+  );
+}
+
+function buildAlertsQueryString(filters: AlertSearchFilters): string {
+  const params = new URLSearchParams();
+  if (filters.high_priority_only === true) {
+    params.set("high_priority_only", "true");
+  }
+  if (filters.district_id) params.set("district_id", filters.district_id);
+  if (filters.category) params.set("category", filters.category);
+  if (filters.severity) params.set("severity", filters.severity);
+  if (typeof filters.limit === "number" && filters.limit > 0) {
+    params.set("limit", String(filters.limit));
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export async function fetchAlerts(
+  filters: AlertSearchFilters = {},
+): Promise<ApiResult<AlertListResponse>> {
+  const qs = buildAlertsQueryString(filters);
+  return safeFetchJson<AlertListResponse>(
+    `${getNewsApiBaseUrl()}/api/v1/alerts${qs}`,
+  );
+}
+
+export async function fetchAlertDetail(
+  id: string,
+): Promise<ApiResult<AlertDetail>> {
+  const safeId = encodeURIComponent(id);
+  return safeFetchJson<AlertDetail>(
+    `${getNewsApiBaseUrl()}/api/v1/alerts/${safeId}`,
   );
 }
 

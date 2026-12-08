@@ -1,4 +1,9 @@
 import type {
+  AlertCategory,
+  AlertSeverity,
+  AlertUrgency,
+} from "@/types/alerts";
+import type {
   EventTimeConfidence,
   LanguageCode,
   LocationPrecision,
@@ -72,6 +77,54 @@ export const CONTENT_TYPE_LABELS: Record<ContentType, { bn: string; en: string }
   editorial: { bn: "সম্পাদকীয়", en: "Editorial" },
   opinion: { bn: "মতামত", en: "Opinion" },
   feature: { bn: "ফিচার", en: "Feature" },
+};
+
+export const ALL_ALERT_CATEGORIES: readonly AlertCategory[] = [
+  "weather_cyclone",
+  "flood",
+  "earthquake",
+  "agriculture",
+  "health",
+  "cyber",
+  "power",
+  "transport",
+  "fact_check",
+  "multi_hazard",
+] as const;
+
+export const ALL_ALERT_SEVERITIES: readonly AlertSeverity[] = [
+  "extreme",
+  "severe",
+  "moderate",
+  "minor",
+] as const;
+
+export const ALERT_CATEGORY_LABELS: Record<AlertCategory, { bn: string; en: string }> = {
+  weather_cyclone: { bn: "আবহাওয়া ও ঘূর্ণিঝড়", en: "Weather & Cyclone" },
+  flood: { bn: "বন্যা ও নদ-নদী", en: "Flood" },
+  earthquake: { bn: "ভূমিকম্প", en: "Earthquake" },
+  agriculture: { bn: "কৃষি আবহাওয়া", en: "Agriculture" },
+  health: { bn: "জনস্বাস্থ্য", en: "Public Health" },
+  cyber: { bn: "সাইবার নিরাপত্তা", en: "Cybersecurity" },
+  power: { bn: "বিদ্যুৎ ও গ্রিড", en: "Power & Grid" },
+  transport: { bn: "নৌ ও সড়ক পরিবহন", en: "Transport" },
+  fact_check: { bn: "তথ্য যাচাই", en: "Fact Check" },
+  multi_hazard: { bn: "বহু-দুর্যোগ", en: "Multi-Hazard" },
+};
+
+export const ALERT_SEVERITY_LABELS: Record<AlertSeverity, { bn: string; en: string }> = {
+  extreme: { bn: "অতি জরুরি", en: "Extreme" },
+  severe: { bn: "গুরুতর", en: "Severe" },
+  moderate: { bn: "মাঝারি", en: "Moderate" },
+  minor: { bn: "সাধারণ", en: "Minor" },
+};
+
+export const ALERT_URGENCY_LABELS: Record<AlertUrgency, { bn: string; en: string }> = {
+  immediate: { bn: "তাৎক্ষণিক", en: "Immediate" },
+  expected: { bn: "আসন্ন", en: "Expected" },
+  future: { bn: "ভবিষ্যৎ", en: "Future" },
+  past: { bn: "অতীত", en: "Past" },
+  unknown: { bn: "অনির্ধারিত", en: "Unknown" },
 };
 
 export interface Dictionary {
@@ -266,6 +319,31 @@ export interface Dictionary {
   pauseAutoShuffle: string;
   resumeAutoShuffle: string;
   goToDispatchPrefix: string;
+  // Official Public-Safety Alerts
+  navOfficialAlerts: string;
+  officialAlertsTitle: string;
+  officialAlertsSubtitle: string;
+  viewAllOfficialAlerts: string;
+  highPriorityBadge: string;
+  highPriorityOnlyLabel: string;
+  allAlertCategories: string;
+  allAlertSeverities: string;
+  affectedDistrictsLabel: string;
+  issuedAtLabel: string;
+  expiresAtLabel: string;
+  agencyLabel: string;
+  safetyInstructionsLabel: string;
+  openOfficialSource: string;
+  viewAlertsOnMap: string;
+  showAlertDetails: string;
+  hideAlertDetails: string;
+  noActiveAlertsTitle: string;
+  noActiveAlertsBody: string;
+  alertsApiUnavailableBody: string;
+  activeAlertsStatLabel: string;
+  highPriorityStatLabel: string;
+  activeAgenciesStatLabel: string;
+  moreDistrictsSuffix: string;
 }
 
 const DICTIONARIES: Record<LanguageCode, Dictionary> = {
@@ -457,6 +535,32 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     pauseAutoShuffle: "অটো-শাফল বিরতি",
     resumeAutoShuffle: "অটো-শাফল চালু",
     goToDispatchPrefix: "প্রধান সংবাদ",
+    navOfficialAlerts: "সরকারি সতর্কতা",
+    officialAlertsTitle: "সরকারি জননিরাপত্তা ও দুর্যোগ সতর্কতা",
+    officialAlertsSubtitle:
+      "বিএমডি আবহাওয়া বুলেটিন, কৃষি সতর্কবার্তা ও ভূমিকম্প পর্যবেক্ষণ কেন্দ্র থেকে সরাসরি সংগৃহীত সক্রিয় সতর্কতা।",
+    viewAllOfficialAlerts: "সব সরকারি সতর্কতা",
+    highPriorityBadge: "উচ্চ অগ্রাধিকার",
+    highPriorityOnlyLabel: "শুধু উচ্চ অগ্রাধিকার",
+    allAlertCategories: "সব সতর্কতার ধরন",
+    allAlertSeverities: "সব তীব্রতা স্তর",
+    affectedDistrictsLabel: "সংশ্লিষ্ট জেলা",
+    issuedAtLabel: "জারির সময়",
+    expiresAtLabel: "মেয়াদ শেষ",
+    agencyLabel: "সংস্থা",
+    safetyInstructionsLabel: "করনীয় ও নিরাপত্তা নির্দেশনা",
+    openOfficialSource: "মূল বুলেটিন দেখুন",
+    viewAlertsOnMap: "মানচিত্রে সতর্কতা দেখুন",
+    showAlertDetails: "পূর্ণ বিবরণ ও নির্দেশনা",
+    hideAlertDetails: "বিবরণ লুকান",
+    noActiveAlertsTitle: "এই মুহূর্তে কোনো সক্রিয় সতর্কতা নেই",
+    noActiveAlertsBody: "আপনার নির্বাচিত ফিল্টার অনুযায়ী কোনো সক্রিয় সরকারি সতর্কতা পাওয়া যায়নি।",
+    alertsApiUnavailableBody:
+      "সক্রিয় নিউজ API-তে সরকারি সতর্কতা এন্ডপয়েন্ট (/api/v1/alerts) এখনো সংযুক্ত নয় বা সাময়িকভাবে অনুপলব্ধ।",
+    activeAlertsStatLabel: "সক্রিয় সতর্কতা",
+    highPriorityStatLabel: "উচ্চ অগ্রাধিকার",
+    activeAgenciesStatLabel: "সক্রিয় সংস্থা",
+    moreDistrictsSuffix: "আরও জেলা",
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
@@ -646,6 +750,32 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     pauseAutoShuffle: "Pause auto-shuffle",
     resumeAutoShuffle: "Resume auto-shuffle",
     goToDispatchPrefix: "Go to lead dispatch",
+    navOfficialAlerts: "Official Alerts",
+    officialAlertsTitle: "Official Public-Safety Alerts",
+    officialAlertsSubtitle:
+      "Live hazard bulletins from BMD weather feeds, BAMIS agrometeorology advisories, and USGS seismic monitoring.",
+    viewAllOfficialAlerts: "View all official alerts",
+    highPriorityBadge: "High Priority",
+    highPriorityOnlyLabel: "High Priority Only",
+    allAlertCategories: "All Alert Categories",
+    allAlertSeverities: "All Severities",
+    affectedDistrictsLabel: "Affected Districts",
+    issuedAtLabel: "Issued",
+    expiresAtLabel: "Expires",
+    agencyLabel: "Issuing Agency",
+    safetyInstructionsLabel: "Safety Instructions",
+    openOfficialSource: "Official Bulletin",
+    viewAlertsOnMap: "View Alerts on Map",
+    showAlertDetails: "Bulletin & Instructions",
+    hideAlertDetails: "Hide details",
+    noActiveAlertsTitle: "No active official alerts",
+    noActiveAlertsBody: "No active official alerts match your current filters.",
+    alertsApiUnavailableBody:
+      "The Official Alerts endpoint (/api/v1/alerts) is not yet available on the connected News API instance.",
+    activeAlertsStatLabel: "Active Alerts",
+    highPriorityStatLabel: "High Priority",
+    activeAgenciesStatLabel: "Issuing Agencies",
+    moreDistrictsSuffix: "more",
   },
 };
 

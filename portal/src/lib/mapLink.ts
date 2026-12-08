@@ -1,3 +1,5 @@
+import type { AlertLocationPrecision } from "@/types/alerts";
+
 const DHAKA_TZ = "Asia/Dhaka";
 
 const dhakaDatePartsFormatter = new Intl.DateTimeFormat("en-CA", {
@@ -57,6 +59,31 @@ export function buildMapDeepLink(cluster: MapDeepLinkTarget): string {
   if (cluster.district_id !== null) {
     params.set("district", cluster.district_id);
     params.set("pin", cluster.id);
+  }
+
+  return `${baseUrl}/?${params.toString()}`;
+}
+
+export interface AlertMapDeepLinkTarget {
+  id: string;
+  primary_district_id: string | null;
+  location_precision: AlertLocationPrecision;
+}
+
+/**
+ * Builds deep links into Product B's alerts overlay.
+ * Omits `pin` because Aparajeyo Bangla's v2 URL parser maps `pin` to `food` when overlay != 'news'.
+ */
+export function buildAlertMapDeepLink(alert: AlertMapDeepLinkTarget): string {
+  const baseUrl = getMapBaseUrl();
+  const params = new URLSearchParams();
+  params.set("overlay", "alerts");
+
+  if (
+    alert.location_precision !== "National" &&
+    alert.primary_district_id !== null
+  ) {
+    params.set("district", alert.primary_district_id);
   }
 
   return `${baseUrl}/?${params.toString()}`;

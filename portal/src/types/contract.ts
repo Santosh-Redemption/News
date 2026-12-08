@@ -1,5 +1,5 @@
 /**
- * Aparajeyo: News <-> Map Integration Contract Types (v2.1)
+ * Aparajeyo: News <-> Map Integration Contract Types (v2.2)
  *
  * Zero-dependency TypeScript types shared across Product A (News API)
  * and Product B (Interactive Map). All JSON payloads use snake_case.
@@ -187,7 +187,14 @@ export type NewsSseEvent =
 
 export interface ApiErrorResponse {
   error: {
-    code: "INVALID_DATE" | "INVALID_ID" | "CLUSTER_NOT_FOUND" | "INTERNAL_ERROR" | string;
+    code:
+      | "INVALID_DATE"
+      | "INVALID_ID"
+      | "INVALID_PARAMETER"
+      | "CLUSTER_NOT_FOUND"
+      | "ALERT_NOT_FOUND"
+      | "INTERNAL_ERROR"
+      | string;
     message: string;
     details?: Record<string, unknown>;
   };
@@ -249,3 +256,155 @@ export interface GeoCodesFile {
   districts: GeoDistrict[];
   upazilas: GeoUpazila[];
 }
+
+/* -------------------------------------------------------------------------- */
+/* 7. Official Public-Safety Alerts (v2.2 — Additive)                         */
+/* -------------------------------------------------------------------------- */
+
+export type AlertCategory =
+  | "weather_cyclone"
+  | "flood"
+  | "earthquake"
+  | "agriculture"
+  | "health"
+  | "cyber"
+  | "power"
+  | "transport"
+  | "fact_check"
+  | "multi_hazard";
+
+export type AlertSeverity = "extreme" | "severe" | "moderate" | "minor";
+export type AlertUrgency = "immediate" | "expected" | "future" | "past" | "unknown";
+export type AlertCertainty =
+  | "observed"
+  | "likely"
+  | "possible"
+  | "unlikely"
+  | "unknown";
+export type AlertLocationPrecision = "Exact" | "District-wide" | "National";
+
+export interface AlertPinProperties {
+  id: string;
+  pin_type: "alert";
+  source_id: string;
+  agency_en: string;
+  agency_bn: string;
+  alert_category: AlertCategory;
+  severity: AlertSeverity;
+  urgency: AlertUrgency;
+  certainty: AlertCertainty;
+  is_high_priority: boolean;
+  priority_tier: OutletTier;
+  district_id: string | null;
+  affected_district_ids: string[];
+  location_precision: AlertLocationPrecision;
+  /** ISO 8601 timestamp in Asia/Dhaka (+06:00). */
+  issued_at: string;
+  issued_at_epoch: number;
+  expires_at: string | null;
+  headline_en: string;
+  headline_bn: string;
+}
+
+export interface AlertPinFeature {
+  type: "Feature";
+  id: string;
+  geometry: {
+    type: "Point";
+    coordinates: LngLat;
+  };
+  properties: AlertPinProperties;
+}
+
+export interface AlertOverlayMetadata {
+  overlay: "alerts";
+  timezone: "Asia/Dhaka";
+  high_priority_only: boolean;
+  total_count: number;
+}
+
+export interface AlertOverlayFeatureCollection {
+  type: "FeatureCollection";
+  metadata: AlertOverlayMetadata;
+  features: AlertPinFeature[];
+}
+
+export interface AlertDetail {
+  id: string;
+  pin_type: "alert";
+  source_id: string;
+  external_id: string;
+  source_name_en: string;
+  source_name_bn: string;
+  agency_en: string;
+  agency_bn: string;
+  domain: string;
+  priority_tier: OutletTier;
+  alert_category: AlertCategory;
+  severity: AlertSeverity;
+  urgency: AlertUrgency;
+  certainty: AlertCertainty;
+  is_high_priority: boolean;
+  headline_en: string;
+  headline_bn: string;
+  summary_en: string;
+  summary_bn: string;
+  instruction_en: string | null;
+  instruction_bn: string | null;
+  source_url: string | null;
+  primary_district_id: string | null;
+  affected_district_ids: string[];
+  location_precision: AlertLocationPrecision;
+  coordinates: LngLat | null;
+  issued_at: string;
+  issued_at_epoch: number;
+  expires_at: string | null;
+  is_active: boolean;
+  updated_at: string;
+}
+
+export interface AlertListResponse {
+  timezone: "Asia/Dhaka";
+  total_count: number;
+  items: AlertDetail[];
+}
+
+export interface AlertUpsertedPayload {
+  id: string;
+  source_id: string;
+  external_id: string;
+  alert_category: AlertCategory;
+  severity: AlertSeverity;
+  urgency: AlertUrgency;
+  certainty: AlertCertainty;
+  is_high_priority: boolean;
+  headline_en: string;
+  headline_bn: string;
+  summary_en: string;
+  summary_bn: string;
+  instruction_en: string | null;
+  instruction_bn: string | null;
+  source_url: string | null;
+  district_id: string | null;
+  affected_district_ids: string[];
+  location_precision: AlertLocationPrecision;
+  coordinates: LngLat | null;
+  issued_at: string;
+  expires_at: string | null;
+  is_active: boolean;
+}
+
+export interface AlertExpiredPayload {
+  id: string;
+  source_id: string;
+  alert_category: AlertCategory;
+  severity: AlertSeverity;
+  is_high_priority: boolean;
+  district_id: string | null;
+}
+
+export type AlertSseEvent =
+  | { event: "alert_upserted"; data: AlertUpsertedPayload }
+  | { event: "alert_expired"; data: AlertExpiredPayload };
+
+export type PlatformSseEvent = NewsSseEvent | AlertSseEvent;

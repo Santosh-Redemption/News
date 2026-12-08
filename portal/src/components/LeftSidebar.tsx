@@ -12,6 +12,7 @@ import {
   MapPin,
   Newspaper,
   Search,
+  ShieldAlert,
   X,
 } from "lucide-react";
 import { ALL_CATEGORIES, CATEGORY_LABELS, getDictionary } from "@/lib/i18n";
@@ -96,6 +97,8 @@ export function LeftSidebar({
     isFeedPage &&
     (currentView === "local" || Boolean(currentDistrict) || Boolean(currentDivision));
   const isTravelActive = isFeedPage && currentTravelOnly;
+  const isAlertsActive =
+    pathname === `/${locale}/alerts` || pathname === `/${locale}/alerts/`;
 
   const mapUrl = `${getMapBaseUrl()}/?overlay=news`;
 
@@ -248,6 +251,15 @@ export function LeftSidebar({
           >
             <AlertTriangle className="h-4 w-4 shrink-0 text-[#f39b8f]" aria-hidden="true" />
             <span>{dict.navTravelAlerts}</span>
+          </Link>
+          <Link
+            href={`/${locale}/alerts`}
+            onClick={onCloseMobile}
+            aria-current={isAlertsActive ? "page" : undefined}
+            className={navLinkClass(isAlertsActive)}
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0 text-[#f39b8f]" aria-hidden="true" />
+            <span>{dict.navOfficialAlerts}</span>
           </Link>
         </nav>
 

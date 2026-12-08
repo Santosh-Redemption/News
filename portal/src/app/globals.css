@@ -139,3 +139,37 @@
     animation: none;
   }
 }
+
+/* Native <details> disclosure styling for Official Alerts */
+.alert-details > summary {
+  list-style: none;
+}
+
+.alert-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.alert-details[open] > summary .alert-details-chevron {
+  transform: rotate(90deg);
+}
+
+.alert-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.alert-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .alert-details > summary .alert-details-chevron {
+    transition: transform 0.2s ease;
+  }
+
+  .alert-details::details-content {
+    transition: block-size 0.28s ease-in-out, content-visibility 0.28s ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}

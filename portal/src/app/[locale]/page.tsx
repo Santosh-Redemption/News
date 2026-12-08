@@ -20,6 +20,7 @@ import { HomepageFeedStream } from "@/components/HomepageFeedStream";
 import { LeadDispatchCarousel } from "@/components/LeadDispatchCarousel";
 import { LocalNewsWidget } from "@/components/LocalNewsWidget";
 import { MediaCoveragePulse } from "@/components/MediaCoveragePulse";
+import { OfficialAlertsBand } from "@/components/OfficialAlertsBand";
 import {
   OpinionAnalysisBand,
   type OpinionAnalysisEntry,
@@ -31,7 +32,7 @@ import {
 } from "@/components/RegionalDivisionDesk";
 import { SourceTierBar } from "@/components/SourceTierBar";
 import { StoryRow } from "@/components/StoryRow";
-import { fetchClusters } from "@/lib/api";
+import { fetchAlerts, fetchClusters } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
 import { DIVISIONS, getDistrictById, getDivisionById } from "@/lib/geo";
 import {
@@ -341,6 +342,7 @@ export default async function LocaleFeedPage({
     editorialResult,
     opinionResult,
     featureResult,
+    alertsResult,
     ...divisionResults
   ] = isDefaultBriefing
     ? await Promise.all([
@@ -355,6 +357,7 @@ export default async function LocaleFeedPage({
         fetchClusters({ content_type: "editorial", limit: 3 }),
         fetchClusters({ content_type: "opinion", limit: 3 }),
         fetchClusters({ content_type: "feature", limit: 3 }),
+        fetchAlerts({ limit: 6 }),
         ...DIVISIONS.map((div) =>
           fetchClusters({
             division_id: div.id,
@@ -365,6 +368,7 @@ export default async function LocaleFeedPage({
       ])
     : [
         await fetchClusters(filters),
+        null,
         null,
         null,
         null,
@@ -1044,6 +1048,16 @@ export default async function LocaleFeedPage({
             <LocalNewsWidget locale={locale} />
           </aside>
         </section>
+
+        {/* 2) Official Public-Safety & Weather Alerts Band */}
+        {alertsResult?.ok && alertsResult.data.items.length > 0 && (
+          <OfficialAlertsBand
+            alerts={alertsResult.data.items}
+            totalCount={alertsResult.data.total_count}
+            locale={locale}
+            referenceNowMs={referenceNowMs}
+          />
+        )}
 
         {/* 3) Single Live Map & Verification Watch Callout Bar */}
         <section className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
