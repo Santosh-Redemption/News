@@ -138,7 +138,7 @@
     "language": "en",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": false,
+    "is_active": true,
     "adapter_config": {
       "item_xpath": "//div[contains(@class,'post-item')]",
       "title_xpath": ".//a[contains(@class,'post-title')]",
@@ -165,7 +165,7 @@
     "language": "bn",
     "poll_interval_minutes": 30,
     "rate_limit_rpm": 8,
-    "is_active": false,
+    "is_active": true,
     "adapter_config": {
       "default_district_id": "BD3026",
       "keywords_any": [
@@ -199,7 +199,7 @@
     "language": "bn",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": false,
+    "is_active": true,
     "adapter_config": {
       "max_items": 10
     },
@@ -220,7 +220,7 @@
     "language": "bn",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": false,
+    "is_active": true,
     "adapter_config": {
       "max_items": 10
     },
@@ -241,7 +241,7 @@
     "language": "bn",
     "poll_interval_minutes": 60,
     "rate_limit_rpm": 6,
-    "is_active": false,
+    "is_active": true,
     "adapter_config": {
       "max_items": 10
     },
@@ -396,5 +396,28 @@
       "verify_ssl": false
     },
     "notes": "Inactive by default: live probe returned HTTP 502 (TLS unknown authority on upstream gov.bd tunnel)."
+  },
+  {
+    "id": "news-incident-alerts",
+    "name_en": "Aparajeyo News Incident Alerts",
+    "name_bn": "অপরাজেয় সংবাদভিত্তিক জরুরি সতর্কতা",
+    "agency_en": "Aparajeyo Verified News Intelligence",
+    "agency_bn": "অপরাজেয় যাচাইকৃত সংবাদ বিশ্লেষণ",
+    "domain": "aparajeyo-news-portal.vercel.app",
+    "source_url": "https://aparajeyo-news-portal.vercel.app/bn/alerts",
+    "adapter_type": "news_derived",
+    "alert_category": "multi_hazard",
+    "priority_tier": 2,
+    "default_severity": "moderate",
+    "language": "bn",
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 60,
+    "is_active": true,
+    "adapter_config": {
+      "lookback_hours": 72,
+      "expiry_hours": 48,
+      "min_trust_score": 40.0
+    },
+    "notes": "Internal news-derived alert extractor promoting verified travel, unrest, and law-enforcement incidents from news_clusters."
   }
 ]

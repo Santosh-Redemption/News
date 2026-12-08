@@ -24,6 +24,8 @@ _VALID_CATEGORIES = {
     "power",
     "transport",
     "fact_check",
+    "unrest",
+    "law_enforcement",
     "multi_hazard",
 }
 
@@ -36,7 +38,13 @@ def test_alert_sources_json_schema_and_adapters() -> None:
     for item in items:
         assert item["id"] not in seen
         seen.add(item["id"])
-        assert item["adapter_type"] in ("cap_xml", "json_api", "rss_alert", "html_bulletin")
+        assert item["adapter_type"] in (
+            "cap_xml",
+            "json_api",
+            "rss_alert",
+            "html_bulletin",
+            "news_derived",
+        )
         adapters.add(item["adapter_type"])
         assert item["alert_category"] in _VALID_CATEGORIES
         assert item["priority_tier"] in (1, 2, 3)
@@ -47,7 +55,7 @@ def test_alert_sources_json_schema_and_adapters() -> None:
         assert isinstance(item["rate_limit_rpm"], int) and item["rate_limit_rpm"] > 0
         assert isinstance(item["is_active"], bool)
         assert isinstance(item.get("adapter_config", {}), dict)
-    assert adapters == {"cap_xml", "json_api", "rss_alert", "html_bulletin"}
+    assert adapters == {"cap_xml", "json_api", "rss_alert", "html_bulletin", "news_derived"}
     active_count = sum(1 for item in items if item["is_active"])
     inactive_count = sum(1 for item in items if not item["is_active"])
     assert active_count >= 2

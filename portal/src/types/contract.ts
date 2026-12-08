@@ -1,5 +1,5 @@
 /**
- * Aparajeyo: News <-> Map Integration Contract Types (v2.2)
+ * Aparajeyo: News <-> Map Integration Contract Types (v2.3)
  *
  * Zero-dependency TypeScript types shared across Product A (News API)
  * and Product B (Interactive Map). All JSON payloads use snake_case.
@@ -271,6 +271,8 @@ export type AlertCategory =
   | "power"
   | "transport"
   | "fact_check"
+  | "unrest"
+  | "law_enforcement"
   | "multi_hazard";
 
 export type AlertSeverity = "extreme" | "severe" | "moderate" | "minor";

@@ -153,7 +153,7 @@ class GazetteerLandmark(Base):
 
 _ALERT_CATEGORY_CHECK = (
     "alert_category IN ('weather_cyclone','flood','earthquake','agriculture',"
-    "'health','cyber','power','transport','fact_check','multi_hazard')"
+    "'health','cyber','power','transport','fact_check','unrest','law_enforcement','multi_hazard')"
 )
 
 
@@ -213,7 +213,7 @@ class AlertSource(Base):
     __tablename__ = "alert_sources"
     __table_args__ = (
         CheckConstraint(
-            "adapter_type IN ('cap_xml','json_api','rss_alert','html_bulletin')",
+            "adapter_type IN ('cap_xml','json_api','rss_alert','html_bulletin','news_derived')",
             name="ck_alert_sources_adapter_type",
         ),
         CheckConstraint(

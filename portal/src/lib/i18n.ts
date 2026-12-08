@@ -89,6 +89,8 @@ export const ALL_ALERT_CATEGORIES: readonly AlertCategory[] = [
   "power",
   "transport",
   "fact_check",
+  "unrest",
+  "law_enforcement",
   "multi_hazard",
 ] as const;
 
@@ -109,6 +111,8 @@ export const ALERT_CATEGORY_LABELS: Record<AlertCategory, { bn: string; en: stri
   power: { bn: "বিদ্যুৎ ও গ্রিড", en: "Power & Grid" },
   transport: { bn: "নৌ ও সড়ক পরিবহন", en: "Transport" },
   fact_check: { bn: "তথ্য যাচাই", en: "Fact Check" },
+  unrest: { bn: "অস্থিরতা ও অবরোধ", en: "Unrest & Protests" },
+  law_enforcement: { bn: "আইনশৃঙ্খলা ও অভিযান", en: "Law Enforcement" },
   multi_hazard: { bn: "বহু-দুর্যোগ", en: "Multi-Hazard" },
 };
 

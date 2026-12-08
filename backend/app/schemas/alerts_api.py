@@ -16,6 +16,8 @@ AlertCategory = Literal[
     "power",
     "transport",
     "fact_check",
+    "unrest",
+    "law_enforcement",
     "multi_hazard",
 ]
 

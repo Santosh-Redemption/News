@@ -28,6 +28,7 @@ from app.pipeline.alerts import (
     RawAlertItem,
     get_adapter,
 )
+from app.pipeline.alerts.news_extractor import extract_news_incident_alerts
 from app.pipeline.alerts.normalizer import (
     maybe_translate_alert_payload,
     normalize_and_geocode_alert,
@@ -220,6 +221,33 @@ async def poll_due_alert_sources(
             for source in due_sources:
                 stats["polled_sources"] += 1
                 cfg = source.adapter_config or {}
+                if source.adapter_type == "news_derived":
+                    try:
+                        async with session.begin_nested():
+                            ext_stats = await extract_news_incident_alerts(
+                                session,
+                                source_id=source.id,
+                                lookback_hours=int(cfg.get("lookback_hours", 72)),
+                                expiry_hours=int(cfg.get("expiry_hours", 48)),
+                                min_trust_score=float(cfg.get("min_trust_score", 40.0)),
+                            )
+                        stats["upserted_alerts"] += ext_stats["upserted_alerts"]
+                        stats["changed_alerts"] += ext_stats["changed_alerts"]
+                        stats["expired_alerts"] += ext_stats["expired_alerts"]
+                        source.last_polled_at = now_utc
+                        source.consecutive_failures = 0
+                        stats["succeeded_sources"] += 1
+                    except Exception as exc:
+                        logger.warning(
+                            "News-derived alert extraction failed for %s: %s",
+                            source.id,
+                            exc,
+                        )
+                        source.last_polled_at = now_utc
+                        source.consecutive_failures = int(source.consecutive_failures or 0) + 1
+                        stats["failed_sources"] += 1
+                    continue
+
                 verify_ssl = bool(cfg.get("verify_ssl", True))
                 client = clients_by_verify.get(verify_ssl)
                 if client is None:

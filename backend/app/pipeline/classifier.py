@@ -1648,11 +1648,36 @@ def detect_content_type(
     return "news"
 
 
+_TRAVEL_LEAD_ROAD_CONTEXT_RE: re.Pattern[str] = re.compile(
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:মহাস[ড়ড়]ক|স[ড়ড়]ক|সেতু|ফ্লাইওভার|এক্সপ্রেসওয়ে|হাইওয়ে)"
+        r"|\b(?:highway|road|bridge|expressway)\b"
+    ),
+    re.IGNORECASE,
+)
+
+
 def detect_travel_alert(title: str, body: str) -> bool:
-    """Return True if title/body describes a roadblock, transit disruption, or closure."""
-    clean_body = strip_article_boilerplate(body)
-    combined = normalize_bangla(f"{title}\n{clean_body}")
-    return any(pattern.search(combined) for pattern in _TRAVEL_ALERT_PATTERNS)
+    """Return True if title/lead describes a roadblock, transit disruption, or closure."""
+    title_norm = normalize_bangla(title or "")
+    if any(pattern.search(title_norm) for pattern in _TRAVEL_ALERT_PATTERNS):
+        return True
+
+    clean_body = strip_article_boilerplate(body or "")
+    lead_norm = normalize_bangla(clean_body[:260])
+    if not lead_norm:
+        return False
+
+    has_road_context = bool(
+        _TRAVEL_LEAD_ROAD_CONTEXT_RE.search(title_norm)
+        or _TRAVEL_LEAD_ROAD_CONTEXT_RE.search(lead_norm)
+    )
+    for idx, pattern in enumerate(_TRAVEL_ALERT_PATTERNS):
+        if idx == 0 and not has_road_context:
+            continue
+        if pattern.search(lead_norm):
+            return True
+    return False
 
 
 def _keyword_confidence(best_score: float, second_score: float, cap: float = 0.85) -> float:
