@@ -1579,6 +1579,7 @@ class GeoGazetteer:
         *,
         language: str = "bn",
         ner: LocationNerProtocol | None = None,
+        outlet_district_id: str | None = None,
     ) -> GeocodeResult:
         """Resolve article text to Exact, Upazila, District-wide, or National."""
         title_clean = strip_leading_dateline(normalize_bangla(title))
@@ -2052,7 +2053,21 @@ class GeoGazetteer:
                 ambiguous_upazilas=ambiguous_upazilas,
             )
 
-        # 5. National fallback (no localized place outside dateline)
+        # 5. Soft local-outlet district prior before National fallback
+        if outlet_district_id and outlet_district_id in self.districts:
+            prior_dist = self.districts[outlet_district_id]
+            return GeocodeResult(
+                location_precision="District-wide",
+                district_id=prior_dist.id,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=prior_dist.dc_coordinates,
+                extracted_district_ids=[prior_dist.id],
+                ambiguous_upazilas=ambiguous_upazilas,
+            )
+
+        # 6. National fallback (no localized place outside dateline)
         return GeocodeResult(
             location_precision="National",
             district_id=None,

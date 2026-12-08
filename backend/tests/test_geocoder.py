@@ -743,3 +743,48 @@ def test_osm_landmarks_seed_integrity_and_resolution(gazetteer: GeoGazetteer) ->
     )
     assert res_former_vc.district_id == "BD3026"
 
+
+def test_local_outlet_district_prior_fallback_only_when_no_text_place_matched(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Apply soft district prior only when no text location or foreign title matched."""
+    # 1. Generic headline with zero location mentions -> uses Tangail prior
+    res_prior = gazetteer.geocode(
+        "বাজারে নিত্যপণ্যের দাম বৃদ্ধি, ক্রেতাদের ভোগান্তি",
+        "ব্যবসায়ীরা জানিয়েছেন সরবরাহ কম থাকায় দাম বেড়েছে।",
+        language="bn",
+        outlet_district_id="BD3093",
+    )
+    assert res_prior.location_precision == "District-wide"
+    assert res_prior.district_id == "BD3093"
+    assert res_prior.extracted_district_ids == ["BD3093"]
+    assert res_prior.coordinates == gazetteer.districts["BD3093"].dc_coordinates
+
+    # 2. Explicit different district in text MUST override local outlet prior
+    res_explicit = gazetteer.geocode(
+        "সিলেটে পাহাড়ি ঢলে সড়ক প্লাবিত",
+        "সিলেট জেলার বিভিন্ন এলাকায় পানি উঠেছে।",
+        language="bn",
+        outlet_district_id="BD3093",
+    )
+    assert res_explicit.district_id == "BD6091"
+
+    # 3. Foreign-title guard MUST NOT fall back to local district prior
+    res_foreign = gazetteer.geocode(
+        "Israeli airstrikes hit southern Gaza overnight",
+        "International mediators met for talks.",
+        language="en",
+        outlet_district_id="BD3093",
+    )
+    assert res_foreign.location_precision == "National"
+    assert res_foreign.district_id is None
+
+    # 4. Unknown outlet_district_id safely falls back to National
+    res_unknown = gazetteer.geocode(
+        "বাজারে নিত্যপণ্যের দাম বৃদ্ধি, ক্রেতাদের ভোগান্তি",
+        "ব্যবসায়ীরা জানিয়েছেন সরবরাহ কম থাকায় দাম বেড়েছে।",
+        language="bn",
+        outlet_district_id="BD9999",
+    )
+    assert res_unknown.location_precision == "National"
+    assert res_unknown.district_id is None
