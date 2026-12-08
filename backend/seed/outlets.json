@@ -1,13 +1,401 @@
 [
   {
+    "id": "bbc-bangla",
+    "name_en": "BBC Bangla",
+    "name_bn": "বিবিসি বাংলা",
+    "domain": "www.bbc.com",
+    "feed_url": "https://feeds.bbci.co.uk/bengali/rss.xml",
+    "feed_type": "rss",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true,
+    "section_map": {
+      "^/bengali/sport(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/bengali/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/bengali/articles(/|$)": [
+        null,
+        null,
+        "news"
+      ]
+    }
+  },
+  {
+    "id": "bdnews24-bn",
+    "name_en": "bdnews24 Bangla",
+    "name_bn": "বিডিনিউজ২৪ বাংলা",
+    "domain": "bangla.bdnews24.com",
+    "feed_url": "https://bangla.bdnews24.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 10,
+    "rate_limit_rpm": 10,
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/(?:sport|cricket|football)(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/(?:glitz|arts)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/tech(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/(?:world|neighbour)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/(?:lifestyle|media_bn)(/|$)": [
+        null,
+        null,
+        "feature"
+      ],
+      "^/tube(/|$)": [
+        null,
+        null,
+        "news"
+      ]
+    }
+  },
+  {
+    "id": "bdnews24-en",
+    "name_en": "bdnews24.com",
+    "name_bn": "বিডিনিউজ২৪",
+    "domain": "bdnews24.com",
+    "feed_url": "https://bdnews24.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 1,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 10,
+    "rate_limit_rpm": 10,
+    "is_active": true,
+    "section_map": {
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/aviation(/|$)": [
+        "transport",
+        null,
+        "news"
+      ],
+      "^/(?:sport|cricket|football)(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/(?:entertainment|arts)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/(?:world|neighbours)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/(?:lifestyle|media-en)(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
+  },
+  {
+    "id": "bonik-barta",
+    "name_en": "Bonik Barta",
+    "name_bn": "বণিক বার্তা",
+    "domain": "bonikbarta.com",
+    "feed_url": "https://bonikbarta.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "bss-news",
+    "name_en": "BSS News",
+    "name_bn": "বাসস",
+    "domain": "www.bssnews.net",
+    "feed_url": "https://www.bssnews.net/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 1,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true,
+    "section_map": {
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/sports(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ]
+    }
+  },
+  {
+    "id": "daily-ittefaq",
+    "name_en": "Daily Ittefaq",
+    "name_bn": "দৈনিক ইত্তেফাক",
+    "domain": "www.ittefaq.com.bd",
+    "feed_url": "https://www.ittefaq.com.bd/feed/",
+    "feed_type": "rss",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "dhaka-tribune",
+    "name_en": "Dhaka Tribune",
+    "name_bn": "ঢাকা ট্রিবিউন",
+    "domain": "www.dhakatribune.com",
+    "feed_url": "https://www.dhakatribune.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 1,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true,
+    "section_map": {
+      "^/opinion/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/bangladesh/(?:politics|foreign-affairs|government-affairs|parliament)(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/bangladesh/(?:crime|court|laws-rights)(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/bangladesh/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/bangladesh/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/business(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/sport(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/(?:entertainment|showtime)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/tribune-tech(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/world(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/feature(/|$)": [
+        null,
+        null,
+        "feature"
+      ]
+    }
+  },
+  {
+    "id": "dw-bengali",
+    "name_en": "DW Bengali",
+    "name_bn": "ডয়চে ভেলে বাংলা",
+    "domain": "www.dw.com",
+    "feed_url": "https://rss.dw.com/xml/rss-ben-all",
+    "feed_type": "rss",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "jugantor",
+    "name_en": "Jugantor",
+    "name_bn": "যুগান্তর",
+    "domain": "www.jugantor.com",
+    "feed_url": "https://www.jugantor.com/news_sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "kaler-kantho",
+    "name_en": "Kaler Kantho",
+    "name_bn": "কালের কণ্ঠ",
+    "domain": "www.kalerkantho.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:kalerkantho.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 1,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
     "id": "prothom-alo",
     "name_en": "Prothom Alo",
     "name_bn": "প্রথম আলো",
     "domain": "www.prothomalo.com",
-    "feed_url": "https://www.prothomalo.com/feed/",
+    "feed_url": "https://www.prothomalo.com/stories.rss",
     "feed_type": "rss",
     "tier": 1,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
     "is_active": true,
@@ -90,61 +478,49 @@
     }
   },
   {
-    "id": "the-daily-star",
-    "name_en": "The Daily Star",
-    "name_bn": "দ্য ডেইলি স্টার",
-    "domain": "www.thedailystar.net",
-    "feed_url": "https://www.thedailystar.net/googlenews.xml",
-    "feed_type": "sitemap",
+    "id": "samakal",
+    "name_en": "Samakal",
+    "name_bn": "সমকাল",
+    "domain": "samakal.com",
+    "feed_url": "https://samakal.com/rss",
+    "feed_type": "rss",
     "tier": 1,
-    "language": "en",
-    "poll_interval_minutes": 10,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true,
     "section_map": {
-      "^/opinion/editorial(/|$)": [
-        null,
-        "opinion",
-        "editorial"
-      ],
       "^/opinion(/|$)": [
         null,
         "opinion",
         "opinion"
       ],
-      "^/news/politics(/|$)": [
+      "^/politics(/|$)": [
         "politics",
         null,
         "news"
       ],
-      "^/news/crime-justice(/|$)": [
+      "^/crime(/|$)": [
         "crime",
         null,
         "news"
       ],
-      "^/news/environment(/|$)": [
-        "weather_disaster",
+      "^/economics?(/|$)": [
+        "economy",
         null,
         "news"
       ],
-      "^/news/technology(/|$)": [
-        "other",
-        "technology",
+      "^/health(/|$)": [
+        "health",
+        null,
         "news"
       ],
-      "^/tech-startup(/|$)": [
-        "other",
-        "technology",
-        "news"
-      ],
-      "^/news/world(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/business(/|$)": [
-        "economy",
-        "business",
+      "^/education(/|$)": [
+        "education",
+        null,
         "news"
       ],
       "^/sports(/|$)": [
@@ -152,12 +528,22 @@
         "sports",
         "news"
       ],
-      "^/culture/entertainment(/|$)": [
+      "^/entertainment(/|$)": [
         "other",
         "entertainment",
         "news"
       ],
-      "^/slow-reads(/|$)": [
+      "^/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/international(/|$)": [
+        "other",
+        "international",
+        "news"
+      ],
+      "^/lifestyle(/|$)": [
         null,
         null,
         "feature"
@@ -173,6 +559,9 @@
     "feed_type": "rss",
     "tier": 1,
     "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 10,
     "rate_limit_rpm": 10,
     "is_active": true,
@@ -265,160 +654,18 @@
     }
   },
   {
-    "id": "bdnews24-en",
-    "name_en": "bdnews24.com",
-    "name_bn": "বিডিনিউজ২৪",
-    "domain": "bdnews24.com",
-    "feed_url": "https://bdnews24.com/sitemap.xml",
+    "id": "the-daily-star",
+    "name_en": "The Daily Star",
+    "name_bn": "দ্য ডেইলি স্টার",
+    "domain": "www.thedailystar.net",
+    "feed_url": "https://www.thedailystar.net/googlenews.xml",
     "feed_type": "sitemap",
     "tier": 1,
     "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 10,
-    "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/opinion(/|$)": [
-        null,
-        "opinion",
-        "opinion"
-      ],
-      "^/politics(/|$)": [
-        "politics",
-        null,
-        "news"
-      ],
-      "^/business(/|$)": [
-        "economy",
-        "business",
-        "news"
-      ],
-      "^/economy(/|$)": [
-        "economy",
-        null,
-        "news"
-      ],
-      "^/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/education(/|$)": [
-        "education",
-        null,
-        "news"
-      ],
-      "^/aviation(/|$)": [
-        "transport",
-        null,
-        "news"
-      ],
-      "^/(?:sport|cricket|football)(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/(?:entertainment|arts)(/|$)": [
-        "other",
-        "entertainment",
-        "news"
-      ],
-      "^/technology(/|$)": [
-        "other",
-        "technology",
-        "news"
-      ],
-      "^/(?:world|neighbours)(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/(?:lifestyle|media-en)(/|$)": [
-        null,
-        null,
-        "feature"
-      ]
-    }
-  },
-  {
-    "id": "bdnews24-bn",
-    "name_en": "bdnews24 Bangla",
-    "name_bn": "বিডিনিউজ২৪ বাংলা",
-    "domain": "bangla.bdnews24.com",
-    "feed_url": "https://bangla.bdnews24.com/sitemap.xml",
-    "feed_type": "sitemap",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 10,
-    "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/opinion(/|$)": [
-        null,
-        "opinion",
-        "opinion"
-      ],
-      "^/politics(/|$)": [
-        "politics",
-        null,
-        "news"
-      ],
-      "^/business(/|$)": [
-        "economy",
-        "business",
-        "news"
-      ],
-      "^/economy(/|$)": [
-        "economy",
-        null,
-        "news"
-      ],
-      "^/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/(?:sport|cricket|football)(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/(?:glitz|arts)(/|$)": [
-        "other",
-        "entertainment",
-        "news"
-      ],
-      "^/tech(/|$)": [
-        "other",
-        "technology",
-        "news"
-      ],
-      "^/(?:world|neighbour)(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/(?:lifestyle|media_bn)(/|$)": [
-        null,
-        null,
-        "feature"
-      ],
-      "^/tube(/|$)": [
-        null,
-        null,
-        "news"
-      ]
-    }
-  },
-  {
-    "id": "dhaka-tribune",
-    "name_en": "Dhaka Tribune",
-    "name_bn": "ঢাকা ট্রিবিউন",
-    "domain": "www.dhakatribune.com",
-    "feed_url": "https://www.dhakatribune.com/sitemap.xml",
-    "feed_type": "sitemap",
-    "tier": 1,
-    "language": "en",
-    "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true,
     "section_map": {
@@ -432,24 +679,34 @@
         "opinion",
         "opinion"
       ],
-      "^/bangladesh/(?:politics|foreign-affairs|government-affairs|parliament)(/|$)": [
+      "^/news/politics(/|$)": [
         "politics",
         null,
         "news"
       ],
-      "^/bangladesh/(?:crime|court|laws-rights)(/|$)": [
+      "^/news/crime-justice(/|$)": [
         "crime",
         null,
         "news"
       ],
-      "^/bangladesh/health(/|$)": [
-        "health",
+      "^/news/environment(/|$)": [
+        "weather_disaster",
         null,
         "news"
       ],
-      "^/bangladesh/education(/|$)": [
-        "education",
-        null,
+      "^/news/technology(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/tech-startup(/|$)": [
+        "other",
+        "technology",
+        "news"
+      ],
+      "^/news/world(/|$)": [
+        "other",
+        "international",
         "news"
       ],
       "^/business(/|$)": [
@@ -457,410 +714,69 @@
         "business",
         "news"
       ],
-      "^/sport(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/(?:entertainment|showtime)(/|$)": [
-        "other",
-        "entertainment",
-        "news"
-      ],
-      "^/tribune-tech(/|$)": [
-        "other",
-        "technology",
-        "news"
-      ],
-      "^/world(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/feature(/|$)": [
-        null,
-        null,
-        "feature"
-      ]
-    }
-  },
-  {
-    "id": "jugantor",
-    "name_en": "Jugantor",
-    "name_bn": "যুগান্তর",
-    "domain": "www.jugantor.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:jugantor.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true
-  },
-  {
-    "id": "daily-ittefaq",
-    "name_en": "Daily Ittefaq",
-    "name_bn": "দৈনিক ইত্তেফাক",
-    "domain": "www.ittefaq.com.bd",
-    "feed_url": "https://www.ittefaq.com.bd/feed/",
-    "feed_type": "rss",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true
-  },
-  {
-    "id": "samakal",
-    "name_en": "Samakal",
-    "name_bn": "সমকাল",
-    "domain": "samakal.com",
-    "feed_url": "https://samakal.com/rss",
-    "feed_type": "rss",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/opinion(/|$)": [
-        null,
-        "opinion",
-        "opinion"
-      ],
-      "^/politics(/|$)": [
-        "politics",
-        null,
-        "news"
-      ],
-      "^/crime(/|$)": [
-        "crime",
-        null,
-        "news"
-      ],
-      "^/economics?(/|$)": [
-        "economy",
-        null,
-        "news"
-      ],
-      "^/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/education(/|$)": [
-        "education",
-        null,
-        "news"
-      ],
       "^/sports(/|$)": [
         "other",
         "sports",
         "news"
       ],
-      "^/entertainment(/|$)": [
+      "^/culture/entertainment(/|$)": [
         "other",
         "entertainment",
         "news"
       ],
-      "^/technology(/|$)": [
-        "other",
-        "technology",
-        "news"
-      ],
-      "^/international(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/lifestyle(/|$)": [
+      "^/slow-reads(/|$)": [
         null,
         null,
         "feature"
       ]
     }
-  },
-  {
-    "id": "kaler-kantho",
-    "name_en": "Kaler Kantho",
-    "name_bn": "কালের কণ্ঠ",
-    "domain": "www.kalerkantho.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:kalerkantho.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true
   },
   {
     "id": "the-financial-express",
     "name_en": "The Financial Express",
     "name_bn": "দ্য ফিন্যান্সিয়াল এক্সপ্রেস",
     "domain": "thefinancialexpress.com.bd",
-    "feed_url": "https://news.google.com/rss/search?q=site:thefinancialexpress.com.bd+when:2d&hl=en&gl=BD&ceid=BD:en",
-    "feed_type": "gnews_rss",
+    "feed_url": "https://thefinancialexpress.com.bd/sitemap.xml",
+    "feed_type": "sitemap",
     "tier": 1,
     "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true
-  },
-  {
-    "id": "bbc-bangla",
-    "name_en": "BBC Bangla",
-    "name_bn": "বিবিসি বাংলা",
-    "domain": "www.bbc.com",
-    "feed_url": "https://feeds.bbci.co.uk/bengali/rss.xml",
-    "feed_type": "rss",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/bengali/sport(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/bengali/international(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/bengali/articles(/|$)": [
-        null,
-        null,
-        "news"
-      ]
-    }
-  },
-  {
-    "id": "bss-news",
-    "name_en": "BSS News",
-    "name_bn": "বাসস",
-    "domain": "www.bssnews.net",
-    "feed_url": "https://www.bssnews.net/rss/rss.xml",
-    "feed_type": "rss",
-    "tier": 1,
-    "language": "en",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/business(/|$)": [
-        "economy",
-        "business",
-        "news"
-      ],
-      "^/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/education(/|$)": [
-        "education",
-        null,
-        "news"
-      ],
-      "^/sports(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/international(/|$)": [
-        "other",
-        "international",
-        "news"
-      ]
-    }
   },
   {
     "id": "unb",
     "name_en": "UNB",
     "name_bn": "ইউএনবি",
     "domain": "unb.com.bd",
-    "feed_url": "https://news.google.com/rss/search?q=site:unb.com.bd+when:2d&hl=en&gl=BD&ceid=BD:en",
+    "feed_url": "https://news.google.com/rss/search?q=site:unb.com.bd+when:3d&hl=en-US&gl=BD&ceid=BD:en",
     "feed_type": "gnews_rss",
     "tier": 1,
     "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true
   },
   {
-    "id": "bonik-barta",
-    "name_en": "Bonik Barta",
-    "name_bn": "বণিক বার্তা",
-    "domain": "bonikbarta.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:bonikbarta.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
-    "tier": 1,
-    "language": "bn",
-    "poll_interval_minutes": 20,
-    "rate_limit_rpm": 8,
-    "is_active": true
-  },
-  {
-    "id": "new-age",
-    "name_en": "New Age",
-    "name_bn": "নিউ এজ",
-    "domain": "www.newagebd.net",
-    "feed_url": "https://www.newagebd.net/sitemap.xml",
-    "feed_type": "sitemap",
-    "tier": 2,
-    "language": "en",
-    "poll_interval_minutes": 20,
-    "rate_limit_rpm": 8,
-    "is_active": true,
-    "section_map": {
-      "^/post/editorial(/|$)": [
-        null,
-        "opinion",
-        "editorial"
-      ],
-      "^/post/opinion(/|$)": [
-        null,
-        "opinion",
-        "opinion"
-      ],
-      "^/post/politics(/|$)": [
-        "politics",
-        null,
-        "news"
-      ],
-      "^/post/law-order(/|$)": [
-        "crime",
-        null,
-        "news"
-      ],
-      "^/post/(?:banking|apparel|business-miscellany)(/|$)": [
-        "economy",
-        "business",
-        "news"
-      ],
-      "^/post/economy(/|$)": [
-        "economy",
-        null,
-        "news"
-      ],
-      "^/post/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/post/education(/|$)": [
-        "education",
-        null,
-        "news"
-      ],
-      "^/post/(?:cricket|football|sports|fifa-world-cup-\\d+)(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/post/(?:entertainment|literature)(/|$)": [
-        "other",
-        "entertainment",
-        "news"
-      ],
-      "^/post/(?:asia|south-asia|middle-east|europe|africa|north-america|latin-america|foreign-affairs|international)(/|$)": [
-        "other",
-        "international",
-        "news"
-      ]
-    }
-  },
-  {
-    "id": "somoy-news",
-    "name_en": "Somoy News",
-    "name_bn": "সময় নিউজ",
-    "domain": "www.somoynews.tv",
-    "feed_url": "https://news.google.com/rss/search?q=site:somoynews.tv+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
-    "tier": 2,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true
-  },
-  {
-    "id": "jagonews24",
-    "name_en": "Jago News 24",
-    "name_bn": "জাগো নিউজ ২৪",
-    "domain": "www.jagonews24.com",
-    "feed_url": "https://www.jagonews24.com/rss/rss.xml",
+    "id": "ajker-patrika",
+    "name_en": "Ajker Patrika",
+    "name_bn": "আজকের পত্রিকা",
+    "domain": "www.ajkerpatrika.com",
+    "feed_url": "https://www.ajkerpatrika.com/feed",
     "feed_type": "rss",
     "tier": 2,
     "language": "bn",
-    "poll_interval_minutes": 20,
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/opinion(/|$)": [
-        null,
-        "opinion",
-        "opinion"
-      ],
-      "^/politics(/|$)": [
-        "politics",
-        null,
-        "news"
-      ],
-      "^/law-courts(/|$)": [
-        "crime",
-        null,
-        "news"
-      ],
-      "^/economy(/|$)": [
-        "economy",
-        null,
-        "news"
-      ],
-      "^/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/education(/|$)": [
-        "education",
-        null,
-        "news"
-      ],
-      "^/sports(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/entertainment(/|$)": [
-        "other",
-        "entertainment",
-        "news"
-      ],
-      "^/international(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/feature(/|$)": [
-        null,
-        null,
-        "feature"
-      ]
-    }
-  },
-  {
-    "id": "sylhetview24",
-    "name_en": "SylhetView24",
-    "name_bn": "সিলেটভিউ২৪",
-    "domain": "www.sylhetview24.news",
-    "feed_url": "https://news.google.com/rss/search?q=site:sylhetview24.news+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
-    "tier": 2,
-    "language": "bn",
-    "poll_interval_minutes": 30,
-    "rate_limit_rpm": 8,
     "is_active": true
   },
   {
@@ -872,6 +788,9 @@
     "feed_type": "rss",
     "tier": 2,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true,
@@ -934,15 +853,130 @@
     }
   },
   {
+    "id": "banglanews24",
+    "name_en": "Banglanews24",
+    "name_bn": "Banglanews24",
+    "domain": "banglanews24.com",
+    "feed_url": "https://banglanews24.com/rss.xml",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "barta-24",
+    "name_en": "Barta 24",
+    "name_bn": "বার্তা২৪",
+    "domain": "barta24.com",
+    "feed_url": "https://barta24.com/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
     "id": "bd-pratidin",
     "name_en": "Bangladesh Pratidin",
     "name_bn": "বাংলাদেশ প্রতিদিন",
     "domain": "www.bd-pratidin.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:bd-pratidin.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_url": "https://news.google.com/rss/search?q=site:bd-pratidin.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
     "feed_type": "gnews_rss",
     "tier": 2,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 20,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "daily-amader-shomoy",
+    "name_en": "Daily Amader Shomoy",
+    "name_bn": "দৈনিক আমাদের সময়",
+    "domain": "dainikamadershomoy.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dainikamadershomoy.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "daily-amar-desh",
+    "name_en": "Daily Amar Desh",
+    "name_bn": "দৈনিক আমার দেশ",
+    "domain": "www.dailyamardesh.com",
+    "feed_url": "https://www.dailyamardesh.com/feed",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "daily-inqilab",
+    "name_en": "Daily Inqilab",
+    "name_bn": "দৈনিক ইনকিলাব",
+    "domain": "dailyinqilab.com",
+    "feed_url": "https://dailyinqilab.com/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "daily-janakantha",
+    "name_en": "Daily Janakantha",
+    "name_bn": "দৈনিক জনকণ্ঠ",
+    "domain": "www.dailyjanakantha.com",
+    "feed_url": "https://www.dailyjanakantha.com/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "daily-share-biz",
+    "name_en": "Daily Share Biz",
+    "name_bn": "শেয়ার বিজ",
+    "domain": "www.sharebiz.net",
+    "feed_url": "https://www.sharebiz.net/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true
   },
@@ -951,102 +985,46 @@
     "name_en": "Daily Sun",
     "name_bn": "ডেইলি সান",
     "domain": "www.daily-sun.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:daily-sun.com+when:2d&hl=en&gl=BD&ceid=BD:en",
+    "feed_url": "https://news.google.com/rss/search?q=site:daily-sun.com+when:3d&hl=en-US&gl=BD&ceid=BD:en",
     "feed_type": "gnews_rss",
     "tier": 2,
     "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 10,
     "is_active": true
   },
   {
-    "id": "jamuna-tv",
-    "name_en": "Jamuna TV",
-    "name_bn": "যমুনা টিভি",
-    "domain": "jamuna.tv",
-    "feed_url": "https://www.jamuna.tv/news_sitemap.xml",
-    "feed_type": "sitemap",
-    "tier": 2,
-    "language": "bn",
-    "poll_interval_minutes": 15,
-    "rate_limit_rpm": 10,
-    "is_active": true,
-    "section_map": {
-      "^/politics(/|$)": [
-        "politics",
-        null,
-        "news"
-      ],
-      "^/crime(/|$)": [
-        "crime",
-        null,
-        "news"
-      ],
-      "^/economy(/|$)": [
-        "economy",
-        null,
-        "news"
-      ],
-      "^/health(/|$)": [
-        "health",
-        null,
-        "news"
-      ],
-      "^/education(/|$)": [
-        "education",
-        null,
-        "news"
-      ],
-      "^/sports(/|$)": [
-        "other",
-        "sports",
-        "news"
-      ],
-      "^/entertainment(/|$)": [
-        "other",
-        "entertainment",
-        "news"
-      ],
-      "^/(?:information-technology|tech)(/|$)": [
-        "other",
-        "technology",
-        "news"
-      ],
-      "^/international(/|$)": [
-        "other",
-        "international",
-        "news"
-      ],
-      "^/lifestyle(/|$)": [
-        null,
-        null,
-        "feature"
-      ]
-    }
-  },
-  {
-    "id": "channel-i",
-    "name_en": "Channel i Online",
-    "name_bn": "চ্যানেল আই অনলাইন",
-    "domain": "www.channelionline.com",
-    "feed_url": "https://www.channelionline.com/rss.xml",
+    "id": "desh-rupantor",
+    "name_en": "Desh Rupantor",
+    "name_bn": "দেশ রূপান্তর",
+    "domain": "www.deshrupantor.com",
+    "feed_url": "https://www.deshrupantor.com/feed/",
     "feed_type": "rss",
     "tier": 2,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 10,
     "is_active": true
   },
   {
-    "id": "ekattor-tv",
-    "name_en": "Ekattor TV",
-    "name_bn": "একাত্তর টিভি",
-    "domain": "ekattor.tv",
-    "feed_url": "https://ekattor.tv/sitemap.php",
-    "feed_type": "sitemap",
+    "id": "dhaka-mail",
+    "name_en": "Dhaka Mail",
+    "name_bn": "ঢাকা মেইল",
+    "domain": "dhakamail.com",
+    "feed_url": "https://dhakamail.com/rss/rss.xml",
+    "feed_type": "rss",
     "tier": 2,
     "language": "bn",
-    "poll_interval_minutes": 20,
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true
   },
@@ -1059,6 +1037,9 @@
     "feed_type": "rss",
     "tier": 2,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 15,
     "rate_limit_rpm": 10,
     "is_active": true,
@@ -1126,42 +1107,19 @@
     }
   },
   {
-    "id": "desh-rupantor",
-    "name_en": "Desh Rupantor",
-    "name_bn": "দেশ রূপান্তর",
-    "domain": "www.deshrupantor.com",
-    "feed_url": "https://www.deshrupantor.com/feed/",
+    "id": "jagonews24",
+    "name_en": "Jago News 24",
+    "name_bn": "জাগো নিউজ ২৪",
+    "domain": "www.jagonews24.com",
+    "feed_url": "https://www.jagonews24.com/rss/rss.xml",
     "feed_type": "rss",
     "tier": 2,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 10,
-    "is_active": true
-  },
-  {
-    "id": "naya-diganta",
-    "name_en": "Naya Diganta",
-    "name_bn": "নয়া দিগন্ত",
-    "domain": "www.dailynayadiganta.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:dailynayadiganta.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
-    "feed_type": "gnews_rss",
-    "tier": 2,
-    "language": "bn",
-    "poll_interval_minutes": 20,
-    "rate_limit_rpm": 10,
-    "is_active": true
-  },
-  {
-    "id": "risingbd",
-    "name_en": "RisingBD",
-    "name_bn": "রাইজিংবিডি",
-    "domain": "www.risingbd.com",
-    "feed_url": "https://www.risingbd.com/sitemap/news-sitemap.xml",
-    "feed_type": "sitemap",
-    "tier": 3,
-    "language": "bn",
-    "poll_interval_minutes": 30,
-    "rate_limit_rpm": 8,
     "is_active": true,
     "section_map": {
       "^/opinion(/|$)": [
@@ -1174,12 +1132,12 @@
         null,
         "news"
       ],
-      "^/law-crime(/|$)": [
+      "^/law-courts(/|$)": [
         "crime",
         null,
         "news"
       ],
-      "^/(?:economy|business)(/|$)": [
+      "^/economy(/|$)": [
         "economy",
         null,
         "news"
@@ -1189,13 +1147,8 @@
         null,
         "news"
       ],
-      "^/(?:education|campus)(/|$)": [
+      "^/education(/|$)": [
         "education",
-        null,
-        "news"
-      ],
-      "^/environment(/|$)": [
-        "weather_disaster",
         null,
         "news"
       ],
@@ -1209,12 +1162,12 @@
         "entertainment",
         "news"
       ],
-      "^/(?:international|abroad)(/|$)": [
+      "^/international(/|$)": [
         "other",
         "international",
         "news"
       ],
-      "^/(?:feature|photo-feature|lifestyle)(/|$)": [
+      "^/feature(/|$)": [
         null,
         null,
         "feature"
@@ -1222,14 +1175,298 @@
     }
   },
   {
+    "id": "naya-diganta",
+    "name_en": "Naya Diganta",
+    "name_bn": "নয়া দিগন্ত",
+    "domain": "dailynayadiganta.com",
+    "feed_url": "https://dailynayadiganta.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "new-age",
+    "name_en": "New Age",
+    "name_bn": "নিউ এজ",
+    "domain": "www.newagebd.net",
+    "feed_url": "https://www.newagebd.net/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 2,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true,
+    "section_map": {
+      "^/post/editorial(/|$)": [
+        null,
+        "opinion",
+        "editorial"
+      ],
+      "^/post/opinion(/|$)": [
+        null,
+        "opinion",
+        "opinion"
+      ],
+      "^/post/politics(/|$)": [
+        "politics",
+        null,
+        "news"
+      ],
+      "^/post/law-order(/|$)": [
+        "crime",
+        null,
+        "news"
+      ],
+      "^/post/(?:banking|apparel|business-miscellany)(/|$)": [
+        "economy",
+        "business",
+        "news"
+      ],
+      "^/post/economy(/|$)": [
+        "economy",
+        null,
+        "news"
+      ],
+      "^/post/health(/|$)": [
+        "health",
+        null,
+        "news"
+      ],
+      "^/post/education(/|$)": [
+        "education",
+        null,
+        "news"
+      ],
+      "^/post/(?:cricket|football|sports|fifa-world-cup-\\d+)(/|$)": [
+        "other",
+        "sports",
+        "news"
+      ],
+      "^/post/(?:entertainment|literature)(/|$)": [
+        "other",
+        "entertainment",
+        "news"
+      ],
+      "^/post/(?:asia|south-asia|middle-east|europe|africa|north-america|latin-america|foreign-affairs|international)(/|$)": [
+        "other",
+        "international",
+        "news"
+      ]
+    }
+  },
+  {
+    "id": "protidiner-bangladesh",
+    "name_en": "Protidiner Bangladesh",
+    "name_bn": "প্রতিদিনের বাংলাদেশ",
+    "domain": "protidinerbangladesh.com",
+    "feed_url": "https://protidinerbangladesh.com/news_sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "sara-bangla",
+    "name_en": "Sara Bangla",
+    "name_bn": "Sara Bangla",
+    "domain": "sarabangla.net",
+    "feed_url": "https://sarabangla.net/feed/",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "the-daily-observer",
+    "name_en": "The Daily Observer",
+    "name_bn": "The Daily Observer",
+    "domain": "observerbd.com",
+    "feed_url": "https://observerbd.com/rss",
+    "feed_type": "rss",
+    "tier": 2,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 15,
+    "rate_limit_rpm": 10,
+    "is_active": true
+  },
+  {
+    "id": "alokito-bangladesh",
+    "name_en": "Alokito Bangladesh",
+    "name_bn": "আলোকিত বাংলাদেশ",
+    "domain": "alokitobangladesh.com",
+    "feed_url": "https://alokitobangladesh.com/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "bangladesh-post",
+    "name_en": "Bangladesh Post",
+    "name_bn": "Bangladesh Post",
+    "domain": "bangladeshpost.net",
+    "feed_url": "https://news.google.com/rss/search?q=site:bangladeshpost.net+when:3d&hl=en-US&gl=BD&ceid=BD:en",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "daily-bhorer-kagoj",
+    "name_en": "Daily Bhorer Kagoj",
+    "name_bn": "ভোরের কাগজ",
+    "domain": "www.bhorerkagoj.net",
+    "feed_url": "https://www.bhorerkagoj.net/news_sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "daily-dinkal",
+    "name_en": "Daily Dinkal",
+    "name_bn": "দৈনিক দিনকাল",
+    "domain": "dinkaldigital.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dinkaldigital.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "daily-manobkantha",
+    "name_en": "Daily Manobkantha",
+    "name_bn": "দৈনিক মানবকণ্ঠ",
+    "domain": "manobkantha.com.bd",
+    "feed_url": "https://manobkantha.com.bd/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "daily-shomoyer-alo",
+    "name_en": "Daily Shomoyer Alo",
+    "name_bn": "দৈনিক সময়ের আলো",
+    "domain": "shomoyeralo.com",
+    "feed_url": "https://shomoyeralo.com/rss",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "dainik-bangla",
+    "name_en": "Dainik Bangla",
+    "name_bn": "দৈনিক বাংলা",
+    "domain": "dainikbangla.com.bd",
+    "feed_url": "https://dainikbangla.com.bd/news-sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "dhaka-times-24",
+    "name_en": "Dhaka Times 24",
+    "name_bn": "Dhaka Times 24",
+    "domain": "dhakatimes24.com",
+    "feed_url": "https://dhakatimes24.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
     "id": "kalbela",
     "name_en": "Kalbela",
     "name_bn": "কালবেলা",
     "domain": "www.kalbela.com",
-    "feed_url": "https://news.google.com/rss/search?q=site:kalbela.com+when:2d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_url": "https://news.google.com/rss/search?q=site:kalbela.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
     "feed_type": "gnews_rss",
     "tier": 3,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "khaborer-kagoj",
+    "name_en": "Khaborer Kagoj",
+    "name_bn": "খবরের কাগজ",
+    "domain": "khaborerkagoj.com",
+    "feed_url": "https://khaborerkagoj.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
     "is_active": true
@@ -1243,8 +1480,1419 @@
     "feed_type": "sitemap",
     "tier": 3,
     "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
     "poll_interval_minutes": 20,
     "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "newsg24",
+    "name_en": "Newsg24",
+    "name_bn": "Newsg24",
+    "domain": "newsg24.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:newsg24.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "protidiner-sangbad",
+    "name_en": "Protidiner Sangbad",
+    "name_bn": "প্রতিদিনের সংবাদ",
+    "domain": "www.protidinersangbad.com",
+    "feed_url": "https://www.protidinersangbad.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "rupali-bangladesh",
+    "name_en": "Rupali Bangladesh",
+    "name_bn": "রূপালী বাংলাদেশ",
+    "domain": "www.rupalibangladesh.com",
+    "feed_url": "https://www.rupalibangladesh.com/rss/rss.xml",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "the-asian-age",
+    "name_en": "The Asian Age",
+    "name_bn": "The Asian Age",
+    "domain": "dailyasianage.com",
+    "feed_url": "https://dailyasianage.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "the-bangladesh-today",
+    "name_en": "The Bangladesh Today",
+    "name_bn": "The Bangladesh Today",
+    "domain": "thebangladeshtoday.com",
+    "feed_url": "https://thebangladeshtoday.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "the-new-nation",
+    "name_en": "The New Nation",
+    "name_bn": "The New Nation",
+    "domain": "dailynewnation.com",
+    "feed_url": "https://dailynewnation.com/news-sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "en",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "the-sangbad",
+    "name_en": "The Sangbad",
+    "name_bn": "দৈনিক সংবাদ",
+    "domain": "sangbad.net",
+    "feed_url": "https://sangbad.net/rss.xml",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "national",
+    "district_id": null,
+    "division_id": null,
+    "poll_interval_minutes": 20,
+    "rate_limit_rpm": 8,
+    "is_active": true
+  },
+  {
+    "id": "barguna-news-24",
+    "name_en": "Barguna News 24",
+    "name_bn": "Barguna News 24",
+    "domain": "bargunanews24.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:bargunanews24.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1004",
+    "division_id": "BD10",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "amader-barisal",
+    "name_en": "Amader Barisal",
+    "name_bn": "Amader Barisal",
+    "domain": "amaderbarisal.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:amaderbarisal.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1006",
+    "division_id": "BD10",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "barisal-news",
+    "name_en": "Barisal News",
+    "name_bn": "Barisal News",
+    "domain": "barisalnews.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:barisalnews.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1006",
+    "division_id": "BD10",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "barishal-times",
+    "name_en": "Barishal Times",
+    "name_bn": "Barishal Times",
+    "domain": "barishaltimes.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:barishaltimes.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1006",
+    "division_id": "BD10",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-ajker-barishal",
+    "name_en": "Dainik Ajker Barishal",
+    "name_bn": "Dainik Ajker Barishal",
+    "domain": "ajkerbarisal.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:ajkerbarisal.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1006",
+    "division_id": "BD10",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-barishal-protidin",
+    "name_en": "Dainik Barishal Protidin",
+    "name_bn": "Dainik Barishal Protidin",
+    "domain": "barisalprotidin.com",
+    "feed_url": "https://barisalprotidin.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1006",
+    "division_id": "BD10",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-matobad",
+    "name_en": "Dainik Matobad",
+    "name_bn": "Dainik Matobad",
+    "domain": "dailymatobad.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dailymatobad.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1006",
+    "division_id": "BD10",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-pirojpurer-kotha",
+    "name_en": "Dainik Pirojpurer Kotha",
+    "name_bn": "Dainik Pirojpurer Kotha",
+    "domain": "pirojpurerkatha.com",
+    "feed_url": "https://pirojpurerkatha.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1079",
+    "division_id": "BD10",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "patrika71",
+    "name_en": "Patrika71",
+    "name_bn": "Patrika71",
+    "domain": "patrika71.com",
+    "feed_url": "https://patrika71.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD1079",
+    "division_id": "BD10",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "chandpur-times",
+    "name_en": "Chandpur Times",
+    "name_bn": "Chandpur Times",
+    "domain": "chandpurtimes.com",
+    "feed_url": "https://chandpurtimes.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2013",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "beer-chattagram-mancha",
+    "name_en": "Beer Chattagram Mancha",
+    "name_bn": "Beer Chattagram Mancha",
+    "domain": "ctgmancha.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:ctgmancha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "ctg-times",
+    "name_en": "Ctg Times",
+    "name_bn": "Ctg Times",
+    "domain": "ctgtimes.com",
+    "feed_url": "https://ctgtimes.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-azadi",
+    "name_en": "Dainik Azadi",
+    "name_bn": "Dainik Azadi",
+    "domain": "dainikazadi.net",
+    "feed_url": "https://dainikazadi.net/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-purbodesh",
+    "name_en": "Dainik Purbodesh",
+    "name_bn": "Dainik Purbodesh",
+    "domain": "dainikpurbodesh.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dainikpurbodesh.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-purbokone",
+    "name_en": "Dainik Purbokone",
+    "name_bn": "Dainik Purbokone",
+    "domain": "dainikpurbokone.net",
+    "feed_url": "https://dainikpurbokone.net/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "ekushey-patrika",
+    "name_en": "Ekushey Patrika",
+    "name_bn": "Ekushey Patrika",
+    "domain": "www.ekusheypatrika.com",
+    "feed_url": "https://www.ekusheypatrika.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "suprobhat-bangladesh",
+    "name_en": "Suprobhat Bangladesh",
+    "name_bn": "Suprobhat Bangladesh",
+    "domain": "suprobhat.com",
+    "feed_url": "https://suprobhat.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2015",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-amader-comilla",
+    "name_en": "Daily Amader Comilla",
+    "name_bn": "Daily Amader Comilla",
+    "domain": "dailyamadercomilla.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dailyamadercomilla.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2019",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-comillar-kagoj",
+    "name_en": "Dainik Comillar Kagoj",
+    "name_bn": "Dainik Comillar Kagoj",
+    "domain": "comillarkagoj.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:comillarkagoj.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2019",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainandin",
+    "name_en": "Dainandin",
+    "name_bn": "Dainandin",
+    "domain": "dainandincox.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dainandincox.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2022",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-cox-s-bazar",
+    "name_en": "Dainik Cox's Bazar",
+    "name_bn": "Dainik Cox's Bazar",
+    "domain": "dainikcoxsbazar.com",
+    "feed_url": "https://dainikcoxsbazar.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2022",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-star-line",
+    "name_en": "Daily Star Line",
+    "name_bn": "Daily Star Line",
+    "domain": "dailystarline.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dailystarline.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2030",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "chaloman-noakhali",
+    "name_en": "Chaloman Noakhali",
+    "name_bn": "Chaloman Noakhali",
+    "domain": "chalomannoakhali.com",
+    "feed_url": "https://chalomannoakhali.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2075",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "noakhali-web",
+    "name_en": "Noakhali Web",
+    "name_bn": "Noakhali Web",
+    "domain": "noakhaliweb.com.bd",
+    "feed_url": "https://news.google.com/rss/search?q=site:noakhaliweb.com.bd+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2075",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-rangamati",
+    "name_en": "Dainik Rangamati",
+    "name_bn": "Dainik Rangamati",
+    "domain": "dailyrangamati.com",
+    "feed_url": "https://dailyrangamati.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2084",
+    "division_id": "BD20",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "pahar-barta",
+    "name_en": "Pahar Barta",
+    "name_bn": "Pahar Barta",
+    "domain": "paharbarta.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:paharbarta.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2084",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "parbatta-news",
+    "name_en": "Parbatta News",
+    "name_bn": "Parbatta News",
+    "domain": "parbattanews.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:parbattanews.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD2084",
+    "division_id": "BD20",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-kumar",
+    "name_en": "Dainik Kumar",
+    "name_bn": "Dainik Kumar",
+    "domain": "doinikkumar.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:doinikkumar.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3029",
+    "division_id": "BD30",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-somoyer-protyasha",
+    "name_en": "Dainik Somoyer Protyasha",
+    "name_bn": "Dainik Somoyer Protyasha",
+    "domain": "somoyerprotyasha.com",
+    "feed_url": "https://somoyerprotyasha.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3029",
+    "division_id": "BD30",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "faridpur-protidin",
+    "name_en": "Faridpur Protidin",
+    "name_bn": "Faridpur Protidin",
+    "domain": "faridpurprotidin.com",
+    "feed_url": "https://faridpurprotidin.com/sitemap_index.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3029",
+    "division_id": "BD30",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-shatabdir-kantha",
+    "name_en": "Dainik Shatabdir Kantha",
+    "name_bn": "Dainik Shatabdir Kantha",
+    "domain": "shatabdirkantha.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:shatabdirkantha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3048",
+    "division_id": "BD30",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-juger-chinta",
+    "name_en": "Dainik Juger Chinta",
+    "name_bn": "Dainik Juger Chinta",
+    "domain": "www.jugerchinta.news",
+    "feed_url": "https://www.jugerchinta.news/news_sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3067",
+    "division_id": "BD30",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "shariatpur-times",
+    "name_en": "Shariatpur Times",
+    "name_bn": "Shariatpur Times",
+    "domain": "shariatpurtimes.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:shariatpurtimes.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3086",
+    "division_id": "BD30",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-majlumer-kantha",
+    "name_en": "Dainik Majlumer Kantha",
+    "name_bn": "Dainik Majlumer Kantha",
+    "domain": "www.mozlumerkontha.com",
+    "feed_url": "https://www.mozlumerkontha.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3093",
+    "division_id": "BD30",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-tangail-pratidin",
+    "name_en": "Dainik Tangail Pratidin",
+    "name_bn": "Dainik Tangail Pratidin",
+    "domain": "tangailpratidin.com",
+    "feed_url": "https://tangailpratidin.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3093",
+    "division_id": "BD30",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-tangail-somoy",
+    "name_en": "Dainik Tangail Somoy",
+    "name_bn": "Dainik Tangail Somoy",
+    "domain": "tangailsomoy.com",
+    "feed_url": "https://tangailsomoy.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD3093",
+    "division_id": "BD30",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-mathabhanga",
+    "name_en": "Dainik Mathabhanga",
+    "name_bn": "Dainik Mathabhanga",
+    "domain": "mathabhanga.com",
+    "feed_url": "https://mathabhanga.com/rss.xml",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4018",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-gramer-kagoj",
+    "name_en": "Dainik Gramer Kagoj",
+    "name_bn": "Dainik Gramer Kagoj",
+    "domain": "www.gramerkagoj.com",
+    "feed_url": "https://www.gramerkagoj.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4041",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-anirvan",
+    "name_en": "Dainik Anirvan",
+    "name_bn": "Dainik Anirvan",
+    "domain": "dailyanirvan.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dailyanirvan.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4047",
+    "division_id": "BD40",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-khulna-gazette",
+    "name_en": "Dainik Khulna Gazette",
+    "name_bn": "Dainik Khulna Gazette",
+    "domain": "khulnagazette.com",
+    "feed_url": "https://khulnagazette.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4047",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-khulnanchal",
+    "name_en": "Dainik Khulnanchal",
+    "name_bn": "Dainik Khulnanchal",
+    "domain": "khulnanchal.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:khulnanchal.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4047",
+    "division_id": "BD40",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-probaha",
+    "name_en": "Dainik Probaha",
+    "name_bn": "Dainik Probaha",
+    "domain": "dailyprobaha.com.bd",
+    "feed_url": "https://dailyprobaha.com.bd/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4047",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-purbanchal",
+    "name_en": "Dainik Purbanchal",
+    "name_bn": "Dainik Purbanchal",
+    "domain": "purbanchal.com",
+    "feed_url": "https://purbanchal.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4047",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "khulna-news",
+    "name_en": "Khulna News",
+    "name_bn": "Khulna News",
+    "domain": "khulnanews.com",
+    "feed_url": "https://khulnanews.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4047",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-desh-tathya",
+    "name_en": "Dainik Desh Tathya",
+    "name_bn": "Dainik Desh Tathya",
+    "domain": "dailydeshtottoh.com",
+    "feed_url": "https://dailydeshtottoh.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4050",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "narail-kantho",
+    "name_en": "Narail Kantho",
+    "name_bn": "Narail Kantho",
+    "domain": "narailkantho.com",
+    "feed_url": "https://narailkantho.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4065",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-patradoot",
+    "name_en": "Daily Patradoot",
+    "name_bn": "Daily Patradoot",
+    "domain": "patradoot.net",
+    "feed_url": "https://patradoot.net/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4087",
+    "division_id": "BD40",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-ajker-jamalpur",
+    "name_en": "Dainik Ajker Jamalpur",
+    "name_bn": "Dainik Ajker Jamalpur",
+    "domain": "ajkerjamalpur.com",
+    "feed_url": "https://ajkerjamalpur.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4539",
+    "division_id": "BD45",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-mymensingh",
+    "name_en": "Daily Mymensingh",
+    "name_bn": "Daily Mymensingh",
+    "domain": "dailymymensingh.com",
+    "feed_url": "https://dailymymensingh.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4561",
+    "division_id": "BD45",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "mymensingh-pratidin",
+    "name_en": "Mymensingh Pratidin",
+    "name_bn": "Mymensingh Pratidin",
+    "domain": "mymensinghpratidin.com",
+    "feed_url": "https://mymensinghpratidin.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4561",
+    "division_id": "BD45",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sherpur-pratidin",
+    "name_en": "Sherpur Pratidin",
+    "name_bn": "Sherpur Pratidin",
+    "domain": "sherpurpratidin.com",
+    "feed_url": "https://sherpurpratidin.com/sitemap_index.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4589",
+    "division_id": "BD45",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sherpur-times",
+    "name_en": "Sherpur Times",
+    "name_bn": "Sherpur Times",
+    "domain": "sherpurtimes.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:sherpurtimes.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD4589",
+    "division_id": "BD45",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "bogra-sangbad",
+    "name_en": "Bogra Sangbad",
+    "name_bn": "Bogra Sangbad",
+    "domain": "bograsangbad.com",
+    "feed_url": "https://bograsangbad.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5010",
+    "division_id": "BD50",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-karatoa",
+    "name_en": "Daily Karatoa",
+    "name_bn": "Daily Karatoa",
+    "domain": "karatoa.com.bd",
+    "feed_url": "https://karatoa.com.bd/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5010",
+    "division_id": "BD50",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sangbad-konika",
+    "name_en": "Sangbad Konika",
+    "name_bn": "Sangbad Konika",
+    "domain": "www.sangbadkonika.com",
+    "feed_url": "https://www.sangbadkonika.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5010",
+    "division_id": "BD50",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "chapainawabganj-news",
+    "name_en": "Chapainawabganj News",
+    "name_bn": "Chapainawabganj News",
+    "domain": "chapainawabganjnews.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:chapainawabganjnews.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5070",
+    "division_id": "BD50",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-ichhamoti",
+    "name_en": "Dainik Ichhamoti",
+    "name_bn": "Dainik Ichhamoti",
+    "domain": "ichhamoti.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:ichhamoti.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5076",
+    "division_id": "BD50",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-sinsha",
+    "name_en": "Dainik Sinsha",
+    "name_bn": "Dainik Sinsha",
+    "domain": "thedailysinsha.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:thedailysinsha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5076",
+    "division_id": "BD50",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "onabil-songbad",
+    "name_en": "Onabil Songbad",
+    "name_bn": "Onabil Songbad",
+    "domain": "onabil.net",
+    "feed_url": "https://onabil.net/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5076",
+    "division_id": "BD50",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-sonali-sangbad",
+    "name_en": "Dainik Sonali Sangbad",
+    "name_bn": "Dainik Sonali Sangbad",
+    "domain": "sonalisangbad.com",
+    "feed_url": "https://sonalisangbad.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5081",
+    "division_id": "BD50",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "rajshahi-news-24",
+    "name_en": "Rajshahi News 24",
+    "name_bn": "Rajshahi News 24",
+    "domain": "rajshahinews24.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:rajshahinews24.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5081",
+    "division_id": "BD50",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "rajshahir-somoy",
+    "name_en": "Rajshahir Somoy",
+    "name_bn": "Rajshahir Somoy",
+    "domain": "rajshahirsomoy.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:rajshahirsomoy.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5081",
+    "division_id": "BD50",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "silkcity-news",
+    "name_en": "Silkcity News",
+    "name_bn": "Silkcity News",
+    "domain": "silkcitynews.com",
+    "feed_url": "https://silkcitynews.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5081",
+    "division_id": "BD50",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-juger-kotha",
+    "name_en": "Dainik Juger Kotha",
+    "name_bn": "Dainik Juger Kotha",
+    "domain": "dailyjugerkatha.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:dailyjugerkatha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5088",
+    "division_id": "BD50",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-charidike-pratidin",
+    "name_en": "Dainik Charidike Pratidin",
+    "name_bn": "Dainik Charidike Pratidin",
+    "domain": "edainikcharidikeprotidin.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:edainikcharidikeprotidin.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5549",
+    "division_id": "BD55",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "saptahik-lalmonirhat-barta",
+    "name_en": "Saptahik Lalmonirhat Barta",
+    "name_bn": "Saptahik Lalmonirhat Barta",
+    "domain": "lalmonibarta.com",
+    "feed_url": "https://lalmonibarta.com/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5552",
+    "division_id": "BD55",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-juger-alo",
+    "name_en": "Daily Juger Alo",
+    "name_bn": "Daily Juger Alo",
+    "domain": "jugeralo.com",
+    "feed_url": "https://jugeralo.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5585",
+    "division_id": "BD55",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "uttor-bangla",
+    "name_en": "Uttor Bangla",
+    "name_bn": "Uttor Bangla",
+    "domain": "uttorbangla.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:uttorbangla.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5585",
+    "division_id": "BD55",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-banglar-alo",
+    "name_en": "Dainik Banglar Alo",
+    "name_bn": "Dainik Banglar Alo",
+    "domain": "banglaralobd.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:banglaralobd.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD5594",
+    "division_id": "BD55",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-khowai",
+    "name_en": "Daily Khowai",
+    "name_bn": "Daily Khowai",
+    "domain": "dailykhowai.com",
+    "feed_url": "https://dailykhowai.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6036",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "habiganjnews24",
+    "name_en": "Habiganjnews24",
+    "name_bn": "Habiganjnews24",
+    "domain": "habiganjnews24.com",
+    "feed_url": "https://habiganjnews24.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6036",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-moumachi-kantha",
+    "name_en": "Dainik Moumachi Kantha",
+    "name_bn": "Dainik Moumachi Kantha",
+    "domain": "mkantho.com",
+    "feed_url": "https://mkantho.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6058",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sunamganj-journal",
+    "name_en": "Sunamganj Journal",
+    "name_bn": "Sunamganj Journal",
+    "domain": "sunamganjjournal.com",
+    "feed_url": "https://sunamganjjournal.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6090",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "daily-jalalabad",
+    "name_en": "Daily Jalalabad",
+    "name_bn": "Daily Jalalabad",
+    "domain": "dailyjalalabad.com",
+    "feed_url": "https://dailyjalalabad.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-sobuj-sylhet",
+    "name_en": "Dainik Sobuj Sylhet",
+    "name_bn": "Dainik Sobuj Sylhet",
+    "domain": "sobujsylhet.com",
+    "feed_url": "https://sobujsylhet.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-sylhet",
+    "name_en": "Dainik Sylhet",
+    "name_bn": "Dainik Sylhet",
+    "domain": "dailysylhet.com",
+    "feed_url": "https://dailysylhet.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "dainik-sylheter-dak",
+    "name_en": "Dainik Sylheter Dak",
+    "name_bn": "Dainik Sylheter Dak",
+    "domain": "sylheterdak.com.bd",
+    "feed_url": "https://sylheterdak.com.bd/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "surma-times",
+    "name_en": "Surma Times",
+    "name_bn": "Surma Times",
+    "domain": "surmatimes.com",
+    "feed_url": "https://surmatimes.com/feed",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sylhet-express",
+    "name_en": "Sylhet Express",
+    "name_bn": "Sylhet Express",
+    "domain": "sylhetexpress.com",
+    "feed_url": "https://news.google.com/rss/search?q=site:sylhetexpress.com+when:3d&hl=bn&gl=BD&ceid=BD:bn",
+    "feed_type": "gnews_rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 60,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sylhet-mirror",
+    "name_en": "Sylhet Mirror",
+    "name_bn": "Sylhet Mirror",
+    "domain": "sylhetmirror.com",
+    "feed_url": "https://sylhetmirror.com/feed/",
+    "feed_type": "rss",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
+    "is_active": true
+  },
+  {
+    "id": "sylhetview24",
+    "name_en": "SylhetView24",
+    "name_bn": "সিলেটভিউ২৪",
+    "domain": "www.sylhetview24.news",
+    "feed_url": "https://www.sylhetview24.news/sitemap.xml",
+    "feed_type": "sitemap",
+    "tier": 3,
+    "language": "bn",
+    "scope": "local",
+    "district_id": "BD6091",
+    "division_id": "BD60",
+    "poll_interval_minutes": 45,
+    "rate_limit_rpm": 6,
     "is_active": true
   }
 ]
