@@ -1,6 +1,6 @@
 """Core database repository helpers for geo lookups, outlets, clusters, and ledger."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
@@ -16,6 +16,7 @@ from app.db.models import (
     District,
     Division,
     GazetteerLandmark,
+    LlmModelDailyUsage,
     LlmUsageLedger,
     NewsArticle,
     NewsCluster,
@@ -343,6 +344,140 @@ async def record_llm_usage(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "cost_usd": cost_usd,
+        },
+    )
+
+
+async def load_model_daily_usage(
+    session: AsyncSession,
+    *,
+    usage_date_pt: date,
+    profile: str,
+    key_fingerprint: str,
+) -> dict[str, tuple[int, datetime | None]]:
+    """Return {model: (calls, exhausted_until)} for a scoped Pacific-Time day."""
+    result = await session.execute(
+        select(
+            LlmModelDailyUsage.model,
+            LlmModelDailyUsage.calls,
+            LlmModelDailyUsage.exhausted_until,
+        ).where(
+            LlmModelDailyUsage.usage_date_pt == usage_date_pt,
+            LlmModelDailyUsage.profile == profile,
+            LlmModelDailyUsage.key_fingerprint == key_fingerprint,
+        )
+    )
+    return {
+        str(model): (int(calls), exhausted_until)
+        for model, calls, exhausted_until in result.all()
+    }
+
+
+async def record_model_daily_usage(
+    session: AsyncSession,
+    *,
+    usage_date_pt: date,
+    profile: str,
+    key_fingerprint: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> None:
+    """Atomically increment Pacific-Time daily usage counters for one model."""
+    await session.execute(
+        text(
+            """
+            INSERT INTO llm_model_daily_usage (
+                usage_date_pt,
+                profile,
+                key_fingerprint,
+                model,
+                calls,
+                prompt_tokens,
+                completion_tokens,
+                updated_at
+            )
+            VALUES (
+                :usage_date_pt,
+                :profile,
+                :key_fingerprint,
+                :model,
+                1,
+                :prompt_tokens,
+                :completion_tokens,
+                now()
+            )
+            ON CONFLICT (usage_date_pt, profile, key_fingerprint, model) DO UPDATE SET
+                calls = llm_model_daily_usage.calls + 1,
+                prompt_tokens = (
+                    llm_model_daily_usage.prompt_tokens + EXCLUDED.prompt_tokens
+                ),
+                completion_tokens = (
+                    llm_model_daily_usage.completion_tokens + EXCLUDED.completion_tokens
+                ),
+                updated_at = now()
+            """
+        ),
+        {
+            "usage_date_pt": usage_date_pt,
+            "profile": profile,
+            "key_fingerprint": key_fingerprint,
+            "model": model,
+            "prompt_tokens": max(0, int(prompt_tokens)),
+            "completion_tokens": max(0, int(completion_tokens)),
+        },
+    )
+
+
+async def mark_model_daily_exhausted(
+    session: AsyncSession,
+    *,
+    usage_date_pt: date,
+    profile: str,
+    key_fingerprint: str,
+    model: str,
+    exhausted_until: datetime,
+) -> None:
+    """Atomically record or extend a model's Pacific-Time daily exhaustion timestamp."""
+    await session.execute(
+        text(
+            """
+            INSERT INTO llm_model_daily_usage (
+                usage_date_pt,
+                profile,
+                key_fingerprint,
+                model,
+                calls,
+                prompt_tokens,
+                completion_tokens,
+                exhausted_until,
+                updated_at
+            )
+            VALUES (
+                :usage_date_pt,
+                :profile,
+                :key_fingerprint,
+                :model,
+                0,
+                0,
+                0,
+                :exhausted_until,
+                now()
+            )
+            ON CONFLICT (usage_date_pt, profile, key_fingerprint, model) DO UPDATE SET
+                exhausted_until = GREATEST(
+                    COALESCE(llm_model_daily_usage.exhausted_until, EXCLUDED.exhausted_until),
+                    EXCLUDED.exhausted_until
+                ),
+                updated_at = now()
+            """
+        ),
+        {
+            "usage_date_pt": usage_date_pt,
+            "profile": profile,
+            "key_fingerprint": key_fingerprint,
+            "model": model,
+            "exhausted_until": exhausted_until,
         },
     )
 

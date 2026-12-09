@@ -630,3 +630,29 @@ class LlmUsageLedger(Base):
     cost_usd: Mapped[Decimal] = mapped_column(
         Numeric(8, 4), nullable=False, server_default="0"
     )
+
+
+class LlmModelDailyUsage(Base):
+    """Daily America/Los_Angeles per-model RPD and exhaustion quota ledger."""
+
+    __tablename__ = "llm_model_daily_usage"
+
+    usage_date_pt: Mapped[date] = mapped_column(Date, primary_key=True)
+    profile: Mapped[str] = mapped_column(Text, primary_key=True)
+    key_fingerprint: Mapped[str] = mapped_column(Text, primary_key=True)
+    model: Mapped[str] = mapped_column(Text, primary_key=True)
+    calls: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    completion_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    exhausted_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

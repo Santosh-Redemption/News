@@ -1,8 +1,9 @@
 """Application settings and derived database connection strings."""
 
 from pathlib import Path
+from typing import Literal
 
-from pydantic import computed_field
+from pydantic import computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +27,7 @@ class Settings(BaseSettings):
     """Runtime configuration loaded from environment variables or .env files."""
 
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5433/postgres"
+    LLM_PROFILE: Literal["free", "paid"] = "paid"
     CLOUD_LLM_MODEL: str = "gemini/gemini-3.5-flash-lite"
     LLM_API_KEY: str = ""
     DAILY_LLM_BUDGET_USD: float = 2.0
@@ -47,6 +49,14 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator("LLM_PROFILE", mode="before")
+    @classmethod
+    def _normalize_llm_profile(cls, value: object) -> object:
+        """Strip whitespace and lowercase LLM_PROFILE before Literal validation."""
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     @computed_field
     @property
