@@ -52,6 +52,9 @@ Thumbs.db
 # Graphify
 graphify-out/
 
+# Worker logs
+logs/
+
 # Local AI agent skill & hook installs
 .agent/
 .agents/

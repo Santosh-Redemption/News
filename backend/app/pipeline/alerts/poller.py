@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,7 @@ from app.pipeline.alerts.normalizer import (
     normalize_and_geocode_alert,
 )
 from app.pipeline.geocoder import GeoGazetteer
+from app.worker_telemetry import AlertSourceEvent, StageEvent, emit
 
 logger = logging.getLogger(__name__)
 
@@ -216,10 +218,24 @@ async def poll_due_alert_sources(
         active_gazetteer = loaded if loaded.districts else GeoGazetteer.from_json()
 
     if due_sources and active_gazetteer is not None:
+        total_due = len(due_sources)
         async with AsyncExitStack() as stack:
             clients_by_verify: dict[bool, httpx.AsyncClient] = {}
 
-            for source in due_sources:
+            for idx, source in enumerate(due_sources, start=1):
+                emit(
+                    StageEvent(
+                        stage="alerts",
+                        status="progress",
+                        current=idx - 1,
+                        total=total_due,
+                        detail=source.id,
+                    )
+                )
+                src_t0 = time.monotonic()
+                before_up = stats["upserted_alerts"]
+                before_chg = stats["changed_alerts"]
+                before_exp = stats["expired_alerts"]
                 stats["polled_sources"] += 1
                 cfg = source.adapter_config or {}
                 if source.adapter_type == "news_derived":
@@ -238,6 +254,17 @@ async def poll_due_alert_sources(
                         source.last_polled_at = now_utc
                         source.consecutive_failures = 0
                         stats["succeeded_sources"] += 1
+                        emit(
+                            AlertSourceEvent(
+                                source_id=source.id,
+                                adapter_type=source.adapter_type,
+                                status="ok",
+                                upserted=ext_stats["upserted_alerts"],
+                                changed=ext_stats["changed_alerts"],
+                                expired=ext_stats["expired_alerts"],
+                                duration_s=time.monotonic() - src_t0,
+                            )
+                        )
                     except Exception as exc:
                         logger.warning(
                             "News-derived alert extraction failed for %s: %s",
@@ -247,6 +274,15 @@ async def poll_due_alert_sources(
                         source.last_polled_at = now_utc
                         source.consecutive_failures = int(source.consecutive_failures or 0) + 1
                         stats["failed_sources"] += 1
+                        emit(
+                            AlertSourceEvent(
+                                source_id=source.id,
+                                adapter_type=source.adapter_type,
+                                status="error",
+                                duration_s=time.monotonic() - src_t0,
+                                error=str(exc) or type(exc).__name__,
+                            )
+                        )
                     continue
 
                 verify_ssl = bool(cfg.get("verify_ssl", True))
@@ -281,6 +317,17 @@ async def poll_due_alert_sources(
                     if fetch_res.last_modified:
                         source.last_modified = fetch_res.last_modified
                     stats["succeeded_sources"] += 1
+                    emit(
+                        AlertSourceEvent(
+                            source_id=source.id,
+                            adapter_type=source.adapter_type,
+                            status="not_modified" if fetch_res.not_modified else "ok",
+                            upserted=stats["upserted_alerts"] - before_up,
+                            changed=stats["changed_alerts"] - before_chg,
+                            expired=stats["expired_alerts"] - before_exp,
+                            duration_s=time.monotonic() - src_t0,
+                        )
+                    )
                 except Exception as exc:
                     logger.warning(
                         "Alert source poll failed for %s (%s): %s",
@@ -291,6 +338,15 @@ async def poll_due_alert_sources(
                     source.last_polled_at = now_utc
                     source.consecutive_failures = int(source.consecutive_failures or 0) + 1
                     stats["failed_sources"] += 1
+                    emit(
+                        AlertSourceEvent(
+                            source_id=source.id,
+                            adapter_type=source.adapter_type,
+                            status="error",
+                            duration_s=time.monotonic() - src_t0,
+                            error=str(exc) or type(exc).__name__,
+                        )
+                    )
 
     expired = await expire_stale_alerts(session, now_utc)
     for exp_alert in expired:

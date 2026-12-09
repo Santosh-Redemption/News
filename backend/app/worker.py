@@ -6,10 +6,13 @@ import argparse
 import asyncio
 import logging
 import signal
+import sys
+import time
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -21,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db.models import ClusterMerge, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
 from app.db.repositories import (
+    get_today_llm_spend_usd,
     insert_outbox_event,
     list_cluster_articles,
     record_cluster_merge,
@@ -71,11 +75,16 @@ from app.pipeline.summarizer import (
     apply_cluster_summary_and_emit,
     compute_affected_dates,
 )
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+from app.worker_telemetry import (
+    StageEvent,
+    SummaryCollector,
+    TickSummaryEvent,
+    configure_worker_logging,
+    emit,
+    subscribe,
+    unsubscribe,
 )
+
 logger = logging.getLogger("app.worker")
 
 BST = ZoneInfo("Asia/Dhaka")
@@ -1515,6 +1524,8 @@ async def run_alert_pipeline_once(
     gazetteer: GeoGazetteer | None = None,
 ) -> dict[str, int]:
     """Execute one isolated official alert-source poll, normalization, and expiry pass."""
+    t0 = time.monotonic()
+    emit(StageEvent("alerts", "started"))
     async with AsyncSessionLocal() as session:
         try:
             alert_stats = await poll_due_alert_sources(
@@ -1523,10 +1534,43 @@ async def run_alert_pipeline_once(
                 force_all=force_all,
             )
             await session.commit()
+            elapsed = time.monotonic() - t0
+            daily_spend = await get_today_llm_spend_usd(session)
+            emit(
+                StageEvent(
+                    stage="alerts",
+                    status="done",
+                    current=alert_stats.get("polled_sources", 0),
+                    total=alert_stats.get("polled_sources", 0),
+                    detail=(
+                        f"up={alert_stats.get('upserted_alerts', 0)} "
+                        f"chg={alert_stats.get('changed_alerts', 0)} "
+                        f"exp={alert_stats.get('expired_alerts', 0)}"
+                    ),
+                    elapsed_s=elapsed,
+                )
+            )
+            emit(
+                TickSummaryEvent(
+                    kind="alerts",
+                    stats=dict(alert_stats),
+                    duration_s=elapsed,
+                    daily_spend_usd=daily_spend,
+                    daily_budget_usd=settings.DAILY_LLM_BUDGET_USD,
+                )
+            )
             logger.info("Alert pipeline pass complete: %s", alert_stats)
             return alert_stats
-        except Exception:
+        except Exception as exc:
             await session.rollback()
+            emit(
+                StageEvent(
+                    stage="alerts",
+                    status="error",
+                    detail=str(exc) or type(exc).__name__,
+                    elapsed_s=time.monotonic() - t0,
+                )
+            )
             logger.exception("Alert pipeline pass failed.")
             return dict(_EMPTY_ALERT_STATS)
 
@@ -1544,6 +1588,7 @@ async def run_pipeline_once(
     alerts_only: bool = False,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
+    pass_t0 = time.monotonic()
     stats: dict[str, int] = {
         "ingested": 0,
         "processed": 0,
@@ -1629,6 +1674,8 @@ async def run_pipeline_once(
         title_vec_by_id: dict[UUID, list[float]] = {}
 
         if pending_rows:
+            pre_t0 = time.monotonic()
+            emit(StageEvent("pre_dedup", "started", current=0, total=len(pending_rows)))
             earliest_pub = min(art.published_time for art, _ in pending_rows)
             cutoff = earliest_pub - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
 
@@ -1758,30 +1805,64 @@ async def run_pipeline_once(
 
             # Pre-compute dual embeddings in length-sorted batches of 32 for original news only
             encode_jobs.sort(key=lambda item: len(item[2]))
+            emit(
+                StageEvent(
+                    stage="pre_dedup",
+                    status="done",
+                    current=len(pending_rows),
+                    total=len(pending_rows),
+                    detail=f"{len(encode_jobs)} embed inputs, {len(pre_dup_of_by_id)} wire dups",
+                    elapsed_s=time.monotonic() - pre_t0,
+                )
+            )
             if encode_jobs:
+                emb_t0 = time.monotonic()
+                total_jobs = len(encode_jobs)
+                emit(StageEvent("embed", "started", current=0, total=total_jobs))
                 logger.info(
                     "Batch-encoding %d embedding inputs for original news...",
-                    len(encode_jobs),
+                    total_jobs,
                 )
-            for start in range(0, len(encode_jobs), 32):
-                chunk = encode_jobs[start : start + 32]
-                texts = [row[2] for row in chunk]
-                encoded = await asyncio.to_thread(active_embedder.encode, texts)
-                for (art_id, kind, _), vec in zip(chunk, encoded, strict=True):
-                    vec_list = [float(x) for x in vec]
-                    if kind == "both":
-                        vec_by_id[art_id] = vec_list
-                        title_vec_by_id[art_id] = list(vec_list)
-                    elif kind == "title":
-                        title_vec_by_id[art_id] = vec_list
-                    else:
-                        vec_by_id[art_id] = vec_list
-            if encode_jobs:
+                for start in range(0, total_jobs, 32):
+                    chunk = encode_jobs[start : start + 32]
+                    texts = [row[2] for row in chunk]
+                    encoded = await asyncio.to_thread(active_embedder.encode, texts)
+                    for (art_id, kind, _), vec in zip(chunk, encoded, strict=True):
+                        vec_list = [float(x) for x in vec]
+                        if kind == "both":
+                            vec_by_id[art_id] = vec_list
+                            title_vec_by_id[art_id] = list(vec_list)
+                        elif kind == "title":
+                            title_vec_by_id[art_id] = vec_list
+                        else:
+                            vec_by_id[art_id] = vec_list
+                    emit(
+                        StageEvent(
+                            stage="embed",
+                            status="progress",
+                            current=min(start + 32, total_jobs),
+                            total=total_jobs,
+                            elapsed_s=time.monotonic() - emb_t0,
+                        )
+                    )
+                emit(
+                    StageEvent(
+                        stage="embed",
+                        status="done",
+                        current=total_jobs,
+                        total=total_jobs,
+                        detail=f"{total_jobs} vectors encoded",
+                        elapsed_s=time.monotonic() - emb_t0,
+                    )
+                )
                 logger.info("Batch encoding complete.")
 
         total_pending = len(pending_ids)
         touched_cluster_ids: list[UUID] = []
         seen_touched: set[UUID] = set()
+        proc_t0 = time.monotonic()
+        if total_pending:
+            emit(StageEvent("process", "started", current=0, total=total_pending))
 
         for idx, article_id in enumerate(pending_ids, start=1):
             article = await session.get(NewsArticle, article_id)
@@ -1818,6 +1899,16 @@ async def run_pipeline_once(
                 ):
                     seen_touched.add(article.cluster_id)
                     touched_cluster_ids.append(article.cluster_id)
+                emit(
+                    StageEvent(
+                        stage="process",
+                        status="progress",
+                        current=idx,
+                        total=total_pending,
+                        detail=article.outlet_id,
+                        elapsed_s=time.monotonic() - proc_t0,
+                    )
+                )
                 if idx % 50 == 0 or idx == total_pending:
                     logger.info("Processed %d/%d pending articles...", idx, total_pending)
             except Exception as exc:
@@ -1829,8 +1920,34 @@ async def run_pipeline_once(
                         failed_row.pipeline_status = "failed"
                         await err_session.commit()
                 stats["failed"] += 1
+                emit(
+                    StageEvent(
+                        stage="process",
+                        status="progress",
+                        current=idx,
+                        total=total_pending,
+                        detail=f"failed:{article_id}",
+                        elapsed_s=time.monotonic() - proc_t0,
+                    )
+                )
+
+        if total_pending:
+            emit(
+                StageEvent(
+                    stage="process",
+                    status="done",
+                    current=total_pending,
+                    total=total_pending,
+                    detail=(
+                        f"ok={stats['processed']} filt={stats['filtered']} fail={stats['failed']}"
+                    ),
+                    elapsed_s=time.monotonic() - proc_t0,
+                )
+            )
 
         if touched_cluster_ids:
+            con_t0 = time.monotonic()
+            emit(StageEvent("consolidate", "started"))
             try:
                 merged = await consolidate_recent_clusters(
                     session,
@@ -1841,18 +1958,62 @@ async def run_pipeline_once(
                 )
                 await session.commit()
                 stats["consolidated"] = merged
-            except Exception:
+                emit(
+                    StageEvent(
+                        stage="consolidate",
+                        status="done",
+                        detail=f"merged={merged}",
+                        elapsed_s=time.monotonic() - con_t0,
+                    )
+                )
+            except Exception as exc:
                 await session.rollback()
+                emit(
+                    StageEvent(
+                        stage="consolidate",
+                        status="error",
+                        detail=str(exc) or type(exc).__name__,
+                        elapsed_s=time.monotonic() - con_t0,
+                    )
+                )
                 logger.exception("End-of-tick cluster consolidation failed.")
 
         if target_date is None:
+            prune_t0 = time.monotonic()
+            emit(StageEvent("prune", "started"))
             try:
                 await prune_stale_storage(session)
                 await session.commit()
-            except Exception:
+                emit(
+                    StageEvent(
+                        stage="prune",
+                        status="done",
+                        elapsed_s=time.monotonic() - prune_t0,
+                    )
+                )
+            except Exception as exc:
                 await session.rollback()
+                emit(
+                    StageEvent(
+                        stage="prune",
+                        status="error",
+                        detail=str(exc) or type(exc).__name__,
+                        elapsed_s=time.monotonic() - prune_t0,
+                    )
+                )
                 logger.exception("End-of-tick storage pruning failed.")
 
+        daily_spend = await get_today_llm_spend_usd(session)
+
+    emit(
+        TickSummaryEvent(
+            kind="news",
+            stats=dict(stats),
+            duration_s=time.monotonic() - pass_t0,
+            daily_spend_usd=daily_spend,
+            daily_budget_usd=settings.DAILY_LLM_BUDGET_USD,
+        )
+    )
     logger.info("Worker pass complete: %s", stats)
     return stats
 
@@ -1863,8 +2024,10 @@ async def run_daemon(
     alert_interval_minutes: int = 5,
     run_alerts: bool = True,
     alerts_only: bool = False,
+    stop_event: asyncio.Event | None = None,
+    trigger_event: asyncio.Event | None = None,
 ) -> None:
-    """Run continuous APScheduler worker loop until SIGINT/SIGTERM."""
+    """Run continuous APScheduler worker loop until SIGINT/SIGTERM or stop_event."""
     scheduler = AsyncIOScheduler()
     shared_embedder: BgeM3Embedder | None = None
     shared_ner: LazyTransformerLocationNer | None = None
@@ -1920,16 +2083,46 @@ async def run_daemon(
             run_alerts=False,
         )
 
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
+    active_stop = stop_event if stop_event is not None else asyncio.Event()
+    if stop_event is None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, active_stop.set)
+            except NotImplementedError:
+                pass
 
-    await stop_event.wait()
-    scheduler.shutdown(wait=False)
+    try:
+        while not active_stop.is_set():
+            emit(StageEvent("idle", "started", detail=f"Every {interval_minutes}m"))
+            if trigger_event is None:
+                await active_stop.wait()
+                break
+
+            stop_waiter = asyncio.create_task(active_stop.wait())
+            trig_waiter = asyncio.create_task(trigger_event.wait())
+            done, pending = await asyncio.wait(
+                (stop_waiter, trig_waiter),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if active_stop.is_set():
+                break
+            if trig_waiter in done:
+                trigger_event.clear()
+                if run_alerts or alerts_only:
+                    await run_alert_pipeline_once(force_all=False)
+                if not alerts_only and not active_stop.is_set():
+                    await run_pipeline_once(
+                        force_all=False,
+                        max_articles_per_outlet=10,
+                        embedder=shared_embedder,
+                        ner=shared_ner,
+                        run_alerts=False,
+                    )
+    finally:
+        scheduler.shutdown(wait=False)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1952,6 +2145,36 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip official alert-source polling during this run.",
     )
+    tui_group = parser.add_mutually_exclusive_group()
+    tui_group.add_argument(
+        "--tui",
+        dest="tui",
+        action="store_true",
+        default=None,
+        help="Force interactive Textual TUI dashboard.",
+    )
+    tui_group.add_argument(
+        "--no-tui",
+        dest="tui",
+        action="store_false",
+        help="Disable interactive TUI and use structured console logging.",
+    )
+    parser.add_argument(
+        "--hold",
+        action="store_true",
+        help="Keep interactive TUI open after --once completes until q is pressed.",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=str,
+        default="logs/worker.log",
+        help="Path for rotating worker log file (set '' or 'none' to disable).",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Include INFO logs from noisy HTTP/NLP libraries in worker logs.",
+    )
     parser.add_argument(
         "--interval-minutes",
         type=int,
@@ -1973,7 +2196,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def _async_main(args: argparse.Namespace) -> None:
+async def _async_main(
+    args: argparse.Namespace,
+    *,
+    stop_event: asyncio.Event | None = None,
+    trigger_event: asyncio.Event | None = None,
+) -> None:
     target_date = date.fromisoformat(args.date) if args.date else None
     run_alerts = not args.skip_alerts
     try:
@@ -1990,15 +2218,86 @@ async def _async_main(args: argparse.Namespace) -> None:
                 interval_minutes=args.interval_minutes,
                 run_alerts=run_alerts,
                 alerts_only=args.alerts_only,
+                stop_event=stop_event,
+                trigger_event=trigger_event,
             )
     finally:
         await engine.dispose()
 
 
+def _resolve_log_path(raw: str | None) -> Path | None:
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    return Path(cleaned)
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for `python -m app.worker`."""
     args = _parse_args(argv)
-    asyncio.run(_async_main(args))
+    use_tui = (
+        args.tui
+        if args.tui is not None
+        else (sys.stdout.isatty() and sys.stdin.isatty())
+    )
+    log_path = _resolve_log_path(args.log_file)
+    mode_label = (
+        "alerts-only"
+        if args.alerts_only
+        else ("once" if args.once else "daemon")
+    )
+
+    if use_tui:
+        from app.worker_tui import WorkerTuiApp, _mask_db_target, render_final_summary
+
+        configure_worker_logging(
+            tui_mode=True,
+            log_file=log_path,
+            verbose=args.verbose,
+        )
+        app = WorkerTuiApp(
+            worker_coro_factory=lambda stop_ev, trig_ev: _async_main(
+                args,
+                stop_event=stop_ev,
+                trigger_event=trig_ev,
+            ),
+            mode_label=mode_label,
+            db_target=_mask_db_target(settings.DATABASE_URL),
+            embedder_label="none" if args.alerts_only else settings.EMBEDDER_BACKEND,
+            daily_budget_usd=settings.DAILY_LLM_BUDGET_USD,
+            log_file=log_path,
+            auto_exit_on_complete=bool(args.once and not args.hold),
+            interval_minutes=None if args.once else args.interval_minutes,
+        )
+        summary = app.run()
+        if summary is not None:
+            render_final_summary(summary)
+        return
+
+    collector: SummaryCollector | None = None
+    if args.once:
+        collector = SummaryCollector(
+            mode=mode_label,
+            daily_budget_usd=settings.DAILY_LLM_BUDGET_USD,
+            log_file=log_path,
+        )
+        subscribe(collector.on_event)
+
+    configure_worker_logging(
+        tui_mode=False,
+        log_file=log_path,
+        verbose=args.verbose,
+    )
+    try:
+        asyncio.run(_async_main(args))
+    finally:
+        if collector is not None:
+            unsubscribe(collector.on_event)
+
+    if collector is not None:
+        from app.worker_tui import render_final_summary
+
+        render_final_summary(collector.build_summary())
 
 
 if __name__ == "__main__":

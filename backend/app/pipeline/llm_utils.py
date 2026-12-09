@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import time
 
+from app.worker_telemetry import LlmCallEvent, emit
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_FAILURE_THRESHOLD = 3
@@ -57,8 +59,30 @@ def record_model_failure(
             failures,
             cooldown_seconds,
         )
+        emit(
+            LlmCallEvent(
+                caller="llm_utils",
+                model=model,
+                status="cooldown",
+                detail=f"{failures} failures, {cooldown_seconds:.0f}s cooldown",
+            )
+        )
         return True
     return False
+
+
+def get_cooldown_snapshot() -> dict[str, float]:
+    """Return {model: remaining_seconds} for all models currently in cooldown."""
+    now = time.monotonic()
+    active: dict[str, float] = {}
+    for model, until in list(_model_cooldown_until.items()):
+        remaining = until - now
+        if remaining > 0.0:
+            active[model] = round(remaining, 1)
+        else:
+            _model_cooldown_until.pop(model, None)
+            _model_consecutive_failures.pop(model, None)
+    return active
 
 
 def record_model_success(model: str) -> None:

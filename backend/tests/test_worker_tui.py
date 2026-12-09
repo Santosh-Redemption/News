@@ -1,0 +1,403 @@
+"""Unit and headless Textual integration tests for the worker TUI & telemetry."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+from textual.widgets import DataTable, Input, RichLog, TabbedContent
+
+from app import worker
+from app.pipeline.llm_utils import (
+    get_cooldown_snapshot,
+    record_model_failure,
+    reset_model_cooldowns,
+)
+from app.worker_telemetry import (
+    AlertSourceEvent,
+    LlmCallEvent,
+    LogEvent,
+    OutletPollEvent,
+    OutletPollSummaryEvent,
+    StageEvent,
+    SummaryCollector,
+    TelemetryLogHandler,
+    TickSummaryEvent,
+    configure_worker_logging,
+    emit,
+    subscribe,
+    unsubscribe,
+)
+from app.worker_tui import WorkerTuiApp, _mask_db_target, render_final_summary
+
+
+def test_telemetry_pubsub_and_log_handler_noise_and_traceback() -> None:
+    events: list[object] = []
+    subscribe(events.append)
+    handler = TelemetryLogHandler(level=logging.INFO)
+
+    test_root = logging.getLogger("telemetry_test_dummy")
+    httpx_logger = logging.getLogger("httpx.test")
+    app_logger = logging.getLogger("app.worker.test")
+    httpx_logger.setLevel(logging.INFO)
+    app_logger.setLevel(logging.INFO)
+
+    try:
+        httpx_logger.addHandler(handler)
+        app_logger.addHandler(handler)
+        test_root.addHandler(handler)
+
+        emit(StageEvent("alerts", "started"))
+        httpx_logger.info("HTTP Request: GET https://example.com 200 OK")
+        httpx_logger.warning("HTTP timeout on upstream")
+        app_logger.info("Important worker milestone")
+        try:
+            raise RuntimeError("boom traceback")
+        except RuntimeError:
+            app_logger.exception("Unhandled error during parse")
+    finally:
+        httpx_logger.removeHandler(handler)
+        app_logger.removeHandler(handler)
+        test_root.removeHandler(handler)
+        unsubscribe(events.append)
+
+    log_events = [e for e in events if isinstance(e, LogEvent)]
+    assert len(log_events) == 4
+    assert log_events[0].is_noise is True
+    assert log_events[1].is_noise is False
+    assert log_events[1].level == "WARNING"
+    assert log_events[2].is_noise is False
+    assert log_events[2].level == "INFO"
+    assert log_events[3].level == "ERROR"
+    assert "RuntimeError: boom traceback" in log_events[3].traceback
+
+
+def test_llm_cooldown_snapshot_and_reset() -> None:
+    reset_model_cooldowns()
+    assert get_cooldown_snapshot() == {}
+    record_model_failure("gemini/gemini-3.5-flash-lite", threshold=2, cooldown_seconds=90.0)
+    assert get_cooldown_snapshot() == {}
+    record_model_failure("gemini/gemini-3.5-flash-lite", threshold=2, cooldown_seconds=90.0)
+    snap = get_cooldown_snapshot()
+    assert "gemini/gemini-3.5-flash-lite" in snap
+    assert 1.0 <= snap["gemini/gemini-3.5-flash-lite"] <= 90.0
+    reset_model_cooldowns()
+    assert get_cooldown_snapshot() == {}
+
+
+def test_parse_args_tui_and_log_flags() -> None:
+    args_default = worker._parse_args(["--once"])
+    assert args_default.tui is None
+    assert args_default.hold is False
+    assert args_default.log_file == "logs/worker.log"
+    assert args_default.verbose is False
+
+    args_custom = worker._parse_args(
+        ["--once", "--tui", "--hold", "--log-file", "custom.log", "--verbose"]
+    )
+    assert args_custom.tui is True
+    assert args_custom.hold is True
+    assert args_custom.log_file == "custom.log"
+    assert args_custom.verbose is True
+
+    args_no_tui = worker._parse_args(["--no-tui", "--log-file", "none"])
+    assert args_no_tui.tui is False
+    assert worker._resolve_log_path(args_no_tui.log_file) is None
+
+    with pytest.raises(SystemExit):
+        worker._parse_args(["--tui", "--no-tui"])
+
+
+def test_mask_db_target_hides_credentials() -> None:
+    masked = _mask_db_target("postgresql+asyncpg://postgres:supersecretpw@localhost:5433/postgres")
+    assert masked == "localhost:5433"
+    assert "supersecretpw" not in masked
+    assert "postgres" not in masked
+    assert _mask_db_target("") == "db"
+
+
+def test_configure_worker_logging_writes_rotating_file(tmp_path: Path) -> None:
+    log_path = tmp_path / "worker.log"
+    root_before = list(logging.getLogger().handlers)
+    try:
+        configure_worker_logging(tui_mode=False, log_file=log_path, verbose=False)
+        logging.getLogger("app.worker").info("Persisted line check")
+        for h in logging.getLogger().handlers:
+            h.flush()
+        content = log_path.read_text(encoding="utf-8")
+        assert "Persisted line check" in content
+    finally:
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            if h not in root_before:
+                h.close()
+        root.handlers = root_before
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_interactive_tabs_filter_pause_and_hold() -> None:
+    gate = asyncio.Event()
+
+    async def _worker_coro(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        emit(StageEvent("alerts", "started", total=3))
+        emit(
+            AlertSourceEvent(
+                source_id="bmd-usf-weather",
+                adapter_type="json_api",
+                status="ok",
+                upserted=63,
+                changed=63,
+                duration_s=0.4,
+            )
+        )
+        emit(
+            AlertSourceEvent(
+                source_id="dismislab",
+                adapter_type="rss_alert",
+                status="not_modified",
+                duration_s=0.2,
+            )
+        )
+        emit(
+            AlertSourceEvent(
+                source_id="fact-watch",
+                adapter_type="rss_alert",
+                status="error",
+                duration_s=1.1,
+                error="ConnectTimeout",
+            )
+        )
+        emit(
+            StageEvent(
+                "alerts",
+                "done",
+                current=3,
+                total=3,
+                detail="up=63 chg=63 exp=0",
+                elapsed_s=1.7,
+            )
+        )
+        emit(StageEvent("feed_poll", "started", total=10))
+        emit(
+            OutletPollEvent(
+                outlet_id="prothom-alo",
+                feed_type="rss",
+                status="ok",
+                candidates=15,
+                inserted=2,
+            )
+        )
+        emit(
+            OutletPollEvent(
+                outlet_id="broken-outlet",
+                feed_type="sitemap",
+                status="error",
+                error="HTTP 503",
+            )
+        )
+        emit(OutletPollSummaryEvent(10, 9, 1, 2, 1, 0, 2.3))
+        emit(
+            LlmCallEvent(
+                caller="alert_batch",
+                model="gemini/gemini-3.5-flash-lite",
+                status="ok",
+                items=4,
+                prompt_tokens=200,
+                completion_tokens=150,
+                cost_usd=0.00012,
+            )
+        )
+        emit(LogEvent("17:59:00", "INFO", "httpx", "GET 200 OK noise", is_noise=True))
+        emit(LogEvent("17:59:01", "INFO", "app.worker", "Visible worker milestone"))
+        emit(LogEvent("17:59:02", "WARNING", "app.pipeline.alerts", "Warning: rate limit near"))
+        emit(
+            LogEvent(
+                "17:59:03",
+                "ERROR",
+                "app.worker",
+                "Failed article parse",
+                traceback="Traceback...\nValueError: bad payload",
+            )
+        )
+        emit(
+            TickSummaryEvent(
+                kind="news",
+                stats={
+                    "ingested": 2,
+                    "processed": 2,
+                    "filtered": 1,
+                    "failed": 0,
+                    "consolidated": 0,
+                    "alerts_polled": 3,
+                    "alerts_succeeded": 2,
+                    "alerts_failed": 1,
+                    "alerts_upserted": 63,
+                    "alerts_changed": 63,
+                    "alerts_expired": 0,
+                },
+                duration_s=4.0,
+                daily_spend_usd=0.00012,
+                daily_budget_usd=2.0,
+            )
+        )
+        await gate.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="once",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=Path("logs/worker.log"),
+        auto_exit_on_complete=False,
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+
+        tabs = app.query_one("#main-tabs", TabbedContent)
+        issues_tab = tabs.get_tab("tab-issues")
+        assert "Warnings & Errors (2)" in str(issues_tab.label)
+
+        alerts_table = app.query_one("#alerts-table", DataTable)
+        assert alerts_table.row_count == 3
+
+        ticks_table = app.query_one("#ticks-table", DataTable)
+        assert ticks_table.row_count == 1
+
+        # Switch tabs with number keys
+        await pilot.press("2")
+        assert tabs.active == "tab-sources"
+        await pilot.press("3")
+        assert tabs.active == "tab-issues"
+        await pilot.press("4")
+        assert tabs.active == "tab-ticks"
+        await pilot.press("1")
+        assert tabs.active == "tab-live"
+
+        # Toggle filter bar with / and filter live log
+        filter_inp = app.query_one("#live-filter", Input)
+        assert filter_inp.has_class("hidden")
+        await pilot.press("slash")
+        assert not filter_inp.has_class("hidden")
+        await pilot.press("m", "i", "l", "e", "s", "t", "o", "n", "e")
+        await pilot.pause()
+        await pilot.press("escape")
+        assert filter_inp.has_class("hidden")
+
+        # Toggle pause
+        live_log = app.query_one("#live-log", RichLog)
+        assert live_log.auto_scroll is True
+        await pilot.press("p")
+        assert live_log.auto_scroll is False
+
+        # Complete worker pass while --hold (auto_exit_on_complete=False): stays open until q
+        gate.set()
+        await pilot.pause()
+        assert app.is_running
+        await pilot.press("q")
+
+    assert app.return_value is not None
+    summary = app.return_value
+    assert summary.stats["ingested"] == 2
+    assert len(summary.warnings_and_errors) == 2
+    assert len(summary.alert_sources) == 3
+
+    rec_console = Console(record=True, width=120)
+    render_final_summary(summary, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "Aparajeyo Worker Summary" in rendered
+    assert "bmd-usf-weather" in rendered
+    assert "Warning: rate limit near" in rendered
+    assert "Failed article parse" in rendered
+    assert "logs/worker.log" in rendered
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_once_auto_exits_and_returns_summary() -> None:
+    async def _fast_worker(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        emit(
+            AlertSourceEvent(
+                source_id="usgs-bd-quakes",
+                adapter_type="json_api",
+                status="not_modified",
+                duration_s=0.1,
+            )
+        )
+        emit(
+            TickSummaryEvent(
+                kind="alerts",
+                stats={
+                    "polled_sources": 1,
+                    "succeeded_sources": 1,
+                    "failed_sources": 0,
+                    "upserted_alerts": 0,
+                    "changed_alerts": 0,
+                    "expired_alerts": 0,
+                },
+                duration_s=0.1,
+                daily_spend_usd=0.0,
+                daily_budget_usd=2.0,
+            )
+        )
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_fast_worker,
+        mode_label="alerts-only",
+        db_target="localhost:5433",
+        embedder_label="none",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=True,
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+
+    assert app.return_value is not None
+    rec_console = Console(record=True, width=100)
+    render_final_summary(app.return_value, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "alerts-only" in rendered
+    assert "usgs-bd-quakes" in rendered
+    assert "0 warnings, 0 errors" in rendered
+
+
+def test_app_main_isolation_from_textual_and_ml() -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, app.main; "
+                "bad = [m for m in ('torch', 'transformers', 'textual', 'app.worker_tui') "
+                "if m in sys.modules]; "
+                "assert not bad, bad; print('OK')"
+            ),
+        ],
+        cwd=backend_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+
+
+def test_summary_collector_counts_issues_without_tui() -> None:
+    collector = SummaryCollector(mode="once", daily_budget_usd=2.0, log_file=None)
+    subscribe(collector.on_event)
+    try:
+        emit(LogEvent("12:00:00", "INFO", "httpx", "noisy", is_noise=True))
+        emit(LogEvent("12:00:01", "WARNING", "app.worker", "real warning"))
+        emit(LlmCallEvent("summarizer", "gemini/gemini-3.5-flash-lite", "fallback"))
+    finally:
+        unsubscribe(collector.on_event)
+    summary = collector.build_summary()
+    assert len(summary.warnings_and_errors) == 1
+    assert summary.llm_fallbacks == 1

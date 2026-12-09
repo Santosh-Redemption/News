@@ -41,6 +41,12 @@ from app.pipeline.normalize import (
     strip_article_boilerplate,
 )
 from app.pipeline.scope_filter import check_article_scope, check_candidate_scope
+from app.worker_telemetry import (
+    OutletPollEvent,
+    OutletPollSummaryEvent,
+    StageEvent,
+    emit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1398,7 +1404,11 @@ async def poll_due_outlets(
     if not due_outlets:
         return []
 
-    logger.info("Polling %d outlets (target_date=%s)...", len(due_outlets), target_date)
+    poll_t0 = time.monotonic()
+    total_due = len(due_outlets)
+    collected_done = 0
+    emit(StageEvent("feed_poll", "started", current=0, total=total_due))
+    logger.info("Polling %d outlets (target_date=%s)...", total_due, target_date)
     limiter = _DomainRateLimiter(max_concurrency=4)
     bypass_conditional = force_all or target_date is not None
     candidate_cap = (
@@ -1414,6 +1424,7 @@ async def poll_due_outlets(
     ) as client:
         # Phase 1: Fetch feed candidates concurrently across all due outlets.
         async def _collect_one(outlet: Outlet) -> _OutletFeedFetch:
+            nonlocal collected_done
             ok, new_etag, new_last_mod, candidates = await _collect_outlet_candidates(
                 client,
                 limiter,
@@ -1427,6 +1438,17 @@ async def poll_due_outlets(
                     for c in candidates
                     if c.published_time.astimezone(_BST).date() == target_date
                 ]
+            collected_done += 1
+            emit(
+                StageEvent(
+                    stage="feed_poll",
+                    status="progress",
+                    current=collected_done,
+                    total=total_due,
+                    detail=outlet.id,
+                    elapsed_s=time.monotonic() - poll_t0,
+                )
+            )
             return _OutletFeedFetch(
                 outlet=outlet,
                 succeeded=ok,
@@ -1442,11 +1464,13 @@ async def poll_due_outlets(
 
         feed_results: list[_OutletFeedFetch] = []
         candidate_urls: list[str] = []
+        cand_count_by_outlet: dict[str, int] = {}
         for item in raw_feed_outputs:
             if isinstance(item, Exception):
                 logger.warning("Unexpected outlet feed exception: %s", item)
                 continue
             feed_results.append(item)
+            cand_count_by_outlet[item.outlet.id] = len(item.candidates)
             if item.succeeded:
                 for cand in item.candidates:
                     candidate_urls.append(cand.url)
@@ -1517,6 +1541,8 @@ async def poll_due_outlets(
     inserted_ids: list[UUID] = []
     filtered_count = 0
     updated_count = 0
+    ok_outlets = 0
+    failed_outlets = 0
     batch_seen_urls: set[str] = set(existing_urls)
     polled_ts = datetime.now(UTC)
     has_body_quality = hasattr(NewsArticle, "body_quality")
@@ -1527,6 +1553,7 @@ async def poll_due_outlets(
 
     for result in poll_outputs:
         if isinstance(result, Exception):
+            failed_outlets += 1
             logger.warning("Unexpected outlet poll exception: %s", result)
             continue
 
@@ -1536,8 +1563,13 @@ async def poll_due_outlets(
             outlet.consecutive_failures = 0
             outlet.last_etag = result.new_etag
             outlet.last_modified = result.new_last_modified
+            ok_outlets += 1
         else:
             outlet.consecutive_failures += 1
+            failed_outlets += 1
+
+        outlet_inserted = 0
+        outlet_filtered = 0
 
         for art in result.articles:
             if art.url in batch_seen_urls:
@@ -1590,8 +1622,26 @@ async def poll_due_outlets(
             if created_id is not None:
                 if art.is_filtered:
                     filtered_count += 1
+                    outlet_filtered += 1
                 else:
                     inserted_ids.append(created_id)
+                    outlet_inserted += 1
+
+        emit(
+            OutletPollEvent(
+                outlet_id=outlet.id,
+                feed_type=outlet.feed_type,
+                status="ok" if result.succeeded else "error",
+                candidates=cand_count_by_outlet.get(outlet.id, 0),
+                inserted=outlet_inserted,
+                filtered=outlet_filtered,
+                error=(
+                    ""
+                    if result.succeeded
+                    else f"consecutive_failures={outlet.consecutive_failures}"
+                ),
+            )
+        )
 
     for ec, refetched in refetched_edits:
         if not _is_material_inplace_edit(ec, refetched):
@@ -1636,12 +1686,35 @@ async def poll_due_outlets(
         updated_count += 1
 
     await session.flush()
+    poll_elapsed = time.monotonic() - poll_t0
+    new_count = len(inserted_ids) - updated_count
+    emit(
+        OutletPollSummaryEvent(
+            total_outlets=total_due,
+            ok_outlets=ok_outlets,
+            failed_outlets=failed_outlets,
+            new_articles=new_count,
+            filtered_tombstones=filtered_count,
+            updated_edits=updated_count,
+            duration_s=poll_elapsed,
+        )
+    )
+    emit(
+        StageEvent(
+            stage="feed_poll",
+            status="done",
+            current=total_due,
+            total=total_due,
+            detail=f"{new_count} new, {updated_count} edits, {filtered_count} filtered",
+            elapsed_s=poll_elapsed,
+        )
+    )
     logger.info(
         "Polling finished: %d new articles inserted, %d filtered tombstones, "
         "%d in-place edits updated across %d outlets.",
-        len(inserted_ids) - updated_count,
+        new_count,
         filtered_count,
         updated_count,
-        len(due_outlets),
+        total_due,
     )
     return inserted_ids

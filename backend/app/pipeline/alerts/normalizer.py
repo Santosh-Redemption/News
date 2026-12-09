@@ -31,6 +31,7 @@ from app.pipeline.llm_utils import (
     should_omit_temperature,
 )
 from app.pipeline.normalize import normalize_bangla
+from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
 
@@ -646,6 +647,7 @@ async def maybe_translate_alert_batch(
             parsed: _TranslatedAlertBatch | None = None
             raw_completion: Any = None
             last_exc: Exception | None = None
+            used_model: str = ""
 
             for candidate_model in batch_candidates:
                 llm_kwargs: dict[str, Any] = {
@@ -663,11 +665,21 @@ async def maybe_translate_alert_batch(
                         client.chat.completions.create_with_completion(**llm_kwargs),
                         timeout=timeout + 2.0,
                     )
+                    used_model = candidate_model
                     record_model_success(candidate_model)
                     break
                 except Exception as exc:
                     last_exc = exc
                     record_model_failure(candidate_model)
+                    emit(
+                        LlmCallEvent(
+                            caller="alert_batch",
+                            model=candidate_model,
+                            status="error",
+                            items=len(batch_inputs),
+                            detail=str(exc) or type(exc).__name__,
+                        )
+                    )
                     logger.warning(
                         "Alert batch translation failed for %s: %s",
                         candidate_model,
@@ -700,6 +712,17 @@ async def maybe_translate_alert_batch(
                 )
             except Exception as exc:
                 logger.warning("Failed to record batch alert translation usage: %s", exc)
+            emit(
+                LlmCallEvent(
+                    caller="alert_batch",
+                    model=used_model or batch_candidates[0],
+                    status="ok",
+                    items=len(batch_inputs),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                )
+            )
 
             for tr_item in getattr(parsed, "items", []) or []:
                 item_id = str(getattr(tr_item, "id", "") or "").strip()

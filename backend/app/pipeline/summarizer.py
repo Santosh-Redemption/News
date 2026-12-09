@@ -48,6 +48,7 @@ from app.pipeline.llm_utils import (
 )
 from app.pipeline.pair_verifier import extract_significant_numbers
 from app.pipeline.trust_score import count_original_outlets_and_breakdown
+from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
 litellm.drop_params = True
@@ -558,6 +559,14 @@ async def _call_llm_summarizer(
             today_spend,
             settings.DAILY_LLM_BUDGET_USD,
         )
+        emit(
+            LlmCallEvent(
+                caller="summarizer",
+                model=candidate_models[0],
+                status="budget_skip",
+                detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+            )
+        )
         return None
 
     originals = [
@@ -622,6 +631,7 @@ async def _call_llm_summarizer(
     parsed: _LlmClusterSummary | None = None
     raw_completion: Any = None
     last_exc: Exception | None = None
+    used_model: str = ""
     messages = [
         {
             "role": "system",
@@ -659,9 +669,19 @@ async def _call_llm_summarizer(
                 break
         if candidate_parsed is not None:
             parsed = candidate_parsed
+            used_model = candidate_model
             record_model_success(candidate_model)
             break
         record_model_failure(candidate_model)
+        emit(
+            LlmCallEvent(
+                caller="summarizer",
+                model=candidate_model,
+                status="error",
+                items=len(originals),
+                detail=str(last_exc) or (type(last_exc).__name__ if last_exc else "failed"),
+            )
+        )
 
     if parsed is None:
         logger.warning(
@@ -687,6 +707,17 @@ async def _call_llm_summarizer(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         cost_usd=cost_usd,
+    )
+    emit(
+        LlmCallEvent(
+            caller="summarizer",
+            model=used_model or candidate_models[0],
+            status="ok",
+            items=len(originals),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+        )
     )
 
     valid_en = {o.name_en for _, o in originals}
