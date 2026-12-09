@@ -18,6 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.repositories import get_today_llm_spend_usd, record_llm_usage
+from app.pipeline.llm_utils import (
+    build_candidate_models,
+    is_model_in_cooldown,
+    record_model_failure,
+    record_model_success,
+    should_omit_temperature,
+)
 
 logger = logging.getLogger(__name__)
 litellm.drop_params = True
@@ -850,6 +857,14 @@ class HybridLlmPairVerifier:
         if time.monotonic() < _verifier_cooldown_until:
             return rule_decision
 
+        candidate_models = [
+            model
+            for model in build_candidate_models(settings.CLOUD_LLM_MODEL)
+            if not is_model_in_cooldown(model)
+        ]
+        if not candidate_models:
+            return rule_decision
+
         if session is not None:
             try:
                 today_spend = await get_today_llm_spend_usd(session)
@@ -875,44 +890,56 @@ class HybridLlmPairVerifier:
         )
 
         client = instructor.from_litellm(litellm.acompletion)
-        llm_kwargs: dict[str, Any] = {
-            "model": settings.CLOUD_LLM_MODEL,
-            "api_key": api_key,
-            "response_model": _LlmPairDecisionOutput,
-            "max_retries": 0,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "You are a strict news event clustering verifier.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.0,
-            "max_tokens": 40,
-            "timeout": 8,
-        }
         api_base = getattr(settings, "LLM_API_BASE", None)
-        if api_base:
-            llm_kwargs["api_base"] = api_base
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a strict news event clustering verifier.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+        parsed: _LlmPairDecisionOutput | None = None
+        raw_completion: Any = None
+        last_exc: Exception | None = None
 
-        try:
-            parsed, raw_completion = await asyncio.wait_for(
-                client.chat.completions.create_with_completion(**llm_kwargs),
-                timeout=9.0,
-            )
-        except Exception as exc:
-            _verifier_consecutive_failures += 1
-            if _verifier_consecutive_failures >= _VERIFIER_FAILURE_THRESHOLD:
-                _verifier_cooldown_until = time.monotonic() + _VERIFIER_COOLDOWN_SECONDS
+        for candidate_model in candidate_models:
+            llm_kwargs: dict[str, Any] = {
+                "model": candidate_model,
+                "api_key": api_key,
+                "response_model": _LlmPairDecisionOutput,
+                "max_retries": 0,
+                "messages": messages,
+                "max_tokens": 40,
+                "timeout": 8,
+            }
+            if not should_omit_temperature(candidate_model):
+                llm_kwargs["temperature"] = 0.0
+            if api_base:
+                llm_kwargs["api_base"] = api_base
+
+            try:
+                parsed, raw_completion = await asyncio.wait_for(
+                    client.chat.completions.create_with_completion(**llm_kwargs),
+                    timeout=9.0,
+                )
+                record_model_success(candidate_model)
+                break
+            except Exception as exc:
+                last_exc = exc
+                record_model_failure(candidate_model)
+                logger.warning(
+                    "Grey-zone LLM verifier failed for %s: %s",
+                    candidate_model,
+                    exc,
+                )
+
+        if parsed is None:
             logger.warning(
                 "Grey-zone LLM verifier failed; using deterministic decision '%s': %s",
                 rule_decision,
-                exc,
+                last_exc,
             )
             return rule_decision
-
-        _verifier_consecutive_failures = 0
-        _verifier_cooldown_until = 0.0
 
         usage = getattr(raw_completion, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)

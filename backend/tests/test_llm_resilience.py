@@ -1,0 +1,990 @@
+"""Pure unit tests for LLM fallback, per-model cooldowns, templates, and alert batching."""
+
+from __future__ import annotations
+
+import json
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import litellm
+import pytest
+
+from app.pipeline import llm_utils, pair_verifier, summarizer
+from app.pipeline.alerts import AdapterFetchResult, RawAlertItem
+from app.pipeline.alerts import normalizer as alert_normalizer
+from app.pipeline.alerts import poller as alert_poller
+from app.pipeline.geocoder import GeocodeResult
+
+
+@pytest.fixture(autouse=True)
+def _reset_cooldowns_and_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(summarizer, "_llm_consecutive_failures", 0)
+    monkeypatch.setattr(summarizer, "_llm_cooldown_until", 0.0)
+    monkeypatch.setattr(pair_verifier, "_verifier_consecutive_failures", 0)
+    monkeypatch.setattr(pair_verifier, "_verifier_cooldown_until", 0.0)
+
+
+def _dummy_usage_response(content: str = "{}") -> SimpleNamespace:
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+    )
+
+
+def _make_summary_articles() -> list[tuple[Any, Any]]:
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    outlet_a = SimpleNamespace(id="outlet-a", name_en="Prothom Alo", name_bn="প্রথম আলো", tier=1)
+    outlet_b = SimpleNamespace(id="outlet-b", name_en="The Daily Star", name_bn="ডেইলি স্টার", tier=1)
+    art_a = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="outlet-a",
+        url="https://example.org/a",
+        title="Dhaka traffic slowed near Motijheel",
+        body="Traffic slowed near Motijheel after morning rain.",
+        language="en",
+        published_time=now,
+        is_wire_duplicate=False,
+        minhash_sig=None,
+        update_count=0,
+    )
+    art_b = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="outlet-b",
+        url="https://example.org/b",
+        title="Rain slows Motijheel traffic",
+        body="Morning rain slowed Motijheel traffic today.",
+        language="en",
+        published_time=now,
+        is_wire_duplicate=False,
+        minhash_sig=None,
+        update_count=0,
+    )
+    return [(art_a, outlet_a), (art_b, outlet_b)]
+
+
+def _make_grey_zone_ctx() -> pair_verifier.PairContext:
+    t = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    return pair_verifier.PairContext(
+        title_a="Flood relief distributed in Dhaka",
+        body_a="Relief teams arrived in Dhaka neighborhoods.",
+        lang_a="en",
+        pub_a=t,
+        district_a="BD3026",
+        title_b="Emergency shelter opened in Dhaka",
+        body_b="Volunteers assisted families in Dhaka.",
+        lang_b="en",
+        pub_b=t,
+        district_b="BD3026",
+        cos_title=0.72,
+        cos_body=0.75,
+        sem_score=0.76,
+    )
+
+
+def test_llm_utils_has_zero_ml_imports() -> None:
+    """Importing llm_utils must not pull heavy ML packages into the process."""
+    forbidden = {"torch", "transformers", "sentence_transformers", "onnxruntime", "gliner"}
+    source = open(llm_utils.__file__, encoding="utf-8").read()
+    for mod_name in forbidden:
+        assert mod_name not in source
+
+
+def test_should_omit_temperature_and_candidate_models() -> None:
+    """Temperature is omitted for Gemini 3+ models and passed for non-Gemini-3 models."""
+    assert llm_utils.should_omit_temperature("gemini/gemini-3.5-flash-lite") is True
+    assert llm_utils.should_omit_temperature("gemini/gemini-3.1-flash-lite") is True
+    assert llm_utils.should_omit_temperature("gemini/gemini-3-flash") is True
+    assert llm_utils.should_omit_temperature("gemini/gemini-2.5-flash") is False
+    assert llm_utils.should_omit_temperature("gpt-4o-mini") is False
+
+    assert llm_utils.build_candidate_models("gemini/gemini-3.5-flash-lite") == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+    ]
+    assert llm_utils.build_candidate_models("gemini/gemini-2.5-flash") == [
+        "gemini/gemini-2.5-flash",
+        "gemini/gemini-3.5-flash-lite",
+    ]
+    assert llm_utils.build_candidate_models("gpt-4o-mini") == ["gpt-4o-mini"]
+
+
+def test_per_model_cooldown_independent_from_fallback_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three primary failures cool down 3.5 even when 3.1 fallback succeeds."""
+    now = [1000.0]
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: now[0])
+
+    primary = "gemini/gemini-3.5-flash-lite"
+    fallback = "gemini/gemini-3.1-flash-lite"
+
+    for _ in range(2):
+        llm_utils.record_model_failure(primary)
+        llm_utils.record_model_success(fallback)
+        assert llm_utils.is_model_in_cooldown(primary) is False
+        assert llm_utils.is_model_in_cooldown(fallback) is False
+
+    llm_utils.record_model_failure(primary)
+    llm_utils.record_model_success(fallback)
+    assert llm_utils.is_model_in_cooldown(primary) is True
+    assert llm_utils.is_model_in_cooldown(fallback) is False
+
+    now[0] += 119.0
+    assert llm_utils.is_model_in_cooldown(primary) is True
+    now[0] += 2.0
+    assert llm_utils.is_model_in_cooldown(primary) is False
+
+
+async def test_summarizer_per_model_cooldown_and_temperature_and_max_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Summarizer skips 3.5 after 3 failures, sets max_retries=0, and omits temp on Gemini 3."""
+    monkeypatch.setattr(summarizer.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(summarizer.settings, "DAILY_LLM_BUDGET_USD", 10.0)
+
+    async def _fake_spend(_session: Any) -> float:
+        return 0.0
+
+    async def _fake_record(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(summarizer, "get_today_llm_spend_usd", _fake_spend)
+    monkeypatch.setattr(summarizer, "record_llm_usage", _fake_record)
+    monkeypatch.setattr(summarizer.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0001)
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        recorded_calls.append(dict(kwargs))
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise TimeoutError("timed out")
+        parsed = summarizer._LlmClusterSummary(
+            headline_en="Dhaka rain slows traffic",
+            headline_bn="ঢাকায় বৃষ্টিতে যানজট",
+            summary_en="Rain slowed Motijheel traffic [Prothom Alo].",
+            summary_bn="সকালের বৃষ্টিতে মতিঝিলে যানজট হয়েছে [প্রথম আলো]।",
+            what_changed_en="Initial report.",
+            what_changed_bn="প্রাথমিক প্রতিবেদন।",
+            claims=[],
+        )
+        return parsed, _dummy_usage_response()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create_with_completion=_fake_create_with_completion)
+        )
+    )
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn: fake_client)
+
+    articles = _make_summary_articles()
+
+    for _ in range(3):
+        res = await summarizer._call_llm_summarizer(object(), articles)  # type: ignore[arg-type]
+        assert res is not None
+
+    calls_before_4th = len(recorded_calls)
+    res4 = await summarizer._call_llm_summarizer(object(), articles)  # type: ignore[arg-type]
+    assert res4 is not None
+    fourth_calls = recorded_calls[calls_before_4th:]
+    assert [c["model"] for c in fourth_calls] == ["gemini/gemini-3.1-flash-lite"]
+
+    assert all(c["max_retries"] == 0 for c in recorded_calls)
+    assert all("temperature" not in c for c in recorded_calls)
+
+    recorded_calls.clear()
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "gpt-4o-mini")
+    res_gpt = await summarizer._call_llm_summarizer(object(), articles)  # type: ignore[arg-type]
+    assert res_gpt is not None
+    assert recorded_calls[0]["model"] == "gpt-4o-mini"
+    assert recorded_calls[0]["temperature"] == 0.1
+    assert recorded_calls[0]["max_retries"] == 0
+
+    for _ in range(3):
+        llm_utils.record_model_failure("gpt-4o-mini")
+    recorded_calls.clear()
+    res_cooled = await summarizer._call_llm_summarizer(object(), articles)  # type: ignore[arg-type]
+    assert res_cooled is None
+    assert recorded_calls == []
+
+
+async def test_normalizer_fallback_and_temperature_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """maybe_translate_alert_payload falls back 3.5 -> 3.1 on 503/timeout without Gemini-3 temp."""
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        alert_normalizer.settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite"
+    )
+    monkeypatch.setattr(alert_normalizer.settings, "DAILY_LLM_BUDGET_USD", 10.0)
+
+    async def _fake_spend(_session: Any) -> float:
+        return 0.0
+
+    async def _fake_record(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(alert_normalizer, "get_today_llm_spend_usd", _fake_spend)
+    monkeypatch.setattr(alert_normalizer, "record_llm_usage", _fake_record)
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_acompletion(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise litellm.ServiceUnavailableError(
+                message="503 unavailable",
+                llm_provider="gemini",
+                model=kwargs["model"],
+            )
+        return _dummy_usage_response(
+            json.dumps(
+                {
+                    "headline": "ঢাকায় ভারী বৃষ্টির সতর্কতা",
+                    "summary": "আগামী ১২ ঘণ্টায় ঢাকায় ভারী বৃষ্টি হতে পারে।",
+                    "instruction": None,
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0001)
+
+    payload = {
+        "headline_en": "Heavy rain alert in Dhaka",
+        "headline_bn": "Heavy rain alert in Dhaka",
+        "summary_en": "Heavy rain expected in Dhaka over the next 12 hours.",
+        "summary_bn": "Heavy rain expected in Dhaka over the next 12 hours.",
+        "instruction_en": None,
+        "instruction_bn": None,
+    }
+    out = await alert_normalizer.maybe_translate_alert_payload(
+        object(),  # type: ignore[arg-type]
+        dict(payload),
+        source_language="en",
+    )
+
+    assert [c["model"] for c in calls] == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+    ]
+    assert all("temperature" not in c for c in calls)
+    assert all(c["timeout"] == 12 for c in calls)
+    assert out["headline_bn"] == alert_normalizer.normalize_bangla(
+        "ঢাকায় ভারী বৃষ্টির সতর্কতা"
+    )
+    assert out["summary_bn"] == alert_normalizer.normalize_bangla(
+        "আগামী ১২ ঘণ্টায় ঢাকায় ভারী বৃষ্টি হতে পারে।"
+    )
+
+    calls.clear()
+    monkeypatch.setattr(alert_normalizer.settings, "CLOUD_LLM_MODEL", "gemini/gemini-2.5-flash")
+
+    async def _fake_acompletion_25(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return _dummy_usage_response(
+            json.dumps(
+                {"headline": "সতর্কতা", "summary": "বিবরণ", "instruction": None},
+                ensure_ascii=False,
+            )
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion_25)
+    await alert_normalizer.maybe_translate_alert_payload(
+        object(),  # type: ignore[arg-type]
+        dict(payload),
+        source_language="en",
+    )
+    assert calls[0]["model"] == "gemini/gemini-2.5-flash"
+    assert calls[0]["temperature"] == 0.1
+
+
+async def test_pair_verifier_fallback_and_temperature_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HybridLlmPairVerifier.verify falls back 3.5 -> 3.1 on timeout and omits Gemini-3 temp."""
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_VERIFIER", "hybrid")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_LLM_ENABLED", True)
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        calls.append(dict(kwargs))
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise TimeoutError("request timed out")
+        return pair_verifier._LlmPairDecisionOutput(decision="same_event"), _dummy_usage_response()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create_with_completion=_fake_create_with_completion)
+        )
+    )
+    monkeypatch.setattr(pair_verifier.instructor, "from_litellm", lambda _fn: fake_client)
+    monkeypatch.setattr(pair_verifier.litellm, "completion_cost", lambda **_kw: 0.0001)
+
+    verifier = pair_verifier.HybridLlmPairVerifier()
+    decision = await verifier.verify(None, _make_grey_zone_ctx())
+
+    assert decision == "same_event"
+    assert [c["model"] for c in calls] == [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+    ]
+    assert all("temperature" not in c for c in calls)
+    assert all(c["timeout"] == 8 for c in calls)
+
+    calls.clear()
+    monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "gpt-4o-mini")
+    decision_gpt = await verifier.verify(None, _make_grey_zone_ctx())
+    assert decision_gpt == "same_event"
+    assert calls[0]["model"] == "gpt-4o-mini"
+    assert calls[0]["temperature"] == 0.0
+
+
+async def test_deterministic_bangla_templates_for_usf_bmd_and_usgs_quake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BMD USF and USGS alerts render deterministic Bangla via gazetteer with zero LLM calls."""
+    class _FakeGazetteer:
+        districts = {
+            "BD3026": SimpleNamespace(
+                id="BD3026",
+                name_en="Dhaka",
+                name_bn="ঢাকা",
+                name_bn_norm="ঢাকা",
+                dc_coordinates=(90.4125, 23.8103),
+            ),
+            "BD6091": SimpleNamespace(
+                id="BD6091",
+                name_en="Sylhet",
+                name_bn="সিলেট",
+                name_bn_norm="সিলেট",
+                dc_coordinates=(91.8687, 24.8949),
+            ),
+        }
+
+        def geocode(
+            self,
+            _title: str,
+            _body: str,
+            *,
+            language: str = "en",
+            outlet_district_id: str | None = None,
+        ) -> GeocodeResult:
+            del language
+            if outlet_district_id and outlet_district_id in self.districts:
+                dist = self.districts[outlet_district_id]
+                return GeocodeResult(
+                    location_precision="District-wide",
+                    district_id=dist.id,
+                    upazila_id=None,
+                    landmark_id=None,
+                    resolved_landmark=None,
+                    coordinates=dist.dc_coordinates,
+                    extracted_district_ids=[dist.id],
+                )
+            return GeocodeResult(
+                location_precision="National",
+                district_id=None,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=None,
+                extracted_district_ids=[],
+            )
+
+    source_bmd = SimpleNamespace(
+        id="bmd-usf-weather",
+        name_en="BMD Weather",
+        name_bn="বিএমডি আবহাওয়া",
+        source_url="https://usf.bmd.gov.bd",
+        language="en",
+        alert_category="weather",
+        priority_tier=1,
+        default_severity="moderate",
+        adapter_config={},
+    )
+    source_usgs = SimpleNamespace(
+        id="usgs-quake",
+        name_en="USGS Earthquakes",
+        name_bn="ইউএসজিএস ভূমিকম্প",
+        source_url="https://earthquake.usgs.gov",
+        language="en",
+        alert_category="earthquake",
+        priority_tier=1,
+        default_severity="moderate",
+        adapter_config={},
+    )
+    gazetteer = _FakeGazetteer()
+
+    bmd_cases = [
+        (1, "Moderately Heavy", "Sylhet", "BD6091", "mm", "44", 30.0, 48.2, 65.5, "বৃষ্টিপাত"),
+        (9, "Moderate", "Dhaka", "BD3026", "km/h", "30", 25, 32, 41, "দমকা হাওয়া"),
+        (21, "Mild", "Dhaka", "BD3026", "°C", "36", 35.1, 36.4, 37.8, "তাপপ্রবাহ"),
+        (22, "Severe", "Sylhet", "BD6091", "°C", "8", 5.2, 6.8, 7.9, "শৈত্যপ্রবাহ"),
+    ]
+    payloads: list[dict[str, Any]] = []
+    for param_id, cat, dist_name, dist_id, unit, thr, vmin, vavg, vmax, bn_kw in bmd_cases:
+        raw = RawAlertItem(
+            external_id=f"usf-{param_id}-{dist_id}",
+            title=f"Hazard {cat} Alert — {dist_name}",
+            summary=f"BMD forecast (2026-12-09 to 2026-12-10) for {dist_name}.",
+            severity="moderate",
+            raw_payload={
+                "explicit_district_id": dist_id,
+                "template_meta": {
+                    "kind": "usf_bmd",
+                    "param_id": param_id,
+                    "category": cat,
+                    "district": dist_name,
+                    "explicit_district_id": dist_id,
+                    "step_start": "2026-12-09",
+                    "step_end": "2026-12-10",
+                    "val_min": vmin,
+                    "val_avg": vavg,
+                    "val_max": vmax,
+                    "unit": unit,
+                    "threshold": thr,
+                },
+            },
+        )
+        p = alert_normalizer.normalize_and_geocode_alert(
+            raw,
+            source_bmd,  # type: ignore[arg-type]
+            gazetteer,  # type: ignore[arg-type]
+        )
+        dist_bn = gazetteer.districts[dist_id].name_bn
+        assert dist_bn in p["headline_bn"]
+        assert alert_normalizer.normalize_bangla(bn_kw) in p["headline_bn"]
+        assert p["headline_bn"] != p["headline_en"]
+        assert p["summary_bn"] != p["summary_en"]
+        assert "2026-12-09" in p["summary_bn"]
+        assert "2026-12-10" in p["summary_bn"]
+        assert str(vmax) in p["summary_bn"]
+        assert str(thr) in p["summary_bn"]
+        payloads.append(p)
+
+    # USGS earthquake with district resolved + without district resolved
+    raw_quake_bd = RawAlertItem(
+        external_id="usgs-bd-1",
+        title="M 5.2 - 10 km NE of Dhaka, Bangladesh",
+        summary="Magnitude 5.2 earthquake reported 10 km NE of Dhaka, Bangladesh at 15.4 km depth.",
+        coordinates=(90.45, 23.85),
+        raw_payload={
+            "explicit_district_id": "BD3026",
+            "template_meta": {
+                "kind": "usgs_quake",
+                "mag": 5.2,
+                "place": "10 km NE of Dhaka, Bangladesh",
+                "depth_km": 15.4,
+            },
+        },
+    )
+    quake_bd = alert_normalizer.normalize_and_geocode_alert(
+        raw_quake_bd,
+        source_usgs,  # type: ignore[arg-type]
+        gazetteer,  # type: ignore[arg-type]
+    )
+    assert "5.2" in quake_bd["headline_bn"]
+    assert "ঢাকা" in quake_bd["headline_bn"]
+    assert "15.4" in quake_bd["summary_bn"]
+    assert quake_bd["headline_bn"] != quake_bd["headline_en"]
+    assert quake_bd["summary_bn"] != quake_bd["summary_en"]
+    payloads.append(quake_bd)
+
+    raw_quake_regional = RawAlertItem(
+        external_id="usgs-reg-1",
+        title="M 4.8 - 25 km W of Agartala, India",
+        summary="Magnitude 4.8 earthquake reported 25 km W of Agartala, India at 10.0 km depth.",
+        coordinates=(91.0, 23.8),
+        raw_payload={
+            "template_meta": {
+                "kind": "usgs_quake",
+                "mag": 4.8,
+                "place": "25 km W of Agartala, India",
+                "depth_km": 10.0,
+            },
+        },
+    )
+    quake_reg = alert_normalizer.normalize_and_geocode_alert(
+        raw_quake_regional,
+        source_usgs,  # type: ignore[arg-type]
+        gazetteer,  # type: ignore[arg-type]
+    )
+    assert "4.8" in quake_reg["headline_bn"]
+    assert "Agartala" in quake_reg["summary_bn"]
+    assert "10.0" in quake_reg["summary_bn"]
+    assert quake_reg["headline_bn"] != quake_reg["headline_en"]
+    assert quake_reg["summary_bn"] != quake_reg["summary_en"]
+    payloads.append(quake_reg)
+
+    # Deterministic bilingual payloads trigger zero LLM calls in maybe_translate_alert_batch.
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "test-key")
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("LLM should not be called for deterministic template payloads")
+
+    monkeypatch.setattr(litellm, "acompletion", _boom)
+    await alert_normalizer.maybe_translate_alert_batch(
+        object(),  # type: ignore[arg-type]
+        payloads,
+        source_language="en",
+    )
+
+
+async def test_maybe_translate_alert_batch_chunking_direction_partial_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch translator chunks by item/char caps, groups direction, tolerates partial IDs."""
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        alert_normalizer.settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite"
+    )
+    monkeypatch.setattr(alert_normalizer.settings, "DAILY_LLM_BUDGET_USD", 10.0)
+
+    async def _fake_spend(_session: Any) -> float:
+        return 0.0
+
+    async def _fake_record(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(alert_normalizer, "get_today_llm_spend_usd", _fake_spend)
+    monkeypatch.setattr(alert_normalizer, "record_llm_usage", _fake_record)
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0001)
+
+    batch_calls: list[dict[str, Any]] = []
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        batch_calls.append(dict(kwargs))
+        if kwargs["model"] == "gemini/gemini-3.5-flash-lite":
+            raise TimeoutError("3.5 timed out")
+        items_in = json.loads(kwargs["messages"][1]["content"])
+        system_msg = kwargs["messages"][0]["content"]
+        is_to_en = "concise English" in system_msg
+        translated: list[alert_normalizer._TranslatedAlertItem] = []
+        for item in items_in:
+            # Simulate partial success: omit item with headline "SkipMe"
+            if item["headline"] == "SkipMe":
+                continue
+            prefix = "EN:" if is_to_en else "BN:"
+            translated.append(
+                alert_normalizer._TranslatedAlertItem(
+                    id=item["id"],
+                    headline=f"{prefix}{item['headline']}",
+                    summary=f"{prefix}{item['summary']}",
+                    instruction=None,
+                )
+            )
+        return alert_normalizer._TranslatedAlertBatch(items=translated), _dummy_usage_response()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create_with_completion=_fake_create_with_completion)
+        )
+    )
+    import instructor
+
+    monkeypatch.setattr(instructor, "from_litellm", lambda _fn: fake_client)
+
+    payloads = [
+        {
+            "headline_en": "Alert One",
+            "headline_bn": "Alert One",
+            "summary_en": "Summary One",
+            "summary_bn": "Summary One",
+            "instruction_en": None,
+            "instruction_bn": None,
+        },
+        {
+            "headline_en": "SkipMe",
+            "headline_bn": "SkipMe",
+            "summary_en": "Summary Skip",
+            "summary_bn": "Summary Skip",
+            "instruction_en": None,
+            "instruction_bn": None,
+        },
+        {
+            "headline_en": "Alert Three",
+            "headline_bn": "Alert Three",
+            "summary_en": "Summary Three",
+            "summary_bn": "Summary Three",
+            "instruction_en": None,
+            "instruction_bn": None,
+        },
+        {
+            "headline_en": "Oversized " + ("X" * 400),
+            "headline_bn": "Oversized " + ("X" * 400),
+            "summary_en": "Long summary " + ("Y" * 400),
+            "summary_bn": "Long summary " + ("Y" * 400),
+            "instruction_en": None,
+            "instruction_bn": None,
+        },
+        {
+            "headline_en": "ঢাকায় সতর্কতা",
+            "headline_bn": "ঢাকায় সতর্কতা",
+            "summary_en": "ভারী বৃষ্টির সম্ভাবনা।",
+            "summary_bn": "ভারী বৃষ্টির সম্ভাবনা।",
+            "instruction_en": None,
+            "instruction_bn": None,
+        },
+    ]
+
+    await alert_normalizer.maybe_translate_alert_batch(
+        object(),  # type: ignore[arg-type]
+        payloads,
+        source_language="en",
+        max_batch_items=2,
+        max_batch_chars=250,
+    )
+
+    # First batch tried 3.5 -> failed -> fell back to 3.1; remaining batches succeeded on 3.1/3.5.
+    assert any(c["model"] == "gemini/gemini-3.1-flash-lite" for c in batch_calls)
+    assert all(c["max_retries"] == 0 for c in batch_calls)
+    assert all("temperature" not in c for c in batch_calls)
+
+    # Partial success: SkipMe stayed untouched, others translated according to direction.
+    assert payloads[0]["headline_bn"] == "BN:Alert One"
+    assert payloads[1]["headline_bn"] == "SkipMe"
+    assert payloads[1]["summary_bn"] == "Summary Skip"
+    assert payloads[2]["headline_bn"] == "BN:Alert Three"
+    # Oversized item (> max_batch_chars=250) still translated in its own singleton batch.
+    assert payloads[3]["headline_bn"].startswith("BN:Oversized ")
+    # Bangla-source item grouped into bn->en direction.
+    assert payloads[4]["headline_en"].startswith("EN:")
+
+
+async def test_poller_backfill_retries_untranslated_and_respects_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_persist_source_items retries untranslated active alerts up to cap and skips translated."""
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "test-key")
+
+    source = SimpleNamespace(
+        id="bmd-test",
+        name_en="BMD",
+        name_bn="বিএমডি",
+        source_url="https://example.org/alerts",
+        language="en",
+        alert_category="weather",
+        priority_tier=1,
+        default_severity="moderate",
+        adapter_config={},
+    )
+
+    class _FakeGazetteer:
+        districts: dict[str, Any] = {}
+
+        def geocode(self, *_args: Any, **_kwargs: Any) -> GeocodeResult:
+            return GeocodeResult(
+                location_precision="National",
+                district_id=None,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=None,
+                extracted_district_ids=[],
+            )
+
+    items = [
+        RawAlertItem(external_id="translated", title="Alert 0", summary="Summary 0"),
+        RawAlertItem(external_id="untranslated-1", title="Alert 1", summary="Summary 1"),
+        RawAlertItem(external_id="untranslated-2", title="Alert 2", summary="Summary 2"),
+        RawAlertItem(external_id="untranslated-3", title="Alert 3", summary="Summary 3"),
+        RawAlertItem(external_id="brand-new", title="Alert 4", summary="Summary 4"),
+    ]
+
+    existing_rows_by_ext_id: dict[str, tuple[bool, str, str, str, str]] = {
+        "translated": (True, "Alert 0", "সতর্কতা ০", "Summary 0", "বিবরণ ০"),
+        "untranslated-1": (True, "Alert 1", "Alert 1", "Summary 1", "Summary 1"),
+        "untranslated-2": (True, "Alert 2", "Alert 2", "Summary 2", "Summary 2"),
+        "untranslated-3": (True, "Alert 3", "Alert 3", "Summary 3", "Summary 3"),
+    }
+
+    class _FakeResult:
+        def __init__(self, row: tuple[bool, str, str, str, str] | None) -> None:
+            self._row = row
+
+        def first(self) -> tuple[bool, str, str, str, str] | None:
+            return self._row
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        async def execute(self, _stmt: Any) -> _FakeResult:
+            ext_id = items[self._idx].external_id
+            self._idx += 1
+            return _FakeResult(existing_rows_by_ext_id.get(ext_id))
+
+    translated_ids: list[str] = []
+
+    async def _fake_translate_batch(
+        _session: Any,
+        payloads: list[dict[str, Any]],
+        *,
+        source_language: str = "en",
+    ) -> list[dict[str, Any]]:
+        del source_language
+        for payload in payloads:
+            translated_ids.append(payload["external_id"])
+            payload["headline_bn"] = f"অনুবাদ {payload['external_id']}"
+            payload["summary_bn"] = f"বিবরণ {payload['external_id']}"
+        return payloads
+
+    async def _fake_upsert(_session: Any, payload: dict[str, Any]) -> tuple[Any, bool]:
+        return (
+            SimpleNamespace(
+                is_active=payload["is_active"],
+                primary_district_id=None,
+                issued_at=payload["issued_at"],
+                expires_at=payload["expires_at"],
+            ),
+            False,
+        )
+
+    monkeypatch.setattr(alert_poller, "maybe_translate_alert_batch", _fake_translate_batch)
+    monkeypatch.setattr(alert_poller, "upsert_alert", _fake_upsert)
+
+    stats = {"upserted_alerts": 0, "changed_alerts": 0, "expired_alerts": 0}
+    await alert_poller._persist_source_items(
+        _FakeSession(),  # type: ignore[arg-type]
+        source,  # type: ignore[arg-type]
+        items,
+        _FakeGazetteer(),  # type: ignore[arg-type]
+        stats=stats,
+        max_backfill_translations=2,
+    )
+
+    assert "translated" not in translated_ids
+    assert translated_ids == ["untranslated-1", "untranslated-2", "brand-new"]
+    assert stats["upserted_alerts"] == 5
+
+
+async def test_poller_existing_mirrored_row_upgrades_to_deterministic_bangla_outside_savepoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing mirrored-English DB rows upgrade to deterministic Bangla; batch runs outside txn."""
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "test-key")
+
+    now = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+    source = SimpleNamespace(
+        id="bmd-usf-weather",
+        name_en="BMD Weather",
+        name_bn="বিএমডি আবহাওয়া",
+        source_url="https://usf.bmd.gov.bd",
+        language="en",
+        alert_category="weather",
+        priority_tier=1,
+        default_severity="moderate",
+        adapter_type="json_api",
+        poll_interval_seconds=600,
+        last_polled_at=now - timedelta(hours=1),
+        consecutive_failures=0,
+        last_etag=None,
+        last_modified=None,
+        adapter_config={},
+    )
+
+    class _FakeGazetteer:
+        districts = {
+            "BD3026": SimpleNamespace(
+                id="BD3026",
+                name_en="Dhaka",
+                name_bn="ঢাকা",
+                name_bn_norm="ঢাকা",
+                dc_coordinates=(90.4125, 23.8103),
+            ),
+        }
+
+        def geocode(
+            self,
+            _title: str,
+            _body: str,
+            *,
+            language: str = "en",
+            outlet_district_id: str | None = None,
+        ) -> GeocodeResult:
+            del language, outlet_district_id
+            dist = self.districts["BD3026"]
+            return GeocodeResult(
+                location_precision="District-wide",
+                district_id="BD3026",
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=dist.dc_coordinates,
+                extracted_district_ids=["BD3026"],
+            )
+
+    raw_bmd = RawAlertItem(
+        external_id="usf-21-2026-12-09-BD3026",
+        title="Heatwave Mild Alert — Dhaka",
+        summary="BMD forecast (2026-12-09 to 2026-12-10) for Dhaka.",
+        raw_payload={
+            "explicit_district_id": "BD3026",
+            "template_meta": {
+                "kind": "usf_bmd",
+                "param_id": 21,
+                "category": "Mild",
+                "district": "Dhaka",
+                "explicit_district_id": "BD3026",
+                "step_start": "2026-12-09",
+                "step_end": "2026-12-10",
+                "val_min": 35.0,
+                "val_avg": 36.2,
+                "val_max": 37.5,
+                "unit": "°C",
+                "threshold": "36",
+            },
+        },
+    )
+    raw_llm = RawAlertItem(
+        external_id="generic-1",
+        title="River erosion warning",
+        summary="River bank erosion reported.",
+    )
+    raw_llm_untranslated = RawAlertItem(
+        external_id="generic-2",
+        title="Landslide alert",
+        summary="Heavy rain triggered landslide risk.",
+    )
+
+    existing_rows = {
+        "usf-21-2026-12-09-BD3026": (
+            True,
+            "Heatwave Mild Alert — Dhaka",
+            "Heatwave Mild Alert — Dhaka",  # mirrored English in DB!
+            "BMD forecast (2026-12-09 to 2026-12-10) for Dhaka.",
+            "BMD forecast (2026-12-09 to 2026-12-10) for Dhaka.",  # mirrored English in DB!
+        ),
+        "generic-1": (
+            True,
+            "River erosion warning",
+            "নদী ভাঙন সতর্কতা",  # already translated in DB!
+            "River bank erosion reported.",
+            "নদী ভাঙনের খবর পাওয়া গেছে।",
+        ),
+        "generic-2": (
+            True,
+            "Landslide alert",
+            "Landslide alert",  # mirrored English in DB -> needs backfill!
+            "Heavy rain triggered landslide risk.",
+            "Heavy rain triggered landslide risk.",
+        ),
+    }
+
+    events: list[str] = []
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._in_nested = False
+            self._idx = 0
+            self._ext_ids = ["usf-21-2026-12-09-BD3026", "generic-1", "generic-2"]
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            events.append("enter_nested")
+            self._in_nested = True
+            try:
+                yield self
+            finally:
+                self._in_nested = False
+                events.append("exit_nested")
+
+        async def execute(self, _stmt: Any) -> Any:
+            events.append(f"execute_in_nested={self._in_nested}")
+            ext_id = self._ext_ids[self._idx]
+            self._idx += 1
+            row = existing_rows.get(ext_id)
+            return SimpleNamespace(first=lambda: row)
+
+        async def flush(self) -> None:
+            return None
+
+    upserted_payloads: list[dict[str, Any]] = []
+
+    async def _fake_upsert(_session: Any, payload: dict[str, Any]) -> tuple[Any, bool]:
+        events.append(f"upsert_in_nested={_session._in_nested}")
+        upserted_payloads.append(dict(payload))
+        return (
+            SimpleNamespace(
+                id=uuid4(),
+                source_id=payload["source_id"],
+                alert_category=payload["alert_category"],
+                severity=payload["severity"],
+                is_high_priority=payload["is_high_priority"],
+                is_active=payload["is_active"],
+                primary_district_id=payload["primary_district_id"],
+                issued_at=payload["issued_at"],
+                expires_at=payload["expires_at"],
+            ),
+            False,
+        )
+
+    batch_calls: list[list[str]] = []
+
+    async def _fake_translate_batch(
+        session: Any,
+        payloads: list[dict[str, Any]],
+        *,
+        source_language: str = "en",
+    ) -> list[dict[str, Any]]:
+        del source_language
+        events.append(f"translate_in_nested={session._in_nested}")
+        batch_calls.append([p["external_id"] for p in payloads])
+        return payloads
+
+    async def _fake_list_sources(_session: Any) -> list[Any]:
+        return [source]
+
+    async def _fake_fetch(_client: Any, _source: Any) -> AdapterFetchResult:
+        return AdapterFetchResult(items=[raw_bmd, raw_llm, raw_llm_untranslated])
+
+    async def _fake_expire(_session: Any, _now: Any) -> list[Any]:
+        return []
+
+    @asynccontextmanager
+    async def _fake_client_factory(**_kwargs: Any):
+        yield object()
+
+    monkeypatch.setattr(alert_poller, "list_active_alert_sources", _fake_list_sources)
+    monkeypatch.setattr(alert_poller, "_fetch_source_items", _fake_fetch)
+    monkeypatch.setattr(alert_poller, "maybe_translate_alert_batch", _fake_translate_batch)
+    monkeypatch.setattr(alert_poller, "upsert_alert", _fake_upsert)
+    monkeypatch.setattr(alert_poller, "expire_stale_alerts", _fake_expire)
+
+    await alert_poller.poll_due_alert_sources(
+        _FakeSession(),  # type: ignore[arg-type]
+        gazetteer=_FakeGazetteer(),  # type: ignore[arg-type]
+        force_all=True,
+        client_factory=_fake_client_factory,  # type: ignore[arg-type]
+    )
+
+    # Only generic-2 needed LLM translation; deterministic BMD and generic-1 were skipped.
+    assert batch_calls == [["generic-2"]]
+    # DB lookup & LLM batch translation executed outside begin_nested; upserts inside begin_nested.
+    assert "execute_in_nested=False" in events
+    assert "translate_in_nested=False" in events
+    assert "upsert_in_nested=True" in events
+    assert events.index("translate_in_nested=False") < events.index("enter_nested")
+
+    bmd_upserted = next(p for p in upserted_payloads if p["external_id"] == raw_bmd.external_id)
+    assert "তাপপ্রবাহ" in bmd_upserted["headline_bn"]
+    assert "ঢাকা" in bmd_upserted["headline_bn"]
+    assert bmd_upserted["headline_bn"] != bmd_upserted["headline_en"]
+    assert bmd_upserted["summary_bn"] != bmd_upserted["summary_en"]
+
+    llm_upserted = next(p for p in upserted_payloads if p["external_id"] == "generic-1")
+    assert llm_upserted["headline_bn"] == "নদী ভাঙন সতর্কতা"
+    assert llm_upserted["summary_bn"] == "নদী ভাঙনের খবর পাওয়া গেছে।"

@@ -39,6 +39,13 @@ from app.db.repositories import (
 )
 from app.pipeline.classifier import NEWS_CATEGORIES
 from app.pipeline.ingest import minhash_from_bytes
+from app.pipeline.llm_utils import (
+    build_candidate_models,
+    is_model_in_cooldown,
+    record_model_failure,
+    record_model_success,
+    should_omit_temperature,
+)
 from app.pipeline.pair_verifier import extract_significant_numbers
 from app.pipeline.trust_score import count_original_outlets_and_breakdown
 
@@ -533,8 +540,15 @@ async def _call_llm_summarizer(
         return None
 
     global _llm_consecutive_failures, _llm_cooldown_until
-    now_mono = time.monotonic()
-    if now_mono < _llm_cooldown_until:
+    if time.monotonic() < _llm_cooldown_until:
+        return None
+
+    candidate_models = [
+        model
+        for model in build_candidate_models(settings.CLOUD_LLM_MODEL)
+        if not is_model_in_cooldown(model)
+    ]
+    if not candidate_models:
         return None
 
     today_spend = await get_today_llm_spend_usd(session)
@@ -590,12 +604,6 @@ async def _call_llm_summarizer(
         "Sources:\n" + "\n".join(source_blocks)
     )
 
-    candidate_models = [settings.CLOUD_LLM_MODEL]
-    if settings.CLOUD_LLM_MODEL == "gemini/gemini-3.5-flash-lite":
-        candidate_models.append("gemini/gemini-3.1-flash-lite")
-    elif settings.CLOUD_LLM_MODEL.startswith("gemini/"):
-        candidate_models.append("gemini/gemini-3.5-flash-lite")
-
     transient_types = (
         litellm.ServiceUnavailableError,
         litellm.RateLimitError,
@@ -614,27 +622,33 @@ async def _call_llm_summarizer(
     parsed: _LlmClusterSummary | None = None
     raw_completion: Any = None
     last_exc: Exception | None = None
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a precise bilingual Bangladeshi news "
+                "intelligence editor."
+            ),
+        },
+        {"role": "user", "content": prompt},
+    ]
 
     for candidate_model in candidate_models:
+        candidate_parsed: _LlmClusterSummary | None = None
         for attempt in range(2):
+            llm_kwargs: dict[str, Any] = {
+                "model": candidate_model,
+                "api_key": api_key,
+                "response_model": _LlmClusterSummary,
+                "max_retries": 0,
+                "messages": messages,
+                "timeout": 12,
+            }
+            if not should_omit_temperature(candidate_model):
+                llm_kwargs["temperature"] = 0.1
             try:
-                parsed, raw_completion = await client.chat.completions.create_with_completion(
-                    model=candidate_model,
-                    api_key=api_key,
-                    response_model=_LlmClusterSummary,
-                    max_retries=1,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are a precise bilingual Bangladeshi news "
-                                "intelligence editor."
-                            ),
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.1,
-                    timeout=12,
+                candidate_parsed, raw_completion = (
+                    await client.chat.completions.create_with_completion(**llm_kwargs)
                 )
                 break
             except Exception as exc:
@@ -643,25 +657,18 @@ async def _call_llm_summarizer(
                     await asyncio.sleep(0.5)
                     continue
                 break
-        if parsed is not None:
+        if candidate_parsed is not None:
+            parsed = candidate_parsed
+            record_model_success(candidate_model)
             break
+        record_model_failure(candidate_model)
 
     if parsed is None:
-        _llm_consecutive_failures += 1
-        if _llm_consecutive_failures >= _LLM_FAILURE_THRESHOLD:
-            _llm_cooldown_until = time.monotonic() + _LLM_COOLDOWN_SECONDS
-            logger.warning(
-                "LLM summarization failed %d times in a row; cooling down %.0fs (last error: %s)",
-                _llm_consecutive_failures,
-                _LLM_COOLDOWN_SECONDS,
-                last_exc,
-            )
-        else:
-            logger.warning("LLM summarization failed; falling back offline: %s", last_exc)
+        logger.warning(
+            "LLM summarization failed across candidate models; falling back offline: %s",
+            last_exc,
+        )
         return None
-
-    _llm_consecutive_failures = 0
-    _llm_cooldown_until = 0.0
 
     usage = getattr(raw_completion, "usage", None)
     prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)

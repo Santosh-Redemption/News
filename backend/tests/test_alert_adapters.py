@@ -18,6 +18,10 @@ from app.pipeline.alerts import (
     RawAlertItem,
     get_adapter,
 )
+from app.pipeline.alerts.json_api import (
+    _parse_usf_bmd_records,
+    _parse_usgs_features,
+)
 from app.pipeline.alerts.normalizer import (
     compute_is_high_priority,
     normalize_and_geocode_alert,
@@ -1044,3 +1048,150 @@ async def test_poller_error_isolation_idempotency_and_expiry() -> None:
                 await session.rollback()
     finally:
         await engine.dispose()
+
+
+def test_parse_usf_bmd_records_emits_template_meta_without_mutating_input() -> None:
+    """_parse_usf_bmd_records attaches complete template_meta for BMD hazard params."""
+    source = _make_source(
+        source_id="bmd-usf-weather",
+        adapter_type="json_api",
+        alert_category="weather_cyclone",
+        source_url="https://usf.bmd.gov.bd/api/common/instantalert/weatheralert",
+    )
+
+    cases = [
+        (
+            1,
+            {
+                "forecast_date": "2026-12-09",
+                "step_start": "2026-12-09",
+                "step_end": "2026-12-13",
+                "val_min": "45.0",
+                "val_avg": "72.5",
+                "val_max": "110.2",
+                "ADM2_PCODE": "2015",
+                "district": "Chattogram",
+                "alert": 4,
+                "category": "Heavy",
+                "threshold": "44-88",
+                "unit": "mm",
+            },
+            "BD2015",
+        ),
+        (
+            9,
+            {
+                "forecast_date": "2026-12-09",
+                "step_start": "2026-12-09",
+                "step_end": "2026-12-11",
+                "val_min": "12.0",
+                "val_avg": "28.4",
+                "val_max": "52.1",
+                "ADM2_PCODE": "2022",
+                "district": "Cox's Bazar",
+                "alert": 3,
+                "category": "Moderate",
+                "threshold": "41-60",
+                "unit": "km/h",
+            },
+            "BD2022",
+        ),
+        (
+            21,
+            {
+                "forecast_date": "2026-12-09",
+                "step_start": "2026-12-09",
+                "step_end": "2026-12-12",
+                "val_min": "27.1",
+                "val_avg": "34.5",
+                "val_max": "39.8",
+                "ADM2_PCODE": "5081",
+                "district": "Rajshahi",
+                "alert": 3,
+                "category": "Moderate",
+                "threshold": "38-39.9",
+                "unit": "°C",
+            },
+            "BD5081",
+        ),
+        (
+            22,
+            {
+                "forecast_date": "2026-12-09",
+                "step_start": "2026-12-09",
+                "step_end": "2026-12-12",
+                "val_min": "7.8",
+                "val_avg": "14.2",
+                "val_max": "24.0",
+                "ADM2_PCODE": "6091",
+                "district": "Sylhet",
+                "alert": 2,
+                "category": "Mild",
+                "threshold": "8.1-10",
+                "unit": "°C",
+            },
+            "BD6091",
+        ),
+    ]
+
+    for param_id, rec, expected_district_id in cases:
+        rec_snapshot = dict(rec)
+        items = _parse_usf_bmd_records(
+            param_id,
+            {"result": [rec]},
+            source,
+            min_alert_level=2,
+            max_items=50,
+        )
+        assert len(items) == 1
+        assert rec == rec_snapshot  # input dict is not mutated
+        meta = items[0].raw_payload["template_meta"]
+        assert meta == {
+            "kind": "usf_bmd",
+            "param_id": param_id,
+            "category": rec["category"],
+            "district": rec["district"],
+            "explicit_district_id": expected_district_id,
+            "step_start": rec["step_start"],
+            "step_end": rec["step_end"],
+            "val_min": rec["val_min"],
+            "val_avg": rec["val_avg"],
+            "val_max": rec["val_max"],
+            "unit": rec["unit"],
+            "threshold": rec["threshold"],
+        }
+
+
+def test_parse_usgs_features_emits_template_meta_without_mutating_input() -> None:
+    """_parse_usgs_features copies feature and sets template_meta without mutating input."""
+    feature = {
+        "type": "Feature",
+        "id": "us7000eq99",
+        "properties": {
+            "mag": 4.6,
+            "place": "15 km NW of Sylhet, Bangladesh",
+            "time": 1733700000000,
+            "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us7000eq99/executive",
+            "title": "M 4.6 - 15 km NW of Sylhet, Bangladesh",
+        },
+        "geometry": {"type": "Point", "coordinates": [91.75, 24.98, 10.5]},
+    }
+    feature_before = dict(feature)
+    source = _make_source(
+        source_id="usgs-bd-quakes",
+        adapter_type="json_api",
+        alert_category="earthquake",
+        source_url="https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson",
+    )
+
+    items = _parse_usgs_features({"type": "FeatureCollection", "features": [feature]}, source)
+    assert len(items) == 1
+    assert "template_meta" not in feature
+    assert feature == feature_before
+    assert items[0].raw_payload is not feature
+    assert items[0].raw_payload["template_meta"] == {
+        "kind": "usgs_quake",
+        "mag": 4.6,
+        "place": "15 km NW of Sylhet, Bangladesh",
+        "depth_km": 10.5,
+    }

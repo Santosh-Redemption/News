@@ -141,6 +141,14 @@ def _parse_usgs_features(data: dict[str, Any], source: AlertSource) -> list[RawA
         )
         source_url = str(props.get("url") or "").strip() or source.source_url
 
+        raw_copy = dict(feature)
+        raw_copy["template_meta"] = {
+            "kind": "usgs_quake",
+            "mag": mag_val,
+            "place": place,
+            "depth_km": depth_km,
+        }
+
         items.append(
             RawAlertItem(
                 external_id=ext_id,
@@ -155,7 +163,7 @@ def _parse_usgs_features(data: dict[str, Any], source: AlertSource) -> list[RawA
                 certainty="observed",
                 area_names=[place] if place else [],
                 coordinates=coords,
-                raw_payload=feature,
+                raw_payload=raw_copy,
             )
         )
         if len(items) >= max_items:
@@ -383,6 +391,20 @@ def _parse_usf_bmd_records(
         raw_copy = dict(rec)
         if explicit_district_id:
             raw_copy["explicit_district_id"] = explicit_district_id
+        raw_copy["template_meta"] = {
+            "kind": "usf_bmd",
+            "param_id": param_id,
+            "category": cat_label,
+            "district": district,
+            "explicit_district_id": explicit_district_id,
+            "step_start": step_start,
+            "step_end": step_end,
+            "val_min": val_min,
+            "val_avg": val_avg,
+            "val_max": val_max,
+            "unit": unit,
+            "threshold": threshold,
+        }
 
         items.append(
             RawAlertItem(

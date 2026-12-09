@@ -30,7 +30,7 @@ from app.pipeline.alerts import (
 )
 from app.pipeline.alerts.news_extractor import extract_news_incident_alerts
 from app.pipeline.alerts.normalizer import (
-    maybe_translate_alert_payload,
+    maybe_translate_alert_batch,
     normalize_and_geocode_alert,
 )
 from app.pipeline.geocoder import GeoGazetteer
@@ -38,6 +38,7 @@ from app.pipeline.geocoder import GeoGazetteer
 logger = logging.getLogger(__name__)
 
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
+_MAX_BACKFILL_TRANSLATIONS_PER_SOURCE = 20
 
 
 def _compute_affected_dates(*timestamps: datetime | None) -> list[str]:
@@ -258,15 +259,19 @@ async def poll_due_alert_sources(
 
                 try:
                     fetch_res = await _fetch_source_items(client, source)
-                    async with session.begin_nested():
-                        if fetch_res.not_modified:
-                            stats["not_modified_sources"] += 1
-                        else:
-                            await _persist_source_items(
+                    if fetch_res.not_modified:
+                        stats["not_modified_sources"] += 1
+                    else:
+                        prepared = await _prepare_source_items_for_upsert(
+                            session,
+                            source,
+                            fetch_res.items,
+                            active_gazetteer,
+                        )
+                        async with session.begin_nested():
+                            await _upsert_prepared_source_items(
                                 session,
-                                source,
-                                fetch_res.items,
-                                active_gazetteer,
+                                prepared,
                                 stats=stats,
                             )
                     source.last_polled_at = now_utc
@@ -304,16 +309,25 @@ async def poll_due_alert_sources(
     return stats
 
 
-async def _persist_source_items(
+async def _prepare_source_items_for_upsert(
     session: AsyncSession,
     source: AlertSource,
     items: list[RawAlertItem],
     gazetteer: GeoGazetteer,
     *,
-    stats: dict[str, int],
-) -> None:
-    """Normalize, optionally translate, upsert alerts, and emit alert_upserted outbox rows."""
+    max_backfill_translations: int = _MAX_BACKFILL_TRANSLATIONS_PER_SOURCE,
+) -> list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]]:
+    """Normalize, reuse valid existing translations, and batch-translate outside savepoints."""
     llm_enabled = bool(settings.LLM_API_KEY.strip())
+    backfill_count = 0
+    prepared: list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]] = []
+    to_translate: list[dict[str, Any]] = []
+
+    src_hl = "headline_bn" if source.language == "bn" else "headline_en"
+    src_sum = "summary_bn" if source.language == "bn" else "summary_en"
+    tgt_hl = "headline_en" if source.language == "bn" else "headline_bn"
+    tgt_sum = "summary_en" if source.language == "bn" else "summary_bn"
+
     for raw_item in items:
         payload = normalize_and_geocode_alert(raw_item, source, gazetteer)
         coords = _extract_coords_from_wkt(payload.get("geom"))
@@ -335,23 +349,54 @@ async def _persist_source_items(
         ).first()
         if existing_row is not None:
             existing_was_active = bool(existing_row[0])
-            src_hl = "headline_bn" if source.language == "bn" else "headline_en"
-            src_sum = "summary_bn" if source.language == "bn" else "summary_en"
-            tgt_hl = "headline_en" if source.language == "bn" else "headline_bn"
-            tgt_sum = "summary_en" if source.language == "bn" else "summary_bn"
             stored_hl = existing_row[2] if source.language == "bn" else existing_row[1]
             stored_sum = existing_row[4] if source.language == "bn" else existing_row[3]
             stored_tgt_hl = existing_row[1] if source.language == "bn" else existing_row[2]
             stored_tgt_sum = existing_row[3] if source.language == "bn" else existing_row[4]
-            if payload[src_hl] == stored_hl and payload[src_sum] == stored_sum:
+            if (
+                payload[src_hl] == stored_hl
+                and payload[tgt_hl] == payload[src_hl]
+                and stored_tgt_hl != stored_hl
+            ):
                 payload[tgt_hl] = stored_tgt_hl
+            if (
+                payload[src_sum] == stored_sum
+                and payload[tgt_sum] == payload[src_sum]
+                and stored_tgt_sum != stored_sum
+            ):
                 payload[tgt_sum] = stored_tgt_sum
 
-        if llm_enabled and payload["is_active"] and existing_was_active is None:
-            payload = await maybe_translate_alert_payload(
-                session, payload, source_language=source.language
-            )
+        needs_translation = (
+            payload["headline_en"] == payload["headline_bn"]
+            or payload["summary_en"] == payload["summary_bn"]
+        )
+        if llm_enabled and payload["is_active"] and needs_translation:
+            if existing_was_active is None:
+                to_translate.append(payload)
+            elif backfill_count < max_backfill_translations:
+                backfill_count += 1
+                to_translate.append(payload)
 
+        prepared.append((payload, coords, existing_was_active))
+
+    if llm_enabled and to_translate:
+        await maybe_translate_alert_batch(
+            session,
+            to_translate,
+            source_language=source.language,
+        )
+
+    return prepared
+
+
+async def _upsert_prepared_source_items(
+    session: AsyncSession,
+    prepared: list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]],
+    *,
+    stats: dict[str, int],
+) -> None:
+    """Upsert prepared alert payloads and emit alert_upserted/alert_expired outbox rows."""
+    for payload, coords, existing_was_active in prepared:
         alert, changed = await upsert_alert(session, payload)
         stats["upserted_alerts"] += 1
         if not changed:
@@ -375,3 +420,23 @@ async def _persist_source_items(
                 affected_dates=_compute_affected_dates(alert.issued_at, alert.expires_at),
                 payload=_build_expired_outbox_payload(alert),
             )
+
+
+async def _persist_source_items(
+    session: AsyncSession,
+    source: AlertSource,
+    items: list[RawAlertItem],
+    gazetteer: GeoGazetteer,
+    *,
+    stats: dict[str, int],
+    max_backfill_translations: int = _MAX_BACKFILL_TRANSLATIONS_PER_SOURCE,
+) -> None:
+    """Normalize, optionally translate, upsert alerts, and emit alert_upserted outbox rows."""
+    prepared = await _prepare_source_items_for_upsert(
+        session,
+        source,
+        items,
+        gazetteer,
+        max_backfill_translations=max_backfill_translations,
+    )
+    await _upsert_prepared_source_items(session, prepared, stats=stats)
