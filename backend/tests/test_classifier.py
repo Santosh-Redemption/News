@@ -545,3 +545,64 @@ class TestRealDataCalibration:
             url="https://www.prothomalo.com/photo/glimpse/mg1d37iu5d",
         )
         assert res_photo.content_type == "feature"
+
+    def test_feature_sections_and_slugless_entertainment_keywords(self) -> None:
+        """Poems/comics/journey sections map to feature; slugless entertainment hits subcat."""
+        assert (
+            classify_from_url_and_sections(
+                "https://www.prothomalo.com/onnoalo/poem/is1wx52bok",
+                ["অন্য আলো", "কবিতা", "poem"],
+                outlet_id="prothom-alo",
+            )
+            == (None, None, "feature")
+        )
+        assert (
+            classify_from_url_and_sections(
+                "https://www.kishoralo.com/comics/b52rdtlna9",
+                ["আরও কিআ", "কমিকস কিআ", "কমিকস", "comics"],
+            )
+            == (None, None, "feature")
+        )
+        assert (
+            classify_from_url_and_sections(
+                "https://www.banglatribune.com/journey/986274/cambodia-temple",
+            )
+            == (None, None, "feature")
+        )
+        assert (
+            classify_from_url_and_sections(
+                "https://www.banglatribune.com/journey/986274/cambodia-temple",
+                ["জার্নি", "ভ্রমণ", "কম্বোডিয়া", "ইতিহাস", "ঐতিহ্য"],
+            )
+            == ("other", "travel", "news")
+        )
+
+        res_hp = classify_article(
+            "HBO unveils final trailer for Harry Potter series",
+            "HBO has released the final trailer for the upcoming series.",
+            url="https://observerbd.com/news/612218",
+        )
+        assert res_hp.category == "other"
+        assert res_hp.subcategory == "entertainment"
+
+        res_sk = classify_article(
+            "Salman Khan films removes ‘Madirapan’ song from Maatrubhumi",
+            "The production banner announced the removal of the music video.",
+            url="https://observerbd.com/news/612222",
+        )
+        assert res_sk.category == "other"
+        assert res_sk.subcategory == "entertainment"
+
+        res_bn_ent = classify_article(
+            "নতুন ওয়েব সিরিজের ট্রেইলার প্রকাশ",
+            "বলিউড ও হলিউড অভিনেতার সিনেমা নিয়ে আলোচনা।",
+        )
+        assert res_bn_ent.category == "other"
+        assert res_bn_ent.subcategory == "entertainment"
+
+        res_core_wins = classify_article(
+            "সিনেমা হলে আগুন, দগ্ধ ৩",
+            "ফায়ার সার্ভিস ঘটনাস্থলে পৌঁছে আগুন নিয়ন্ত্রণে আনে।",
+        )
+        assert res_core_wins.category == "weather_disaster"
+        assert res_core_wins.subcategory is None

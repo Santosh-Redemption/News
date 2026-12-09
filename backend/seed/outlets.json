@@ -474,6 +474,16 @@
         null,
         null,
         "feature"
+      ],
+      "^/onnoalo(/|$)": [
+        null,
+        null,
+        "feature"
+      ],
+      "^/comics(/|$)": [
+        null,
+        null,
+        "feature"
       ]
     }
   },

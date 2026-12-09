@@ -24,10 +24,15 @@ from app.pipeline.ingest import (
     compute_minhash_bytes,
     poll_due_outlets,
 )
-from app.pipeline.normalize import normalize_bangla
+from app.pipeline.normalize import (
+    is_junk_section_page,
+    normalize_bangla,
+    strip_article_boilerplate,
+)
 from app.pipeline.scope_filter import (
     check_article_scope,
     check_candidate_scope,
+    check_cluster_scope,
 )
 from app.scripts.cleanup_out_of_scope import run_cleanup
 
@@ -119,6 +124,36 @@ def _make_outlet(
         (
             "https://news.google.com/rss/articles/opaque124",
             "আজকের রাশিফল: মেষ রাশির দিন",
+            [],
+            False,
+        ),
+        (
+            "https://www.prothomalo.com/onnoalo/poem/is1wx52bok",
+            "শরতের কবিতা",
+            ["অন্য আলো", "কবিতা", "poem"],
+            False,
+        ),
+        (
+            "https://www.kishoralo.com/comics/b52rdtlna9",
+            "কমিকস কিআ: নতুন পর্ব",
+            ["আরও কিআ", "কমিকস কিআ", "কমিকস", "comics"],
+            False,
+        ),
+        (
+            "https://www.banglatribune.com/journey/986274/cambodia-temple",
+            "৮০০ বছরেরও বেশি পুরোনো বিশ্বের বৃহত্তম মন্দির, কোথায় এই ধর্মীয় স্থাপনা?",
+            ["জার্নি", "ভ্রমণ", "কম্বোডিয়া", "ইতিহাস", "ঐতিহ্য"],
+            False,
+        ),
+        (
+            "https://observerbd.com/news/612218",
+            "HBO unveils final trailer for Harry Potter series",
+            [],
+            False,
+        ),
+        (
+            "https://observerbd.com/news/612222",
+            "Salman Khan films removes ‘Madirapan’ song from Maatrubhumi",
             [],
             False,
         ),
@@ -223,6 +258,235 @@ def test_check_article_scope_handles_opaque_urls_and_overrides() -> None:
     )
     assert sports.in_scope is True
     assert sports.reason == "sports"
+
+
+def test_epaper_hyphenated_junk_rejection() -> None:
+    """Hyphenated ই-পেপার titles with short bodies are rejected while long articles stay."""
+    assert (
+        is_junk_section_page(
+            "দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102",
+            "পাতা ৮ | 08-102",
+        )
+        is True
+    )
+    assert (
+        is_junk_section_page(
+            "দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ১২ | 12-105",
+            "",
+        )
+        is True
+    )
+    assert is_junk_section_page("Daily Star E-paper Edition Today", "Page 1") is True
+
+    long_body = "বাংলাদেশের সংবাদপত্র শিল্পে ডিজিটাল ই-পেপার সংস্করণ পাঠকদের কাছে জনপ্রিয় হচ্ছে। " * 10
+    assert (
+        is_junk_section_page("বাংলাদেশে ই-পেপার পাঠক সংখ্যা বেড়েছে", long_body) is False
+    )
+
+    cleaned = strip_article_boilerplate(
+        "দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102\nমূল সংবাদ প্রতিবেদন এখানে।"
+    )
+    assert cleaned == "মূল সংবাদ প্রতিবেদন এখানে।"
+
+    epaper_cand = check_candidate_scope(
+        "https://www.amadershomoy.com/epaper/page-8",
+        "দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102",
+    )
+    assert epaper_cand.in_scope is False
+    assert epaper_cand.reason == "junk_section_page"
+
+    epaper_art = check_article_scope(
+        "দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102",
+        "দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102",
+        url="https://www.amadershomoy.com/epaper/page-8",
+    )
+    assert epaper_art.in_scope is False
+    assert epaper_art.reason == "junk_section_page"
+
+
+def test_scope_filter_poems_comics_travel_nexus_and_slugless_entertainment() -> None:
+    """Rejects poems, comics, non-BD travel, and slugless entertainment; keeps BD travel."""
+    poem_dec = check_article_scope(
+        "নদীর পাড়ে বিকেল",
+        "কবিতার কয়েকটি চরণ এখানে দেওয়া হলো।",
+        url="https://www.prothomalo.com/onnoalo/poem/is1wx52bok",
+        rss_categories=["অন্য আলো", "কবিতা", "poem"],
+        outlet_id="prothom-alo",
+    )
+    assert poem_dec.in_scope is False
+    assert poem_dec.reason == "content_type:feature"
+
+    comics_dec = check_article_scope(
+        "নতুন কমিকস সংখ্যা",
+        "কিশোর আলোর কমিকস বিভাগে প্রকাশিত হয়েছে।",
+        url="https://www.kishoralo.com/comics/b52rdtlna9",
+        rss_categories=["আরও কিআ", "কমিকস কিআ", "কমিকস", "comics"],
+    )
+    assert comics_dec.in_scope is False
+    assert comics_dec.reason == "content_type:feature"
+
+    foreign_travel = check_article_scope(
+        "৮০০ বছরেরও বেশি পুরোনো বিশ্বের বৃহত্তম মন্দির, কোথায় এই ধর্মীয় স্থাপনা?",
+        "কম্বোডিয়ার আংকর ভাট মন্দির বিশ্বের বৃহত্তম ধর্মীয় স্থাপনা হিসেবে পরিচিত।",
+        url="https://www.banglatribune.com/journey/986274/cambodia-temple",
+        rss_categories=["জার্নি", "ভ্রমণ", "কম্বোডিয়া", "ইতিহাস", "ঐতিহ্য"],
+    )
+    assert foreign_travel.in_scope is False
+    assert foreign_travel.reason == "travel:non_bd"
+
+    bd_travel_st_martin = check_article_scope(
+        "সেন্টমার্টিনে পর্যটক যাতায়াত",
+        "পর্যটকদের জন্য নতুন নির্দেশনা জারি করা হয়েছে।",
+        url="https://www.prothomalo.com/lifestyle/travel/st-martin",
+    )
+    assert bd_travel_st_martin.in_scope is True
+    assert bd_travel_st_martin.reason == "travel"
+
+    bd_travel_sajek = check_article_scope(
+        "Sajek tour update for visitors",
+        "Hill tracts tourism officials shared new guidelines.",
+        url="https://www.tbsnews.net/features/travel/sajek-tour",
+    )
+    assert bd_travel_sajek.in_scope is True
+    assert bd_travel_sajek.reason == "travel"
+
+    transit_alert = check_article_scope(
+        "ঘন কুয়াশায় ফেরি চলাচল বন্ধ",
+        "দৃশ্যমানতা কমে যাওয়ায় ভোর থেকে ফেরি চলাচল বন্ধ রয়েছে।",
+        url="https://www.example.com/news/12345",
+    )
+    assert transit_alert.in_scope is True
+    assert transit_alert.reason == "travel"
+
+    ent_hp = check_article_scope(
+        "HBO unveils final trailer for Harry Potter series",
+        "The upcoming television adaptation trailer drew fan reactions online.",
+        url="https://observerbd.com/news/612218",
+    )
+    assert ent_hp.in_scope is False
+    assert ent_hp.reason == "subcategory:entertainment"
+
+    ent_sk = check_article_scope(
+        "Salman Khan films removes ‘Madirapan’ song from Maatrubhumi",
+        (
+            "Salman Khan Films announced the removal of the song Madirapan from the "
+            "upcoming film Maatrubhumi after petitions were filed before the High Court "
+            "and Supreme Court challenging the release."
+        ),
+        url="https://observerbd.com/news/612222",
+    )
+    assert ent_sk.in_scope is False
+    assert ent_sk.reason == "subcategory:entertainment"
+
+    now = datetime.now(UTC)
+    foreign_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="other",
+        subcategory="travel",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=now,
+        event_time_confidence="high",
+        published_time=now,
+        headline_en="800-year-old largest temple in Cambodia",
+        headline_bn="কম্বোডিয়ার বৃহত্তম মন্দির",
+        summary_en="Travel feature on Angkor Wat temple.",
+        summary_bn="আংকর ভাট নিয়ে ভ্রমণ ফিচার।",
+        trust_score=Decimal("70.00"),
+        source_tier_breakdown={},
+        fact_attributions=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    assert check_cluster_scope(foreign_cluster) == check_cluster_scope(foreign_cluster, articles=[])
+    assert check_cluster_scope(foreign_cluster).in_scope is False
+    assert check_cluster_scope(foreign_cluster).reason == "travel:non_bd"
+
+    bd_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD2022",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(92.0 21.4)",
+        category="other",
+        subcategory="travel",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=now,
+        event_time_confidence="high",
+        published_time=now,
+        headline_en="Tourist arrivals rise in Cox's Bazar and Saint Martin",
+        headline_bn="সেন্টমার্টিনে পর্যটক বেড়েছে",
+        summary_en="Tourists visit Saint Martin island.",
+        summary_bn="সেন্টমার্টিনে পর্যটকদের ভিড়।",
+        trust_score=Decimal("70.00"),
+        source_tier_breakdown={},
+        fact_attributions=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    assert check_cluster_scope(bd_cluster).in_scope is True
+    assert check_cluster_scope(bd_cluster).reason == "travel"
+
+    ent_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="crime",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=False,
+        event_time=now,
+        event_time_confidence="high",
+        published_time=now,
+        headline_en="Salman Khan films removes ‘Madirapan’ song from Maatrubhumi",
+        headline_bn=None,
+        summary_en="High Court and Supreme Court petitions were mentioned in the report.",
+        summary_bn=None,
+        trust_score=Decimal("70.00"),
+        source_tier_breakdown={},
+        fact_attributions=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    assert check_cluster_scope(ent_cluster).in_scope is False
+    assert check_cluster_scope(ent_cluster).reason == "subcategory:entertainment"
+
+    epaper_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="other",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=False,
+        event_time=now,
+        event_time_confidence="high",
+        published_time=now,
+        headline_en=None,
+        headline_bn="দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102",
+        summary_en=None,
+        summary_bn="দৈনিক আমাদের সময় ই-পেপার [ ০৯ ডিসেম্বর ২০২৬ ] পাতা ৮ | 08-102",
+        trust_score=Decimal("70.00"),
+        source_tier_breakdown={},
+        fact_attributions=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    assert check_cluster_scope(epaper_cluster).in_scope is False
+    assert check_cluster_scope(epaper_cluster).reason == "junk_section_page"
 
 
 # ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@ _LEADING_BN_PUB_RE = re.compile(
     re.UNICODE | re.MULTILINE,
 )
 _EPAPER_LINE_RE = re.compile(
-    r"^[^\n]*(?:ইপেপার|e-?paper|প্রথম\s+সংস্করণ|Page\s*:\s*\d+)[^\n]*$",
+    r"^[^\n]*(?:ই-?পেপার|e-?paper|প্রথম\s+সংস্করণ|Page\s*:\s*\d+)[^\n]*$",
     re.IGNORECASE | re.UNICODE | re.MULTILINE,
 )
 _BBC_META_LINE_RE = re.compile(
@@ -59,7 +59,7 @@ def _precompose_nuktas(text: str) -> str:
 _JUNK_TITLE_RE = re.compile(
     _precompose_nuktas(
         r"(?:^\s*(?:জাতীয়|সারাদেশ|খেলা|বিনোদন|আন্তর্জাতিক|অর্থনীতি|রাজনীতি)\s*[-–—|]\s*[a-z0-9.-]+\.[a-z]{2,}\s*$|"
-        r"(?:ইপেপার|e-?paper)\s*$|"
+        r"(?:ই-?পেপার|\be-?paper\b)|"
         r"সর্বশেষ\s+খবর\s*\|\s*|"
         r"\bPage\s*:\s*\d+\b|"
         r"^\s*পত্রিকা\s+(?:20\d{2}|২০[০-৯]{2})(?:[-/]\d{1,2}[-/]\d{1,2})?\b|"

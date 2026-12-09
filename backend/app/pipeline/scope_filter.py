@@ -26,7 +26,7 @@ from app.pipeline.classifier import (
     detect_content_type,
     detect_travel_alert,
 )
-from app.pipeline.normalize import normalize_bangla
+from app.pipeline.normalize import is_junk_section_page, normalize_bangla
 
 if TYPE_CHECKING:
     from app.db.models import NewsArticle, NewsCluster
@@ -98,6 +98,18 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "দুদক",
         "প্রবাসী",
         "বিমান বাংলাদেশ",
+        "সেন্টমার্টিন",
+        "সেন্ট মার্টিন",
+        "সাজেক",
+        "কুয়াকাটা",
+        "সুন্দরবন",
+        "বান্দরবান",
+        "রাঙ্গামাটি",
+        "রাঙামাটি",
+        "খাগড়াছড়ি",
+        "আরিচা",
+        "পাটুরিয়া",
+        "দৌলতদিয়া",
         "bangladesh",
         "bangladeshi",
         "dhaka",
@@ -112,6 +124,17 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "cox's bazar",
         "coxs bazar",
         "coxs-bazar",
+        "st-martin",
+        "st martin",
+        "saint martin",
+        "sajek",
+        "kuakata",
+        "sundarbans",
+        "bandarban",
+        "rangamati",
+        "khagrachhari",
+        "aricha",
+        "paturia",
         "rohingya",
         "padma",
         "bgb",
@@ -270,6 +293,9 @@ def check_candidate_scope(
     if sec_ct in ("opinion", "editorial"):
         return ScopeDecision(False, f"content_type:{sec_ct}")
 
+    if detect_travel_alert(title, ""):
+        return ScopeDecision(True, "travel")
+
     if _is_travel_signal(
         title,
         "",
@@ -277,7 +303,9 @@ def check_candidate_scope(
         rss_categories=rss_categories,
         outlet_id=outlet_id,
     ):
-        return ScopeDecision(True, "travel")
+        if _has_bangladesh_nexus(title, "", url=url):
+            return ScopeDecision(True, "travel")
+        return ScopeDecision(False, "travel:non_bd")
 
     if sec_ct in ("feature", "analysis"):
         return ScopeDecision(False, f"content_type:{sec_ct}")
@@ -299,6 +327,8 @@ def check_candidate_scope(
         return ScopeDecision(False, "section:international_non_bd")
 
     if title.strip():
+        if is_junk_section_page(title, ""):
+            return ScopeDecision(False, "junk_section_page")
         ct = detect_content_type(
             title, "", url=url, rss_categories=rss_categories, outlet_id=outlet_id
         )
@@ -306,6 +336,11 @@ def check_candidate_scope(
             return ScopeDecision(False, f"content_type:{ct}")
         if _OFF_SCOPE_TITLE_RE.search(normalize_bangla(title)):
             return ScopeDecision(False, "title:off_scope")
+        cls_title = classify_article(
+            title, "", url=url, rss_categories=rss_categories, outlet_id=outlet_id
+        )
+        if cls_title.subcategory == "entertainment":
+            return ScopeDecision(False, "subcategory:entertainment")
 
     return ScopeDecision(True, "in_scope")
 
@@ -320,6 +355,9 @@ def check_article_scope(
     classification: ClassificationResult | None = None,
 ) -> ScopeDecision:
     """Gate 2 / worker post-extraction scope check over full headline, body, URL, and RSS."""
+    if is_junk_section_page(title, body):
+        return ScopeDecision(False, "junk_section_page")
+
     cls_res = classification or classify_article(
         title,
         body,
@@ -331,6 +369,9 @@ def check_article_scope(
     if cls_res.content_type in ("opinion", "editorial"):
         return ScopeDecision(False, f"content_type:{cls_res.content_type}")
 
+    if cls_res.is_travel_alert or detect_travel_alert(title, body):
+        return ScopeDecision(True, "travel")
+
     if _is_travel_signal(
         title,
         body,
@@ -339,7 +380,9 @@ def check_article_scope(
         outlet_id=outlet_id,
         classification=cls_res,
     ):
-        return ScopeDecision(True, "travel")
+        if _has_bangladesh_nexus(title, body, url=url):
+            return ScopeDecision(True, "travel")
+        return ScopeDecision(False, "travel:non_bd")
 
     if cls_res.content_type != "news":
         return ScopeDecision(False, f"content_type:{cls_res.content_type}")
@@ -372,6 +415,17 @@ def check_article_scope(
     if _OFF_SCOPE_TITLE_RE.search(normalize_bangla(title)):
         return ScopeDecision(False, "title:off_scope")
 
+    if title.strip():
+        cls_title = classify_article(
+            title,
+            "",
+            url=url,
+            rss_categories=rss_categories,
+            outlet_id=outlet_id,
+        )
+        if cls_title.subcategory == "entertainment":
+            return ScopeDecision(False, "subcategory:entertainment")
+
     return ScopeDecision(True, "in_scope")
 
 
@@ -387,12 +441,17 @@ def check_cluster_scope(
     headlines = f"{cluster.headline_en or ''}\n{cluster.headline_bn or ''}".strip()
     summaries = f"{cluster.summary_en or ''}\n{cluster.summary_bn or ''}".strip()
 
-    if (
-        cluster.is_travel_alert
-        or cluster.subcategory == "travel"
-        or _is_travel_signal(headlines, summaries)
-    ):
+    if cluster.is_travel_alert or detect_travel_alert(headlines, summaries):
         return ScopeDecision(True, "travel")
+
+    if cluster.subcategory == "travel" or _is_travel_signal(headlines, summaries):
+        has_bd = _has_bangladesh_nexus(headlines, summaries) or any(
+            _has_bangladesh_nexus(art.title, (art.body or "").strip(), url=art.url)
+            for art in articles
+        )
+        if has_bd:
+            return ScopeDecision(True, "travel")
+        return ScopeDecision(False, "travel:non_bd")
 
     if cluster.content_type != "news":
         return ScopeDecision(False, f"content_type:{cluster.content_type}")
@@ -413,6 +472,12 @@ def check_cluster_scope(
 
     if _OFF_SCOPE_TITLE_RE.search(normalize_bangla(headlines)):
         return ScopeDecision(False, "title:off_scope")
+
+    if headlines:
+        if not articles and is_junk_section_page(headlines, summaries):
+            return ScopeDecision(False, "junk_section_page")
+        if classify_article(headlines, "").subcategory == "entertainment":
+            return ScopeDecision(False, "subcategory:entertainment")
 
     if articles:
         first_rejection: ScopeDecision | None = None
