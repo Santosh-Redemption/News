@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import re
@@ -209,14 +210,36 @@ async def fetch_source_response(
     client: httpx.AsyncClient,
     source: AlertSource,
 ) -> tuple[httpx.Response | None, str | None, str | None, bool]:
-    """Perform conditional GET for an alert source, handling 304 and error statuses."""
+    """Perform conditional GET for an alert source, handling 304, retry, and error statuses."""
     headers: dict[str, str] = {}
     if source.last_etag:
         headers["If-None-Match"] = source.last_etag
     if source.last_modified:
         headers["If-Modified-Since"] = source.last_modified
 
-    resp = await client.get(source.source_url, headers=headers or None)
+    get_kwargs: dict[str, Any] = {"headers": headers or None}
+    timeout_raw = (source.adapter_config or {}).get("timeout_seconds")
+    if timeout_raw is not None:
+        read_s = max(1.0, float(timeout_raw))
+        get_kwargs["timeout"] = httpx.Timeout(
+            connect=min(10.0, read_s),
+            read=read_s,
+            write=10.0,
+            pool=10.0,
+        )
+
+    resp: httpx.Response | None = None
+    for attempt in range(2):
+        try:
+            resp = await client.get(source.source_url, **get_kwargs)
+            break
+        except httpx.TransportError:
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+                continue
+            raise
+
+    assert resp is not None
     new_etag = resp.headers.get("etag") or source.last_etag
     new_last_mod = resp.headers.get("last-modified") or source.last_modified
 

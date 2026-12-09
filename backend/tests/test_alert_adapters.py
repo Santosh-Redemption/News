@@ -1195,3 +1195,61 @@ def test_parse_usgs_features_emits_template_meta_without_mutating_input() -> Non
         "place": "15 km NW of Sylhet, Bangladesh",
         "depth_km": 10.5,
     }
+
+
+@pytest.mark.asyncio
+async def test_fetch_source_response_retries_read_timeout_and_honors_timeout_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_source_response retries once on TransportError and forwards timeout_seconds."""
+    import asyncio
+
+    from app.pipeline.alerts import fetch_source_response
+
+    sleeps: list[float] = []
+
+    async def _fast_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    attempts = 0
+    seen_timeouts: list[float | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        timeout_ext = request.extensions.get("timeout", {})
+        seen_timeouts.append(timeout_ext.get("read") if isinstance(timeout_ext, dict) else None)
+        if attempts == 1:
+            raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(200, text="ok", headers={"etag": '"v2"'})
+
+    source = _make_source(
+        source_id="dmp-traffic-alerts",
+        adapter_type="rss_alert",
+        source_url="https://dmpnews.org/feed/",
+        adapter_config={"timeout_seconds": 32.0},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        resp, new_etag, _, not_mod = await fetch_source_response(client, source)
+
+    assert attempts == 2
+    assert sleeps == [1.0]
+    assert seen_timeouts == [32.0, 32.0]
+    assert not_mod is False
+    assert new_etag == '"v2"'
+    assert resp is not None and resp.text == "ok"
+
+    # Exhausting both attempts re-raises ReadTimeout
+    always_fail_attempts = 0
+
+    def _always_timeout(request: httpx.Request) -> httpx.Response:
+        nonlocal always_fail_attempts
+        always_fail_attempts += 1
+        raise httpx.ReadTimeout("", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_always_timeout)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await fetch_source_response(client, source)
+    assert always_fail_attempts == 2

@@ -39,7 +39,7 @@ from app.worker_telemetry import AlertSourceEvent, StageEvent, emit
 
 logger = logging.getLogger(__name__)
 
-_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
+_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
 _MAX_BACKFILL_TRANSLATIONS_PER_SOURCE = 20
 
 
@@ -266,10 +266,11 @@ async def poll_due_alert_sources(
                             )
                         )
                     except Exception as exc:
+                        err_detail = str(exc) or type(exc).__name__
                         logger.warning(
                             "News-derived alert extraction failed for %s: %s",
                             source.id,
-                            exc,
+                            err_detail,
                         )
                         source.last_polled_at = now_utc
                         source.consecutive_failures = int(source.consecutive_failures or 0) + 1
@@ -280,7 +281,7 @@ async def poll_due_alert_sources(
                                 adapter_type=source.adapter_type,
                                 status="error",
                                 duration_s=time.monotonic() - src_t0,
-                                error=str(exc) or type(exc).__name__,
+                                error=err_detail,
                             )
                         )
                     continue
@@ -329,11 +330,12 @@ async def poll_due_alert_sources(
                         )
                     )
                 except Exception as exc:
+                    err_detail = str(exc) or type(exc).__name__
                     logger.warning(
                         "Alert source poll failed for %s (%s): %s",
                         source.id,
                         source.source_url,
-                        exc,
+                        err_detail,
                     )
                     source.last_polled_at = now_utc
                     source.consecutive_failures = int(source.consecutive_failures or 0) + 1
@@ -344,7 +346,7 @@ async def poll_due_alert_sources(
                             adapter_type=source.adapter_type,
                             status="error",
                             duration_s=time.monotonic() - src_t0,
-                            error=str(exc) or type(exc).__name__,
+                            error=err_detail,
                         )
                     )
 
