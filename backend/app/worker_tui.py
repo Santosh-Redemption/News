@@ -128,6 +128,7 @@ _PIPELINE_STAGES: tuple[tuple[str, str, str], ...] = (
     ("embed", "Embed", "Embd"),
     ("process", "Process", "Proc"),
     ("consolidate", "Merge", "Mrge"),
+    ("summarize", "Summ", "Summ"),
     ("prune", "Prune", "Prun"),
 )
 
@@ -138,6 +139,7 @@ _STAGE_LABELS: dict[str, str] = {
     "embed": "BGE-M3 Embedding",
     "process": "Processing Articles",
     "consolidate": "Cluster Consolidation",
+    "summarize": "LLM Summarization",
     "prune": "Storage Pruning",
     "idle": "Waiting for Next Tick",
 }
@@ -470,6 +472,7 @@ class WorkerTuiApp(App[SessionSummary]):
         log_file: Path | None = None,
         auto_exit_on_complete: bool = False,
         interval_minutes: int | None = None,
+        llm_profile: str = "paid",
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -484,6 +487,7 @@ class WorkerTuiApp(App[SessionSummary]):
         self._log_file = log_file
         self._auto_exit_on_complete = auto_exit_on_complete
         self._interval_minutes = interval_minutes
+        self._llm_profile = (llm_profile or "paid").strip().lower() or "paid"
 
         self._stop_event = asyncio.Event()
         self._trigger_event = asyncio.Event()
@@ -491,6 +495,7 @@ class WorkerTuiApp(App[SessionSummary]):
             mode=mode_label,
             daily_budget_usd=daily_budget_usd,
             log_file=log_file,
+            llm_profile=self._llm_profile,
         )
         self._started_mono = time.monotonic()
         self._stage_started_mono = self._started_mono
@@ -1285,12 +1290,14 @@ class WorkerTuiApp(App[SessionSummary]):
         if self._is_compact:
             meta_markup = (
                 f"[{INK_SECONDARY}]{escape(self._db_target)} · "
+                f"profile={escape(self._llm_profile)} · "
                 f"{uptime} · {spend_str}/${self._daily_budget_usd:.2f}[/] · {cd_badge}"
             )
         else:
             meta_markup = (
                 f"[{INK_SECONDARY}]DB {escape(self._db_target)} · "
-                f"{escape(self._embedder_label)} · Up {uptime} · "
+                f"{escape(self._embedder_label)} · "
+                f"profile={escape(self._llm_profile)} · Up {uptime} · "
                 f"Spend {spend_str}/${self._daily_budget_usd:.2f}[/] · {cd_badge}"
             )
 
@@ -1449,9 +1456,12 @@ def render_final_summary(
     )
     grid.add_row(
         "LLM",
+        f"profile={escape(summary.llm_profile)} · "
         f"calls={summary.llm_calls} · fallbacks/cooldowns={summary.llm_fallbacks} · "
         f"spend={escape(spend_str)}",
     )
+    if summary.llm_quota_summary:
+        grid.add_row("Quota", escape(summary.llm_quota_summary))
     if summary.log_file is not None:
         grid.add_row("Log file", escape(str(summary.log_file)))
 

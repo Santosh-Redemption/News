@@ -146,6 +146,8 @@ class SessionSummary:
     daily_budget_usd: float = 0.0
     log_file: Path | None = None
     ticks_completed: int = 0
+    llm_profile: str = "paid"
+    llm_quota_summary: str = ""
 
 
 _lock = threading.RLock()
@@ -229,6 +231,44 @@ class TelemetryLogHandler(logging.Handler):
             pass
 
 
+def _short_quota_model_name(model: str) -> str:
+    """Shorten a LiteLLM model identifier for compact quota display."""
+    short = model.split("/")[-1]
+    if short.startswith("gemini-"):
+        short = short.removeprefix("gemini-")
+    return short
+
+
+def format_llm_quota_summary(llm_profile: str) -> str:
+    """Format a compact free-tier RPD/parked summary from ``get_quota_snapshot``."""
+    if (llm_profile or "").strip().lower() != "free":
+        return ""
+    try:
+        # Lazy imports avoid a circular import (llm_utils imports worker_telemetry)
+        # and keep worker_telemetry strictly zero-ML.
+        from app.pipeline.llm_profiles import get_llm_profile
+        from app.pipeline.llm_utils import get_quota_snapshot
+
+        snapshot = get_quota_snapshot(get_llm_profile("free"))
+    except Exception:
+        return ""
+
+    parts: list[str] = []
+    for model, info in snapshot.items():
+        rpd_used = int(info.get("rpd_used", 0) or 0)
+        daily_exhausted = bool(info.get("daily_exhausted", False))
+        if rpd_used <= 0 and not daily_exhausted:
+            continue
+        short = _short_quota_model_name(model)
+        rpd_limit = info.get("rpd_limit")
+        usage = f"{rpd_used}/{rpd_limit}" if rpd_limit is not None else str(rpd_used)
+        if daily_exhausted:
+            parts.append(f"{short} {usage} (parked)")
+        else:
+            parts.append(f"{short} {usage}")
+    return " · ".join(parts)
+
+
 class SummaryCollector:
     """Collects telemetry events into a SessionSummary for non-TUI --once runs."""
 
@@ -240,13 +280,16 @@ class SummaryCollector:
         mode: str,
         daily_budget_usd: float,
         log_file: Path | None,
+        llm_profile: str = "paid",
     ) -> None:
         self._started_monotonic = datetime.now(_BST)
+        normalized_profile = (llm_profile or "paid").strip().lower() or "paid"
         self.summary = SessionSummary(
             mode=mode,
             started_at=self._started_monotonic,
             daily_budget_usd=daily_budget_usd,
             log_file=log_file,
+            llm_profile=normalized_profile,
         )
 
     def on_event(self, event: Any) -> None:
@@ -280,6 +323,7 @@ class SummaryCollector:
         self.summary.elapsed_s = max(
             0.0, (now_bst - self.summary.started_at).total_seconds()
         )
+        self.summary.llm_quota_summary = format_llm_quota_summary(self.summary.llm_profile)
         return self.summary
 
 

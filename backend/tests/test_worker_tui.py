@@ -6,6 +6,7 @@ import asyncio
 import logging
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,9 @@ from textual.widgets import DataTable, Input, RichLog, Static, TabbedContent
 from app import worker
 from app.pipeline.llm_utils import (
     get_cooldown_snapshot,
+    mark_model_daily_exhausted_local,
     record_model_failure,
+    record_model_success,
     reset_model_cooldowns,
 )
 from app.worker_telemetry import (
@@ -24,6 +27,7 @@ from app.worker_telemetry import (
     LogEvent,
     OutletPollEvent,
     OutletPollSummaryEvent,
+    SessionSummary,
     StageEvent,
     SummaryCollector,
     TelemetryLogHandler,
@@ -33,7 +37,13 @@ from app.worker_telemetry import (
     subscribe,
     unsubscribe,
 )
-from app.worker_tui import WorkerTuiApp, _mask_db_target, render_final_summary
+from app.worker_tui import (
+    _PIPELINE_STAGES,
+    _STAGE_LABELS,
+    WorkerTuiApp,
+    _mask_db_target,
+    render_final_summary,
+)
 
 
 def test_telemetry_pubsub_and_log_handler_noise_and_traceback() -> None:
@@ -517,3 +527,138 @@ async def test_worker_tui_compact_viewport_and_alerts_only_stepper() -> None:
 
         gate.set()
         await pilot.press("q")
+
+
+def test_render_final_summary_shows_llm_profile_and_free_quota_line() -> None:
+    summary = SessionSummary(
+        mode="once",
+        started_at=datetime.now(UTC),
+        llm_profile="free",
+        llm_quota_summary="3.5-flash-lite 12/500 · gemma-4-31b-it 4/14400",
+    )
+    rec_console = Console(record=True, width=120)
+    render_final_summary(summary, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "profile=free" in rendered
+    assert "Quota" in rendered
+    assert "3.5-flash-lite 12/500 · gemma-4-31b-it 4/14400" in rendered
+
+
+def test_render_final_summary_paid_default_backward_compat() -> None:
+    summary = SessionSummary(mode="once", started_at=datetime.now(UTC))
+    assert summary.llm_profile == "paid"
+    assert summary.llm_quota_summary == ""
+
+    rec_console = Console(record=True, width=120)
+    render_final_summary(summary, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "profile=paid" in rendered
+    assert "Quota" not in rendered
+
+
+def test_worker_tui_pipeline_stages_includes_summarize() -> None:
+    assert _STAGE_LABELS.get("summarize") == "LLM Summarization"
+    stage_keys = [key for key, _, _ in _PIPELINE_STAGES]
+    assert "summarize" in stage_keys
+    assert ("summarize", "Summ", "Summ") in _PIPELINE_STAGES
+    assert (
+        stage_keys.index("consolidate")
+        < stage_keys.index("summarize")
+        < stage_keys.index("prune")
+    )
+
+
+def test_worker_telemetry_quota_summary_stays_zero_ml() -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from app.worker_telemetry import SummaryCollector; "
+                "SummaryCollector(mode='once', daily_budget_usd=2.0, "
+                "log_file=None, llm_profile='free').build_summary(); "
+                "bad = [m for m in ('torch', 'transformers', 'sentence_transformers', "
+                "'onnxruntime', 'gliner', 'textual', 'app.worker_tui') if m in sys.modules]; "
+                "assert not bad, bad; print('OK')"
+            ),
+        ],
+        cwd=backend_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+
+
+def test_summary_collector_formats_free_quota_summary_and_skips_paid() -> None:
+    reset_model_cooldowns()
+    try:
+        record_model_success("gemini/gemini-3.5-flash-lite")
+        record_model_success("gemini/gemini-3.5-flash-lite")
+        record_model_success("gemini/gemma-4-31b-it")
+        mark_model_daily_exhausted_local(
+            "gemini/gemini-3.1-flash-lite",
+            until_utc=datetime.now(UTC) + timedelta(hours=6),
+        )
+
+        free_collector = SummaryCollector(
+            mode="once",
+            daily_budget_usd=2.0,
+            log_file=None,
+            llm_profile="free",
+        )
+        free_summary = free_collector.build_summary()
+        assert free_summary.llm_profile == "free"
+        assert free_summary.llm_quota_summary == (
+            "3.5-flash-lite 2/500 · 3.1-flash-lite 0/500 (parked) · gemma-4-31b-it 1/14400"
+        )
+
+        paid_default = SummaryCollector(mode="once", daily_budget_usd=2.0, log_file=None)
+        paid_summary = paid_default.build_summary()
+        assert paid_summary.llm_profile == "paid"
+        assert paid_summary.llm_quota_summary == ""
+    finally:
+        reset_model_cooldowns()
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_displays_llm_profile_and_populates_free_summary() -> None:
+    reset_model_cooldowns()
+    gate = asyncio.Event()
+
+    async def _worker_coro(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        emit(StageEvent("summarize", "started", total=1))
+        record_model_success("gemini/gemini-3.5-flash-lite")
+        await gate.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="once",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+        llm_profile="free",
+    )
+
+    try:
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+
+            bar_meta = str(app.query_one("#bar-meta", Static).render())
+            assert "profile=free" in bar_meta
+
+            stepper_txt = str(app.query_one("#pipeline-stepper", Static).render())
+            assert "◉ Summ" in stepper_txt
+
+            gate.set()
+            await pilot.press("q")
+
+        assert app.return_value is not None
+        assert app.return_value.llm_profile == "free"
+        assert "3.5-flash-lite 1/500" in app.return_value.llm_quota_summary
+    finally:
+        reset_model_cooldowns()

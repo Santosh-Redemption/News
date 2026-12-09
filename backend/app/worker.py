@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -64,10 +65,13 @@ from app.pipeline.geocoder import (
     LocationNerProtocol,
 )
 from app.pipeline.ingest import poll_due_outlets
+from app.pipeline.llm_profiles import get_llm_profile
+from app.pipeline.llm_utils import hydrate_model_quota_state
 from app.pipeline.normalize import clean_headline_for_matching
 from app.pipeline.pair_verifier import (
     ClusterPairVerifierProtocol,
     build_pair_verifier,
+    reset_pair_verifier_tick_counters,
 )
 from app.pipeline.scope_filter import check_article_scope
 from app.pipeline.summarizer import (
@@ -638,6 +642,8 @@ async def _process_single_article(
     outlet: Outlet | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
     verifier: ClusterPairVerifierProtocol | None = None,
+    allow_llm_summary: bool = True,
+    dirty_summary_clusters: dict[UUID, dict[str, Any]] | None = None,
 ) -> None:
     """Run dedup, geo/time/category extraction, dual-vector clustering, and summarization."""
     outlet_obj = outlet if outlet is not None else await session.get(Outlet, article.outlet_id)
@@ -684,11 +690,30 @@ async def _process_single_article(
             cluster = await session.get(NewsCluster, orig.cluster_id)
             if cluster is not None:
                 await session.flush()
-                await apply_cluster_summary_and_emit(
+                diff_detected = await apply_cluster_summary_and_emit(
                     session,
                     cluster,
                     trigger_article_ids=[article.id],
+                    allow_llm=allow_llm_summary,
                 )
+                if (
+                    dirty_summary_clusters is not None
+                    and not allow_llm_summary
+                    and diff_detected
+                    and getattr(cluster, "content_type", "news") == "news"
+                ):
+                    _merge_dirty_cluster_entry(
+                        dirty_summary_clusters,
+                        cluster.id,
+                        {
+                            "trigger_article_ids": [article.id],
+                            "previous_event_time": cluster.event_time,
+                            "previous_location_precision": cluster.location_precision,
+                            "previous_district_id": cluster.district_id,
+                            "language": article.language,
+                            "is_update": True,
+                        },
+                    )
         else:
             article.pipeline_status = "completed"
         return
@@ -742,6 +767,7 @@ async def _process_single_article(
                     previous_location_precision=prev_prec,
                     previous_district_id=prev_dist,
                     force_revision=True,
+                    allow_llm=allow_llm_summary,
                 )
                 return
 
@@ -788,6 +814,7 @@ async def _process_single_article(
             session,
             standalone_cluster,
             trigger_article_ids=[article.id],
+            allow_llm=allow_llm_summary,
         )
         if lsh_index is not None:
             tier_val = outlet_tier
@@ -931,7 +958,7 @@ async def _process_single_article(
                     language=article.language,
                 )
 
-            await apply_cluster_summary_and_emit(
+            diff_detected = await apply_cluster_summary_and_emit(
                 session,
                 existing_cluster,
                 trigger_article_ids=[article.id],
@@ -939,8 +966,29 @@ async def _process_single_article(
                 previous_location_precision=prev_precision,
                 previous_district_id=prev_district_id,
                 force_revision=True,
+                allow_llm=allow_llm_summary,
                 on_synthesis=_verify_on_inplace_edit,
             )
+            if (
+                dirty_summary_clusters is not None
+                and not allow_llm_summary
+                and diff_detected
+                and getattr(existing_cluster, "content_type", "news") == "news"
+            ):
+                _merge_dirty_cluster_entry(
+                    dirty_summary_clusters,
+                    existing_cluster.id,
+                    {
+                        "trigger_article_ids": [article.id],
+                        "previous_event_time": existing_cluster.event_time,
+                        "previous_location_precision": existing_cluster.location_precision,
+                        "previous_district_id": existing_cluster.district_id,
+                        "max_cls_conf": max_cls_conf,
+                        "ambiguous_upazilas": list(geo_res.ambiguous_upazilas or []),
+                        "language": article.language,
+                        "is_update": True,
+                    },
+                )
             return
 
     if lsh_index is not None:
@@ -1039,15 +1087,36 @@ async def _process_single_article(
                 language=article.language,
             )
 
-        await apply_cluster_summary_and_emit(
+        diff_detected = await apply_cluster_summary_and_emit(
             session,
             matched_cluster,
             trigger_article_ids=[article.id],
             previous_event_time=prev_event_time,
             previous_location_precision=prev_precision,
             previous_district_id=prev_district_id,
+            allow_llm=allow_llm_summary,
             on_synthesis=_verify_on_join,
         )
+        if (
+            dirty_summary_clusters is not None
+            and not allow_llm_summary
+            and diff_detected
+            and getattr(matched_cluster, "content_type", "news") == "news"
+        ):
+            _merge_dirty_cluster_entry(
+                dirty_summary_clusters,
+                matched_cluster.id,
+                {
+                    "trigger_article_ids": [article.id],
+                    "previous_event_time": matched_cluster.event_time,
+                    "previous_location_precision": matched_cluster.location_precision,
+                    "previous_district_id": matched_cluster.district_id,
+                    "max_cls_conf": max_cls_conf,
+                    "ambiguous_upazilas": list(geo_res.ambiguous_upazilas or []),
+                    "language": article.language,
+                    "is_update": True,
+                },
+            )
         return
 
     if match_res.decision == "followup" and match_res.verified_parent_id is not None:
@@ -1118,12 +1187,263 @@ async def _process_single_article(
             language=article.language,
         )
 
-    await apply_cluster_summary_and_emit(
+    diff_detected = await apply_cluster_summary_and_emit(
         session,
         new_cluster,
         trigger_article_ids=[article.id],
+        allow_llm=allow_llm_summary,
         on_synthesis=_verify_on_create,
     )
+    if (
+        dirty_summary_clusters is not None
+        and not allow_llm_summary
+        and diff_detected
+        and getattr(new_cluster, "content_type", "news") == "news"
+    ):
+        _merge_dirty_cluster_entry(
+            dirty_summary_clusters,
+            new_cluster.id,
+            {
+                "trigger_article_ids": [article.id],
+                "previous_event_time": new_cluster.event_time,
+                "previous_location_precision": new_cluster.location_precision,
+                "previous_district_id": new_cluster.district_id,
+                "max_cls_conf": cls_res.confidence,
+                "ambiguous_upazilas": list(geo_res.ambiguous_upazilas or []),
+                "language": article.language,
+                "is_update": False,
+            },
+        )
+
+
+def _resolve_surviving_cluster_id(
+    cluster_id: UUID,
+    merged_into: dict[UUID, UUID],
+) -> UUID:
+    """Resolve transitive cluster consolidation chains (A -> B -> C) with cycle guard."""
+    current = cluster_id
+    visited: set[UUID] = {current}
+    while current in merged_into:
+        nxt = merged_into[current]
+        if nxt in visited:
+            logger.warning(
+                "Detected cycle while resolving merged cluster %s (stopped at %s).",
+                cluster_id,
+                current,
+            )
+            break
+        visited.add(nxt)
+        current = nxt
+    return current
+
+
+def _merge_dirty_cluster_entry(
+    target: dict[UUID, dict[str, Any]],
+    cluster_id: UUID,
+    incoming: dict[str, Any],
+) -> None:
+    """Merge dirty-summary metadata for ``cluster_id``, preserving earliest snapshot."""
+    existing = target.get(cluster_id)
+    if existing is None:
+        trigger_ids: list[UUID] = []
+        seen_ids: set[UUID] = set()
+        for aid in incoming.get("trigger_article_ids") or ():
+            if aid not in seen_ids:
+                seen_ids.add(aid)
+                trigger_ids.append(aid)
+        ambig: list[str] = []
+        seen_ambig: set[str] = set()
+        for name in incoming.get("ambiguous_upazilas") or ():
+            if name and name not in seen_ambig:
+                seen_ambig.add(name)
+                ambig.append(name)
+        target[cluster_id] = {
+            "trigger_article_ids": trigger_ids,
+            "previous_event_time": incoming.get("previous_event_time"),
+            "previous_location_precision": incoming.get("previous_location_precision"),
+            "previous_district_id": incoming.get("previous_district_id"),
+            "max_cls_conf": incoming.get("max_cls_conf"),
+            "ambiguous_upazilas": ambig,
+            "language": incoming.get("language"),
+            "is_update": bool(incoming.get("is_update", False)),
+        }
+        return
+
+    seen_ids = set(existing["trigger_article_ids"])
+    for aid in incoming.get("trigger_article_ids") or ():
+        if aid not in seen_ids:
+            seen_ids.add(aid)
+            existing["trigger_article_ids"].append(aid)
+
+    for snap_key in (
+        "previous_event_time",
+        "previous_location_precision",
+        "previous_district_id",
+        "language",
+    ):
+        if existing.get(snap_key) is None and incoming.get(snap_key) is not None:
+            existing[snap_key] = incoming[snap_key]
+
+    in_conf = incoming.get("max_cls_conf")
+    if in_conf is not None:
+        ex_conf = existing.get("max_cls_conf")
+        existing["max_cls_conf"] = (
+            float(in_conf) if ex_conf is None else max(float(ex_conf), float(in_conf))
+        )
+
+    seen_ambig = set(existing["ambiguous_upazilas"])
+    for name in incoming.get("ambiguous_upazilas") or ():
+        if name and name not in seen_ambig:
+            seen_ambig.add(name)
+            existing["ambiguous_upazilas"].append(name)
+
+    if incoming.get("is_update"):
+        existing["is_update"] = True
+
+
+async def _run_coalesced_llm_summaries(
+    session: AsyncSession,
+    dirty_clusters: dict[UUID, dict[str, Any]],
+    merged_into: dict[UUID, UUID],
+    gazetteer: GeoGazetteer,
+) -> int:
+    """Summarize each surviving eligible dirty cluster via LLM at most once per tick."""
+    if not dirty_clusters:
+        return 0
+
+    resolved_dirty: dict[UUID, dict[str, Any]] = {}
+    for raw_cid, entry in dirty_clusters.items():
+        survivor_id = _resolve_surviving_cluster_id(raw_cid, merged_into)
+        _merge_dirty_cluster_entry(resolved_dirty, survivor_id, entry)
+
+    eligible: list[tuple[UUID, dict[str, Any]]] = []
+    for survivor_id, meta in resolved_dirty.items():
+        cluster = await session.get(NewsCluster, survivor_id)
+        if cluster is None or getattr(cluster, "content_type", "news") != "news":
+            continue
+        originals = await list_cluster_articles(
+            session, survivor_id, include_wire_duplicates=False
+        )
+        if not originals:
+            continue
+        distinct_outlets = {art.outlet_id for art, _ in originals}
+        is_update = (
+            bool(meta.get("is_update"))
+            or bool(cluster.summary_en)
+            or int(getattr(cluster, "current_revision_no", 0) or 0) > 1
+        )
+        if len(distinct_outlets) < 2 and not (is_update and len(originals) >= 2):
+            continue
+        eligible.append((survivor_id, meta))
+
+    sum_t0 = time.monotonic()
+    total = len(eligible)
+    emit(StageEvent("summarize", "started", current=0, total=total))
+    summarized = 0
+    failed = 0
+
+    for idx, (survivor_id, meta) in enumerate(eligible, start=1):
+        try:
+            async with session.begin_nested():
+                cluster = await session.get(NewsCluster, survivor_id)
+                if cluster is None or getattr(cluster, "content_type", "news") != "news":
+                    continue
+                pre_event_time = (
+                    meta.get("previous_event_time")
+                    if cluster.event_time is None
+                    else cluster.event_time
+                )
+                pre_precision = (
+                    meta.get("previous_location_precision")
+                    if cluster.location_precision is None
+                    else cluster.location_precision
+                )
+                pre_district_id = (
+                    meta.get("previous_district_id")
+                    if cluster.district_id is None and cluster.location_precision is None
+                    else cluster.district_id
+                )
+                cls_conf = (
+                    float(meta["max_cls_conf"])
+                    if meta.get("max_cls_conf") is not None
+                    else 0.0
+                )
+                ambig_upazilas: list[str] | None = meta.get("ambiguous_upazilas") or None
+                rep_lang = (
+                    meta.get("language")
+                    or (cluster.cluster_languages[0] if cluster.cluster_languages else None)
+                    or "bn"
+                )
+                trigger_ids: list[UUID] = list(meta.get("trigger_article_ids") or [])
+
+                def _verify_on_coalesced(
+                    synth: SummarySynthesisResult,
+                    *,
+                    _cluster: NewsCluster = cluster,
+                    _gaz: GeoGazetteer = gazetteer,
+                    _conf: float = cls_conf,
+                    _ambig: list[str] | None = ambig_upazilas,
+                    _lang: str = rep_lang,
+                ) -> None:
+                    apply_llm_low_confidence_verification(
+                        _cluster,
+                        synth,
+                        gazetteer=_gaz,
+                        cls_confidence=_conf,
+                        ambiguous_upazilas=_ambig,
+                        language=_lang,
+                    )
+
+                updated = await apply_cluster_summary_and_emit(
+                    session,
+                    cluster,
+                    trigger_article_ids=trigger_ids,
+                    previous_event_time=pre_event_time,
+                    previous_location_precision=pre_precision,
+                    previous_district_id=pre_district_id,
+                    force_revision=True,
+                    allow_llm=True,
+                    require_llm=True,
+                    on_synthesis=_verify_on_coalesced,
+                )
+            await session.commit()
+            if updated:
+                summarized += 1
+        except Exception as exc:
+            await session.rollback()
+            failed += 1
+            logger.exception(
+                "Coalesced LLM summarization failed for cluster %s: %s",
+                survivor_id,
+                exc,
+            )
+
+        emit(
+            StageEvent(
+                stage="summarize",
+                status="progress",
+                current=idx,
+                total=total,
+                detail=f"ok={summarized} fail={failed}" if failed else f"ok={summarized}",
+                elapsed_s=time.monotonic() - sum_t0,
+            )
+        )
+
+    emit(
+        StageEvent(
+            stage="summarize",
+            status="done",
+            current=total,
+            total=total,
+            detail=(
+                f"ok={summarized}/{total} fail={failed}"
+                if failed
+                else f"ok={summarized}/{total}"
+            ),
+            elapsed_s=time.monotonic() - sum_t0,
+        )
+    )
+    return summarized
 
 
 async def consolidate_recent_clusters(
@@ -1136,6 +1456,9 @@ async def consolidate_recent_clusters(
     reference_time: datetime | None = None,
     anchor_cluster_ids: Sequence[UUID] | None = None,
     include_all_active: bool = False,
+    allow_llm_summary: bool = True,
+    merged_into: dict[UUID, UUID] | None = None,
+    dirty_summary_clusters: dict[UUID, dict[str, Any]] | None = None,
 ) -> int:
     """Merge converged split non-mock news clusters within lookback_hours.
 
@@ -1418,7 +1741,7 @@ async def consolidate_recent_clusters(
                 )
 
             # 7. Append revision & emit upserted event for survivor AFTER cluster_removed.
-            await apply_cluster_summary_and_emit(
+            diff_detected = await apply_cluster_summary_and_emit(
                 session,
                 older,
                 trigger_article_ids=trigger_ids,
@@ -1426,8 +1749,31 @@ async def consolidate_recent_clusters(
                 previous_location_precision=prev_precision,
                 previous_district_id=prev_district_id,
                 force_revision=True,
+                allow_llm=allow_llm_summary,
                 on_synthesis=_verify_on_consolidate,
             )
+
+            if merged_into is not None:
+                merged_into[absorbed_id] = older.id
+            if (
+                dirty_summary_clusters is not None
+                and not allow_llm_summary
+                and diff_detected
+                and getattr(older, "content_type", "news") == "news"
+            ):
+                _merge_dirty_cluster_entry(
+                    dirty_summary_clusters,
+                    older.id,
+                    {
+                        "trigger_article_ids": list(trigger_ids),
+                        "previous_event_time": older.event_time,
+                        "previous_location_precision": older.location_precision,
+                        "previous_district_id": older.district_id,
+                        "max_cls_conf": max_cls_conf,
+                        "language": rep_lang,
+                        "is_update": True,
+                    },
+                )
 
             dead_ids.add(absorbed_id)
             if anchor_set is not None:
@@ -1528,6 +1874,11 @@ async def run_alert_pipeline_once(
     emit(StageEvent("alerts", "started"))
     async with AsyncSessionLocal() as session:
         try:
+            await hydrate_model_quota_state(
+                session,
+                profile_name=settings.LLM_PROFILE,
+                api_key=settings.LLM_API_KEY,
+            )
             alert_stats = await poll_due_alert_sources(
                 session,
                 gazetteer=gazetteer,
@@ -1595,6 +1946,7 @@ async def run_pipeline_once(
         "filtered": 0,
         "failed": 0,
         "consolidated": 0,
+        "summarized": 0,
         "alerts_polled": 0,
         "alerts_succeeded": 0,
         "alerts_failed": 0,
@@ -1649,6 +2001,17 @@ async def run_pipeline_once(
             logger.exception("Feed polling pass failed; continuing to pending articles.")
 
     async with AsyncSessionLocal() as session:
+        reset_pair_verifier_tick_counters()
+        await hydrate_model_quota_state(
+            session,
+            profile_name=settings.LLM_PROFILE,
+            api_key=settings.LLM_API_KEY,
+        )
+        active_profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+        coalesce_summaries = bool(active_profile.coalesce_summaries_per_tick)
+        allow_llm_summary = not coalesce_summaries
+        dirty_summary_clusters: dict[UUID, dict[str, Any]] = {}
+        merged_into: dict[UUID, UUID] = {}
         gazetteer = await GeoGazetteer.from_db(session)
         pending_stmt = (
             select(NewsArticle, Outlet)
@@ -1869,6 +2232,7 @@ async def run_pipeline_once(
             if article is None or article.pipeline_status in ("completed", "filtered"):
                 continue
             try:
+                article_dirty: dict[UUID, dict[str, Any]] = {}
                 async with session.begin_nested():
                     await _process_single_article(
                         session,
@@ -1886,8 +2250,13 @@ async def run_pipeline_once(
                         outlet=outlet_by_id.get(article_id),
                         emb_classifier=active_emb_cls,
                         verifier=active_verifier,
+                        allow_llm_summary=allow_llm_summary,
+                        dirty_summary_clusters=article_dirty if coalesce_summaries else None,
                     )
                 await session.commit()
+                if article_dirty:
+                    for cid, entry in article_dirty.items():
+                        _merge_dirty_cluster_entry(dirty_summary_clusters, cid, entry)
                 if article.pipeline_status == "filtered":
                     stats["filtered"] += 1
                 else:
@@ -1948,6 +2317,8 @@ async def run_pipeline_once(
         if touched_cluster_ids:
             con_t0 = time.monotonic()
             emit(StageEvent("consolidate", "started"))
+            con_merged_into: dict[UUID, UUID] = {}
+            con_dirty: dict[UUID, dict[str, Any]] = {}
             try:
                 merged = await consolidate_recent_clusters(
                     session,
@@ -1955,8 +2326,15 @@ async def run_pipeline_once(
                     verifier=active_verifier,
                     emb_classifier=active_emb_cls,
                     anchor_cluster_ids=touched_cluster_ids,
+                    allow_llm_summary=allow_llm_summary,
+                    merged_into=con_merged_into if coalesce_summaries else None,
+                    dirty_summary_clusters=con_dirty if coalesce_summaries else None,
                 )
                 await session.commit()
+                if coalesce_summaries:
+                    merged_into.update(con_merged_into)
+                    for cid, entry in con_dirty.items():
+                        _merge_dirty_cluster_entry(dirty_summary_clusters, cid, entry)
                 stats["consolidated"] = merged
                 emit(
                     StageEvent(
@@ -1977,6 +2355,14 @@ async def run_pipeline_once(
                     )
                 )
                 logger.exception("End-of-tick cluster consolidation failed.")
+
+        if coalesce_summaries and dirty_summary_clusters:
+            stats["summarized"] = await _run_coalesced_llm_summaries(
+                session,
+                dirty_summary_clusters,
+                merged_into,
+                gazetteer,
+            )
 
         if target_date is None:
             prune_t0 = time.monotonic()
@@ -2193,6 +2579,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional Asia/Dhaka BST date (YYYY-MM-DD) to scrape across all outlets.",
     )
+    parser.add_argument(
+        "--llm-profile",
+        choices=("free", "paid"),
+        default=None,
+        help="Override LLM_PROFILE ('free' or 'paid') for this worker run.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2235,6 +2627,8 @@ def _resolve_log_path(raw: str | None) -> Path | None:
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for `python -m app.worker`."""
     args = _parse_args(argv)
+    if args.llm_profile is not None:
+        settings.LLM_PROFILE = args.llm_profile
     use_tui = (
         args.tui
         if args.tui is not None
@@ -2268,6 +2662,7 @@ def main(argv: list[str] | None = None) -> None:
             log_file=log_path,
             auto_exit_on_complete=bool(args.once and not args.hold),
             interval_minutes=None if args.once else args.interval_minutes,
+            llm_profile=settings.LLM_PROFILE,
         )
         summary = app.run()
         if summary is not None:
@@ -2280,6 +2675,7 @@ def main(argv: list[str] | None = None) -> None:
             mode=mode_label,
             daily_budget_usd=settings.DAILY_LLM_BUDGET_USD,
             log_file=log_path,
+            llm_profile=settings.LLM_PROFILE,
         )
         subscribe(collector.on_event)
 
