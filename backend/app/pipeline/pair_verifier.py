@@ -18,12 +18,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.repositories import get_today_llm_spend_usd, record_llm_usage
+from app.pipeline.llm_profiles import get_llm_profile, get_model_spec, is_gemma4_model
 from app.pipeline.llm_utils import (
-    build_candidate_models,
-    is_model_in_cooldown,
-    record_model_failure,
+    acquire_model_slot,
+    build_llm_request_kwargs,
+    estimate_messages_tokens,
+    get_model_daily_exhausted_until,
+    persist_model_exhausted_safe,
+    persist_model_usage_safe,
+    record_model_error,
     record_model_success,
-    should_omit_temperature,
+    select_candidates_for_task,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +42,13 @@ _VERIFIER_FAILURE_THRESHOLD = 3
 _VERIFIER_COOLDOWN_SECONDS = 60.0
 _verifier_consecutive_failures = 0
 _verifier_cooldown_until = 0.0
+_pair_verifier_gemma_calls_this_tick: int = 0
+
+
+def reset_pair_verifier_tick_counters() -> None:
+    """Reset per-tick pair-verifier counters at the start of each worker pass."""
+    global _pair_verifier_gemma_calls_this_tick
+    _pair_verifier_gemma_calls_this_tick = 0
 
 _BN_TO_ASCII_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
@@ -854,24 +866,9 @@ class HybridLlmPairVerifier:
             return rule_decision
 
         global _verifier_consecutive_failures, _verifier_cooldown_until
+        global _pair_verifier_gemma_calls_this_tick
         if time.monotonic() < _verifier_cooldown_until:
             return rule_decision
-
-        candidate_models = [
-            model
-            for model in build_candidate_models(settings.CLOUD_LLM_MODEL)
-            if not is_model_in_cooldown(model)
-        ]
-        if not candidate_models:
-            return rule_decision
-
-        if session is not None:
-            try:
-                today_spend = await get_today_llm_spend_usd(session)
-            except Exception:
-                today_spend = 0.0
-            if today_spend >= settings.DAILY_LLM_BUDGET_USD:
-                return rule_decision
 
         prompt = (
             "Classify the relationship between two Bangladeshi news reports.\n"
@@ -889,8 +886,6 @@ class HybridLlmPairVerifier:
             f"Lead: {ctx.body_b[:260]}"
         )
 
-        client = instructor.from_litellm(litellm.acompletion)
-        api_base = getattr(settings, "LLM_API_BASE", None)
         messages = [
             {
                 "role": "system",
@@ -898,35 +893,87 @@ class HybridLlmPairVerifier:
             },
             {"role": "user", "content": prompt},
         ]
+        estimated_tokens = estimate_messages_tokens(messages)
+        profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+        candidate_models = select_candidates_for_task(
+            "pair_verifier",
+            profile=profile,
+            estimated_tokens=estimated_tokens,
+            pair_verifier_gemma_used=_pair_verifier_gemma_calls_this_tick,
+        )
+        if not candidate_models:
+            return rule_decision
+
+        if profile.enforce_usd_budget and session is not None:
+            try:
+                today_spend = await get_today_llm_spend_usd(session)
+            except Exception:
+                today_spend = 0.0
+            if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                return rule_decision
+
+        client = instructor.from_litellm(litellm.acompletion)
+        api_base = getattr(settings, "LLM_API_BASE", None)
         parsed: _LlmPairDecisionOutput | None = None
         raw_completion: Any = None
         last_exc: Exception | None = None
+        used_model: str = ""
 
         for candidate_model in candidate_models:
-            llm_kwargs: dict[str, Any] = {
-                "model": candidate_model,
-                "api_key": api_key,
-                "response_model": _LlmPairDecisionOutput,
-                "max_retries": 0,
-                "messages": messages,
-                "max_tokens": 40,
-                "timeout": 8,
-            }
-            if not should_omit_temperature(candidate_model):
-                llm_kwargs["temperature"] = 0.0
+            is_gemma = is_gemma4_model(candidate_model)
+            if (
+                is_gemma
+                and profile.pair_verifier_gemma_cap_per_tick > 0
+                and _pair_verifier_gemma_calls_this_tick >= profile.pair_verifier_gemma_cap_per_tick
+            ):
+                continue
+
+            spec = get_model_spec(candidate_model, profile)
+            if not await acquire_model_slot(
+                candidate_model,
+                spec=spec,
+                estimated_tokens=estimated_tokens,
+            ):
+                continue
+
+            extra: dict[str, Any] = {"response_model": _LlmPairDecisionOutput}
             if api_base:
-                llm_kwargs["api_base"] = api_base
+                extra["api_base"] = api_base
+
+            llm_kwargs = build_llm_request_kwargs(
+                candidate_model,
+                spec=spec,
+                api_key=api_key,
+                messages=messages,
+                default_timeout=8,
+                temperature=0.0,
+                max_tokens=40,
+                extra=extra,
+            )
+
+            if is_gemma:
+                _pair_verifier_gemma_calls_this_tick += 1
 
             try:
                 parsed, raw_completion = await asyncio.wait_for(
                     client.chat.completions.create_with_completion(**llm_kwargs),
-                    timeout=9.0,
+                    timeout=float(llm_kwargs["timeout"]) + 2.0,
                 )
-                record_model_success(candidate_model)
+                used_model = candidate_model
                 break
             except Exception as exc:
                 last_exc = exc
-                record_model_failure(candidate_model)
+                classified = record_model_error(candidate_model, exc, spec=spec)
+                if classified.kind == "daily_quota":
+                    until_utc = get_model_daily_exhausted_until(candidate_model)
+                    if until_utc is not None:
+                        await persist_model_exhausted_safe(
+                            session,
+                            profile_name=profile.name,
+                            api_key=api_key,
+                            model=candidate_model,
+                            exhausted_until=until_utc,
+                        )
                 logger.warning(
                     "Grey-zone LLM verifier failed for %s: %s",
                     candidate_model,
@@ -944,6 +991,20 @@ class HybridLlmPairVerifier:
         usage = getattr(raw_completion, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        active_model = used_model or candidate_models[0]
+        record_model_success(
+            active_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        await persist_model_usage_safe(
+            session,
+            profile_name=profile.name,
+            api_key=api_key,
+            model=active_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
         try:
             cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
         except Exception:

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,12 +24,17 @@ from app.pipeline.alerts import (
     normalize_urgency,
 )
 from app.pipeline.geocoder import GeoGazetteer
+from app.pipeline.llm_profiles import ModelSpec, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
-    build_candidate_models,
-    is_model_in_cooldown,
-    record_model_failure,
+    acquire_model_slot,
+    build_llm_request_kwargs,
+    estimate_messages_tokens,
+    get_model_daily_exhausted_until,
+    persist_model_exhausted_safe,
+    persist_model_usage_safe,
+    record_model_error,
     record_model_success,
-    should_omit_temperature,
+    select_candidates_for_task,
 )
 from app.pipeline.normalize import normalize_bangla
 from app.worker_telemetry import LlmCallEvent, emit
@@ -402,13 +408,132 @@ def _detect_translation_direction(
     return src_lang, target_lang
 
 
+def _estimate_alert_item_chars(payload: dict[str, Any], src_lang: str) -> int:
+    """Return serialized JSON character cost of one alert item in a batch payload."""
+    return len(
+        json.dumps(
+            {
+                "id": "00",
+                "headline": payload[f"headline_{src_lang}"],
+                "summary": payload[f"summary_{src_lang}"],
+                "instruction": payload.get(f"instruction_{src_lang}"),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def _effective_batch_limits(
+    spec: ModelSpec,
+    *,
+    caller_max_items: int | None,
+    caller_max_chars: int | None,
+) -> tuple[int, int]:
+    """Resolve effective ``(max_items, max_chars)`` enforcing compact-TPM caps."""
+    is_compact_tpm = spec.tpm is not None and spec.tpm <= 32_000
+    if caller_max_items is None:
+        max_items = spec.alert_max_batch_items
+    elif is_compact_tpm:
+        max_items = min(caller_max_items, spec.alert_max_batch_items)
+    else:
+        max_items = caller_max_items
+
+    if caller_max_chars is None:
+        max_chars = spec.alert_max_batch_chars
+    elif is_compact_tpm:
+        max_chars = min(caller_max_chars, spec.alert_max_batch_chars)
+    else:
+        max_chars = caller_max_chars
+
+    return max(1, max_items), max(1, max_chars)
+
+
+def _slice_alert_batch(
+    pending: Sequence[dict[str, Any]],
+    src_lang: str,
+    *,
+    max_items: int,
+    max_chars: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Slice leading items fitting within ``(max_items, max_chars)`` (always >= 1 item)."""
+    batch: list[dict[str, Any]] = []
+    current_chars = 2  # JSON array brackets "[]"
+    for idx, payload in enumerate(pending):
+        item_chars = _estimate_alert_item_chars(payload, src_lang) + (2 if batch else 0)
+        if batch and (len(batch) >= max_items or current_chars + item_chars > max_chars):
+            return batch, list(pending[idx:])
+        batch.append(payload)
+        current_chars += item_chars
+    return batch, []
+
+
+def _build_batch_messages(
+    batch: Sequence[dict[str, Any]],
+    *,
+    src_lang: str,
+    target_name: str,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build ``(by_id, batch_inputs, messages)`` for one alert translation batch."""
+    by_id: dict[str, dict[str, Any]] = {}
+    batch_inputs: list[dict[str, Any]] = []
+    for idx, payload in enumerate(batch):
+        item_id = str(idx)
+        by_id[item_id] = payload
+        batch_inputs.append(
+            {
+                "id": item_id,
+                "headline": payload[f"headline_{src_lang}"],
+                "summary": payload[f"summary_{src_lang}"],
+                "instruction": payload.get(f"instruction_{src_lang}"),
+            }
+        )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Translate every official public safety alert in the JSON array into "
+                f"concise {target_name}. Return items preserving each item's exact 'id' "
+                "with translated headline, summary, and instruction (string or null). "
+                "Preserve all numbers, dates, and place names accurately."
+            ),
+        },
+        {"role": "user", "content": json.dumps(batch_inputs, ensure_ascii=False)},
+    ]
+    return by_id, batch_inputs, messages
+
+
+def _apply_translated_batch(
+    parsed: _TranslatedAlertBatch,
+    by_id: dict[str, dict[str, Any]],
+    *,
+    src_lang: str,
+    target_lang: str,
+) -> None:
+    """Apply translated alert fields in place for each matched item ID."""
+    for tr_item in getattr(parsed, "items", []) or []:
+        item_id = str(getattr(tr_item, "id", "") or "").strip()
+        target_payload = by_id.get(item_id)
+        if target_payload is None:
+            continue
+        tr_headline = normalize_bangla(str(getattr(tr_item, "headline", "") or ""))
+        tr_summary = normalize_bangla(str(getattr(tr_item, "summary", "") or ""))
+        tr_instr_raw = getattr(tr_item, "instruction", None)
+        tr_instr = normalize_bangla(str(tr_instr_raw)) if tr_instr_raw else None
+        if tr_headline:
+            target_payload[f"headline_{target_lang}"] = tr_headline
+        if tr_summary:
+            target_payload[f"summary_{target_lang}"] = tr_summary
+        if target_payload.get(f"instruction_{src_lang}") and tr_instr:
+            target_payload[f"instruction_{target_lang}"] = tr_instr
+
+
 async def maybe_translate_alert_payload(
     session: AsyncSession,
     payload: dict[str, Any],
     *,
     source_language: str = "en",
 ) -> dict[str, Any]:
-    """Optionally translate mirrored single-language fields when LLM_API_KEY & budget allow."""
+    """Optionally translate mirrored single-language fields when LLM_API_KEY & profile allow."""
     api_key = settings.LLM_API_KEY.strip()
     if not api_key:
         return payload
@@ -416,25 +541,10 @@ async def maybe_translate_alert_payload(
     if not _payload_needs_translation(payload):
         return payload
 
-    candidate_models = [
-        model
-        for model in build_candidate_models(settings.CLOUD_LLM_MODEL)
-        if not is_model_in_cooldown(model)
-    ]
-    if not candidate_models:
-        return payload
-
     src_lang, target_lang = _detect_translation_direction(payload, source_language)
     target_name = "English" if target_lang == "en" else "Bangla"
 
     try:
-        today_spend = await get_today_llm_spend_usd(session)
-        if today_spend >= settings.DAILY_LLM_BUDGET_USD:
-            return payload
-
-        import litellm
-
-        litellm.drop_params = True
         src_headline = payload[f"headline_{src_lang}"]
         src_summary = payload[f"summary_{src_lang}"]
         src_instruction = payload.get(f"instruction_{src_lang}")
@@ -456,20 +566,47 @@ async def maybe_translate_alert_payload(
             },
             {"role": "user", "content": json.dumps(prompt_obj, ensure_ascii=False)},
         ]
+        estimated_tokens = estimate_messages_tokens(messages)
+        profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+        candidate_models = select_candidates_for_task(
+            "alert_single",
+            profile=profile,
+            estimated_tokens=estimated_tokens,
+        )
+        if not candidate_models:
+            return payload
+
+        if profile.enforce_usd_budget:
+            today_spend = await get_today_llm_spend_usd(session)
+            if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                return payload
+
+        import litellm
+
+        litellm.drop_params = True
 
         resp: Any = None
         parsed: dict[str, Any] | None = None
         last_exc: Exception | None = None
+        used_model: str = ""
         for candidate_model in candidate_models:
-            llm_kwargs: dict[str, Any] = {
-                "model": candidate_model,
-                "api_key": api_key,
-                "messages": messages,
-                "response_format": {"type": "json_object"},
-                "timeout": 12,
-            }
-            if not should_omit_temperature(candidate_model):
-                llm_kwargs["temperature"] = 0.1
+            spec = get_model_spec(candidate_model, profile)
+            if not await acquire_model_slot(
+                candidate_model,
+                spec=spec,
+                estimated_tokens=estimated_tokens,
+            ):
+                continue
+
+            llm_kwargs = build_llm_request_kwargs(
+                candidate_model,
+                spec=spec,
+                api_key=api_key,
+                messages=messages,
+                default_timeout=12,
+                temperature=0.1,
+                extra={"response_format": {"type": "json_object"}},
+            )
             try:
                 candidate_resp = await litellm.acompletion(**llm_kwargs)
                 content = candidate_resp.choices[0].message.content  # type: ignore[union-attr]
@@ -478,11 +615,21 @@ async def maybe_translate_alert_payload(
                     raise ValueError("Alert translation response JSON must be an object")
                 resp = candidate_resp
                 parsed = candidate_parsed
-                record_model_success(candidate_model)
+                used_model = candidate_model
                 break
             except Exception as exc:
                 last_exc = exc
-                record_model_failure(candidate_model)
+                classified = record_model_error(candidate_model, exc, spec=spec)
+                if classified.kind == "daily_quota":
+                    until_utc = get_model_daily_exhausted_until(candidate_model)
+                    if until_utc is not None:
+                        await persist_model_exhausted_safe(
+                            session,
+                            profile_name=profile.name,
+                            api_key=api_key,
+                            model=candidate_model,
+                            exhausted_until=until_utc,
+                        )
                 logger.warning(
                     "Alert bilingual translation failed for %s: %s",
                     candidate_model,
@@ -499,6 +646,20 @@ async def maybe_translate_alert_payload(
         usage = getattr(resp, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        active_model = used_model or candidate_models[0]
+        record_model_success(
+            active_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        await persist_model_usage_safe(
+            session,
+            profile_name=profile.name,
+            api_key=api_key,
+            model=active_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
         try:
             cost_usd = float(litellm.completion_cost(completion_response=resp))
         except Exception:
@@ -535,11 +696,11 @@ async def maybe_translate_alert_batch(
     payloads: list[dict[str, Any]],
     *,
     source_language: str = "en",
-    max_batch_items: int = 6,
-    max_batch_chars: int = 5000,
+    max_batch_items: int | None = None,
+    max_batch_chars: int | None = None,
     timeout: float = 22.0,
 ) -> list[dict[str, Any]]:
-    """Batch-translate untranslated alert payloads grouped by language direction."""
+    """Batch-translate untranslated alert payloads with model-adaptive slicing and re-slicing."""
     if not payloads:
         return payloads
 
@@ -557,24 +718,22 @@ async def maybe_translate_alert_batch(
     if not grouped:
         return payloads
 
-    candidate_models = [
-        model
-        for model in build_candidate_models(settings.CLOUD_LLM_MODEL)
-        if not is_model_in_cooldown(model)
-    ]
-    if not candidate_models:
+    profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+    initial_candidates = select_candidates_for_task("alert_batch", profile=profile)
+    if not initial_candidates:
         return payloads
 
-    try:
-        today_spend = await get_today_llm_spend_usd(session)
-        if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+    if profile.enforce_usd_budget:
+        try:
+            today_spend = await get_today_llm_spend_usd(session)
+            if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                return payloads
+        except Exception as exc:
+            logger.warning(
+                "Alert batch translation budget check failed; keeping offline text: %s",
+                exc,
+            )
             return payloads
-    except Exception as exc:
-        logger.warning(
-            "Alert batch translation budget check failed; keeping offline text: %s",
-            exc,
-        )
-        return payloads
 
     import instructor
     import litellm
@@ -582,162 +741,198 @@ async def maybe_translate_alert_batch(
     litellm.drop_params = True
     client = instructor.from_litellm(litellm.acompletion)
 
-    for (src_lang, target_lang), group_items in grouped.items():
-        target_name = "English" if target_lang == "en" else "Bangla"
+    async def _call_candidate_on_chunk(
+        candidate_model: str,
+        chunk: list[dict[str, Any]],
+        *,
+        src_lang: str,
+        target_lang: str,
+        target_name: str,
+    ) -> tuple[bool, Exception | None]:
+        spec = get_model_spec(candidate_model, profile)
+        by_id, batch_inputs, messages = _build_batch_messages(
+            chunk, src_lang=src_lang, target_name=target_name
+        )
+        estimated_tokens = estimate_messages_tokens(messages)
+        if not await acquire_model_slot(
+            candidate_model,
+            spec=spec,
+            estimated_tokens=estimated_tokens,
+        ):
+            return False, None
 
-        batches: list[list[dict[str, Any]]] = []
-        current_batch: list[dict[str, Any]] = []
-        current_chars = 0
-        for payload in group_items:
-            item_chars = len(
-                json.dumps(
-                    {
-                        "id": "0",
-                        "headline": payload[f"headline_{src_lang}"],
-                        "summary": payload[f"summary_{src_lang}"],
-                        "instruction": payload.get(f"instruction_{src_lang}"),
-                    },
-                    ensure_ascii=False,
-                )
+        llm_kwargs = build_llm_request_kwargs(
+            candidate_model,
+            spec=spec,
+            api_key=api_key,
+            messages=messages,
+            default_timeout=timeout,
+            temperature=0.1,
+            extra={"response_model": _TranslatedAlertBatch},
+        )
+        try:
+            parsed, raw_completion = await asyncio.wait_for(
+                client.chat.completions.create_with_completion(**llm_kwargs),
+                timeout=float(llm_kwargs["timeout"]) + 2.0,
             )
-            if current_batch and (
-                len(current_batch) >= max_batch_items
-                or current_chars + item_chars > max_batch_chars
-            ):
-                batches.append(current_batch)
-                current_batch = []
-                current_chars = 0
-            current_batch.append(payload)
-            current_chars += item_chars
-        if current_batch:
-            batches.append(current_batch)
-
-        for batch in batches:
-            batch_candidates = [m for m in candidate_models if not is_model_in_cooldown(m)]
-            if not batch_candidates:
-                return payloads
-
-            by_id: dict[str, dict[str, Any]] = {}
-            batch_inputs: list[dict[str, Any]] = []
-            for idx, payload in enumerate(batch):
-                item_id = str(idx)
-                by_id[item_id] = payload
-                batch_inputs.append(
-                    {
-                        "id": item_id,
-                        "headline": payload[f"headline_{src_lang}"],
-                        "summary": payload[f"summary_{src_lang}"],
-                        "instruction": payload.get(f"instruction_{src_lang}"),
-                    }
-                )
-
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Translate every official public safety alert in the JSON array into "
-                        f"concise {target_name}. Return items preserving each item's exact 'id' "
-                        "with translated headline, summary, and instruction (string or null). "
-                        "Preserve all numbers, dates, and place names accurately."
-                    ),
-                },
-                {"role": "user", "content": json.dumps(batch_inputs, ensure_ascii=False)},
-            ]
-
-            parsed: _TranslatedAlertBatch | None = None
-            raw_completion: Any = None
-            last_exc: Exception | None = None
-            used_model: str = ""
-
-            for candidate_model in batch_candidates:
-                llm_kwargs: dict[str, Any] = {
-                    "model": candidate_model,
-                    "api_key": api_key,
-                    "response_model": _TranslatedAlertBatch,
-                    "max_retries": 0,
-                    "messages": messages,
-                    "timeout": timeout,
-                }
-                if not should_omit_temperature(candidate_model):
-                    llm_kwargs["temperature"] = 0.1
-                try:
-                    parsed, raw_completion = await asyncio.wait_for(
-                        client.chat.completions.create_with_completion(**llm_kwargs),
-                        timeout=timeout + 2.0,
+        except Exception as exc:
+            classified = record_model_error(candidate_model, exc, spec=spec)
+            if classified.kind == "daily_quota":
+                until_utc = get_model_daily_exhausted_until(candidate_model)
+                if until_utc is not None:
+                    await persist_model_exhausted_safe(
+                        session,
+                        profile_name=profile.name,
+                        api_key=api_key,
+                        model=candidate_model,
+                        exhausted_until=until_utc,
                     )
-                    used_model = candidate_model
-                    record_model_success(candidate_model)
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    record_model_failure(candidate_model)
-                    emit(
-                        LlmCallEvent(
-                            caller="alert_batch",
-                            model=candidate_model,
-                            status="error",
-                            items=len(batch_inputs),
-                            detail=str(exc) or type(exc).__name__,
-                        )
-                    )
-                    logger.warning(
-                        "Alert batch translation failed for %s: %s",
-                        candidate_model,
-                        exc,
-                    )
-
-            if parsed is None:
-                logger.warning(
-                    "Alert batch translation failed across candidates; keeping offline text: %s",
-                    last_exc,
-                )
-                continue
-
-            usage = getattr(raw_completion, "usage", None)
-            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-            try:
-                cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
-            except Exception:
-                cost_usd = (
-                    (prompt_tokens * _FALLBACK_INPUT_PRICE_PER_1M)
-                    + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
-                ) / 1_000_000.0
-            try:
-                await record_llm_usage(
-                    session,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost_usd,
-                )
-            except Exception as exc:
-                logger.warning("Failed to record batch alert translation usage: %s", exc)
             emit(
                 LlmCallEvent(
                     caller="alert_batch",
-                    model=used_model or batch_candidates[0],
-                    status="ok",
+                    model=candidate_model,
+                    status="error",
                     items=len(batch_inputs),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost_usd,
+                    detail=str(exc) or type(exc).__name__,
                 )
             )
+            logger.warning(
+                "Alert batch translation failed for %s: %s",
+                candidate_model,
+                exc,
+            )
+            return False, exc
 
-            for tr_item in getattr(parsed, "items", []) or []:
-                item_id = str(getattr(tr_item, "id", "") or "").strip()
-                target_payload = by_id.get(item_id)
-                if target_payload is None:
-                    continue
-                tr_headline = normalize_bangla(str(getattr(tr_item, "headline", "") or ""))
-                tr_summary = normalize_bangla(str(getattr(tr_item, "summary", "") or ""))
-                tr_instr_raw = getattr(tr_item, "instruction", None)
-                tr_instr = normalize_bangla(str(tr_instr_raw)) if tr_instr_raw else None
-                if tr_headline:
-                    target_payload[f"headline_{target_lang}"] = tr_headline
-                if tr_summary:
-                    target_payload[f"summary_{target_lang}"] = tr_summary
-                if target_payload.get(f"instruction_{src_lang}") and tr_instr:
-                    target_payload[f"instruction_{target_lang}"] = tr_instr
+        if parsed is None:
+            return False, None
+
+        usage = getattr(raw_completion, "usage", None)
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        record_model_success(
+            candidate_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        await persist_model_usage_safe(
+            session,
+            profile_name=profile.name,
+            api_key=api_key,
+            model=candidate_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        try:
+            cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
+        except Exception:
+            cost_usd = (
+                (prompt_tokens * _FALLBACK_INPUT_PRICE_PER_1M)
+                + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
+            ) / 1_000_000.0
+        try:
+            await record_llm_usage(
+                session,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=cost_usd,
+            )
+        except Exception as exc:
+            logger.warning("Failed to record batch alert translation usage: %s", exc)
+        emit(
+            LlmCallEvent(
+                caller="alert_batch",
+                model=candidate_model,
+                status="ok",
+                items=len(batch_inputs),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=cost_usd,
+            )
+        )
+        _apply_translated_batch(parsed, by_id, src_lang=src_lang, target_lang=target_lang)
+        return True, None
+
+    for (src_lang, target_lang), group_items in grouped.items():
+        target_name = "English" if target_lang == "en" else "Bangla"
+        pending: list[dict[str, Any]] = list(group_items)
+
+        while pending:
+            first_est = max(64, _estimate_alert_item_chars(pending[0], src_lang) // 3 + 64)
+            active_candidates = select_candidates_for_task(
+                "alert_batch",
+                profile=profile,
+                estimated_tokens=first_est,
+            )
+            if not active_candidates:
+                return payloads
+
+            lead_spec = get_model_spec(active_candidates[0], profile)
+            lead_items, lead_chars = _effective_batch_limits(
+                lead_spec,
+                caller_max_items=max_batch_items,
+                caller_max_chars=max_batch_chars,
+            )
+            batch, rest = _slice_alert_batch(
+                pending, src_lang, max_items=lead_items, max_chars=lead_chars
+            )
+
+            # Process `batch`; if a large-TPM model fails and spills to a compact-TPM model,
+            # re-slice `sub_pending` to the fallback model's caps without retrying failed models.
+            sub_pending: list[dict[str, Any]] = list(batch)
+            failed_models: set[str] = set()
+            last_exc: Exception | None = None
+
+            while sub_pending:
+                sub_est = max(64, _estimate_alert_item_chars(sub_pending[0], src_lang) // 3 + 64)
+                sub_candidates = [
+                    m
+                    for m in select_candidates_for_task(
+                        "alert_batch",
+                        profile=profile,
+                        estimated_tokens=sub_est,
+                    )
+                    if m not in failed_models
+                ]
+                if not sub_candidates:
+                    logger.warning(
+                        "Alert batch translation failed across candidates; offline fallback: %s",
+                        last_exc,
+                    )
+                    break
+
+                progressed = False
+                for cand in sub_candidates:
+                    cand_spec = get_model_spec(cand, profile)
+                    cand_items, cand_chars = _effective_batch_limits(
+                        cand_spec,
+                        caller_max_items=max_batch_items,
+                        caller_max_chars=max_batch_chars,
+                    )
+                    chunk, sub_overflow = _slice_alert_batch(
+                        sub_pending, src_lang, max_items=cand_items, max_chars=cand_chars
+                    )
+                    ok, exc = await _call_candidate_on_chunk(
+                        cand,
+                        chunk,
+                        src_lang=src_lang,
+                        target_lang=target_lang,
+                        target_name=target_name,
+                    )
+                    if ok:
+                        sub_pending = sub_overflow
+                        progressed = True
+                        break
+                    if exc is not None:
+                        last_exc = exc
+                    failed_models.add(cand)
+
+                if not progressed:
+                    logger.warning(
+                        "Alert batch translation failed across candidates; offline fallback: %s",
+                        last_exc,
+                    )
+                    break
+
+            pending = rest
 
     return payloads

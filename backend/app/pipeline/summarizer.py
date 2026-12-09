@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import asyncio  # noqa: F401  # retained for test monkeypatch compatibility
 import inspect
 import logging
 import re
@@ -39,12 +39,17 @@ from app.db.repositories import (
 )
 from app.pipeline.classifier import NEWS_CATEGORIES
 from app.pipeline.ingest import minhash_from_bytes
+from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
-    build_candidate_models,
-    is_model_in_cooldown,
-    record_model_failure,
+    acquire_model_slot,
+    build_llm_request_kwargs,
+    estimate_messages_tokens,
+    get_model_daily_exhausted_until,
+    persist_model_exhausted_safe,
+    persist_model_usage_safe,
+    record_model_error,
     record_model_success,
-    should_omit_temperature,
+    select_candidates_for_task,
 )
 from app.pipeline.pair_verifier import extract_significant_numbers
 from app.pipeline.trust_score import count_original_outlets_and_breakdown
@@ -544,31 +549,6 @@ async def _call_llm_summarizer(
     if time.monotonic() < _llm_cooldown_until:
         return None
 
-    candidate_models = [
-        model
-        for model in build_candidate_models(settings.CLOUD_LLM_MODEL)
-        if not is_model_in_cooldown(model)
-    ]
-    if not candidate_models:
-        return None
-
-    today_spend = await get_today_llm_spend_usd(session)
-    if today_spend >= settings.DAILY_LLM_BUDGET_USD:
-        logger.info(
-            "Daily LLM budget reached (%.4f >= %.4f); using extractive fallback.",
-            today_spend,
-            settings.DAILY_LLM_BUDGET_USD,
-        )
-        emit(
-            LlmCallEvent(
-                caller="summarizer",
-                model=candidate_models[0],
-                status="budget_skip",
-                detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
-            )
-        )
-        return None
-
     originals = [
         (a, o) for a, o in articles_with_outlets if not a.is_wire_duplicate
     ]
@@ -613,25 +593,6 @@ async def _call_llm_summarizer(
         "Sources:\n" + "\n".join(source_blocks)
     )
 
-    transient_types = (
-        litellm.ServiceUnavailableError,
-        litellm.RateLimitError,
-        litellm.Timeout,
-    )
-
-    def _is_transient(err: Exception) -> bool:
-        if isinstance(err, transient_types) or isinstance(
-            getattr(err, "__cause__", None), transient_types
-        ):
-            return True
-        msg = str(err).lower()
-        return any(tok in msg for tok in ("503", "unavailable", "high demand", "429", "timed out"))
-
-    client = instructor.from_litellm(litellm.acompletion)
-    parsed: _LlmClusterSummary | None = None
-    raw_completion: Any = None
-    last_exc: Exception | None = None
-    used_model: str = ""
     messages = [
         {
             "role": "system",
@@ -642,46 +603,90 @@ async def _call_llm_summarizer(
         },
         {"role": "user", "content": prompt},
     ]
+    estimated_tokens = estimate_messages_tokens(messages)
+    profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+    candidate_models = select_candidates_for_task(
+        "summarizer",
+        profile=profile,
+        estimated_tokens=estimated_tokens,
+    )
+    if not candidate_models:
+        return None
+
+    if profile.enforce_usd_budget:
+        today_spend = await get_today_llm_spend_usd(session)
+        if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+            logger.info(
+                "Daily LLM budget reached (%.4f >= %.4f); using extractive fallback.",
+                today_spend,
+                settings.DAILY_LLM_BUDGET_USD,
+            )
+            emit(
+                LlmCallEvent(
+                    caller="summarizer",
+                    model=candidate_models[0],
+                    status="budget_skip",
+                    detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+                )
+            )
+            return None
+
+    client = instructor.from_litellm(litellm.acompletion)
+    parsed: _LlmClusterSummary | None = None
+    raw_completion: Any = None
+    last_exc: Exception | None = None
+    used_model: str = ""
 
     for candidate_model in candidate_models:
-        candidate_parsed: _LlmClusterSummary | None = None
-        for attempt in range(2):
-            llm_kwargs: dict[str, Any] = {
-                "model": candidate_model,
-                "api_key": api_key,
-                "response_model": _LlmClusterSummary,
-                "max_retries": 0,
-                "messages": messages,
-                "timeout": 12,
-            }
-            if not should_omit_temperature(candidate_model):
-                llm_kwargs["temperature"] = 0.1
-            try:
-                candidate_parsed, raw_completion = (
-                    await client.chat.completions.create_with_completion(**llm_kwargs)
+        spec = get_model_spec(candidate_model, profile)
+        if not await acquire_model_slot(
+            candidate_model,
+            spec=spec,
+            estimated_tokens=estimated_tokens,
+        ):
+            continue
+
+        llm_kwargs = build_llm_request_kwargs(
+            candidate_model,
+            spec=spec,
+            api_key=api_key,
+            messages=messages,
+            default_timeout=12,
+            temperature=0.1,
+            extra={"response_model": _LlmClusterSummary},
+        )
+        try:
+            candidate_parsed, raw_completion = (
+                await client.chat.completions.create_with_completion(**llm_kwargs)
+            )
+        except Exception as exc:
+            last_exc = exc
+            classified = record_model_error(candidate_model, exc, spec=spec)
+            if classified.kind == "daily_quota":
+                until_utc = get_model_daily_exhausted_until(candidate_model)
+                if until_utc is not None:
+                    await persist_model_exhausted_safe(
+                        session,
+                        profile_name=profile.name,
+                        api_key=api_key,
+                        model=candidate_model,
+                        exhausted_until=until_utc,
+                    )
+            emit(
+                LlmCallEvent(
+                    caller="summarizer",
+                    model=candidate_model,
+                    status="error",
+                    items=len(originals),
+                    detail=str(exc) or type(exc).__name__,
                 )
-                break
-            except Exception as exc:
-                last_exc = exc
-                if attempt == 0 and _is_transient(exc):
-                    await asyncio.sleep(0.5)
-                    continue
-                break
+            )
+            continue
+
         if candidate_parsed is not None:
             parsed = candidate_parsed
             used_model = candidate_model
-            record_model_success(candidate_model)
             break
-        record_model_failure(candidate_model)
-        emit(
-            LlmCallEvent(
-                caller="summarizer",
-                model=candidate_model,
-                status="error",
-                items=len(originals),
-                detail=str(last_exc) or (type(last_exc).__name__ if last_exc else "failed"),
-            )
-        )
 
     if parsed is None:
         logger.warning(
@@ -693,6 +698,21 @@ async def _call_llm_summarizer(
     usage = getattr(raw_completion, "usage", None)
     prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
     completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+
+    active_model = used_model or candidate_models[0]
+    record_model_success(
+        active_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+    await persist_model_usage_safe(
+        session,
+        profile_name=profile.name,
+        api_key=api_key,
+        model=active_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
 
     try:
         cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
@@ -711,7 +731,7 @@ async def _call_llm_summarizer(
     emit(
         LlmCallEvent(
             caller="summarizer",
-            model=used_model or candidate_models[0],
+            model=active_model,
             status="ok",
             items=len(originals),
             prompt_tokens=prompt_tokens,
@@ -813,16 +833,18 @@ async def synthesize_cluster_summary(
     *,
     is_update: bool = False,
     existing_summary_en: str | None = None,
+    allow_llm: bool = True,
 ) -> SummarySynthesisResult:
     """Synthesize bilingual summary via LLM if allowed & healthy, else offline fallback."""
-    llm_result = await _call_llm_summarizer(
-        session,
-        articles_with_outlets,
-        existing_summary_en=existing_summary_en,
-        is_update=is_update,
-    )
-    if llm_result is not None:
-        return llm_result
+    if allow_llm:
+        llm_result = await _call_llm_summarizer(
+            session,
+            articles_with_outlets,
+            existing_summary_en=existing_summary_en,
+            is_update=is_update,
+        )
+        if llm_result is not None:
+            return llm_result
     return synthesize_extractive_fallback(articles_with_outlets, is_update=is_update)
 
 
@@ -961,6 +983,8 @@ async def apply_cluster_summary_and_emit(
     previous_location_precision: str | None = None,
     previous_district_id: str | None = None,
     force_revision: bool = False,
+    allow_llm: bool = True,
+    require_llm: bool = False,
     on_synthesis: Callable[[SummarySynthesisResult], Awaitable[None] | None] | None = None,
 ) -> bool:
     """Recompute trust score, synthesize summary on fact-diff, append revision, emit outbox.
@@ -989,16 +1013,24 @@ async def apply_cluster_summary_and_emit(
         )
     )
 
-    cluster.source_tier_breakdown = breakdown
-    cluster.trust_score = Decimal(str(trust_score))
-
+    synth: SummarySynthesisResult | None = None
     if diff_detected:
         synth = await synthesize_cluster_summary(
             session,
             articles_with_outlets,
             is_update=not is_new_cluster,
             existing_summary_en=cluster.summary_en if not is_new_cluster else None,
+            allow_llm=allow_llm,
         )
+        if require_llm and not synth.used_llm:
+            return False
+    elif require_llm:
+        return False
+
+    cluster.source_tier_breakdown = breakdown
+    cluster.trust_score = Decimal(str(trust_score))
+
+    if diff_detected and synth is not None:
         cluster.headline_en = synth.headline_en
         cluster.headline_bn = synth.headline_bn
         cluster.summary_en = synth.summary_en

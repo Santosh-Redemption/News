@@ -35,6 +35,8 @@ from app.pipeline.alerts.normalizer import (
     normalize_and_geocode_alert,
 )
 from app.pipeline.geocoder import GeoGazetteer
+from app.pipeline.llm_profiles import get_llm_profile
+from app.pipeline.llm_utils import hydrate_model_quota_state
 from app.worker_telemetry import AlertSourceEvent, StageEvent, emit
 
 logger = logging.getLogger(__name__)
@@ -196,6 +198,12 @@ async def poll_due_alert_sources(
     client_factory: Callable[..., httpx.AsyncClient] | None = None,
 ) -> dict[str, int]:
     """Poll active due alert sources, upsert alerts, emit outbox events, and expire stale rows."""
+    hydrate_session = session if isinstance(session, AsyncSession) else None
+    await hydrate_model_quota_state(
+        hydrate_session,
+        profile_name=settings.LLM_PROFILE,
+        api_key=settings.LLM_API_KEY,
+    )
     now_utc = datetime.now(UTC)
     stats: dict[str, int] = {
         "polled_sources": 0,
@@ -373,10 +381,17 @@ async def _prepare_source_items_for_upsert(
     items: list[RawAlertItem],
     gazetteer: GeoGazetteer,
     *,
-    max_backfill_translations: int = _MAX_BACKFILL_TRANSLATIONS_PER_SOURCE,
+    max_backfill_translations: int | None = None,
 ) -> list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]]:
     """Normalize, reuse valid existing translations, and batch-translate outside savepoints."""
     llm_enabled = bool(settings.LLM_API_KEY.strip())
+    effective_backfill_cap = (
+        get_llm_profile(
+            settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL
+        ).alert_backfill_cap_per_source
+        if max_backfill_translations is None
+        else max_backfill_translations
+    )
     backfill_count = 0
     prepared: list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]] = []
     to_translate: list[dict[str, Any]] = []
@@ -431,7 +446,7 @@ async def _prepare_source_items_for_upsert(
         if llm_enabled and payload["is_active"] and needs_translation:
             if existing_was_active is None:
                 to_translate.append(payload)
-            elif backfill_count < max_backfill_translations:
+            elif backfill_count < effective_backfill_cap:
                 backfill_count += 1
                 to_translate.append(payload)
 
@@ -487,7 +502,7 @@ async def _persist_source_items(
     gazetteer: GeoGazetteer,
     *,
     stats: dict[str, int],
-    max_backfill_translations: int = _MAX_BACKFILL_TRANSLATIONS_PER_SOURCE,
+    max_backfill_translations: int | None = None,
 ) -> None:
     """Normalize, optionally translate, upsert alerts, and emit alert_upserted outbox rows."""
     prepared = await _prepare_source_items_for_upsert(
