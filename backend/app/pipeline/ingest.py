@@ -170,11 +170,38 @@ class _OutletPollResult:
     articles: list[_FetchedArticle]
 
 
-class _DomainRateLimiter:
-    """Per-domain concurrency semaphore and slot-reserved rate limiter."""
+class _RateLimitPermit:
+    """Releasable handle covering both per-domain and global semaphores."""
 
-    def __init__(self, max_concurrency: int = 4) -> None:
+    __slots__ = ("_domain_sem", "_global_sem", "_released")
+
+    def __init__(
+        self, domain_sem: asyncio.Semaphore, global_sem: asyncio.Semaphore
+    ) -> None:
+        self._domain_sem = domain_sem
+        self._global_sem = global_sem
+        self._released = False
+
+    def release(self) -> None:
+        """Release both acquired semaphores once."""
+        if self._released:
+            return
+        self._released = True
+        try:
+            self._global_sem.release()
+        finally:
+            self._domain_sem.release()
+
+
+class _DomainRateLimiter:
+    """Per-domain and global concurrency semaphore and slot-reserved rate limiter."""
+
+    def __init__(
+        self, max_concurrency: int = 4, max_global_concurrency: int = 20
+    ) -> None:
         self._max_concurrency = max_concurrency
+        self._max_global_concurrency = max_global_concurrency
+        self._global_semaphore = asyncio.Semaphore(max_global_concurrency)
         self._semaphores: dict[str, asyncio.Semaphore] = {}
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._next_allowed: dict[str, float] = {}
@@ -186,8 +213,8 @@ class _DomainRateLimiter:
             self._semaphores[domain] = sem
         return sem
 
-    async def acquire(self, url: str, rate_limit_rpm: int) -> asyncio.Semaphore:
-        """Reserve next rate-limit slot under lock, sleep outside lock, then acquire sem."""
+    async def acquire(self, url: str, rate_limit_rpm: int) -> _RateLimitPermit:
+        """Reserve next rate-limit slot under lock, sleep outside lock, then acquire sems."""
         domain = urlparse(url).netloc.lower() or "default"
         effective_rpm = (
             max(rate_limit_rpm, 120)
@@ -207,7 +234,12 @@ class _DomainRateLimiter:
 
         sem = self._get_semaphore(domain)
         await sem.acquire()
-        return sem
+        try:
+            await self._global_semaphore.acquire()
+        except BaseException:
+            sem.release()
+            raise
+        return _RateLimitPermit(sem, self._global_semaphore)
 
 
 def compute_minhash_bytes(title_norm: str, body_norm: str) -> bytes:
@@ -602,6 +634,11 @@ def _parse_rss_candidates(
     return candidates
 
 
+def _format_exc(exc: BaseException) -> str:
+    """Format an exception so empty-message errors still include type and details."""
+    return f"{type(exc).__name__}: {exc}" if str(exc) else repr(exc)
+
+
 async def _rate_limited_get(
     client: httpx.AsyncClient,
     limiter: _DomainRateLimiter,
@@ -611,11 +648,11 @@ async def _rate_limited_get(
     headers: dict[str, str] | None = None,
 ) -> httpx.Response:
     """Perform a polite per-domain rate-limited GET request."""
-    sem = await limiter.acquire(url, rate_limit_rpm)
+    permit = await limiter.acquire(url, rate_limit_rpm)
     try:
         return await client.get(url, headers=headers)
     finally:
-        sem.release()
+        permit.release()
 
 
 async def _collect_outlet_candidates(
@@ -634,16 +671,38 @@ async def _collect_outlet_candidates(
         if outlet.last_modified:
             req_headers["If-Modified-Since"] = outlet.last_modified
 
-    try:
-        resp = await _rate_limited_get(
-            client,
-            limiter,
-            outlet.feed_url,
-            rate_limit_rpm=outlet.rate_limit_rpm,
-            headers=req_headers or None,
-        )
-    except Exception as exc:
-        logger.warning("Feed fetch error for outlet %s (%s): %s", outlet.id, outlet.feed_url, exc)
+    resp: httpx.Response | None = None
+    for attempt in range(2):
+        try:
+            resp = await _rate_limited_get(
+                client,
+                limiter,
+                outlet.feed_url,
+                rate_limit_rpm=outlet.rate_limit_rpm,
+                headers=req_headers or None,
+            )
+            break
+        except httpx.TransportError as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            logger.warning(
+                "Feed fetch error for outlet %s (%s): %s",
+                outlet.id,
+                outlet.feed_url,
+                _format_exc(exc),
+            )
+            return (False, outlet.last_etag, outlet.last_modified, [])
+        except Exception as exc:
+            logger.warning(
+                "Feed fetch error for outlet %s (%s): %s",
+                outlet.id,
+                outlet.feed_url,
+                _format_exc(exc),
+            )
+            return (False, outlet.last_etag, outlet.last_modified, [])
+
+    if resp is None:
         return (False, outlet.last_etag, outlet.last_modified, [])
 
     new_etag = resp.headers.get("etag") or outlet.last_etag
@@ -694,7 +753,9 @@ async def _collect_outlet_candidates(
                         url_entries = sub_entries
                         break
                 except Exception as exc:
-                    logger.debug("Sub-sitemap fetch failed for %s: %s", sub_url, exc)
+                    logger.debug(
+                        "Sub-sitemap fetch failed for %s: %s", sub_url, _format_exc(exc)
+                    )
         elif kind == "urlset":
             url_entries = entries
 
@@ -919,7 +980,12 @@ async def _fetch_and_build_article(
                     extracted_body = None
                     extracted_date = None
         except Exception as exc:
-            logger.debug("Article fetch error for %s (%s): %s", outlet.id, cand.url, exc)
+            logger.debug(
+                "Article fetch error for %s (%s): %s",
+                outlet.id,
+                cand.url,
+                _format_exc(exc),
+            )
             blocked_or_failed = True
 
     title = (cand.title or extracted_title or "").strip()

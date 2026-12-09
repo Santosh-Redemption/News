@@ -3,6 +3,8 @@ and dedup_cluster.py (MinHashLSH WireDedupIndex, find_matching_cluster)."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +25,7 @@ from app.pipeline.dedup_cluster import (
     find_matching_cluster,
 )
 from app.pipeline.ingest import (
+    _collect_outlet_candidates,
     _DomainRateLimiter,
     _extract_html_sync,
     _FeedCandidate,
@@ -738,3 +741,122 @@ async def test_find_matching_cluster_coalesces_last_article_time_when_present(
     assert "coalesce(" in captured_sql[0].lower()
     assert "last_article_time" in captured_sql[0].lower()
     assert "limit" in captured_sql[0].lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. _DomainRateLimiter global concurrency & _collect_outlet_candidates retry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_domain_rate_limiter_enforces_global_concurrency_and_releases() -> None:
+    """_DomainRateLimiter caps global concurrency across distinct domains and releases both sems."""
+    limiter = _DomainRateLimiter(max_concurrency=4, max_global_concurrency=3)
+    in_flight = 0
+    max_observed = 0
+    permits_released: list[bool] = []
+
+    async def _worker(idx: int) -> None:
+        nonlocal in_flight, max_observed
+        url = f"https://domain-{idx}.example.com/feed.xml"
+        sem = await limiter.acquire(url, rate_limit_rpm=6000)
+        try:
+            in_flight += 1
+            max_observed = max(max_observed, in_flight)
+            await asyncio.sleep(0.02)
+            in_flight -= 1
+        finally:
+            sem.release()
+            permits_released.append(True)
+
+    await asyncio.gather(*(_worker(i) for i in range(9)))
+
+    assert max_observed == 3
+    assert in_flight == 0
+    assert len(permits_released) == 9
+    assert limiter._global_semaphore._value == 3
+    for i in range(9):
+        assert limiter._semaphores[f"domain-{i}.example.com"]._value == 4
+
+
+@pytest.mark.asyncio
+async def test_collect_outlet_candidates_retries_once_on_transport_error_and_logs_type(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_collect_outlet_candidates retries once on ConnectError('') and formats empty errors."""
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(ingest.asyncio, "sleep", _fake_sleep)
+
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Retry News</title>
+        <item>
+          <title>Dhaka metro trains run on schedule</title>
+          <link>https://example.com/dhaka-metro</link>
+          <description>Normal operations resumed across all stations.</description>
+        </item>
+      </channel>
+    </rss>
+    """
+
+    # Case 1: Attempt 1 raises ConnectError(""), attempt 2 succeeds.
+    calls_retry_success = 0
+
+    def _handler_retry_success(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_retry_success
+        calls_retry_success += 1
+        if calls_retry_success == 1:
+            raise httpx.ConnectError("")
+        return httpx.Response(200, content=rss_xml, request=req)
+
+    outlet = _make_outlet(outlet_id="retry-outlet", feed_type="rss")
+    limiter = _DomainRateLimiter(max_concurrency=4, max_global_concurrency=20)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler_retry_success)
+    ) as client:
+        ok, _etag, _lastmod, cands = await _collect_outlet_candidates(
+            client, limiter, outlet, max_candidates=10
+        )
+
+    assert ok is True
+    assert calls_retry_success == 2
+    assert sleep_delays[0] == 0.5
+    assert len(cands) == 1
+    assert cands[0].title == "Dhaka metro trains run on schedule"
+
+    # Case 2: Both attempts raise ConnectError("") -> fails and logs non-empty ConnectError msg.
+    calls_both_fail = 0
+    sleep_delays.clear()
+    limiter_fail = _DomainRateLimiter(max_concurrency=4, max_global_concurrency=20)
+
+    def _handler_both_fail(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_both_fail
+        calls_both_fail += 1
+        raise httpx.ConnectError("")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=ingest.__name__):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler_both_fail)
+        ) as client:
+            ok2, _etag2, _lastmod2, cands2 = await _collect_outlet_candidates(
+                client, limiter_fail, outlet, max_candidates=10
+            )
+
+    assert ok2 is False
+    assert calls_both_fail == 2
+    assert sleep_delays[0] == 0.5
+    assert cands2 == []
+    assert any(
+        "Feed fetch error for outlet retry-outlet" in rec.message
+        and "ConnectError" in rec.message
+        and not rec.message.rstrip().endswith(":")
+        for rec in caplog.records
+    )
