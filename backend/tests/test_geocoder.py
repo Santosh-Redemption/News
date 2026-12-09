@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID
 
 import pytest
@@ -14,6 +15,7 @@ from shapely.geometry import Point
 
 from app.pipeline.geocoder import (
     GeoGazetteer,
+    LazyTransformerLocationNer,
     NullLocationNer,
     strip_institutional_phrases,
 )
@@ -830,3 +832,114 @@ def test_local_outlet_district_prior_disambiguates_ambiguous_localities(
     assert res_override.district_id == "BD6091"
     assert res_override.upazila_id is not None
     assert gazetteer.upazilas[res_override.upazila_id].district_id == "BD6091"
+
+
+def test_lazy_transformer_ner_bn_prefers_local_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bangla NER loads local tokenizer+model first without hitting online pipeline."""
+    fake_tokenizer = object()
+    fake_model = object()
+    fake_pipe = MagicMock(
+        return_value=[
+            {"entity_group": "B-LOC", "word": "ঢাকা"},
+            {"entity_group": "B-PER", "word": "রহিম"},
+        ]
+    )
+    fake_transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=MagicMock(return_value=fake_tokenizer)),
+        AutoModelForTokenClassification=SimpleNamespace(
+            from_pretrained=MagicMock(return_value=fake_model)
+        ),
+        pipeline=MagicMock(return_value=fake_pipe),
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    ner = LazyTransformerLocationNer()
+    assert ner.extract_locations("ঢাকা শহরে বৃষ্টি", "bn") == ["ঢাকা"]
+    assert ner.extract_locations("দ্বিতীয় বার", "bn") == ["ঢাকা"]
+
+    fake_transformers.AutoTokenizer.from_pretrained.assert_called_once_with(
+        "sagorsarker/mbert-bengali-ner", local_files_only=True
+    )
+    fake_transformers.AutoModelForTokenClassification.from_pretrained.assert_called_once_with(
+        "sagorsarker/mbert-bengali-ner", local_files_only=True
+    )
+    fake_transformers.pipeline.assert_called_once_with(
+        "ner",
+        model=fake_model,
+        tokenizer=fake_tokenizer,
+        aggregation_strategy="simple",
+    )
+
+
+@pytest.mark.parametrize("fail_target", ["tokenizer", "model"])
+def test_lazy_transformer_ner_bn_falls_back_online_on_oserror(
+    monkeypatch: pytest.MonkeyPatch, fail_target: str
+) -> None:
+    """Bangla NER falls back to online pipeline only when local cache raises OSError."""
+    fake_pipe = MagicMock(return_value=[{"entity_group": "LOC", "word": "সিলেট"}])
+    tok_mock = (
+        MagicMock(side_effect=OSError("missing tokenizer"))
+        if fail_target == "tokenizer"
+        else MagicMock(return_value=object())
+    )
+    model_mock = (
+        MagicMock(side_effect=OSError("missing model"))
+        if fail_target == "model"
+        else MagicMock(return_value=object())
+    )
+    fake_transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=tok_mock),
+        AutoModelForTokenClassification=SimpleNamespace(from_pretrained=model_mock),
+        pipeline=MagicMock(return_value=fake_pipe),
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    ner = LazyTransformerLocationNer()
+    assert ner.extract_locations("সিলেটে বন্যা", "bn") == ["সিলেট"]
+
+    tok_mock.assert_called_once_with("sagorsarker/mbert-bengali-ner", local_files_only=True)
+    fake_transformers.pipeline.assert_called_once_with(
+        "ner",
+        model="sagorsarker/mbert-bengali-ner",
+        aggregation_strategy="simple",
+    )
+
+
+def test_lazy_transformer_ner_en_prefers_local_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """English GLiNER NER loads local cache first without online fallback."""
+    fake_model = MagicMock()
+    fake_model.predict_entities.return_value = [
+        {"text": "Dhaka"},
+        {"text": "Padma Bridge"},
+    ]
+    from_pretrained = MagicMock(return_value=fake_model)
+    fake_gliner = SimpleNamespace(GLiNER=SimpleNamespace(from_pretrained=from_pretrained))
+    monkeypatch.setitem(sys.modules, "gliner", fake_gliner)
+
+    ner = LazyTransformerLocationNer()
+    assert ner.extract_locations("Traffic near Dhaka and Padma Bridge", "en") == [
+        "Dhaka",
+        "Padma Bridge",
+    ]
+    assert ner.extract_locations("Cached reuse", "en") == ["Dhaka", "Padma Bridge"]
+
+    from_pretrained.assert_called_once_with("urchade/gliner_small-v2.1", local_files_only=True)
+
+
+def test_lazy_transformer_ner_en_falls_back_online_on_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """English GLiNER NER falls back to online Hub load only on local OSError."""
+    fake_model = MagicMock()
+    fake_model.predict_entities.return_value = [{"text": "Sylhet"}]
+    from_pretrained = MagicMock(side_effect=[OSError("not cached"), fake_model])
+    fake_gliner = SimpleNamespace(GLiNER=SimpleNamespace(from_pretrained=from_pretrained))
+    monkeypatch.setitem(sys.modules, "gliner", fake_gliner)
+
+    ner = LazyTransformerLocationNer()
+    assert ner.extract_locations("Heavy rain in Sylhet", "en") == ["Sylhet"]
+
+    assert from_pretrained.call_args_list == [
+        call("urchade/gliner_small-v2.1", local_files_only=True),
+        call("urchade/gliner_small-v2.1"),
+    ]

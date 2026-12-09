@@ -848,9 +848,49 @@ class NullLocationNer:
 class LazyTransformerLocationNer:
     """Lazy-loading GLiNER / mBERT NER wrapper (imported only when explicitly called)."""
 
+    _BN_MODEL_ID = "sagorsarker/mbert-bengali-ner"
+    _EN_MODEL_ID = "urchade/gliner_small-v2.1"
+
     def __init__(self) -> None:
         self._gliner_model: object | None = None
         self._bn_pipeline: object | None = None
+
+    def _load_bn_pipeline(self) -> object:
+        """Load Bangla NER pipeline from local cache first, falling back to Hub on miss."""
+        from transformers import (
+            AutoModelForTokenClassification,
+            AutoTokenizer,
+            pipeline,
+        )
+
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(
+                self._BN_MODEL_ID, local_files_only=True
+            )
+            model = AutoModelForTokenClassification.from_pretrained(
+                self._BN_MODEL_ID, local_files_only=True
+            )
+            return pipeline(
+                "ner",
+                model=model,
+                tokenizer=tokenizer,
+                aggregation_strategy="simple",
+            )
+        except OSError:
+            return pipeline(
+                "ner",
+                model=self._BN_MODEL_ID,
+                aggregation_strategy="simple",
+            )
+
+    def _load_gliner_model(self) -> object:
+        """Load GLiNER model from local cache first, falling back to Hub on miss."""
+        from gliner import GLiNER
+
+        try:
+            return GLiNER.from_pretrained(self._EN_MODEL_ID, local_files_only=True)
+        except OSError:
+            return GLiNER.from_pretrained(self._EN_MODEL_ID)
 
     def extract_locations(self, text: str, language: str) -> list[str]:
         """Extract GPE/LOC spans using GLiNER (en) or mbert-bengali-ner (bn)."""
@@ -860,13 +900,7 @@ class LazyTransformerLocationNer:
         try:
             if language == "bn":
                 if self._bn_pipeline is None:
-                    from transformers import pipeline
-
-                    self._bn_pipeline = pipeline(
-                        "ner",
-                        model="sagorsarker/mbert-bengali-ner",
-                        aggregation_strategy="simple",
-                    )
+                    self._bn_pipeline = self._load_bn_pipeline()
                 preds = self._bn_pipeline(snippet)  # type: ignore[operator]
                 return [
                     str(p["word"]).strip()
@@ -874,9 +908,7 @@ class LazyTransformerLocationNer:
                     if "LOC" in str(p.get("entity_group", ""))
                 ]
             if self._gliner_model is None:
-                from gliner import GLiNER
-
-                self._gliner_model = GLiNER.from_pretrained("urchade/gliner_small-v2.1")
+                self._gliner_model = self._load_gliner_model()
             entities = self._gliner_model.predict_entities(  # type: ignore[attr-defined]
                 snippet, ["location", "city", "district", "bridge"]
             )
