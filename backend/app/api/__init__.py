@@ -137,16 +137,20 @@ def etag_response_from_bytes(
     *,
     etag: str | None = None,
     status_code: int = 200,
+    extra_headers: dict[str, str] | None = None,
 ) -> Response:
     """Return 304 Not Modified or 200 JSON Response with SHA-256 ETag."""
     resolved_etag = etag or compute_etag(body_bytes)
+    headers: dict[str, str] = {"ETag": resolved_etag}
+    if extra_headers:
+        headers.update(extra_headers)
     if etag_matches(request.headers.get("if-none-match"), resolved_etag):
-        return Response(status_code=304, headers={"ETag": resolved_etag})
+        return Response(status_code=304, headers=headers)
     return Response(
         content=body_bytes,
         status_code=status_code,
         media_type="application/json; charset=utf-8",
-        headers={"ETag": resolved_etag},
+        headers=headers,
     )
 
 

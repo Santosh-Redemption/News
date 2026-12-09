@@ -31,7 +31,7 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 - 4-level Bangladesh geographic precision (`Exact`, `Upazila`, `District-wide`, `National`), plus optional `locality_name_en/bn`, `resolved_landmark`, `coordinates`, `event_time_evidence`, and `is_travel_alert`.
 - Hybrid search & multi-facet filtering (`q`, `division_id`, `district_id`, `upazila_id`, `precision`, `category`, `min_trust_score`, `date`, `travel_alerts_only`, cursor pagination).
 - Interactive Event Traceback: clickable `[Outlet]` citations in `AttributedSummary`, linked `ClaimEvidenceDrawer` with verbatim quotes, `EventEvolutionTimeline` with trust-score deltas and snapshots, `WireAuditSection` separating originals from syndicated duplicates, and multi-day `parent_cluster` / `followup_clusters` story threads.
-- Must preserve Contract v2.3 types (`portal/src/types/contract.ts`, `portal/src/types/trace.ts`), all existing routes/query params, `buildMapDeepLink` / `buildAlertsMapDeepLink`, `Asia/Dhaka` (`BST`) time formatting, and resilient API-offline / 404 / empty states.
+- Must preserve Contract v2.4 types (`portal/src/types/contract.ts`, `portal/src/types/trace.ts`), all existing routes/query params, `buildMapDeepLink` / `buildAlertsMapDeepLink`, `Asia/Dhaka` (`BST`) time formatting, and resilient API-offline / 404 / empty states.
 - Must never fabricate headlines, quotes, outlets, or commercial claims.
 
 ## Brand Commitments
@@ -42,7 +42,7 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 ## Evidence on Hand
 
 - 135 curated Bangladeshi outlets (`91` active across `29` national and `62` local outlets in `37` districts via `backend/seed/outlets.json`), 18 official & news-derived alert sources (`10` active via `backend/seed/alert_sources.json`, including BMD CAP/USF weather, USGS quakes, BAMIS PDF-extracted bulletins with 14-day expiry, DMP traffic, BGD e-GOV CIRT cyber, Rumor Scanner/Dismislab/FactWatch fact-checks, and `news-incident-alerts` for `unrest`/`law_enforcement`/`transport`), and HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
-- Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/clusters/:id/trace`, `GET /api/v1/alerts`, `GET /api/v1/alerts/:id`, `GET /api/v1/pins?overlay=alerts`).
+- Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/search`, `GET /api/v1/news/clusters/:id/trace`, `GET /api/v1/alerts`, `GET /api/v1/alerts/:id`, `GET /api/v1/pins?overlay=alerts`).
 - **Absence to respect:** `NewsPinDetail` contains no `image_url` or editorial photography field. The UI must not invent or depend on fake news photos; visual structure comes from real data, typography, source-tier graphics, and geographic metadata.
 
 ## Product Principles

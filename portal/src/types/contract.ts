@@ -1,5 +1,5 @@
 /**
- * Aparajeyo: News <-> Map Integration Contract Types (v2.3)
+ * Aparajeyo: News <-> Map Integration Contract Types (v2.4)
  *
  * Zero-dependency TypeScript types shared across Product A (News API)
  * and Product B (Interactive Map). All JSON payloads use snake_case.
@@ -193,6 +193,7 @@ export interface ApiErrorResponse {
       | "INVALID_PARAMETER"
       | "CLUSTER_NOT_FOUND"
       | "ALERT_NOT_FOUND"
+      | "RATE_LIMITED"
       | "INTERNAL_ERROR"
       | string;
     message: string;
@@ -410,3 +411,132 @@ export type AlertSseEvent =
   | { event: "alert_expired"; data: AlertExpiredPayload };
 
 export type PlatformSseEvent = NewsSseEvent | AlertSseEvent;
+
+/* -------------------------------------------------------------------------- */
+/* 8. Cluster Search (v2.4 — Additive)                                        */
+/* -------------------------------------------------------------------------- */
+
+export type NewsSearchSort = "relevance" | "recent";
+
+export type NewsSearchRetrievalMode =
+  /** Default Railway deployment: pre-filtered ParadeDB BM25 + pg_trgm + Gazetteer/Outlet RRF. */
+  | "lexical_hybrid"
+  /** SQL RRF plus external BAAI/bge-m3 embedding sidecar (title + body centroids). */
+  | "dense_hybrid"
+  /** External embedder configured but timed out/errored, or date window past 30d vector retention. */
+  | "lexical_fallback";
+
+export interface NewsSearchQueryParams {
+  /** Required. 1-200 characters after trimming. Bangla script, English, or Banglish. */
+  q: string;
+  /** Optional secondary bilingual/expanded query from the Planner (1-200 chars). */
+  q_alt?: string;
+  /** Language hint for q. Product A auto-detects when omitted. All bilingual columns are searched. */
+  lang?: LanguageCode;
+  /** 4-char HDX COD-AB ADM1_PCODE (e.g. "BD60"). */
+  division_id?: string;
+  /** 6-char HDX COD-AB ADM2_PCODE (e.g. "BD3026"). */
+  district_id?: string;
+  /** Match mentioned_district_ids in addition to primary district_id. Default: true. */
+  include_mentioned_districts?: boolean;
+  /** 10-char HDX COD-AB ADM3_PCODE. Must lie in district_id/division_id when combined. */
+  upazila_id?: string;
+  /** Comma-separated NewsCategory values (OR). */
+  category?: string;
+  /** YYYY-MM-DD (Asia/Dhaka), inclusive, compared with the BST date of event_time. */
+  from?: string;
+  /** YYYY-MM-DD (Asia/Dhaka), inclusive, not later than today (BST). to - from <= 29 days. */
+  to?: string;
+  /** Comma-separated LocationPrecision values. Default: all four. */
+  precision?: string;
+  /** Minimum deterministic Trust Score (0-100). */
+  min_trust_score?: number;
+  /** When true, returns only travel-alert clusters (roadblocks, bridge/ferry/rail disruptions). */
+  travel_alerts_only?: boolean;
+  /** When true, includes fact_attributions on each item. Default: false. */
+  include_claims?: boolean;
+  /** Ordering mode. Default: "relevance". */
+  sort?: NewsSearchSort;
+  /** Plain decimal integer, 1-10. Default: 5. */
+  limit?: number;
+}
+
+/** The request after normalization and defaults, echoed in the response. */
+export interface NewsSearchEcho {
+  /** Normalized q (via normalize_bangla). */
+  q: string;
+  /** Normalized q_alt, or null when omitted. */
+  q_alt: string | null;
+  /** Effective language (sent or auto-detected). */
+  lang: LanguageCode;
+  division_id: string | null;
+  district_id: string | null;
+  include_mentioned_districts: boolean;
+  upazila_id: string | null;
+  category: NewsCategory[];
+  /** Resolved YYYY-MM-DD (Asia/Dhaka). */
+  from: string;
+  /** Resolved YYYY-MM-DD (Asia/Dhaka). */
+  to: string;
+  precision: LocationPrecision[];
+  min_trust_score: number | null;
+  travel_alerts_only: boolean;
+  include_claims: boolean;
+  sort: NewsSearchSort;
+  limit: number;
+}
+
+/**
+ * One search result: NewsPinDetail parity (original non-wire sources[] only),
+ * with fact_attributions omitted unless include_claims=true, plus RRF score
+ * and cluster_languages.
+ */
+export interface NewsSearchItem extends Omit<NewsPinDetail, "fact_attributions"> {
+  /** Included only when include_claims=true; omitted by default. */
+  fact_attributions?: FactAttribution[];
+  /** Sorted unique ISO language codes of original articles in the cluster. */
+  cluster_languages: LanguageCode[];
+  /** Reciprocal Rank Fusion score (k=60). Compare only within one response. */
+  score: number;
+}
+
+/**
+ * Response body for GET /api/v1/news/search.
+ * Execution timestamp is returned in the `X-Query-Time` (ISO 8601 +06:00) and
+ * standard HTTP `Date` headers so body-hashed `ETag` / `304 Not Modified` works.
+ */
+export interface NewsSearchResponse {
+  query: NewsSearchEcho;
+  timezone: "Asia/Dhaka";
+  retrieval_mode: NewsSearchRetrievalMode;
+  /** Number of items in this response (equals items.length), not total corpus matches. */
+  total_count: number;
+  items: NewsSearchItem[];
+}
+
+/** Closed set of error codes returned by GET /api/v1/news/search. */
+export type NewsSearchErrorCode =
+  | "INVALID_DATE"
+  | "INVALID_PARAMETER"
+  /** Optional, only if Product A enables route rate-limiting. */
+  | "RATE_LIMITED"
+  | "INTERNAL_ERROR";
+
+export interface NewsSearchErrorDetails {
+  field?: keyof NewsSearchQueryParams | "date_range";
+  reason?:
+    | "missing"
+    | "blank"
+    | "too_long"
+    | "invalid_format"
+    | "future_date"
+    | "date_range_inverted"
+    | "date_range_exceeded"
+    | "unknown_division"
+    | "unknown_district"
+    | "unknown_upazila"
+    | "geo_hierarchy_mismatch"
+    | "invalid_enum"
+    | "out_of_range";
+  retry_after_s?: number;
+}

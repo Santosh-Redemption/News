@@ -9,7 +9,7 @@ from typing import Any, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import (
@@ -23,10 +23,10 @@ from app.api import (
     to_bst_iso,
     today_bst,
 )
+from app.api.search_engine import SearchPreFilter, compute_rrf_scores
 from app.db.models import ClusterRevision, District, NewsArticle, NewsCluster, Outlet
 from app.db.repositories import list_cluster_revisions, resolve_merged_cluster_id
 from app.db.session import get_db
-from app.pipeline.normalize import normalize_bangla
 from app.schemas.map_contract import (
     LocationPrecision,
     NewsCategory,
@@ -47,11 +47,6 @@ router = APIRouter(prefix="/api/v1/news/clusters", tags=["clusters"])
 _VALID_PRECISIONS = set(get_args(LocationPrecision))
 _VALID_CATEGORIES = set(get_args(NewsCategory))
 _VALID_CONTENT_TYPES = {"news", "opinion", "editorial", "feature", "analysis"}
-_RRF_K = 60
-
-
-def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _encode_cursor(payload: dict[str, Any]) -> str:
@@ -75,117 +70,20 @@ def _decode_cursor(cursor: str, expected_mode: str) -> dict[str, Any]:
         ) from exc
 
 
-async def _compute_rrf_scores(session: AsyncSession, query_text: str) -> dict[UUID, float]:
+async def _compute_rrf_scores(
+    session: AsyncSession,
+    query_text: str,
+    *,
+    filters: SearchPreFilter | None = None,
+) -> dict[UUID, float]:
     """Fuse ParadeDB BM25, pg_trgm similarity, and gazetteer/outlet matches via RRF (k=60)."""
-    q_raw = query_text.strip()
-    q_norm = normalize_bangla(q_raw)
-    pat_raw = f"%{_escape_like(q_raw)}%"
-    pat_norm = f"%{_escape_like(q_norm)}%"
-
-    scores: dict[UUID, float] = {}
-
-    def _add_ranked(rows: list[Any]) -> None:
-        for rank, row in enumerate(rows, start=1):
-            cid = row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
-            scores[cid] = scores.get(cid, 0.0) + (1.0 / (_RRF_K + rank))
-
-    # 1. ParadeDB BM25 (safe pdb.match across all 4 text columns)
-    try:
-        bm25_res = await session.execute(
-            text(
-                """
-                SELECT id, pdb.score(id) AS score
-                FROM news_clusters
-                WHERE headline_en @@@ pdb.match(:q_raw, conjunction_mode => false)
-                   OR headline_bn @@@ pdb.match(:q_raw, conjunction_mode => false)
-                   OR summary_en @@@ pdb.match(:q_raw, conjunction_mode => false)
-                   OR summary_bn @@@ pdb.match(:q_raw, conjunction_mode => false)
-                   OR headline_bn @@@ pdb.match(:q_norm, conjunction_mode => false)
-                   OR summary_bn @@@ pdb.match(:q_norm, conjunction_mode => false)
-                ORDER BY score DESC, id ASC
-                LIMIT 200
-                """
-            ),
-            {"q_raw": q_raw, "q_norm": q_norm},
-        )
-        _add_ranked(list(bm25_res.all()))
-    except Exception:
-        await session.rollback()
-
-    # 2. pg_trgm word_similarity on concatenated bilingual title + summary expression
-    doc_expr = "headline_en || ' ' || headline_bn || ' ' || summary_en || ' ' || summary_bn"
-    trgm_res = await session.execute(
-        text(
-            f"""
-            SELECT id,
-                   GREATEST(
-                       word_similarity(:q_raw, {doc_expr}),
-                       word_similarity(:q_norm, {doc_expr})
-                   ) AS sim
-            FROM news_clusters
-            WHERE word_similarity(:q_raw, {doc_expr}) >= 0.30
-               OR word_similarity(:q_norm, {doc_expr}) >= 0.30
-            ORDER BY sim DESC, id ASC
-            LIMIT 200
-            """
-        ),
-        {"q_raw": q_raw, "q_norm": q_norm},
+    return await compute_rrf_scores(
+        session,
+        [query_text],
+        filters=filters,
+        per_retriever_limit=200,
+        score_precision=12,
     )
-    _add_ranked(list(trgm_res.all()))
-
-    # 3. Gazetteer (division/district/upazila/landmark) + Outlet matches
-    entity_res = await session.execute(
-        text(
-            """
-            SELECT cid, best_match, event_time
-            FROM (
-                SELECT nc.id AS cid,
-                       nc.event_time,
-                       MIN(
-                           CASE
-                               WHEN lower(COALESCE(d.name_en, '')) = lower(:q_raw)
-                                 OR COALESCE(d.name_bn_norm, '') = :q_norm
-                                 OR lower(COALESCE(u.name_en, '')) = lower(:q_raw)
-                                 OR COALESCE(u.name_bn_norm, '') = :q_norm
-                                 OR lower(COALESCE(o.name_en, '')) = lower(:q_raw)
-                                 OR COALESCE(o.name_bn, '') = :q_norm
-                                 OR lower(COALESCE(o.id, '')) = lower(:q_raw)
-                               THEN 1
-                               ELSE 2
-                           END
-                       ) AS best_match
-                FROM news_clusters nc
-                LEFT JOIN districts d ON nc.district_id = d.id
-                LEFT JOIN divisions dv ON d.division_id = dv.id
-                LEFT JOIN upazilas u ON nc.upazila_id = u.id
-                LEFT JOIN news_articles na ON na.cluster_id = nc.id
-                LEFT JOIN outlets o ON na.outlet_id = o.id
-                WHERE d.name_en ILIKE :pat_raw ESCAPE '\\'
-                   OR d.name_bn_norm ILIKE :pat_norm ESCAPE '\\'
-                   OR dv.name_en ILIKE :pat_raw ESCAPE '\\'
-                   OR dv.name_bn_norm ILIKE :pat_norm ESCAPE '\\'
-                   OR u.name_en ILIKE :pat_raw ESCAPE '\\'
-                   OR u.name_bn_norm ILIKE :pat_norm ESCAPE '\\'
-                   OR nc.resolved_landmark ILIKE :pat_raw ESCAPE '\\'
-                   OR o.id ILIKE :pat_raw ESCAPE '\\'
-                   OR o.name_en ILIKE :pat_raw ESCAPE '\\'
-                   OR o.name_bn ILIKE :pat_norm ESCAPE '\\'
-                GROUP BY nc.id, nc.event_time
-            ) matched
-            ORDER BY best_match ASC, event_time DESC, cid ASC
-            LIMIT 200
-            """
-        ),
-        {
-            "q_raw": q_raw,
-            "q_norm": q_norm,
-            "pat_raw": pat_raw,
-            "pat_norm": pat_norm,
-        },
-    )
-    _add_ranked(list(entity_res.all()))
-
-    return scores
 
 
 @router.get("")
@@ -268,7 +166,34 @@ async def list_news_clusters(
     query_text = q.strip() if q and q.strip() else None
 
     if query_text is not None:
-        rrf_scores = await _compute_rrf_scores(session, query_text)
+        day_start_dt = (
+            datetime(
+                filter_date.year, filter_date.month, filter_date.day, 0, 0, 0, tzinfo=BST
+            )
+            if filter_date is not None
+            else None
+        )
+        day_end_dt = (day_start_dt + timedelta(days=1)) if day_start_dt is not None else None
+        effective_content_type = (
+            content_type
+            if content_type is not None
+            else ("news" if precision == "National" else None)
+        )
+        pre_filter = SearchPreFilter(
+            content_type=effective_content_type,
+            start_dt=day_start_dt,
+            end_dt=day_end_dt,
+            division_id=division_id.strip() if division_id and division_id.strip() else None,
+            district_id=district_id.strip() if district_id and district_id.strip() else None,
+            include_mentioned_districts=False,
+            upazila_id=upazila_id.strip() if upazila_id and upazila_id.strip() else None,
+            categories=(category,) if category is not None else (),
+            precisions=(precision,) if precision is not None else (),
+            min_trust_score=Decimal(str(min_trust_score)) if min_trust_score is not None else None,
+            travel_alerts_only=bool(travel_alerts_only),
+            exclude_national=False,
+        )
+        rrf_scores = await _compute_rrf_scores(session, query_text, filters=pre_filter)
         if not rrf_scores:
             payload = NewsClusterListResponse(
                 date=response_date,

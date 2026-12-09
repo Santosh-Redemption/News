@@ -19,6 +19,7 @@ from app.api import ApiException, SseHub, SseOutboxEvent
 from app.api.alerts import router as alerts_router
 from app.api.clusters import router as clusters_router
 from app.api.pins import router as pins_router
+from app.api.search import router as search_router
 from app.api.stream import router as stream_router
 from app.config import settings
 from app.db.session import engine
@@ -109,6 +110,9 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
                             alerts_cache.clear()
                     else:
                         _evict_day_slice_cache(app.state.day_slice_cache, affected_dates)
+                        search_cache = getattr(app.state, "search_cache", None)
+                        if search_cache is not None:
+                            search_cache.clear()
                     app.state.sse_hub.publish(
                         SseOutboxEvent(
                             seq=seq,
@@ -135,6 +139,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize day_slice/alerts TTLCaches, SSE hub, and asyncpg LISTEN background task."""
     app.state.day_slice_cache = TTLCache(maxsize=256, ttl=60)
     app.state.alerts_overlay_cache = TTLCache(maxsize=128, ttl=60)
+    app.state.search_cache = TTLCache(maxsize=256, ttl=60)
     app.state.sse_hub = SseHub()
     listener_task = asyncio.create_task(_outbox_listener_loop(app))
     try:
@@ -148,7 +153,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Aparajeyo News Intelligence & Map Contract API",
-    version="2.0.0",
+    version="2.4.0",
     lifespan=lifespan,
     telemetry={
         "tracing": False,
@@ -164,7 +169,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "OPTIONS"],
     allow_headers=["If-None-Match", "Last-Event-ID", "*"],
-    expose_headers=["ETag"],
+    expose_headers=["ETag", "X-Query-Time"],
 )
 
 
@@ -220,4 +225,5 @@ async def health_check() -> dict[str, str]:
 app.include_router(pins_router)
 app.include_router(alerts_router)
 app.include_router(clusters_router)
+app.include_router(search_router)
 app.include_router(stream_router)

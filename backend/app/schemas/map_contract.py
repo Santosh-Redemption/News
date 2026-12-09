@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 NewsCategory = Literal[
     "transport",
@@ -22,6 +22,8 @@ LocationPrecision = Literal["Exact", "Upazila", "District-wide", "National"]
 EventTimeConfidence = Literal["high", "medium", "fallback"]
 OutletTier = Literal[1, 2, 3]
 LanguageCode = Literal["bn", "en"]
+NewsSearchSort = Literal["relevance", "recent"]
+NewsSearchRetrievalMode = Literal["lexical_hybrid", "dense_hybrid", "lexical_fallback"]
 
 LngLat = tuple[float, float]
 
@@ -201,3 +203,77 @@ class ApiErrorResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     error: ApiErrorDetail
+
+
+class NewsSearchEcho(BaseModel):
+    """Normalized query parameters echoed by GET /api/v1/news/search."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    q: str
+    q_alt: str | None = None
+    lang: LanguageCode
+    division_id: str | None = None
+    district_id: str | None = None
+    include_mentioned_districts: bool = True
+    upazila_id: str | None = None
+    category: list[NewsCategory]
+    from_date: str = Field(alias="from")
+    to: str
+    precision: list[LocationPrecision]
+    min_trust_score: float | None = None
+    travel_alerts_only: bool = False
+    include_claims: bool = False
+    sort: NewsSearchSort = "relevance"
+    limit: int = 5
+
+
+class NewsSearchItem(BaseModel):
+    """Single search hit returned by GET /api/v1/news/search (v2.4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    pin_type: Literal["news"] = "news"
+    district_id: str | None = None
+    district_name_en: str | None = None
+    district_name_bn: str | None = None
+    upazila_id: str | None = None
+    upazila_name_en: str | None = None
+    upazila_name_bn: str | None = None
+    locality_name_en: str | None = None
+    locality_name_bn: str | None = None
+    location_precision: LocationPrecision
+    resolved_landmark: str | None = None
+    coordinates: LngLat | None = None
+    category: NewsCategory
+    subcategory: str | None = None
+    is_travel_alert: bool
+    event_time: str
+    event_time_epoch: int
+    event_time_confidence: EventTimeConfidence
+    event_time_evidence: str | None = None
+    published_time: str
+    headline_en: str
+    headline_bn: str
+    summary_en: str
+    summary_bn: str
+    trust_score: float
+    source_tier_breakdown: SourceTierBreakdown
+    fact_attributions: list[FactAttribution] | None = None
+    sources: list[ArticleSource]
+    portal_url: str
+    cluster_languages: list[LanguageCode]
+    score: float
+
+
+class NewsSearchResponse(BaseModel):
+    """Response envelope for GET /api/v1/news/search (v2.4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: NewsSearchEcho
+    timezone: Literal["Asia/Dhaka"] = "Asia/Dhaka"
+    retrieval_mode: NewsSearchRetrievalMode
+    total_count: int
+    items: list[NewsSearchItem]
