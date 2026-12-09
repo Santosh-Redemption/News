@@ -8,7 +8,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-Contract_v2.3-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=nextdotjs&logoColor=white)
 ![ParadeDB PG 17](https://img.shields.io/badge/ParadeDB-PG_17-336791?style=flat-square&logo=postgresql&logoColor=white)
-![Tests 292 across 23 modules](https://img.shields.io/badge/tests-292_across_23_modules-2EA44F?style=flat-square)
+![Tests 301 across 24 modules](https://img.shields.io/badge/tests-301_across_24_modules-2EA44F?style=flat-square)
 ![Languages Bangla | English](https://img.shields.io/badge/languages-Bangla_%C2%B7_English-0A7E8C?style=flat-square)
 
 <p>
@@ -55,7 +55,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Database** | `paradedb/paradedb:0.21.5-pg17` | PostgreSQL 17 with `postgis`, `vector`, `pg_trgm`, `pg_search` on port `5433:5432` |
 | **API Server** | Python 3.12, `FastAPI`, `uvicorn`, `SQLAlchemy 2.0 (asyncpg)`, `GeoAlchemy2`, `cachetools` | Zero `torch` / `transformers` / `onnxruntime` / `onnx` imports in `app.main` (`< 1s` boot, `TTLCache` + `LISTEN/NOTIFY`) |
-| **Worker & NLP** | `APScheduler`, `httpx`, `feedparser`, `trafilatura`, `newspaper4k`, `zstandard`, `datasketch`, `BAAI/bge-m3` (ONNX-INT8 / CPU `torch`), `dateparser` | Blocking extraction and inference run inside `asyncio.to_thread()` |
+| **Worker & NLP** | `APScheduler`, `httpx`, `feedparser`, `trafilatura`, `newspaper4k`, `zstandard`, `datasketch`, `BAAI/bge-m3` (ONNX-INT8 / CPU `torch`), `dateparser`, `textual`, `rich` | Blocking extraction/inference run inside `asyncio.to_thread()`; interactive Textual TUI + rotating `logs/worker.log` with automatic non-TTY fallback (zero `textual`/ML imports in `app.main`) |
 | **Cloud LLM** | `instructor`, `litellm` | Multi-source clusters (`>= 2` outlets) & batched free-text alert translation, shared per-model cooldown (`120s`) + `3.5 → 3.1 Lite` fallback, Gemini 3 temperature omission, daily USD cap in `llm_usage_ledger`, deterministic offline fallback |
 | **Portal Web** | `Next.js 16`, `React 19`, `TypeScript`, `Tailwind CSS v4`, `lucide-react` | `force-dynamic` bilingual App Router on port `3001` |
 
@@ -96,7 +96,9 @@ News/
 │   ├── app/
 │   │   ├── config.py                       # Pydantic Settings (normalizes ASYNC_DATABASE_URL/PG_DSN, CONTRACT_DIR fallback)
 │   │   ├── main.py                         # FastAPI app, CORS (expose ETag), 400/404 handlers, LISTEN hub (news + alerts cache eviction)
-│   │   ├── worker.py                       # CLI (--once / --date / --alerts-only / --skip-alerts / daemon), news + alert_pipeline_tick
+│   │   ├── worker.py                       # CLI (--once / --date / --alerts-only / --skip-alerts / --tui / --no-tui / --hold / --log-file / --verbose / daemon), news + alert_pipeline_tick
+│   │   ├── worker_telemetry.py             # Zero-ML telemetry event bus, third-party log noise filter & rotating logs/worker.log
+│   │   ├── worker_tui.py                   # Interactive Textual TUI (4 tabs, live stage/KPI bars, / filter, q quit) & Rich exit summary
 │   │   ├── api/
 │   │   │   ├── pins.py                     # GET /api/v1/pins (overlay=news | overlay=alerts), GET /api/v1/pins/news/{id} (+ merge redirect)
 │   │   │   ├── alerts.py                   # GET /api/v1/alerts, GET /api/v1/alerts/{alert_id}, alerts overlay builder
@@ -132,7 +134,7 @@ News/
 │   │       ├── eval_pipeline.py            # Gold Evaluation Harness (--export, --eval, --eval-clustering, --smoke, --use-embeddings)
 │   │       ├── recluster_backfill.py       # Idempotent live DB cleaner, dual-vector backfill & consolidation CLI (--dry-run / --apply)
 │   │       └── cleanup_out_of_scope.py     # Out-of-scope DB purge/tombstone CLI (--dry-run / --apply)
-│   └── tests/                              # conftest.py + 23 test modules (292 tests)
+│   └── tests/                              # conftest.py + 24 test modules (301 tests)
 └── portal/
     ├── package.json
     ├── tests/mapLink.test.mjs              # Deep-link builder unit tests (news + alerts)
@@ -212,10 +214,12 @@ Run each service from the `news/` project root in its own terminal:
 # Terminal 1 — FastAPI HTTP & SSE Server (port 8000, zero ML/ONNX imports)
 cd backend && uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 
-# Terminal 2 — Ingestion & Intelligence Worker (daemon every 5m for news + alerts, or --once)
+# Terminal 2 — Ingestion & Intelligence Worker (auto-opens interactive Textual TUI on TTY; logs to logs/worker.log)
 cd backend && uv run python -m app.worker
 # Examples:
-# uv run python -m app.worker --once
+# uv run python -m app.worker --once           # Interactive TUI -> auto-exits with Rich summary card
+# uv run python -m app.worker --once --hold    # Keep TUI open after pass until 'q'
+# uv run python -m app.worker --once --no-tui  # Clean console logs (noisy libs suppressed) + Rich summary card
 # uv run python -m app.worker --once --alerts-only
 # uv run python -m app.worker --once --skip-alerts --date 2026-12-04 --max-articles 100
 
@@ -336,7 +340,7 @@ Configured in [`backend/seed/alert_sources.json`](./backend/seed/alert_sources.j
 Run all commands relative to the `news/` project root:
 
 ```bash
-# Backend lint & full test suite (292 tests across 23 modules)
+# Backend lint & full test suite (301 tests across 24 modules)
 cd backend
 uv run ruff check .
 uv run python -m pytest -v
@@ -352,8 +356,8 @@ uv run python -m app.scripts.eval_pipeline --eval gold_batch2_1000.jsonl --split
 uv run python -m app.scripts.eval_pipeline --eval-clustering seed/gold_clustering_pairs.jsonl --use-embeddings
 uv run python -m app.scripts.recluster_backfill --dry-run
 
-# Verify app.main loads zero ML or ONNX libraries
-uv run python -c "import sys, app.main; assert not [m for m in ('torch','transformers','sentence_transformers','gliner','onnxruntime','onnx') if m in sys.modules]; print('ML-free OK')"
+# Verify app.main loads zero ML, ONNX, or TUI libraries
+uv run python -c "import sys, app.main; assert not [m for m in ('torch','transformers','sentence_transformers','gliner','onnxruntime','onnx','textual') if m in sys.modules]; print('ML-free & TUI-free OK')"
 
 # Portal deep-link tests, typecheck & offline production build
 cd ../portal
@@ -361,7 +365,7 @@ node --test tests/mapLink.test.mjs && pnpm exec tsc --noEmit && pnpm build
 ```
 
 <details>
-<summary>Test suite breakdown (292 backend tests across 23 modules)</summary>
+<summary>Test suite breakdown (301 backend tests across 24 modules)</summary>
 
 | Test Suite | Tests | Coverage |
 | :--- | :---: | :--- |
@@ -388,6 +392,7 @@ node --test tests/mapLink.test.mjs && pnpm exec tsc --noEmit && pnpm build
 | [`tests/test_news_incident_alerts.py`](./backend/tests/test_news_incident_alerts.py) | 3 | News-derived incident alert extraction (`unrest`, `law_enforcement`, `transport`), severity/priority mapping, and travel-alert tightening |
 | [`tests/test_bamis_pdf_bulletin.py`](./backend/tests/test_bamis_pdf_bulletin.py) | 2 | BAMIS embedded PDF text extraction, `/YYYY/MM/DD/` URL date parsing, and 14-day `max_age_days`/`ttl_days`/`require_date` expiry enforcement |
 | [`tests/test_llm_resilience.py`](./backend/tests/test_llm_resilience.py) | 10 | Per-model cooldown & Gemini 3.5→3.1 Lite fallback, Gemini 3 temperature omission, deterministic `usf_bmd`/`usgs_quake` Bangla rendering, `maybe_translate_alert_batch` chunking/partial-success mapping, and `poller.py` mirrored-row upgrade outside savepoints |
+| [`tests/test_worker_tui.py`](./backend/tests/test_worker_tui.py) | 9 | Telemetry pub/sub, third-party noise filtering & traceback capture, `get_cooldown_snapshot`, CLI flags, DB credential masking, rotating file logs, headless Textual TUI tabs/filter/pause/`--hold`/`--once` auto-exit + Rich summary, and `app.main` `textual`/ML isolation |
 
 </details>
 
