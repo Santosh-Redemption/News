@@ -36,7 +36,9 @@ from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
 
-LlmErrorKind = Literal["daily_quota", "rate_limit", "transient", "bad_request", "other"]
+LlmErrorKind = Literal[
+    "daily_quota", "rate_limit", "transient", "bad_request", "not_found", "other"
+]
 
 _PT = ZoneInfo("America/Los_Angeles")
 _DEFAULT_FAILURE_THRESHOLD = 3
@@ -207,7 +209,20 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
 
     retry_after_s = _extract_retry_after_seconds(text, exc)
 
-    # 1. Explicit 400 / BadRequestError
+    # 1. Explicit 404 / NotFoundError (deprecated or unavailable model)
+    if (
+        status_code == 404
+        or "notfound" in cls_lower
+        or "not_found" in lowered
+        or "no longer available" in lowered
+    ):
+        return ClassifiedLlmError(
+            kind="not_found",
+            retry_after_s=None,
+            reason="model not found / unavailable (404)",
+        )
+
+    # 2. Explicit 400 / BadRequestError
     if status_code == 400 or any(
         tok in cls_lower for tok in ("badrequest", "invalidrequest", "unprocessableentity")
     ):
@@ -711,6 +726,25 @@ def record_model_error(
                     detail=f"transient ({failures} failures), {cooldown_s:.0f}s cooldown",
                 )
             )
+        return classified
+
+    if classified.kind == "not_found":
+        until_utc = next_pacific_midnight_utc(datetime.now(UTC))
+        mark_model_daily_exhausted_local(model, until_utc=until_utc)
+        _model_consecutive_failures.pop(model, None)
+        logger.warning(
+            "LLM model %s returned 404/unavailable; parking until %s",
+            model,
+            until_utc.isoformat(),
+        )
+        emit(
+            LlmCallEvent(
+                caller="llm_utils",
+                model=model,
+                status="cooldown",
+                detail=f"model unavailable (404) until {until_utc.isoformat()}",
+            )
+        )
         return classified
 
     if classified.kind == "bad_request":

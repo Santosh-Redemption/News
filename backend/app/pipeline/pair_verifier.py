@@ -945,7 +945,7 @@ class HybridLlmPairVerifier:
                 spec=spec,
                 api_key=api_key,
                 messages=messages,
-                default_timeout=8,
+                default_timeout=12,
                 temperature=0.0,
                 max_tokens=40,
                 extra=extra,

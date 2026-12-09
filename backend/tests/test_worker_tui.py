@@ -533,12 +533,21 @@ def test_render_final_summary_shows_llm_profile_and_free_quota_line() -> None:
     summary = SessionSummary(
         mode="once",
         started_at=datetime.now(UTC),
+        stats={
+            "ingested": 10,
+            "processed": 9,
+            "filtered": 1,
+            "failed": 0,
+            "consolidated": 2,
+            "summarized": 7,
+        },
         llm_profile="free",
         llm_quota_summary="3.5-flash-lite 12/500 · gemma-4-31b-it 4/14400",
     )
     rec_console = Console(record=True, width=120)
     render_final_summary(summary, console=rec_console)
     rendered = rec_console.export_text()
+    assert "summarized=7" in rendered
     assert "profile=free" in rendered
     assert "Quota" in rendered
     assert "3.5-flash-lite 12/500 · gemma-4-31b-it 4/14400" in rendered

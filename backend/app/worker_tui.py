@@ -1447,7 +1447,7 @@ def render_final_summary(
         "News",
         f"ingested={s.get('ingested', 0)} · processed={s.get('processed', 0)} · "
         f"filtered={s.get('filtered', 0)} · failed={s.get('failed', 0)} · "
-        f"consolidated={s.get('consolidated', 0)}",
+        f"consolidated={s.get('consolidated', 0)} · summarized={s.get('summarized', 0)}",
     )
     grid.add_row(
         "Alerts",

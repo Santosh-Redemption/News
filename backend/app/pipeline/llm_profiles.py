@@ -29,7 +29,6 @@ RESERVE_GEMINI_MODELS: tuple[str, ...] = (
     "gemini/gemini-3.6-flash",
     "gemini/gemini-3-flash-preview",
     "gemini/gemini-4-hydrogen",
-    "gemini/gemini-2.5-flash-lite",
 )
 
 
@@ -86,7 +85,7 @@ FREE_MODEL_SPECS: dict[str, ModelSpec] = {
         rpm=15,
         tpm=250_000,
         rpd=500,
-        timeout_s=8.0,
+        timeout_s=15.0,
         omit_temperature=True,
         omit_thinking_params=False,
         omit_max_tokens=False,
@@ -98,7 +97,7 @@ FREE_MODEL_SPECS: dict[str, ModelSpec] = {
         rpm=15,
         tpm=250_000,
         rpd=500,
-        timeout_s=8.0,
+        timeout_s=15.0,
         omit_temperature=True,
         omit_thinking_params=False,
         omit_max_tokens=False,
@@ -177,18 +176,6 @@ FREE_MODEL_SPECS: dict[str, ModelSpec] = {
         alert_max_batch_items=18,
         alert_max_batch_chars=18_000,
     ),
-    "gemini/gemini-2.5-flash-lite": ModelSpec(
-        model="gemini/gemini-2.5-flash-lite",
-        rpm=10,
-        tpm=250_000,
-        rpd=20,
-        timeout_s=8.0,
-        omit_temperature=False,
-        omit_thinking_params=False,
-        omit_max_tokens=False,
-        alert_max_batch_items=18,
-        alert_max_batch_chars=18_000,
-    ),
 }
 
 
@@ -200,7 +187,7 @@ def _build_default_model_spec(model: str) -> ModelSpec:
         rpm=None,
         tpm=None,
         rpd=None,
-        timeout_s=35.0 if gemma4 else 8.0,
+        timeout_s=35.0 if gemma4 else 12.0,
         omit_temperature=_should_omit_temperature(model),
         omit_thinking_params=gemma4,
         omit_max_tokens=gemma4,
@@ -238,7 +225,7 @@ def get_llm_profile(
         flash_lite = _prefer_in_tier(PRIMARY_FLASH_LITE_MODELS, cleaned_primary)
         gemma4 = _prefer_in_tier(GEMMA4_MODELS, cleaned_primary)
         reserve = _prefer_in_tier(RESERVE_GEMINI_MODELS, cleaned_primary)
-        alert_lane = [*gemma4, *flash_lite, "gemini/gemini-2.5-flash-lite"]
+        alert_lane = [*gemma4, *flash_lite]
         return LlmProfile(
             name="free",
             enforce_usd_budget=False,

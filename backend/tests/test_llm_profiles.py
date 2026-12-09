@@ -32,14 +32,17 @@ def test_llm_profiles_has_zero_ml_imports() -> None:
         assert mod not in source
 
 
-def test_settings_llm_profile_default_normalization_and_validation() -> None:
-    assert Settings(_env_file=None).LLM_PROFILE == "paid"
-    assert Settings(_env_file=None, LLM_PROFILE=" FREE ").LLM_PROFILE == "free"
-    assert Settings(_env_file=None, LLM_PROFILE="Paid").LLM_PROFILE == "paid"
+def test_settings_llm_profile_default_normalization_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LLM_PROFILE", raising=False)
+    assert Settings(_env_file=()).LLM_PROFILE == "paid"
+    assert Settings(_env_file=(), LLM_PROFILE=" FREE ").LLM_PROFILE == "free"
+    assert Settings(_env_file=(), LLM_PROFILE="Paid").LLM_PROFILE == "paid"
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, LLM_PROFILE="tier1")
+        Settings(_env_file=(), LLM_PROFILE="tier1")
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, LLM_PROFILE="   ")
+        Settings(_env_file=(), LLM_PROFILE="   ")
 
 
 def test_free_profile_registry_lanes_and_specs() -> None:
@@ -50,7 +53,7 @@ def test_free_profile_registry_lanes_and_specs() -> None:
     assert prof.summary_rpd_reserve_floor == 100
     assert prof.pair_verifier_gemma_cap_per_tick == 4
     assert prof.alert_backfill_cap_per_source == 10
-    assert len(prof.models) == 9
+    assert len(prof.models) == 8
 
     assert prof.lanes["summarizer"][:4] == [
         "gemini/gemini-3.5-flash-lite",
@@ -63,14 +66,12 @@ def test_free_profile_registry_lanes_and_specs() -> None:
         "gemini/gemini-3.6-flash",
         "gemini/gemini-3-flash-preview",
         "gemini/gemini-4-hydrogen",
-        "gemini/gemini-2.5-flash-lite",
     }
     assert prof.lanes["alert_batch"] == [
         "gemini/gemma-4-31b-it",
         "gemini/gemma-4-26b-a4b-it",
         "gemini/gemini-3.5-flash-lite",
         "gemini/gemini-3.1-flash-lite",
-        "gemini/gemini-2.5-flash-lite",
     ]
     assert prof.lanes["alert_single"] == prof.lanes["alert_batch"]
     assert prof.lanes["pair_verifier"] == [
@@ -96,6 +97,7 @@ def test_free_profile_registry_lanes_and_specs() -> None:
 
     flash = prof.models["gemini/gemini-3.5-flash-lite"]
     assert (flash.rpm, flash.tpm, flash.rpd) == (15, 250_000, 500)
+    assert flash.timeout_s == 15.0
     assert flash.omit_temperature is True
     assert flash.omit_thinking_params is False
     assert flash.omit_max_tokens is False
@@ -104,10 +106,7 @@ def test_free_profile_registry_lanes_and_specs() -> None:
     hydrogen = prof.models["gemini/gemini-4-hydrogen"]
     assert (hydrogen.rpm, hydrogen.tpm, hydrogen.rpd) == (5, 250_000, 20)
     assert hydrogen.omit_temperature is True
-
-    flash25 = prof.models["gemini/gemini-2.5-flash-lite"]
-    assert (flash25.rpm, flash25.tpm, flash25.rpd) == (10, 250_000, 20)
-    assert flash25.omit_temperature is False
+    assert "gemini/gemini-2.5-flash-lite" not in prof.models
 
 
 def test_free_profile_honors_custom_free_primary_model_and_rejects_invalid_profile() -> None:
@@ -278,12 +277,26 @@ def test_record_model_error_parks_daily_quota_immediately_until_pt_midnight(
         assert llm_utils.get_cooldown_snapshot()[gemma] == pytest.approx(45.0, abs=1.0)
 
         # 4. Single 503 on Gemini Flash-Lite waits for 2 consecutive failures
-        flash25 = "gemini/gemini-2.5-flash-lite"
-        llm_utils.record_model_error(flash25, RuntimeError("503 UNAVAILABLE high demand"))
-        assert llm_utils.is_model_in_cooldown(flash25) is False
-        llm_utils.record_model_error(flash25, RuntimeError("503 UNAVAILABLE high demand"))
-        assert llm_utils.is_model_in_cooldown(flash25) is True
-        assert llm_utils.get_cooldown_snapshot()[flash25] == pytest.approx(45.0, abs=1.0)
+        flash38 = "gemini/gemini-3.8-flash"
+        llm_utils.record_model_error(flash38, RuntimeError("503 UNAVAILABLE high demand"))
+        assert llm_utils.is_model_in_cooldown(flash38) is False
+        llm_utils.record_model_error(flash38, RuntimeError("503 UNAVAILABLE high demand"))
+        assert llm_utils.is_model_in_cooldown(flash38) is True
+        assert llm_utils.get_cooldown_snapshot()[flash38] == pytest.approx(45.0, abs=1.0)
+
+        # 5. Single 404 NotFoundError immediately parks unavailable model until PT midnight
+        deprecated = "gemini/gemini-2.5-flash-lite"
+        c_nf = llm_utils.record_model_error(
+            deprecated,
+            RuntimeError(
+                'litellm.NotFoundError: {"error": {"code": 404, '
+                '"message": "This model models/gemini-2.5-flash-lite is no longer available", '
+                '"status": "NOT_FOUND"}}'
+            ),
+        )
+        assert c_nf.kind == "not_found"
+        assert llm_utils.is_model_daily_exhausted(deprecated) is True
+        assert llm_utils.is_model_in_cooldown(deprecated) is True
 
         assert any(
             isinstance(ev, LlmCallEvent) and ev.status == "cooldown" and ev.model == model_daily
@@ -331,8 +344,8 @@ def test_select_candidates_interleaves_ready_models_and_enforces_reserve_floor(
     assert "gemini/gemini-3.5-flash-lite" not in llm_utils.select_candidates_for_task(
         "pair_verifier", profile=prof
     )
-    # Reserve 2.5-flash-lite (20 RPD) is still eligible for alert_batch
-    assert "gemini/gemini-2.5-flash-lite" in llm_utils.select_candidates_for_task(
+    # 3.1-flash-lite still has full RPD so remains eligible for alert_batch
+    assert "gemini/gemini-3.1-flash-lite" in llm_utils.select_candidates_for_task(
         "alert_batch", profile=prof
     )
 
@@ -458,11 +471,11 @@ def test_build_llm_request_kwargs_gemma4_and_gemini3_safety() -> None:
         spec=flash35_spec,
         api_key="test-key",
         messages=msgs,
-        default_timeout=8,
+        default_timeout=12,
         temperature=0.0,
         max_tokens=40,
     )
-    assert flash35_pv_kw["timeout"] == 8
+    assert flash35_pv_kw["timeout"] == 15.0
 
 
 def test_quota_snapshot_token_estimation_and_reset() -> None:

@@ -22,6 +22,7 @@ from app.pipeline.geocoder import GeocodeResult
 @pytest.fixture(autouse=True)
 def _reset_cooldowns_and_globals(monkeypatch: pytest.MonkeyPatch) -> None:
     llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "paid")
     monkeypatch.setattr(summarizer, "_llm_consecutive_failures", 0)
     monkeypatch.setattr(summarizer, "_llm_cooldown_until", 0.0)
     monkeypatch.setattr(pair_verifier, "_verifier_consecutive_failures", 0)
@@ -342,7 +343,7 @@ async def test_pair_verifier_fallback_and_temperature_handling(
         "gemini/gemini-3.1-flash-lite",
     ]
     assert all("temperature" not in c for c in calls)
-    assert all(c["timeout"] == 8 for c in calls)
+    assert all(c["timeout"] == 12 for c in calls)
 
     calls.clear()
     monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "gpt-4o-mini")
