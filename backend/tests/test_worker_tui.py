@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from rich.console import Console
-from textual.widgets import DataTable, Input, RichLog, TabbedContent
+from textual.widgets import DataTable, Input, RichLog, Static, TabbedContent
 
 from app import worker
 from app.pipeline.llm_utils import (
@@ -401,3 +401,119 @@ def test_summary_collector_counts_issues_without_tui() -> None:
     summary = collector.build_summary()
     assert len(summary.warnings_and_errors) == 1
     assert summary.llm_fallbacks == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_masthead_badge_stepper_empty_states_and_highlight() -> None:
+    gate = asyncio.Event()
+    phase_gate = asyncio.Event()
+
+    async def _worker_coro(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        await phase_gate.wait()
+        emit(StageEvent("alerts", "started", total=1))
+        emit(AlertSourceEvent("bmd-usf-weather", "json_api", "ok", upserted=2, duration_s=0.1))
+        emit(StageEvent("alerts", "done", current=1, total=1, elapsed_s=0.1))
+        emit(StageEvent("feed_poll", "started", total=2))
+        emit(OutletPollEvent("prothom-alo", "rss", "ok", candidates=4, inserted=1))
+        emit(StageEvent("feed_poll", "done", current=2, total=2, elapsed_s=0.2))
+        emit(StageEvent("process", "started", current=1, total=1))
+        emit(LogEvent("18:00:00", "WARNING", "app.worker", "Test warning"))
+        emit(
+            TickSummaryEvent(
+                kind="news",
+                stats={
+                    "ingested": 1,
+                    "processed": 1,
+                    "filtered": 0,
+                    "failed": 0,
+                    "consolidated": 0,
+                },
+                duration_s=0.4,
+            )
+        )
+        emit(StageEvent("idle", "started", detail="Every 5m"))
+        await gate.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="daemon",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+        interval_minutes=5,
+    )
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+
+        # 1. Mode badge is visibly rendered (not swallowed as Rich markup)
+        bar_title = str(app.query_one("#bar-title", Static).render())
+        assert "APARAJEYO" in bar_title
+        assert "DAEMON" in bar_title
+
+        # 2. RichLog highlight=False prevents ReprHighlighter color soup
+        assert app.query_one("#live-log", RichLog).highlight is False
+        assert app.query_one("#issues-log", RichLog).highlight is False
+
+        # 3. Empty states visible initially
+        assert not app.query_one("#alerts-empty", Static).has_class("hidden")
+        assert not app.query_one("#outlets-empty", Static).has_class("hidden")
+        assert not app.query_one("#issues-empty", Static).has_class("hidden")
+        assert not app.query_one("#ticks-empty", Static).has_class("hidden")
+        assert not app.screen.has_class("compact")
+
+        # 4. Feed telemetry -> stepper transitions & empty states hide
+        phase_gate.set()
+        await pilot.pause()
+
+        stepper_txt = str(app.query_one("#pipeline-stepper", Static).render())
+        assert "● Alerts" in stepper_txt
+        assert "● Feeds" in stepper_txt
+        assert "◉ Process" in stepper_txt
+        assert "○ Merge" in stepper_txt
+
+        assert app.query_one("#alerts-empty", Static).has_class("hidden")
+        assert app.query_one("#outlets-empty", Static).has_class("hidden")
+        assert app.query_one("#issues-empty", Static).has_class("hidden")
+        assert app.query_one("#ticks-empty", Static).has_class("hidden")
+        assert app.query_one("#alerts-table", DataTable).row_count == 1
+        assert app.query_one("#outlets-table", DataTable).row_count == 1
+        assert app.query_one("#ticks-table", DataTable).row_count == 1
+
+        gate.set()
+        await pilot.press("q")
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_compact_viewport_and_alerts_only_stepper() -> None:
+    gate = asyncio.Event()
+
+    async def _worker_coro(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        emit(StageEvent("alerts", "started", total=1))
+        await gate.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="alerts-only",
+        db_target="localhost:5433",
+        embedder_label="none",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+    )
+
+    async with app.run_test(size=(88, 26)) as pilot:
+        await pilot.pause()
+
+        assert app.screen.has_class("compact")
+        bar_title = str(app.query_one("#bar-title", Static).render())
+        assert "ALERTS-ONLY" in bar_title
+
+        stepper_txt = str(app.query_one("#pipeline-stepper", Static).render())
+        assert "Alerts" in stepper_txt
+        assert "Dedup" not in stepper_txt
+
+        gate.set()
+        await pilot.press("q")
