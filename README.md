@@ -225,14 +225,19 @@ To avoid single-provider Google AI Studio `503` / `429` stalls, you can run [Fre
    ```bash
    docker compose --profile freellmapi up -d
    ```
-3. Open **`http://127.0.0.1:3010`**, register free API keys from 3–5 providers (e.g. Groq, Cerebras, Mistral, OpenRouter, NVIDIA NIM, Google AI Studio), create a custom Bangla-safe profile (e.g. `bangla` restricted to strong multilingual models such as Gemini Flash-Lite, Gemma 4, Qwen 2.5/3 32B–72B, Llama 3.3 70B / Llama 4, Mistral Small/Large, or DeepSeek V3), and copy the generated unified bearer token (`freellmapi-...`).
+3. Open **`http://127.0.0.1:3010`**, register free API keys across multiple providers (e.g. Google AI Studio — multiple keys supported for automatic rotation, Groq, Cerebras with custom `qwen-3.8-27b` / `gpt-oss-120b` entries, AI Singapore SEA-LION, Requesty, Cloudflare Workers AI, Cohere, and keyless OVH), create **two locked custom profiles** (`routing_strategy=priority`, `auto_include_new_models=false`) so vision-only, guard/safety, code/FIM, tiny `<8B`, deprecated `404`, and non-JSON models are excluded, and copy the generated unified bearer token (`freellmapi-...`):
+   - **`bangla`** (summarization & Bangla alert translation): curated multilingual JSON models prioritized across Google (`gemini-3.5/3.1-flash-lite`, `gemini-3.5/3.6-flash`, `gemma-4-31b/26b-it`), Groq (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`), Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`), SEA-LION (`Qwen-SEA-LION-v4-32B-IT`, `Nemotron-SEA-LION-v4.8-120B-A12B`, `Gemma-SEA-LION-v4-27B-IT`), Requesty (`gemma-4-31b-it`, `nemotron-3-ultra-550b`), Cloudflare (`qwen3.8-27b`, `gpt-oss-120b`, `llama-3.3-70b-fp8-fast`), Cohere (`command-a`, `command-a-plus`, `command-r-plus`), and OVH (`Qwen3.5-397B`, `Qwen3.6-27B`).
+   - **`fast-json`** (low-latency bilingual pair verification): curated sub-second JSON models prioritized across Groq (`gpt-oss-20b`, `qwen3.8-27b`, `gpt-oss-120b`), Cerebras (`gpt-oss-120b`, `qwen-3.8-27b`), Cloudflare (`llama-3.3-70b-fp8-fast`, `gpt-oss-20b`, `qwen3.8-27b`, `gpt-oss-120b`), Cohere (`command-a`), Google (`gemini-3.5/3.1-flash-lite`), and SEA-LION (`Qwen-SEA-LION-v4-32B-IT`, `Nemotron-SEA-LION-v4.8-120B-A12B`).
 4. Configure `.env` (or `.env.railway`) for proxy routing:
    ```env
    LLM_PROFILE=proxy
    LLM_API_BASE=http://127.0.0.1:3010/v1
    LLM_API_KEY=freellmapi-your-token
    CLOUD_LLM_MODEL=openai/auto:bangla
-   LLM_VERIFIER_MODEL=openai/auto:fast
+   LLM_SUMMARIZER_MODEL=openai/auto:bangla
+   LLM_ALERT_MODEL=openai/auto:bangla
+   LLM_VERIFIER_MODEL=openai/auto:fast-json
+   LLM_INSTRUCTOR_MODE=auto
    ```
 
 `alembic upgrade head` applies `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table` → `0004_clustering_v22_dual_vectors` → `0005_drop_article_dense_hnsw` → `0006_outlet_scope_and_alerts` → `0007_article_filtered_status` → `0008_alert_categories_and_news_alerts` → `0009_llm_model_daily_usage` (adds the `llm_model_daily_usage` Pacific-Time quota ledger scoped by `(usage_date_pt, profile, key_fingerprint, model)` in `America/Los_Angeles`). `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and loads **8** divisions, **64** districts, **507** upazilas/city corporations, **4,540** ADM4 unions (`seed/unions_seed.json`), **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **135** curated outlets (`seed/outlets.json`: **91** active, **44** inactive, plus inactive legacy contract-mock outlets `somoy-news`, `risingbd`, `sylhetview24`), **18** official & news-derived alert sources (`seed/alert_sources.json`: **10** active, **8** inactive templates), and **7** contract mock clusters, while runtime geocoding also loads **80** metro thanas (`seed/thanas_seed.json`).
