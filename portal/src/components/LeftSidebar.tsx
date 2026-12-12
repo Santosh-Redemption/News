@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
+  Activity,
   AlertTriangle,
   EyeOff,
   Globe,
@@ -99,6 +100,9 @@ export function LeftSidebar({
   const isTravelActive = isFeedPage && currentTravelOnly;
   const isAlertsActive =
     pathname === `/${locale}/alerts` || pathname === `/${locale}/alerts/`;
+  const isEventsActive =
+    pathname === `/${locale}/events` ||
+    pathname.startsWith(`/${locale}/events/`);
 
   const mapUrl = `${getMapBaseUrl()}/?overlay=news`;
 
@@ -260,6 +264,15 @@ export function LeftSidebar({
           >
             <ShieldAlert className="h-4 w-4 shrink-0 text-[#f39b8f]" aria-hidden="true" />
             <span>{dict.navOfficialAlerts}</span>
+          </Link>
+          <Link
+            href={`/${locale}/events`}
+            onClick={onCloseMobile}
+            aria-current={isEventsActive ? "page" : undefined}
+            className={navLinkClass(isEventsActive)}
+          >
+            <Activity className="h-4 w-4 shrink-0 text-[#f39b8f]" aria-hidden="true" />
+            <span>{dict.navDevelopingEvents}</span>
           </Link>
         </nav>
 

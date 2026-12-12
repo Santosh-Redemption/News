@@ -64,6 +64,24 @@ export function buildMapDeepLink(cluster: MapDeepLinkTarget): string {
   return `${baseUrl}/?${params.toString()}`;
 }
 
+/**
+ * Builds deep links into Product B's multi-day Developing Event Story Mode.
+ * Targets `/?overlay=news&event=<uuid>` (plus optional `&date=YYYY-MM-DD`), never adding `pin`.
+ */
+export function buildEventMapDeepLink(
+  eventId: string,
+  bstDate?: string,
+): string {
+  const baseUrl = getMapBaseUrl();
+  const params = new URLSearchParams();
+  params.set("overlay", "news");
+  params.set("event", eventId);
+  if (bstDate && bstDate.trim().length > 0) {
+    params.set("date", bstDate.trim());
+  }
+  return `${baseUrl}/?${params.toString()}`;
+}
+
 export interface AlertMapDeepLinkTarget {
   id: string;
   primary_district_id: string | null;

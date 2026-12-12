@@ -3,7 +3,11 @@ import type {
   AlertListResponse,
   AlertSearchFilters,
 } from "@/types/alerts";
-import type { NewsClusterListResponse } from "@/types/contract";
+import type {
+  DevelopingEventDetail,
+  DevelopingEventListResponse,
+  NewsClusterListResponse,
+} from "@/types/contract";
 import type { ClusterSearchFilters, ClusterTraceResponse } from "@/types/trace";
 
 export function getNewsApiBaseUrl(): string {
@@ -145,5 +149,30 @@ export async function fetchClusterTrace(
   const safeId = encodeURIComponent(id);
   return safeFetchJson<ClusterTraceResponse>(
     `${getNewsApiBaseUrl()}/api/v1/news/clusters/${safeId}/trace`,
+  );
+}
+
+export async function fetchDevelopingEvents(
+  opts: { includeRecent?: boolean; limit?: number } = {},
+): Promise<ApiResult<DevelopingEventListResponse>> {
+  const params = new URLSearchParams();
+  if (opts.includeRecent === true) {
+    params.set("include_recent", "true");
+  }
+  if (typeof opts.limit === "number" && opts.limit > 0) {
+    params.set("limit", String(opts.limit));
+  }
+  const qs = params.toString();
+  return safeFetchJson<DevelopingEventListResponse>(
+    `${getNewsApiBaseUrl()}/api/v1/news/events${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export async function fetchDevelopingEventDetail(
+  id: string,
+): Promise<ApiResult<DevelopingEventDetail>> {
+  const safeId = encodeURIComponent(id);
+  return safeFetchJson<DevelopingEventDetail>(
+    `${getNewsApiBaseUrl()}/api/v1/news/events/${safeId}`,
   );
 }

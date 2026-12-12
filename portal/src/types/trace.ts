@@ -1,4 +1,6 @@
 import type {
+  DevelopingEventStatus,
+  DevelopingEventTier,
   FactAttribution,
   LocationPrecision,
   NewsCategory,
@@ -64,6 +66,16 @@ export interface RelatedClusterSummary {
   district_name_bn: string | null;
 }
 
+export interface RelatedDevelopingEventSummary {
+  id: string;
+  status: DevelopingEventStatus;
+  sensitivity_tier: DevelopingEventTier;
+  title_en: string;
+  title_bn: string;
+  cluster_count: number;
+  distinct_bst_days: number;
+}
+
 export interface ClusterTraceResponse {
   cluster: NewsPinDetail;
   fact_attributions_detailed: TraceFactAttribution[];
@@ -71,6 +83,7 @@ export interface ClusterTraceResponse {
   all_articles: TraceArticleItem[];
   parent_cluster: RelatedClusterSummary | null;
   followup_clusters: RelatedClusterSummary[];
+  developing_event?: RelatedDevelopingEventSummary | null;
 }
 
 export type ContentType = "news" | "opinion" | "editorial" | "feature" | "analysis";

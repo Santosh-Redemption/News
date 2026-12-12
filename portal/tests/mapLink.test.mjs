@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildAlertMapDeepLink,
+  buildEventMapDeepLink,
   buildMapDeepLink,
 } from "../src/lib/mapLink.ts";
 
@@ -59,4 +60,21 @@ test("buildAlertMapDeepLink omits district and pin for National alerts", () => {
   assert.equal(parsed.searchParams.get("overlay"), "alerts");
   assert.equal(parsed.searchParams.get("district"), null);
   assert.equal(parsed.searchParams.get("pin"), null);
+});
+
+test("buildEventMapDeepLink builds event deep link with optional bstDate", () => {
+  const eventId = "e1a7e8f0-4b2d-4c9a-9f1e-000000000001";
+  const url = buildEventMapDeepLink(eventId);
+  const parsed = new URL(url);
+  assert.equal(parsed.searchParams.get("overlay"), "news");
+  assert.equal(parsed.searchParams.get("event"), eventId);
+  assert.equal(parsed.searchParams.get("date"), null);
+  assert.equal(parsed.searchParams.get("pin"), null);
+
+  const datedUrl = buildEventMapDeepLink(eventId, "2026-04-02");
+  const parsedDated = new URL(datedUrl);
+  assert.equal(parsedDated.searchParams.get("overlay"), "news");
+  assert.equal(parsedDated.searchParams.get("event"), eventId);
+  assert.equal(parsedDated.searchParams.get("date"), "2026-04-02");
+  assert.equal(parsedDated.searchParams.get("pin"), null);
 });

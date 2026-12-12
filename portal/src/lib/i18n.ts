@@ -4,6 +4,8 @@ import type {
   AlertUrgency,
 } from "@/types/alerts";
 import type {
+  DevelopingEventStatus,
+  DevelopingEventTier,
   EventTimeConfidence,
   LanguageCode,
   LocationPrecision,
@@ -348,7 +350,63 @@ export interface Dictionary {
   highPriorityStatLabel: string;
   activeAgenciesStatLabel: string;
   moreDistrictsSuffix: string;
+  // Developing Events (Contract v2.5)
+  navDevelopingEvents: string;
+  developingEventsTitle: string;
+  developingEventsSubtitle: string;
+  eventTierCrisis: string;
+  eventTierTrending: string;
+  eventStatusDeveloping: string;
+  eventStatusMonitoring: string;
+  eventStatusResolved: string;
+  eventStatusArchived: string;
+  eventPinnedLabel: string;
+  situationSoFarTitle: string;
+  otherDevelopingEventsLabel: string;
+  openFullEventDossier: string;
+  trackOnMap: string;
+  dayPrefix: string;
+  daysSpanSuffix: string;
+  updatesCountSuffix: string;
+  allDevelopingEventsLink: string;
+  noDevelopingEventsTitle: string;
+  noDevelopingEventsBody: string;
+  eventNotFoundTitle: string;
+  eventNotFoundBody: string;
+  eventsApiUnavailableBody: string;
+  backToAllEvents: string;
+  partOfDevelopingEventLabel: string;
+  viewFullTimelineCta: string;
+  chronologicalTimelineTitle: string;
+  oldestFirstLabel: string;
+  latestFirstLabel: string;
+  inspectClusterTraceback: string;
+  viewStepOnMap: string;
+  affectedDistrictsHeading: string;
+  spotlightBadgeLabel: string;
+  activeTrackedSectionTitle: string;
+  recentArchivedSectionTitle: string;
+  filterTierAll: string;
+  stepLabel: string;
 }
+
+export const EVENT_STATUS_LABELS: Record<
+  DevelopingEventStatus,
+  { bn: string; en: string }
+> = {
+  developing: { bn: "চলমান", en: "Developing" },
+  monitoring: { bn: "পর্যবেক্ষণে", en: "Monitoring" },
+  resolved: { bn: "সমাধানকৃত", en: "Resolved" },
+  archived: { bn: "সংরক্ষিত", en: "Archived" },
+};
+
+export const EVENT_TIER_LABELS: Record<
+  DevelopingEventTier,
+  { bn: string; en: string }
+> = {
+  crisis: { bn: "সংবেদনশীল সংকট", en: "Sensitive Crisis" },
+  trending: { bn: "প্রধান জাতীয় ঘটনা", en: "Major Storyline" },
+};
 
 const DICTIONARIES: Record<LanguageCode, Dictionary> = {
   bn: {
@@ -565,6 +623,47 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     highPriorityStatLabel: "উচ্চ অগ্রাধিকার",
     activeAgenciesStatLabel: "সক্রিয় সংস্থা",
     moreDistrictsSuffix: "আরও জেলা",
+    navDevelopingEvents: "চলমান ঘটনা",
+    developingEventsTitle: "চলমান ঘটনা ও বহু-দিবসীয় সংকট",
+    developingEventsSubtitle:
+      "একাধিক দিন ও জেলা জুড়ে বিস্তৃত উচ্চ-অগ্রাধিকার সংকট এবং প্রধান জাতীয় ঘটনার কালানুক্রমিক ডসিয়ার।",
+    eventTierCrisis: "সংবেদনশীল সংকট",
+    eventTierTrending: "প্রধান জাতীয় ঘটনা",
+    eventStatusDeveloping: "চলমান",
+    eventStatusMonitoring: "পর্যবেক্ষণে",
+    eventStatusResolved: "সমাধানকৃত",
+    eventStatusArchived: "সংরক্ষিত",
+    eventPinnedLabel: "পিনকৃত স্পটলাইট",
+    situationSoFarTitle: "এখন পর্যন্ত পরিস্থিতি",
+    otherDevelopingEventsLabel: "অন্যান্য চলমান ঘটনা",
+    openFullEventDossier: "পূর্ণ ঘটনা ডসিয়ার",
+    trackOnMap: "মানচিত্রে দেখুন",
+    dayPrefix: "দিন",
+    daysSpanSuffix: "দিনের ধারা",
+    updatesCountSuffix: "টি ধাপ",
+    allDevelopingEventsLink: "সব চলমান ঘটনা দেখুন",
+    noDevelopingEventsTitle: "কোনো চলমান ঘটনা শনাক্ত হয়নি",
+    noDevelopingEventsBody:
+      "এই মুহূর্তে নির্বাচিত ফিল্টার অনুযায়ী কোনো সক্রিয় বা সাম্প্রতিক বহু-দিবসীয় ঘটনা নেই।",
+    eventNotFoundTitle: "চলমান ঘটনাটি পাওয়া যায়নি",
+    eventNotFoundBody:
+      "অনুরোধকৃত বহু-দিবসীয় ঘটনা ডসিয়ারটি বিদ্যমান নেই অথবা সরিয়ে নেওয়া হয়েছে।",
+    eventsApiUnavailableBody:
+      "সক্রিয় নিউজ API-তে চলমান ঘটনা এন্ডপয়েন্ট (/api/v1/news/events) এখনো সংযুক্ত নয় বা সাময়িকভাবে অনুপলব্ধ।",
+    backToAllEvents: "সব চলমান ঘটনায় ফিরুন",
+    partOfDevelopingEventLabel: "চলমান ঘটনার অংশ",
+    viewFullTimelineCta: "পূর্ণ টাইমলাইন দেখুন",
+    chronologicalTimelineTitle: "দিনভিত্তিক কালানুক্রমিক অগ্রগতি",
+    oldestFirstLabel: "পুরোনো আগে (দিন ১ →)",
+    latestFirstLabel: "সর্বশেষ আগে",
+    inspectClusterTraceback: "ক্লাস্টার ট্রেসব্যাক দেখুন",
+    viewStepOnMap: "মানচিত্রে এই ধাপ দেখুন",
+    affectedDistrictsHeading: "সংশ্লিষ্ট জেলাসমূহ",
+    spotlightBadgeLabel: "প্রধান স্পটলাইট",
+    activeTrackedSectionTitle: "সক্রিয় চলমান ঘটনাসমূহ",
+    recentArchivedSectionTitle: "সাম্প্রতিক সমাধান ও সংরক্ষিত ঘটনা (১৪ দিন)",
+    filterTierAll: "সব ধরন",
+    stepLabel: "ধাপ",
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
@@ -780,6 +879,47 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     highPriorityStatLabel: "High Priority",
     activeAgenciesStatLabel: "Issuing Agencies",
     moreDistrictsSuffix: "more",
+    navDevelopingEvents: "Developing Events",
+    developingEventsTitle: "Developing Events & Multi-Day Crises",
+    developingEventsSubtitle:
+      "Chronological dossiers tracking multi-day high-sensitivity crises and major national storylines across districts.",
+    eventTierCrisis: "Sensitive Crisis",
+    eventTierTrending: "Major Storyline",
+    eventStatusDeveloping: "Developing",
+    eventStatusMonitoring: "Monitoring",
+    eventStatusResolved: "Resolved",
+    eventStatusArchived: "Archived",
+    eventPinnedLabel: "Pinned Spotlight",
+    situationSoFarTitle: "Situation So Far",
+    otherDevelopingEventsLabel: "Other Developing Events",
+    openFullEventDossier: "Open Full Event Dossier",
+    trackOnMap: "Track on Map",
+    dayPrefix: "Day",
+    daysSpanSuffix: "days tracked",
+    updatesCountSuffix: "updates",
+    allDevelopingEventsLink: "View all developing events",
+    noDevelopingEventsTitle: "No developing events tracked",
+    noDevelopingEventsBody:
+      "No active or recent multi-day developing events match your current filter.",
+    eventNotFoundTitle: "Developing event not found",
+    eventNotFoundBody:
+      "The requested multi-day event dossier does not exist or has been removed.",
+    eventsApiUnavailableBody:
+      "The Developing Events endpoint (/api/v1/news/events) is not yet available on the connected News API instance.",
+    backToAllEvents: "Back to All Developing Events",
+    partOfDevelopingEventLabel: "Part of a Developing Event",
+    viewFullTimelineCta: "View full timeline",
+    chronologicalTimelineTitle: "Day-by-Day Chronological Progression",
+    oldestFirstLabel: "Oldest First (Day 1 →)",
+    latestFirstLabel: "Latest First",
+    inspectClusterTraceback: "Inspect Cluster Traceback",
+    viewStepOnMap: "View Step on Map",
+    affectedDistrictsHeading: "Affected Districts",
+    spotlightBadgeLabel: "Primary Spotlight",
+    activeTrackedSectionTitle: "Active Tracked Events",
+    recentArchivedSectionTitle: "Recent Resolved & Archived Events (14d)",
+    filterTierAll: "All Tiers",
+    stepLabel: "Step",
   },
 };
 
