@@ -27,9 +27,14 @@ class Settings(BaseSettings):
     """Runtime configuration loaded from environment variables or .env files."""
 
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5433/postgres"
-    LLM_PROFILE: Literal["free", "paid"] = "paid"
+    LLM_PROFILE: Literal["free", "paid", "proxy"] = "paid"
     CLOUD_LLM_MODEL: str = "gemini/gemini-3.5-flash-lite"
     LLM_API_KEY: str = ""
+    LLM_API_BASE: str = ""
+    LLM_SUMMARIZER_MODEL: str = ""
+    LLM_ALERT_MODEL: str = ""
+    LLM_VERIFIER_MODEL: str = ""
+    LLM_INSTRUCTOR_MODE: Literal["auto", "tools", "json", "md_json"] = "auto"
     DAILY_LLM_BUDGET_USD: float = 2.0
     MAP_BASE_URL: str = "http://localhost:3000"
     NEWS_PORTAL_BASE_URL: str = "https://news.aparajeyo.com"
@@ -50,10 +55,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("LLM_PROFILE", mode="before")
+    @field_validator("LLM_PROFILE", "LLM_INSTRUCTOR_MODE", mode="before")
     @classmethod
     def _normalize_llm_profile(cls, value: object) -> object:
-        """Strip whitespace and lowercase LLM_PROFILE before Literal validation."""
+        """Strip whitespace and lowercase enum settings before Literal validation."""
         if isinstance(value, str):
             return value.strip().lower()
         return value
@@ -84,6 +89,32 @@ class Settings(BaseSettings):
     def cors_origins_list(self) -> list[str]:
         """Parse comma-separated CORS origins."""
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def effective_llm_api_base(self) -> str | None:
+        """Return configured API base, defaulting to local FreeLLMAPI on the proxy profile."""
+        cleaned = self.LLM_API_BASE.strip().rstrip("/")
+        if cleaned:
+            return cleaned
+        if self.LLM_PROFILE == "proxy":
+            return "http://127.0.0.1:3010/v1"
+        return None
+
+    @property
+    def llm_task_models(self) -> dict[str, str]:
+        """Return configured per-task model overrides."""
+        overrides: dict[str, str] = {}
+        summarizer_model = self.LLM_SUMMARIZER_MODEL.strip()
+        if summarizer_model:
+            overrides["summarizer"] = summarizer_model
+        alert_model = self.LLM_ALERT_MODEL.strip()
+        if alert_model:
+            overrides["alert_batch"] = alert_model
+            overrides["alert_single"] = alert_model
+        verifier_model = self.LLM_VERIFIER_MODEL.strip()
+        if verifier_model:
+            overrides["pair_verifier"] = verifier_model
+        return overrides
 
 
 settings = Settings()
