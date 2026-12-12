@@ -1,6 +1,6 @@
 """Core database repository helpers for geo lookups, outlets, clusters, and ledger."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -13,6 +13,7 @@ from app.db.models import (
     AlertSource,
     ClusterMerge,
     ClusterRevision,
+    DevelopingEvent,
     District,
     Division,
     GazetteerLandmark,
@@ -496,6 +497,7 @@ async def get_table_counts(session: AsyncSession) -> dict[str, int]:
         "news_articles",
         "news_clusters",
         "cluster_revisions",
+        "developing_events",
     )
     counts: dict[str, int] = {}
     for table in tables:
@@ -590,3 +592,121 @@ async def record_cluster_merge(
     row = res.scalar_one()
     await session.flush()
     return row
+
+
+async def list_active_developing_events(
+    session: AsyncSession,
+    *,
+    include_recent: bool = False,
+    limit: int = 20,
+) -> tuple[list[DevelopingEvent], list[DevelopingEvent]]:
+    """Return active (developing/monitoring) events and optional recent retired events."""
+    active_stmt = (
+        select(DevelopingEvent)
+        .where(
+            DevelopingEvent.status.in_(("developing", "monitoring")),
+            DevelopingEvent.is_force_retired.is_(False),
+        )
+        .order_by(
+            DevelopingEvent.is_pinned_spotlight.desc(),
+            DevelopingEvent.pinned_at.desc().nulls_last(),
+            DevelopingEvent.spotlight_score.desc(),
+            DevelopingEvent.last_development_at.desc(),
+            DevelopingEvent.id.asc(),
+        )
+        .limit(limit)
+    )
+    active_events = list((await session.execute(active_stmt)).scalars().all())
+
+    if not include_recent:
+        return (active_events, [])
+
+    cutoff = datetime.now(UTC) - timedelta(days=14)
+    recent_stmt = (
+        select(DevelopingEvent)
+        .where(
+            DevelopingEvent.status.in_(("resolved", "archived")),
+            DevelopingEvent.last_development_at >= cutoff,
+        )
+        .order_by(
+            DevelopingEvent.last_development_at.desc(),
+            DevelopingEvent.spotlight_score.desc(),
+            DevelopingEvent.id.asc(),
+        )
+        .limit(limit)
+    )
+    recent_events = list((await session.execute(recent_stmt)).scalars().all())
+    return (active_events, recent_events)
+
+
+async def get_developing_event_with_clusters(
+    session: AsyncSession,
+    event_id: UUID,
+) -> (
+    tuple[
+        DevelopingEvent,
+        list[
+            tuple[
+                NewsCluster,
+                str | None,
+                str | None,
+                str | None,
+                str | None,
+                float | None,
+                float | None,
+            ]
+        ],
+    ]
+    | None
+):
+    """Fetch a DevelopingEvent and its chronologically ordered member cluster tuples."""
+    ev_res = await session.execute(
+        select(DevelopingEvent).where(DevelopingEvent.id == event_id)
+    )
+    event = ev_res.scalar_one_or_none()
+    if event is None:
+        return None
+
+    clusters_stmt = (
+        select(
+            NewsCluster,
+            District.name_en,
+            District.name_bn,
+            Upazila.name_en,
+            Upazila.name_bn,
+            func.ST_X(NewsCluster.geom),
+            func.ST_Y(NewsCluster.geom),
+        )
+        .outerjoin(District, NewsCluster.district_id == District.id)
+        .outerjoin(Upazila, NewsCluster.upazila_id == Upazila.id)
+        .where(NewsCluster.developing_event_id == event_id)
+        .order_by(
+            NewsCluster.event_time.asc(),
+            NewsCluster.created_at.asc(),
+            NewsCluster.id.asc(),
+        )
+    )
+    raw_rows = (await session.execute(clusters_stmt)).all()
+    cluster_rows: list[
+        tuple[
+            NewsCluster,
+            str | None,
+            str | None,
+            str | None,
+            str | None,
+            float | None,
+            float | None,
+        ]
+    ] = [
+        (
+            cluster,
+            dist_en,
+            dist_bn,
+            upz_en,
+            upz_bn,
+            float(lon) if lon is not None else None,
+            float(lat) if lat is not None else None,
+        )
+        for cluster, dist_en, dist_bn, upz_en, upz_bn, lon, lat in raw_rows
+    ]
+    return (event, cluster_rows)

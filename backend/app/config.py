@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     PRUNE_ARTICLE_RETENTION_HOURS: int = 72
     PRUNE_OUTBOX_RETENTION_HOURS: int = 48
     PRUNE_CLUSTER_VECTOR_RETENTION_DAYS: int = 30
+    ADMIN_API_KEY: str = ""
+    EVENT_MONITORING_AFTER_HOURS: int = 48
+    EVENT_ARCHIVE_AFTER_DAYS: int = 14
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

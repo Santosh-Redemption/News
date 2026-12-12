@@ -14,6 +14,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     Numeric,
@@ -21,6 +22,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    desc,
     func,
     text,
 )
@@ -341,6 +343,125 @@ class Alert(Base):
     )
 
 
+class DevelopingEvent(Base):
+    """Multi-day high-profile or sensitive developing storyline grouping related clusters."""
+
+    __tablename__ = "developing_events"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('developing','monitoring','resolved','archived')",
+            name="ck_developing_events_status",
+        ),
+        CheckConstraint(
+            "sensitivity_tier IN ('crisis','trending')",
+            name="ck_developing_events_sensitivity_tier",
+        ),
+        Index(
+            "ix_developing_events_status_spotlight",
+            "status",
+            desc("is_pinned_spotlight"),
+            desc("spotlight_score"),
+            desc("last_development_at"),
+        ),
+        Index("ix_developing_events_last_dev", desc("last_development_at")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="developing", server_default="developing"
+    )
+    sensitivity_tier: Mapped[str] = mapped_column(String(16), nullable=False)
+    primary_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    alert_category: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    title_en: Mapped[str] = mapped_column(Text, nullable=False)
+    title_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    situation_summary_en: Mapped[str] = mapped_column(Text, nullable=False)
+    situation_summary_bn: Mapped[str] = mapped_column(Text, nullable=False)
+    fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    primary_district_id: Mapped[str | None] = mapped_column(
+        String(6), ForeignKey("districts.id"), nullable=True
+    )
+    affected_district_ids: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
+    root_cluster_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "news_clusters.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_developing_events_root_cluster_id",
+        ),
+        nullable=True,
+    )
+    latest_cluster_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "news_clusters.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_developing_events_latest_cluster_id",
+        ),
+        nullable=True,
+    )
+    cluster_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    distinct_bst_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    unique_original_sources_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    max_trust_score: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), nullable=False, default=Decimal("0"), server_default="0"
+    )
+    spotlight_score: Mapped[Decimal] = mapped_column(
+        Numeric(8, 2), nullable=False, default=Decimal("0"), server_default="0"
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_development_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    centroid_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
+    entity_anchors: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
+    is_pinned_spotlight: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    pinned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    is_force_retired: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    is_manual_title: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    is_manual_summary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    current_revision_no: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class NewsCluster(Base):
     """Clustered bilingual news event with deterministic Trust Score and provenance."""
 
@@ -374,6 +495,7 @@ class NewsCluster(Base):
             "content_type IN ('news','opinion','editorial','feature','analysis')",
             name="ck_news_clusters_content_type",
         ),
+        Index("ix_news_clusters_developing_event_id", "developing_event_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -383,6 +505,14 @@ class NewsCluster(Base):
         UUID(as_uuid=True),
         ForeignKey("news_clusters.id", ondelete="SET NULL"),
         nullable=True,
+    )
+    developing_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("developing_events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    event_membership_locked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
     )
     district_id: Mapped[str | None] = mapped_column(
         String(6), ForeignKey("districts.id"), nullable=True
@@ -599,7 +729,8 @@ class RealtimeOutbox(Base):
     __table_args__ = (
         CheckConstraint(
             "event_type IN ('cluster_upserted','national_cluster_upserted',"
-            "'cluster_removed','alert_upserted','alert_expired')",
+            "'cluster_removed','alert_upserted','alert_expired',"
+            "'developing_event_upserted','developing_event_retired')",
             name="ck_realtime_outbox_event_type",
         ),
     )
