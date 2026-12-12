@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import instructor
+import litellm
 import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.pipeline import llm_profiles, llm_utils, pair_verifier
+from app.pipeline import llm_profiles, llm_utils, pair_verifier, summarizer
+from app.pipeline.alerts import normalizer as alert_normalizer
 
 
 @pytest.fixture(autouse=True)
@@ -181,3 +186,286 @@ def test_strip_json_markdown_fences() -> None:
     assert llm_utils.strip_json_markdown_fences('{"a": 1}') == '{"a": 1}'
     assert llm_utils.strip_json_markdown_fences('```json\n{"a": 1}\n```') == '{"a": 1}'
     assert llm_utils.strip_json_markdown_fences('  ```\n{"a": 1}\n```  ') == '{"a": 1}'
+
+
+def _make_two_outlet_articles() -> list[tuple[Any, Any]]:
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    outlet_a = SimpleNamespace(id="outlet-a", name_en="Prothom Alo", name_bn="প্রথম আলো", tier=1)
+    outlet_b = SimpleNamespace(
+        id="outlet-b", name_en="The Daily Star", name_bn="ডেইলি স্টার", tier=1
+    )
+    art_a = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="outlet-a",
+        url="https://example.org/a",
+        title="Dhaka traffic slowed near Motijheel",
+        body="Traffic slowed near Motijheel after morning rain.",
+        language="en",
+        published_time=now,
+        is_wire_duplicate=False,
+        minhash_sig=None,
+        update_count=0,
+    )
+    art_b = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="outlet-b",
+        url="https://example.org/b",
+        title="Rain slows Motijheel traffic",
+        body="Morning rain slowed Motijheel traffic today.",
+        language="en",
+        published_time=now,
+        is_wire_duplicate=False,
+        minhash_sig=None,
+        update_count=0,
+    )
+    return [(art_a, outlet_a), (art_b, outlet_b)]
+
+
+def _dummy_usage_resp(content: str = "{}") -> SimpleNamespace:
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=40),
+    )
+
+
+async def test_summarizer_proxy_passes_api_base_json_mode_and_no_daily_park(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(summarizer.settings, "LLM_API_BASE", "http://127.0.0.1:3010/v1")
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(summarizer.settings, "LLM_SUMMARIZER_MODEL", "")
+    monkeypatch.setattr(summarizer.settings, "LLM_INSTRUCTOR_MODE", "auto")
+    monkeypatch.setattr(summarizer.settings, "LLM_API_KEY", "freellmapi-test")
+
+    exhausted_persisted: list[dict[str, Any]] = []
+    usage_recorded: list[dict[str, Any]] = []
+    model_usage_persisted: list[dict[str, Any]] = []
+
+    async def _fake_persist_exhausted(_session: Any, **kw: Any) -> None:
+        exhausted_persisted.append(kw)
+
+    async def _fake_record_llm(_session: Any, **kw: Any) -> None:
+        usage_recorded.append(kw)
+
+    async def _fake_persist_usage(_session: Any, **kw: Any) -> None:
+        model_usage_persisted.append(kw)
+
+    monkeypatch.setattr(summarizer, "persist_model_exhausted_safe", _fake_persist_exhausted)
+    monkeypatch.setattr(summarizer, "record_llm_usage", _fake_record_llm)
+    monkeypatch.setattr(summarizer, "persist_model_usage_safe", _fake_persist_usage)
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    from_litellm_modes: list[Any] = []
+    calls: list[dict[str, Any]] = []
+    should_fail = [False]
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        calls.append(dict(kwargs))
+        if should_fail[0]:
+            raise RuntimeError("429 GenerateRequestsPerDay quota exceeded")
+        parsed = summarizer._LlmClusterSummary(
+            headline_en="Dhaka rain slows traffic",
+            headline_bn="ঢাকায় বৃষ্টিতে যানজট",
+            summary_en="Rain slowed Motijheel traffic [Prothom Alo].",
+            summary_bn="সকালের বৃষ্টিতে মতিঝিলে যানজট হয়েছে [প্রথম আলো]।",
+            what_changed_en="Initial report.",
+            what_changed_bn="প্রাথমিক প্রতিবেদন।",
+            claims=[],
+        )
+        return parsed, _dummy_usage_resp()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create_with_completion=_fake_create_with_completion)
+        )
+    )
+
+    def _fake_from_litellm(_fn: Any, **kwargs: Any) -> Any:
+        from_litellm_modes.append(kwargs.get("mode"))
+        return fake_client
+
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", _fake_from_litellm)
+
+    res = await summarizer._call_llm_summarizer(
+        object(),  # type: ignore[arg-type]
+        _make_two_outlet_articles(),
+    )
+    assert res is not None
+    assert res.used_llm is True
+    assert from_litellm_modes == [instructor.Mode.JSON]
+    assert calls[0]["model"] == "openai/auto:bangla"
+    assert calls[0]["api_base"] == "http://127.0.0.1:3010/v1"
+    assert calls[0]["timeout"] >= 45.0
+
+    should_fail[0] = True
+    res_fail = await summarizer._call_llm_summarizer(
+        object(),  # type: ignore[arg-type]
+        _make_two_outlet_articles(),
+    )
+    assert res_fail is None
+    assert llm_utils.is_model_daily_exhausted("openai/auto:bangla") is False
+    assert llm_utils.is_model_in_cooldown("openai/auto:bangla") is True
+    assert exhausted_persisted == []
+
+
+async def test_pair_verifier_proxy_uses_verifier_override_and_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pair_verifier.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_BASE", "http://127.0.0.1:3010/v1")
+    monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_VERIFIER_MODEL", "auto:fast")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_INSTRUCTOR_MODE", "auto")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_KEY", "freellmapi-test")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_VERIFIER", "hybrid")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_LLM_ENABLED", True)
+
+    from_litellm_modes: list[Any] = []
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        calls.append(dict(kwargs))
+        return pair_verifier._LlmPairDecisionOutput(decision="same_event"), _dummy_usage_resp()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create_with_completion=_fake_create_with_completion)
+        )
+    )
+    monkeypatch.setattr(
+        pair_verifier.instructor,
+        "from_litellm",
+        lambda _fn, **kw: from_litellm_modes.append(kw.get("mode")) or fake_client,
+    )
+    monkeypatch.setattr(pair_verifier.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    t = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+    ctx = pair_verifier.PairContext(
+        title_a="Flood relief distributed in Dhaka",
+        body_a="Relief teams arrived in Dhaka neighborhoods.",
+        lang_a="en",
+        pub_a=t,
+        district_a="BD3026",
+        title_b="Emergency shelter opened in Dhaka",
+        body_b="Volunteers assisted families in Dhaka.",
+        lang_b="en",
+        pub_b=t,
+        district_b="BD3026",
+        cos_title=0.72,
+        cos_body=0.75,
+        sem_score=0.76,
+    )
+    decision = await pair_verifier.HybridLlmPairVerifier().verify(None, ctx)
+    assert decision == "same_event"
+    assert from_litellm_modes == [instructor.Mode.JSON]
+    assert calls[0]["model"] == "openai/auto:fast"
+    assert calls[0]["api_base"] == "http://127.0.0.1:3010/v1"
+
+
+async def test_alert_single_proxy_passes_api_base_and_parses_fenced_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_BASE", "http://127.0.0.1:3010/v1")
+    monkeypatch.setattr(alert_normalizer.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_ALERT_MODEL", "")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "freellmapi-test")
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_acompletion(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return _dummy_usage_resp('```json\n{"headline":"শিরোনাম","summary":"সারাংশ","instruction":null}\n```')
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0)
+    monkeypatch.setattr(alert_normalizer, "record_llm_usage", _noop)
+    monkeypatch.setattr(alert_normalizer, "persist_model_usage_safe", _noop)
+
+    payload = {
+        "headline_en": "Heavy rain alert",
+        "headline_bn": "Heavy rain alert",
+        "summary_en": "Expect heavy rain.",
+        "summary_bn": "Expect heavy rain.",
+        "instruction_en": None,
+        "instruction_bn": None,
+    }
+    out = await alert_normalizer.maybe_translate_alert_payload(
+        object(),  # type: ignore[arg-type]
+        payload,
+        source_language="en",
+    )
+    assert calls[0]["model"] == "openai/auto:bangla"
+    assert calls[0]["api_base"] == "http://127.0.0.1:3010/v1"
+    assert out["headline_bn"] == "শিরোনাম"
+    assert out["summary_bn"] == "সারাংশ"
+
+
+async def test_alert_batch_proxy_uses_alert_override_and_json_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_BASE", "http://127.0.0.1:3010/v1")
+    monkeypatch.setattr(alert_normalizer.settings, "CLOUD_LLM_MODEL", "auto:fast")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_ALERT_MODEL", "auto:bangla")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_INSTRUCTOR_MODE", "auto")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "freellmapi-test")
+
+    from_litellm_modes: list[Any] = []
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        calls.append(dict(kwargs))
+        parsed = alert_normalizer._TranslatedAlertBatch(
+            items=[
+                alert_normalizer._TranslatedAlertItem(
+                    id="0",
+                    headline="শিরোনাম ১",
+                    summary="সারাংশ ১",
+                    instruction=None,
+                )
+            ]
+        )
+        return parsed, _dummy_usage_resp()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create_with_completion=_fake_create_with_completion)
+        )
+    )
+    monkeypatch.setattr(
+        instructor,
+        "from_litellm",
+        lambda _fn, **kw: from_litellm_modes.append(kw.get("mode")) or fake_client,
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0)
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(alert_normalizer, "record_llm_usage", _noop)
+    monkeypatch.setattr(alert_normalizer, "persist_model_usage_safe", _noop)
+
+    payloads = [
+        {
+            "headline_en": "Storm warning",
+            "headline_bn": "Storm warning",
+            "summary_en": "Stay indoors.",
+            "summary_bn": "Stay indoors.",
+            "instruction_en": None,
+            "instruction_bn": None,
+        }
+    ]
+    out = await alert_normalizer.maybe_translate_alert_batch(
+        object(),  # type: ignore[arg-type]
+        payloads,
+        source_language="en",
+    )
+    assert from_litellm_modes == [instructor.Mode.JSON]
+    assert calls[0]["model"] == "openai/auto:bangla"
+    assert calls[0]["api_base"] == "http://127.0.0.1:3010/v1"
+    assert out[0]["headline_bn"] == "শিরোনাম ১"

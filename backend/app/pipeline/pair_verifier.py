@@ -21,6 +21,7 @@ from app.db.repositories import get_today_llm_spend_usd, record_llm_usage
 from app.pipeline.llm_profiles import get_llm_profile, get_model_spec, is_gemma4_model
 from app.pipeline.llm_utils import (
     acquire_model_slot,
+    build_instructor_client,
     build_llm_request_kwargs,
     estimate_messages_tokens,
     get_model_daily_exhausted_until,
@@ -28,6 +29,7 @@ from app.pipeline.llm_utils import (
     persist_model_usage_safe,
     record_model_error,
     record_model_success,
+    resolve_instructor_mode,
     select_candidates_for_task,
 )
 
@@ -894,7 +896,11 @@ class HybridLlmPairVerifier:
             {"role": "user", "content": prompt},
         ]
         estimated_tokens = estimate_messages_tokens(messages)
-        profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+        profile = get_llm_profile(
+            settings.LLM_PROFILE,
+            settings.CLOUD_LLM_MODEL,
+            task_models=settings.llm_task_models,
+        )
         candidate_models = select_candidates_for_task(
             "pair_verifier",
             profile=profile,
@@ -912,8 +918,12 @@ class HybridLlmPairVerifier:
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
                 return rule_decision
 
-        client = instructor.from_litellm(litellm.acompletion)
-        api_base = getattr(settings, "LLM_API_BASE", None)
+        client = build_instructor_client(
+            instructor,
+            litellm.acompletion,
+            mode_name=resolve_instructor_mode(settings.LLM_INSTRUCTOR_MODE, profile),
+        )
+        api_base = settings.effective_llm_api_base
         parsed: _LlmPairDecisionOutput | None = None
         raw_completion: Any = None
         last_exc: Exception | None = None
@@ -937,8 +947,6 @@ class HybridLlmPairVerifier:
                 continue
 
             extra: dict[str, Any] = {"response_model": _LlmPairDecisionOutput}
-            if api_base:
-                extra["api_base"] = api_base
 
             llm_kwargs = build_llm_request_kwargs(
                 candidate_model,
@@ -948,6 +956,7 @@ class HybridLlmPairVerifier:
                 default_timeout=12,
                 temperature=0.0,
                 max_tokens=40,
+                api_base=api_base,
                 extra=extra,
             )
 
@@ -963,8 +972,13 @@ class HybridLlmPairVerifier:
                 break
             except Exception as exc:
                 last_exc = exc
-                classified = record_model_error(candidate_model, exc, spec=spec)
-                if classified.kind == "daily_quota":
+                classified = record_model_error(
+                    candidate_model,
+                    exc,
+                    spec=spec,
+                    allow_daily_parking=profile.allow_daily_parking,
+                )
+                if profile.allow_daily_parking and classified.kind == "daily_quota":
                     until_utc = get_model_daily_exhausted_until(candidate_model)
                     if until_utc is not None:
                         await persist_model_exhausted_safe(

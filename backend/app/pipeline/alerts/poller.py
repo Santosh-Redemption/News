@@ -387,7 +387,9 @@ async def _prepare_source_items_for_upsert(
     llm_enabled = bool(settings.LLM_API_KEY.strip())
     effective_backfill_cap = (
         get_llm_profile(
-            settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL
+            settings.LLM_PROFILE,
+            settings.CLOUD_LLM_MODEL,
+            task_models=settings.llm_task_models,
         ).alert_backfill_cap_per_source
         if max_backfill_translations is None
         else max_backfill_translations

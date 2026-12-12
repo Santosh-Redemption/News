@@ -42,6 +42,7 @@ from app.pipeline.ingest import minhash_from_bytes
 from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
     acquire_model_slot,
+    build_instructor_client,
     build_llm_request_kwargs,
     estimate_messages_tokens,
     get_model_daily_exhausted_until,
@@ -49,6 +50,7 @@ from app.pipeline.llm_utils import (
     persist_model_usage_safe,
     record_model_error,
     record_model_success,
+    resolve_instructor_mode,
     select_candidates_for_task,
 )
 from app.pipeline.pair_verifier import extract_significant_numbers
@@ -604,7 +606,11 @@ async def _call_llm_summarizer(
         {"role": "user", "content": prompt},
     ]
     estimated_tokens = estimate_messages_tokens(messages)
-    profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+    profile = get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
     candidate_models = select_candidates_for_task(
         "summarizer",
         profile=profile,
@@ -631,7 +637,12 @@ async def _call_llm_summarizer(
             )
             return None
 
-    client = instructor.from_litellm(litellm.acompletion)
+    client = build_instructor_client(
+        instructor,
+        litellm.acompletion,
+        mode_name=resolve_instructor_mode(settings.LLM_INSTRUCTOR_MODE, profile),
+    )
+    api_base = settings.effective_llm_api_base
     parsed: _LlmClusterSummary | None = None
     raw_completion: Any = None
     last_exc: Exception | None = None
@@ -653,6 +664,7 @@ async def _call_llm_summarizer(
             messages=messages,
             default_timeout=12,
             temperature=0.1,
+            api_base=api_base,
             extra={"response_model": _LlmClusterSummary},
         )
         try:
@@ -661,8 +673,13 @@ async def _call_llm_summarizer(
             )
         except Exception as exc:
             last_exc = exc
-            classified = record_model_error(candidate_model, exc, spec=spec)
-            if classified.kind == "daily_quota":
+            classified = record_model_error(
+                candidate_model,
+                exc,
+                spec=spec,
+                allow_daily_parking=profile.allow_daily_parking,
+            )
+            if profile.allow_daily_parking and classified.kind == "daily_quota":
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     await persist_model_exhausted_safe(

@@ -27,6 +27,7 @@ from app.pipeline.geocoder import GeoGazetteer
 from app.pipeline.llm_profiles import ModelSpec, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
     acquire_model_slot,
+    build_instructor_client,
     build_llm_request_kwargs,
     estimate_messages_tokens,
     get_model_daily_exhausted_until,
@@ -34,7 +35,9 @@ from app.pipeline.llm_utils import (
     persist_model_usage_safe,
     record_model_error,
     record_model_success,
+    resolve_instructor_mode,
     select_candidates_for_task,
+    strip_json_markdown_fences,
 )
 from app.pipeline.normalize import normalize_bangla
 from app.worker_telemetry import LlmCallEvent, emit
@@ -567,7 +570,11 @@ async def maybe_translate_alert_payload(
             {"role": "user", "content": json.dumps(prompt_obj, ensure_ascii=False)},
         ]
         estimated_tokens = estimate_messages_tokens(messages)
-        profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+        profile = get_llm_profile(
+            settings.LLM_PROFILE,
+            settings.CLOUD_LLM_MODEL,
+            task_models=settings.llm_task_models,
+        )
         candidate_models = select_candidates_for_task(
             "alert_single",
             profile=profile,
@@ -584,6 +591,7 @@ async def maybe_translate_alert_payload(
         import litellm
 
         litellm.drop_params = True
+        api_base = settings.effective_llm_api_base
 
         resp: Any = None
         parsed: dict[str, Any] | None = None
@@ -605,12 +613,13 @@ async def maybe_translate_alert_payload(
                 messages=messages,
                 default_timeout=12,
                 temperature=0.1,
+                api_base=api_base,
                 extra={"response_format": {"type": "json_object"}},
             )
             try:
                 candidate_resp = await litellm.acompletion(**llm_kwargs)
                 content = candidate_resp.choices[0].message.content  # type: ignore[union-attr]
-                candidate_parsed = json.loads(str(content))
+                candidate_parsed = json.loads(strip_json_markdown_fences(str(content)))
                 if not isinstance(candidate_parsed, dict):
                     raise ValueError("Alert translation response JSON must be an object")
                 resp = candidate_resp
@@ -619,8 +628,13 @@ async def maybe_translate_alert_payload(
                 break
             except Exception as exc:
                 last_exc = exc
-                classified = record_model_error(candidate_model, exc, spec=spec)
-                if classified.kind == "daily_quota":
+                classified = record_model_error(
+                    candidate_model,
+                    exc,
+                    spec=spec,
+                    allow_daily_parking=profile.allow_daily_parking,
+                )
+                if profile.allow_daily_parking and classified.kind == "daily_quota":
                     until_utc = get_model_daily_exhausted_until(candidate_model)
                     if until_utc is not None:
                         await persist_model_exhausted_safe(
@@ -718,7 +732,11 @@ async def maybe_translate_alert_batch(
     if not grouped:
         return payloads
 
-    profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+    profile = get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
     initial_candidates = select_candidates_for_task("alert_batch", profile=profile)
     if not initial_candidates:
         return payloads
@@ -739,7 +757,12 @@ async def maybe_translate_alert_batch(
     import litellm
 
     litellm.drop_params = True
-    client = instructor.from_litellm(litellm.acompletion)
+    client = build_instructor_client(
+        instructor,
+        litellm.acompletion,
+        mode_name=resolve_instructor_mode(settings.LLM_INSTRUCTOR_MODE, profile),
+    )
+    api_base = settings.effective_llm_api_base
 
     async def _call_candidate_on_chunk(
         candidate_model: str,
@@ -768,6 +791,7 @@ async def maybe_translate_alert_batch(
             messages=messages,
             default_timeout=timeout,
             temperature=0.1,
+            api_base=api_base,
             extra={"response_model": _TranslatedAlertBatch},
         )
         try:
@@ -776,8 +800,13 @@ async def maybe_translate_alert_batch(
                 timeout=float(llm_kwargs["timeout"]) + 2.0,
             )
         except Exception as exc:
-            classified = record_model_error(candidate_model, exc, spec=spec)
-            if classified.kind == "daily_quota":
+            classified = record_model_error(
+                candidate_model,
+                exc,
+                spec=spec,
+                allow_daily_parking=profile.allow_daily_parking,
+            )
+            if profile.allow_daily_parking and classified.kind == "daily_quota":
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     await persist_model_exhausted_safe(
