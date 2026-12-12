@@ -25,6 +25,7 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
       PORT: 3001
       FREELLMAPI_HOST_BIND: 127.0.0.1
       ENCRYPTION_KEY: "${FREELLMAPI_ENCRYPTION_KEY:-}"
