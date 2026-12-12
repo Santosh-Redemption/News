@@ -24,6 +24,22 @@ OutletTier = Literal[1, 2, 3]
 LanguageCode = Literal["bn", "en"]
 NewsSearchSort = Literal["relevance", "recent"]
 NewsSearchRetrievalMode = Literal["lexical_hybrid", "dense_hybrid", "lexical_fallback"]
+DevelopingEventStatus = Literal["developing", "monitoring", "resolved", "archived"]
+DevelopingEventTier = Literal["crisis", "trending"]
+AlertCategory = Literal[
+    "weather_cyclone",
+    "flood",
+    "earthquake",
+    "agriculture",
+    "health",
+    "cyber",
+    "power",
+    "transport",
+    "fact_check",
+    "unrest",
+    "law_enforcement",
+    "multi_hazard",
+]
 
 LngLat = tuple[float, float]
 
@@ -277,3 +293,96 @@ class NewsSearchResponse(BaseModel):
     retrieval_mode: NewsSearchRetrievalMode
     total_count: int
     items: list[NewsSearchItem]
+
+
+class DevelopingEventStepPreview(BaseModel):
+    """Compact step preview embedded in DevelopingEventSummary.recent_steps (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cluster_id: str
+    step_no: int
+    day_number: int
+    bst_date: str
+    headline_en: str
+    headline_bn: str
+    location_precision: LocationPrecision
+    district_name_en: str | None = None
+    district_name_bn: str | None = None
+    original_sources_count: int
+    trust_score: float
+
+
+class DevelopingEventSummary(BaseModel):
+    """Summary dossier for an active or archived Developing Event (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    status: DevelopingEventStatus
+    sensitivity_tier: DevelopingEventTier
+    is_pinned_spotlight: bool
+    primary_category: NewsCategory
+    alert_category: AlertCategory | None = None
+    title_en: str
+    title_bn: str
+    situation_summary_en: str
+    situation_summary_bn: str
+    primary_district_id: str | None = None
+    primary_district_name_en: str | None = None
+    primary_district_name_bn: str | None = None
+    affected_district_ids: list[str]
+    cluster_count: int
+    distinct_bst_days: int
+    unique_original_sources_count: int
+    source_tier_breakdown: SourceTierBreakdown
+    max_trust_score: float
+    spotlight_score: float
+    started_at: str
+    started_at_epoch: int
+    last_development_at: str
+    last_development_at_epoch: int
+    recent_steps: list[DevelopingEventStepPreview]
+    sources: list[ArticleSource]
+    portal_url: str
+
+
+class DevelopingEventListResponse(BaseModel):
+    """Response envelope for GET /api/v1/news/events (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: Literal["Asia/Dhaka"] = "Asia/Dhaka"
+    generated_at: str
+    spotlight_event: DevelopingEventSummary | None = None
+    other_active_events: list[DevelopingEventSummary]
+    recent_events: list[DevelopingEventSummary]
+
+
+class DevelopingEventDevelopmentItem(BaseModel):
+    """Single chronological cluster step in DevelopingEventDetail.developments (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_no: int
+    day_number: int
+    bst_date: str
+    cluster: NewsPinDetail
+
+
+class DevelopingEventDetail(DevelopingEventSummary):
+    """Full chronological progression for GET /api/v1/news/events/{id} (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fact_attributions: list[FactAttribution]
+    developments: list[DevelopingEventDevelopmentItem]
+
+
+class DevelopingEventRetiredPayload(BaseModel):
+    """SSE payload for developing_event_retired events (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    status: Literal["resolved", "archived"]

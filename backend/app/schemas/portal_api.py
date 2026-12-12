@@ -3,6 +3,8 @@
 from pydantic import BaseModel, ConfigDict
 
 from app.schemas.map_contract import (
+    DevelopingEventStatus,
+    DevelopingEventTier,
     FactAttribution,
     LanguageCode,
     LocationPrecision,
@@ -91,6 +93,20 @@ class RelatedClusterSummary(BaseModel):
     district_name_bn: str | None = None
 
 
+class RelatedDevelopingEventSummary(BaseModel):
+    """Compact parent Developing Event summary embedded in ClusterTraceResponse (v2.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    status: DevelopingEventStatus
+    sensitivity_tier: DevelopingEventTier
+    title_en: str
+    title_bn: str
+    cluster_count: int
+    distinct_bst_days: int
+
+
 class ClusterTraceResponse(BaseModel):
     """Response model for GET /api/v1/news/clusters/{id}/trace."""
 
@@ -102,6 +118,7 @@ class ClusterTraceResponse(BaseModel):
     all_articles: list[TraceArticleItem]
     parent_cluster: RelatedClusterSummary | None = None
     followup_clusters: list[RelatedClusterSummary]
+    developing_event: RelatedDevelopingEventSummary | None = None
 
 
 class ClusterSearchFilters(BaseModel):
