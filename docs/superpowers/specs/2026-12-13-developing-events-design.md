@@ -1,7 +1,7 @@
 # Multi-Day High-Profile & Sensitive Developing Events — Design Spec
 
 **Date:** 2026-12-13
-**Status:** Draft (Pending Approval)
+**Status:** Approved (2026-12-13 — Implementation scoped to `master_plan` + `News`; Map UI handed off via `master_plan/contracts/news_map/DEVELOPING_EVENTS_MAP_HANDOFF.md`)
 **Work Size:** Project (multi-repo vertical spanning `master_plan/contracts/news_map/` Contract v2.5, `News/backend`, `News/portal`, and `aparajeyo-bangla`)
 
 ---
