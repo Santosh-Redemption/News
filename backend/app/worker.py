@@ -2007,7 +2007,11 @@ async def run_pipeline_once(
             profile_name=settings.LLM_PROFILE,
             api_key=settings.LLM_API_KEY,
         )
-        active_profile = get_llm_profile(settings.LLM_PROFILE, settings.CLOUD_LLM_MODEL)
+        active_profile = get_llm_profile(
+            settings.LLM_PROFILE,
+            settings.CLOUD_LLM_MODEL,
+            task_models=settings.llm_task_models,
+        )
         coalesce_summaries = bool(active_profile.coalesce_summaries_per_tick)
         allow_llm_summary = not coalesce_summaries
         dirty_summary_clusters: dict[UUID, dict[str, Any]] = {}
@@ -2581,9 +2585,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--llm-profile",
-        choices=("free", "paid"),
+        choices=("free", "paid", "proxy"),
         default=None,
-        help="Override LLM_PROFILE ('free' or 'paid') for this worker run.",
+        help="Override LLM_PROFILE ('free', 'paid', or 'proxy') for this worker run.",
     )
     return parser.parse_args(argv)
 

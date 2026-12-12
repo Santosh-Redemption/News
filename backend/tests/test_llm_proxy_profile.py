@@ -11,10 +11,14 @@ import instructor
 import litellm
 import pytest
 from pydantic import ValidationError
+from rich.console import Console
 
+from app import worker
 from app.config import Settings
 from app.pipeline import llm_profiles, llm_utils, pair_verifier, summarizer
 from app.pipeline.alerts import normalizer as alert_normalizer
+from app.worker_telemetry import SummaryCollector
+from app.worker_tui import render_final_summary
 
 
 @pytest.fixture(autouse=True)
@@ -469,3 +473,26 @@ async def test_alert_batch_proxy_uses_alert_override_and_json_mode(
     assert calls[0]["model"] == "openai/auto:bangla"
     assert calls[0]["api_base"] == "http://127.0.0.1:3010/v1"
     assert out[0]["headline_bn"] == "শিরোনাম ১"
+
+
+def test_worker_cli_accepts_proxy_llm_profile() -> None:
+    parsed = worker._parse_args(["--once", "--llm-profile", "proxy"])
+    assert parsed.llm_profile == "proxy"
+
+
+def test_summary_collector_and_renderer_support_proxy_profile() -> None:
+    collector = SummaryCollector(
+        mode="once",
+        daily_budget_usd=2.0,
+        log_file=None,
+        llm_profile="proxy",
+    )
+    summary = collector.build_summary()
+    assert summary.llm_profile == "proxy"
+    assert summary.llm_quota_summary == ""
+
+    rec_console = Console(record=True, width=120)
+    render_final_summary(summary, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "profile=proxy" in rendered
+    assert "Quota" not in rendered
