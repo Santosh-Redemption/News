@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import instructor
 import pytest
 from pydantic import ValidationError
 
@@ -93,3 +96,88 @@ def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
     fallback_spec = llm_profiles.get_model_spec("openai/custom-alias", prof)
     assert fallback_spec.timeout_s == 45.0
     assert fallback_spec.alert_max_batch_items == 8
+
+
+def test_record_model_error_proxy_skips_daily_parking() -> None:
+    model = "openai/auto:bangla"
+    classified_429 = llm_utils.record_model_error(
+        model,
+        RuntimeError("429 GenerateRequestsPerDay quota exceeded"),
+        allow_daily_parking=False,
+    )
+    assert classified_429.kind == "daily_quota"
+    assert llm_utils.is_model_daily_exhausted(model) is False
+    assert llm_utils.is_model_in_cooldown(model) is True
+    snapshot = llm_utils.get_cooldown_snapshot()
+    assert 0.0 < snapshot[model] <= 60.5
+
+    llm_utils.reset_model_cooldowns()
+    classified_404 = llm_utils.record_model_error(
+        model,
+        RuntimeError("404 NOT_FOUND"),
+        allow_daily_parking=False,
+    )
+    assert classified_404.kind == "not_found"
+    assert llm_utils.is_model_daily_exhausted(model) is False
+    assert llm_utils.is_model_in_cooldown(model) is True
+
+
+def test_build_llm_request_kwargs_sets_api_base_when_provided() -> None:
+    spec = llm_profiles.get_model_spec(
+        "openai/auto:bangla",
+        llm_profiles.get_llm_profile("proxy", "auto:bangla"),
+    )
+    with_base = llm_utils.build_llm_request_kwargs(
+        "openai/auto:bangla",
+        spec=spec,
+        api_key="freellmapi-test",
+        messages=[{"role": "user", "content": "hi"}],
+        default_timeout=12.0,
+        api_base=" http://127.0.0.1:3010/v1 ",
+    )
+    assert with_base["api_base"] == "http://127.0.0.1:3010/v1"
+
+    without_base = llm_utils.build_llm_request_kwargs(
+        "openai/auto:bangla",
+        spec=spec,
+        api_key="freellmapi-test",
+        messages=[{"role": "user", "content": "hi"}],
+        default_timeout=12.0,
+        api_base="  ",
+    )
+    assert "api_base" not in without_base
+
+
+def test_build_instructor_client_preserves_single_arg_when_mode_none_and_passes_json_on_proxy() -> None:
+    free_prof = llm_profiles.get_llm_profile("free")
+    proxy_prof = llm_profiles.get_llm_profile("proxy")
+    assert llm_utils.resolve_instructor_mode("auto", free_prof) is None
+    assert llm_utils.resolve_instructor_mode("auto", proxy_prof) == "json"
+    assert llm_utils.resolve_instructor_mode("md_json", proxy_prof) == "md_json"
+    assert llm_utils.resolve_instructor_mode("tools", free_prof) == "tools"
+
+    seen_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    class _FakeInstructor:
+        Mode = instructor.Mode
+
+        @staticmethod
+        def from_litellm(fn: Any, **kwargs: Any) -> tuple[Any, dict[str, Any]]:
+            seen_calls.append((fn, kwargs))
+            return (fn, kwargs)
+
+    sentinel_fn = object()
+    # Single-arg compatibility check (matches lambda _fn: fake_client monkeypatches)
+    single_arg_calls: list[Any] = []
+    fake_single = type("S", (), {"from_litellm": staticmethod(lambda _fn: single_arg_calls.append(_fn) or "ok")})
+    assert llm_utils.build_instructor_client(fake_single, sentinel_fn, mode_name=None) == "ok"
+    assert single_arg_calls == [sentinel_fn]
+
+    llm_utils.build_instructor_client(_FakeInstructor, sentinel_fn, mode_name="json")
+    assert seen_calls[-1] == (sentinel_fn, {"mode": instructor.Mode.JSON})
+
+
+def test_strip_json_markdown_fences() -> None:
+    assert llm_utils.strip_json_markdown_fences('{"a": 1}') == '{"a": 1}'
+    assert llm_utils.strip_json_markdown_fences('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert llm_utils.strip_json_markdown_fences('  ```\n{"a": 1}\n```  ') == '{"a": 1}'

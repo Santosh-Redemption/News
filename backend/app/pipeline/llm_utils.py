@@ -651,11 +651,35 @@ def record_model_error(
     exc: Exception,
     *,
     spec: ModelSpec | None = None,
+    allow_daily_parking: bool = True,
 ) -> ClassifiedLlmError:
     """Classify ``exc`` and apply error-aware parking or cooldown policy for ``model``."""
     del spec  # Reserved for future per-model error policy tuning.
     _reconcile_pending_slot(model)
     classified = classify_llm_error(exc)
+
+    if not allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
+        cooldown_s = 60.0
+        _model_consecutive_failures[model] = _model_consecutive_failures.get(model, 0) + 1
+        _model_cooldown_until[model] = max(
+            _model_cooldown_until.get(model, 0.0),
+            time.monotonic() + cooldown_s,
+        )
+        logger.warning(
+            "Proxy LLM model %s hit %s; cooling down %.0fs without daily parking",
+            model,
+            classified.kind,
+            cooldown_s,
+        )
+        emit(
+            LlmCallEvent(
+                caller="llm_utils",
+                model=model,
+                status="cooldown",
+                detail=f"proxy {classified.kind}, {cooldown_s:.0f}s cooldown",
+            )
+        )
+        return classified
 
     if classified.kind == "daily_quota":
         now_utc = datetime.now(UTC)
@@ -959,6 +983,7 @@ def build_llm_request_kwargs(
     default_timeout: float,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    api_base: str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build safe LiteLLM/Instructor request kwargs enforcing per-model parameter rules."""
@@ -971,6 +996,10 @@ def build_llm_request_kwargs(
     kwargs["messages"] = list(messages)
     kwargs["timeout"] = max(default_timeout, spec.timeout_s)
     kwargs["max_retries"] = 0
+    if api_base and "api_base" not in kwargs:
+        cleaned_base = api_base.strip()
+        if cleaned_base:
+            kwargs["api_base"] = cleaned_base
 
     omit_temp = spec.omit_temperature or should_omit_temperature(model)
     if omit_temp:
@@ -990,6 +1019,54 @@ def build_llm_request_kwargs(
         kwargs.pop("thinking", None)
 
     return kwargs
+
+
+_MARKDOWN_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\r?\n?(.*?)\r?\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def strip_json_markdown_fences(raw_text: str) -> str:
+    """Strip an outer markdown code fence (```json ... ```) from LLM JSON output."""
+    text = (raw_text or "").strip()
+    match = _MARKDOWN_JSON_FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def resolve_instructor_mode(
+    configured_mode: str | None,
+    profile: LlmProfile,
+) -> str | None:
+    """Resolve effective Instructor mode name from config override and active profile."""
+    cleaned = (configured_mode or "").strip().lower()
+    if not cleaned or cleaned == "auto":
+        return profile.default_instructor_mode
+    if cleaned in ("tools", "json", "md_json"):
+        return cleaned
+    return profile.default_instructor_mode
+
+
+def build_instructor_client(
+    instructor_module: Any,
+    acompletion_fn: Any,
+    *,
+    mode_name: str | None,
+) -> Any:
+    """Build an Instructor client, passing ``mode=`` only when explicitly selected."""
+    if mode_name is None:
+        return instructor_module.from_litellm(acompletion_fn)
+    mode_map = {
+        "tools": instructor_module.Mode.TOOLS,
+        "json": instructor_module.Mode.JSON,
+        "md_json": instructor_module.Mode.MD_JSON,
+    }
+    mode = mode_map.get(mode_name)
+    if mode is None:
+        return instructor_module.from_litellm(acompletion_fn)
+    return instructor_module.from_litellm(acompletion_fn, mode=mode)
 
 
 def get_quota_snapshot(profile: LlmProfile) -> dict[str, dict[str, Any]]:
