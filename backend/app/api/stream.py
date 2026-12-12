@@ -20,6 +20,9 @@ _HEARTBEAT_INTERVAL_SECONDS = 25.0
 _NEWS_CLUSTER_EVENT_TYPES = frozenset(
     {"cluster_upserted", "national_cluster_upserted", "cluster_removed"}
 )
+_DEVELOPING_EVENT_TYPES = frozenset(
+    {"developing_event_upserted", "developing_event_retired"}
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,7 @@ class ChannelSubscription:
     districts: frozenset[str]
     has_alerts_high: bool
     has_alerts_all: bool
+    has_events_developing: bool = False
 
 
 def parse_last_event_id(raw: str | None) -> int | None:
@@ -57,9 +61,12 @@ def _parse_channels(raw_channels: str) -> ChannelSubscription:
     districts: set[str] = set()
     has_alerts_high = False
     has_alerts_all = False
+    has_events_developing = False
     for tok in tokens:
         if tok == "news:breaking":
             has_breaking = True
+        elif tok == "events:developing":
+            has_events_developing = True
         elif tok.startswith("district:") and len(tok) > len("district:"):
             districts.add(tok.split(":", 1)[1])
         elif tok == "alerts:high":
@@ -77,6 +84,7 @@ def _parse_channels(raw_channels: str) -> ChannelSubscription:
         districts=frozenset(districts),
         has_alerts_high=has_alerts_high,
         has_alerts_all=has_alerts_all,
+        has_events_developing=has_events_developing,
     )
 
 
@@ -105,6 +113,8 @@ def _matches_channel(
         if subs.has_breaking:
             return True
         return district_id is not None and district_id in subs.districts
+    if event_type in _DEVELOPING_EVENT_TYPES:
+        return subs.has_breaking or subs.has_events_developing
     if event_type == "alert_expired":
         return subs.has_alerts_all or subs.has_alerts_high
     if event_type == "alert_upserted":

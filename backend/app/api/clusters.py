@@ -24,7 +24,14 @@ from app.api import (
     today_bst,
 )
 from app.api.search_engine import SearchPreFilter, compute_rrf_scores
-from app.db.models import ClusterRevision, District, NewsArticle, NewsCluster, Outlet
+from app.db.models import (
+    ClusterRevision,
+    DevelopingEvent,
+    District,
+    NewsArticle,
+    NewsCluster,
+    Outlet,
+)
 from app.db.repositories import list_cluster_revisions, resolve_merged_cluster_id
 from app.db.session import get_db
 from app.schemas.map_contract import (
@@ -37,6 +44,7 @@ from app.schemas.portal_api import (
     ClusterRevisionItem,
     ClusterTraceResponse,
     RelatedClusterSummary,
+    RelatedDevelopingEventSummary,
     TraceArticleItem,
     TraceEvidenceQuote,
     TraceFactAttribution,
@@ -468,6 +476,26 @@ async def get_cluster_trace(
         for f_cl, f_dist_en, f_dist_bn in followup_res.all()
     ]
 
+    developing_event: RelatedDevelopingEventSummary | None = None
+    if cluster.developing_event_id is not None:
+        dev_ev = (
+            await session.execute(
+                select(DevelopingEvent).where(
+                    DevelopingEvent.id == cluster.developing_event_id
+                )
+            )
+        ).scalar_one_or_none()
+        if dev_ev is not None:
+            developing_event = RelatedDevelopingEventSummary(
+                id=str(dev_ev.id),
+                status=dev_ev.status,  # type: ignore[arg-type]
+                sensitivity_tier=dev_ev.sensitivity_tier,  # type: ignore[arg-type]
+                title_en=dev_ev.title_en,
+                title_bn=dev_ev.title_bn,
+                cluster_count=int(dev_ev.cluster_count),
+                distinct_bst_days=int(dev_ev.distinct_bst_days),
+            )
+
     trace_payload = ClusterTraceResponse(
         cluster=cluster_detail,
         fact_attributions_detailed=fact_attributions_detailed,
@@ -475,5 +503,6 @@ async def get_cluster_trace(
         all_articles=all_articles,
         parent_cluster=parent_cluster,
         followup_clusters=followup_clusters,
+        developing_event=developing_event,
     )
     return build_etag_json_response(trace_payload, request)

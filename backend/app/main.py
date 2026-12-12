@@ -16,8 +16,10 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import ApiException, SseHub, SseOutboxEvent
+from app.api.admin_events import router as admin_events_router
 from app.api.alerts import router as alerts_router
 from app.api.clusters import router as clusters_router
+from app.api.events import router as events_router
 from app.api.pins import router as pins_router
 from app.api.search import router as search_router
 from app.api.stream import router as stream_router
@@ -108,6 +110,13 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
                         alerts_cache = getattr(app.state, "alerts_overlay_cache", None)
                         if alerts_cache is not None:
                             alerts_cache.clear()
+                    elif event_type in (
+                        "developing_event_upserted",
+                        "developing_event_retired",
+                    ):
+                        dev_cache = getattr(app.state, "developing_events_cache", None)
+                        if dev_cache is not None:
+                            dev_cache.clear()
                     else:
                         _evict_day_slice_cache(app.state.day_slice_cache, affected_dates)
                         search_cache = getattr(app.state, "search_cache", None)
@@ -140,6 +149,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.day_slice_cache = TTLCache(maxsize=256, ttl=60)
     app.state.alerts_overlay_cache = TTLCache(maxsize=128, ttl=60)
     app.state.search_cache = TTLCache(maxsize=256, ttl=60)
+    app.state.developing_events_cache = TTLCache(maxsize=64, ttl=30)
     app.state.sse_hub = SseHub()
     listener_task = asyncio.create_task(_outbox_listener_loop(app))
     try:
@@ -153,7 +163,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Aparajeyo News Intelligence & Map Contract API",
-    version="2.4.0",
+    version="2.5.0",
     lifespan=lifespan,
     telemetry={
         "tracing": False,
@@ -167,7 +177,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
     allow_credentials=True,
-    allow_methods=["GET", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["If-None-Match", "Last-Event-ID", "*"],
     expose_headers=["ETag", "X-Query-Time"],
 )
@@ -224,6 +234,8 @@ async def health_check() -> dict[str, str]:
 
 app.include_router(pins_router)
 app.include_router(alerts_router)
+app.include_router(events_router)
+app.include_router(admin_events_router)
 app.include_router(clusters_router)
 app.include_router(search_router)
 app.include_router(stream_router)

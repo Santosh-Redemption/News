@@ -193,12 +193,23 @@ async def test_portal_cluster_filters_pagination_and_hybrid_search(
     )
 
     # Filter by division + min_trust_score (resilient with or without live clusters)
-    resp_div = await client.get(
-        "/api/v1/news/clusters",
-        params={"division_id": "BD30", "min_trust_score": 90},
-    )
-    assert resp_div.status_code == 200
-    div_items = resp_div.json()["items"]
+    div_items: list[dict] = []
+    div_cursor: str | None = None
+    for _ in range(10):
+        div_params: dict[str, object] = {
+            "division_id": "BD30",
+            "min_trust_score": 90,
+            "limit": 50,
+        }
+        if div_cursor is not None:
+            div_params["cursor"] = div_cursor
+        resp_div = await client.get("/api/v1/news/clusters", params=div_params)
+        assert resp_div.status_code == 200
+        div_page = resp_div.json()
+        div_items.extend(div_page["items"])
+        div_cursor = div_page["next_cursor"]
+        if div_cursor is None:
+            break
     assert all(i["trust_score"] >= 90 for i in div_items)
     assert "c1a7e8f0-4b2d-4c9a-9f1e-000000000001" in [i["id"] for i in div_items]
 
@@ -251,7 +262,9 @@ async def test_etag_304_and_cors_expose_headers(client: httpx.AsyncClient) -> No
         "/api/v1/pins/news/c1a7e8f0-4b2d-4c9a-9f1e-000000000001",
         "/api/v1/news/clusters?precision=National&date=2026-11-26",
         "/api/v1/news/clusters/c1a7e8f0-4b2d-4c9a-9f1e-000000000001/trace",
+        "/api/v1/news/events",
     ]
+    assert app.version == "2.5.0"
     for url in endpoints:
         r1 = await client.get(url, headers={"Origin": "http://localhost:3000"})
         assert r1.status_code == 200
