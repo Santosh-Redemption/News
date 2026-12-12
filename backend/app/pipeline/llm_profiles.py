@@ -252,7 +252,7 @@ def get_llm_profile(
     *,
     task_models: dict[str, str] | None = None,
 ) -> LlmProfile:
-    """Return the immutable ``LlmProfile`` for ``profile_name`` (``free``, ``paid``, or ``proxy``)."""
+    """Return immutable ``LlmProfile`` for ``profile_name`` (``free``, ``paid``, ``proxy``)."""
     normalized = (profile_name or "").strip().lower()
     cleaned_primary = (primary_model or "gemini/gemini-3.5-flash-lite").strip()
 

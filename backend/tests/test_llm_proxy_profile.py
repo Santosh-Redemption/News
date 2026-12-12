@@ -157,7 +157,7 @@ def test_build_llm_request_kwargs_sets_api_base_when_provided() -> None:
     assert "api_base" not in without_base
 
 
-def test_build_instructor_client_preserves_single_arg_when_mode_none_and_passes_json_on_proxy() -> None:
+def test_build_instructor_client_single_arg_when_mode_none_and_json_on_proxy() -> None:
     free_prof = llm_profiles.get_llm_profile("free")
     proxy_prof = llm_profiles.get_llm_profile("proxy")
     assert llm_utils.resolve_instructor_mode("auto", free_prof) is None
@@ -178,7 +178,11 @@ def test_build_instructor_client_preserves_single_arg_when_mode_none_and_passes_
     sentinel_fn = object()
     # Single-arg compatibility check (matches lambda _fn: fake_client monkeypatches)
     single_arg_calls: list[Any] = []
-    fake_single = type("S", (), {"from_litellm": staticmethod(lambda _fn: single_arg_calls.append(_fn) or "ok")})
+    fake_single = type(
+        "S",
+        (),
+        {"from_litellm": staticmethod(lambda _fn: single_arg_calls.append(_fn) or "ok")},
+    )
     assert llm_utils.build_instructor_client(fake_single, sentinel_fn, mode_name=None) == "ok"
     assert single_arg_calls == [sentinel_fn]
 
@@ -380,7 +384,10 @@ async def test_alert_single_proxy_passes_api_base_and_parses_fenced_json(
 
     async def _fake_acompletion(**kwargs: Any) -> Any:
         calls.append(dict(kwargs))
-        return _dummy_usage_resp('```json\n{"headline":"শিরোনাম","summary":"সারাংশ","instruction":null}\n```')
+        fenced = (
+            '```json\n{"headline":"শিরোনাম","summary":"সারাংশ","instruction":null}\n```'
+        )
+        return _dummy_usage_resp(fenced)
 
     async def _noop(*_args: Any, **_kwargs: Any) -> None:
         return None
