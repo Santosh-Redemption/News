@@ -6,11 +6,11 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import Alert, AlertSource, NewsCluster
+from app.db.models import Alert, AlertSource, DevelopingEvent, NewsCluster
 from app.db.repositories import insert_outbox_event, upsert_alert
 from app.pipeline.normalize import normalize_bangla
 
@@ -205,6 +205,168 @@ def _map_alert_precision(cluster_precision: str, district_id: str | None) -> str
     return "District-wide"
 
 
+def _resolve_alert_geography(
+    cluster: NewsCluster,
+    lon: float | None,
+    lat: float | None,
+    *,
+    extra_district_ids: list[str] | None = None,
+) -> tuple[str, str | None, list[str], list[float] | None, str | None]:
+    """Compute alert precision, primary/affected districts, and geometry."""
+    precision = _map_alert_precision(cluster.location_precision, cluster.district_id)
+    if precision == "National":
+        affected_ids = list(
+            dict.fromkeys(
+                d
+                for d in [*(extra_district_ids or []), *(cluster.mentioned_district_ids or [])]
+                if d
+            )
+        )
+        return (precision, None, affected_ids, None, None)
+
+    affected_ids = list(
+        dict.fromkeys(
+            d
+            for d in [
+                cluster.district_id,
+                *(extra_district_ids or []),
+                *(cluster.mentioned_district_ids or []),
+            ]
+            if d
+        )
+    )
+    if lon is not None and lat is not None:
+        coords: list[float] | None = [float(lon), float(lat)]
+        geom_wkt: str | None = f"SRID=4326;POINT({coords[0]} {coords[1]})"
+    else:
+        coords = None
+        geom_wkt = None
+    return (precision, cluster.district_id, affected_ids, coords, geom_wkt)
+
+
+async def _upsert_and_emit_incident_alert(
+    session: AsyncSession,
+    *,
+    source_id: str,
+    external_id: str,
+    payload: dict[str, Any],
+    coords: list[float] | None,
+    stats: dict[str, int],
+) -> None:
+    """Upsert an incident alert and emit alert_upserted / alert_expired on material change."""
+    existing_was_active = (
+        await session.execute(
+            select(Alert.is_active).where(
+                Alert.source_id == source_id,
+                Alert.external_id == external_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    alert, changed = await upsert_alert(session, payload)
+    stats["upserted_alerts"] += 1
+    if not changed:
+        return
+
+    stats["changed_alerts"] += 1
+    if alert.is_active:
+        await insert_outbox_event(
+            session,
+            event_type="alert_upserted",
+            district_id=alert.primary_district_id,
+            affected_dates=_compute_affected_dates(alert.issued_at),
+            payload={
+                "id": str(alert.id),
+                "source_id": alert.source_id,
+                "external_id": alert.external_id,
+                "alert_category": alert.alert_category,
+                "severity": alert.severity,
+                "urgency": alert.urgency,
+                "certainty": alert.certainty,
+                "is_high_priority": bool(alert.is_high_priority),
+                "headline_en": alert.headline_en,
+                "headline_bn": alert.headline_bn,
+                "summary_en": alert.summary_en,
+                "summary_bn": alert.summary_bn,
+                "instruction_en": alert.instruction_en,
+                "instruction_bn": alert.instruction_bn,
+                "source_url": alert.source_url,
+                "district_id": alert.primary_district_id,
+                "affected_district_ids": list(alert.affected_district_ids or []),
+                "location_precision": alert.location_precision,
+                "coordinates": coords,
+                "issued_at": _to_bst_iso(alert.issued_at),
+                "expires_at": _to_bst_iso(alert.expires_at) if alert.expires_at else None,
+                "is_active": bool(alert.is_active),
+            },
+        )
+    elif existing_was_active is True:
+        stats["expired_alerts"] += 1
+        await insert_outbox_event(
+            session,
+            event_type="alert_expired",
+            district_id=alert.primary_district_id,
+            affected_dates=_compute_affected_dates(alert.issued_at, alert.expires_at),
+            payload={
+                "id": str(alert.id),
+                "source_id": alert.source_id,
+                "alert_category": alert.alert_category,
+                "severity": alert.severity,
+                "is_high_priority": bool(alert.is_high_priority),
+                "district_id": alert.primary_district_id,
+            },
+        )
+
+
+async def _retire_superseded_cluster_alerts(
+    session: AsyncSession,
+    *,
+    source_id: str,
+    event_id: Any,
+    now_utc: datetime,
+    stats: dict[str, int],
+) -> None:
+    """Expire any active cluster:<id> alerts belonging to clusters inside a DevelopingEvent."""
+    member_ids = (
+        await session.execute(
+            select(NewsCluster.id).where(NewsCluster.developing_event_id == event_id)
+        )
+    ).scalars().all()
+    if not member_ids:
+        return
+    superseded_ext_ids = [f"cluster:{cid}" for cid in member_ids]
+    stale_alerts = (
+        await session.execute(
+            select(Alert).where(
+                Alert.source_id == source_id,
+                Alert.external_id.in_(superseded_ext_ids),
+                Alert.is_active.is_(True),
+            )
+        )
+    ).scalars().all()
+    for stale in stale_alerts:
+        stale.is_active = False
+        stale.expires_at = now_utc
+        stale.updated_at = now_utc
+        await session.flush()
+        stats["expired_alerts"] += 1
+        stats["changed_alerts"] += 1
+        await insert_outbox_event(
+            session,
+            event_type="alert_expired",
+            district_id=stale.primary_district_id,
+            affected_dates=_compute_affected_dates(stale.issued_at, stale.expires_at),
+            payload={
+                "id": str(stale.id),
+                "source_id": stale.source_id,
+                "alert_category": stale.alert_category,
+                "severity": stale.severity,
+                "is_high_priority": bool(stale.is_high_priority),
+                "district_id": stale.primary_district_id,
+            },
+        )
+
+
 async def extract_news_incident_alerts(
     session: AsyncSession,
     *,
@@ -229,10 +391,18 @@ async def extract_news_incident_alerts(
             NewsCluster,
             func.ST_X(NewsCluster.geom),
             func.ST_Y(NewsCluster.geom),
+            DevelopingEvent,
+        )
+        .outerjoin(
+            DevelopingEvent,
+            NewsCluster.developing_event_id == DevelopingEvent.id,
         )
         .where(
             NewsCluster.content_type == "news",
-            NewsCluster.parent_cluster_id.is_(None),
+            or_(
+                NewsCluster.parent_cluster_id.is_(None),
+                NewsCluster.developing_event_id.is_not(None),
+            ),
             NewsCluster.is_seeded_mock.is_(False),
             NewsCluster.event_time >= cutoff_utc,
             NewsCluster.trust_score >= min_trust_score,
@@ -242,8 +412,15 @@ async def extract_news_incident_alerts(
     )
     rows = (await session.execute(stmt)).all()
     portal_base = settings.NEWS_PORTAL_BASE_URL.rstrip("/")
+    seen_event_ids: set[Any] = set()
 
-    for cluster, lon, lat in rows:
+    for cluster, lon, lat, event in rows:
+        if event is not None:
+            if event.status not in ("developing", "monitoring") or event.is_force_retired:
+                continue
+            if event.id in seen_event_ids:
+                continue
+
         trust_val = float(cluster.trust_score)
         classified = classify_news_incident_alert(
             cluster.headline_en,
@@ -260,31 +437,6 @@ async def extract_news_incident_alerts(
             continue
 
         alert_category, severity, urgency, certainty = classified
-        precision = _map_alert_precision(cluster.location_precision, cluster.district_id)
-
-        if precision == "National":
-            primary_district_id = None
-            affected_ids = list(
-                dict.fromkeys(d for d in (cluster.mentioned_district_ids or []) if d)
-            )
-            coords: list[float] | None = None
-            geom_wkt: str | None = None
-        else:
-            primary_district_id = cluster.district_id
-            affected_ids = list(
-                dict.fromkeys(
-                    d
-                    for d in [cluster.district_id, *(cluster.mentioned_district_ids or [])]
-                    if d
-                )
-            )
-            if lon is not None and lat is not None:
-                coords = [float(lon), float(lat)]
-                geom_wkt = f"SRID=4326;POINT({coords[0]} {coords[1]})"
-            else:
-                coords = None
-                geom_wkt = None
-
         issued_utc = (
             cluster.event_time.astimezone(UTC)
             if cluster.event_time.tzinfo
@@ -293,18 +445,70 @@ async def extract_news_incident_alerts(
         expires_utc = issued_utc + timedelta(hours=expiry_hours)
         is_active = expires_utc > now_utc
         is_high_priority = severity in ("extreme", "severe") or trust_val >= 55.0
-        external_id = f"cluster:{cluster.id}"
 
-        existing_was_active = (
-            await session.execute(
-                select(Alert.is_active).where(
-                    Alert.source_id == source_id,
-                    Alert.external_id == external_id,
+        if event is not None:
+            seen_event_ids.add(event.id)
+            precision, primary_district_id, affected_ids, coords, geom_wkt = (
+                _resolve_alert_geography(
+                    cluster,
+                    lon,
+                    lat,
+                    extra_district_ids=list(event.affected_district_ids or []),
                 )
             )
-        ).scalar_one_or_none()
+            external_id = f"event:{event.id}"
+            payload: dict[str, Any] = {
+                "source_id": source_id,
+                "external_id": external_id,
+                "alert_category": alert_category,
+                "severity": severity,
+                "urgency": urgency,
+                "certainty": certainty,
+                "is_high_priority": is_high_priority,
+                "headline_en": (event.title_en or "").strip() or cluster.headline_en,
+                "headline_bn": (event.title_bn or "").strip() or cluster.headline_bn,
+                "summary_en": f"{cluster.headline_en}. {cluster.summary_en}".strip(),
+                "summary_bn": f"{cluster.headline_bn}। {cluster.summary_bn}".strip(),
+                "instruction_en": None,
+                "instruction_bn": None,
+                "source_url": f"{portal_base}/events/{event.id}",
+                "affected_district_ids": affected_ids,
+                "primary_district_id": primary_district_id,
+                "location_precision": precision,
+                "geom": geom_wkt,
+                "issued_at": issued_utc,
+                "expires_at": expires_utc,
+                "is_active": is_active,
+                "raw_payload": {
+                    "developing_event_id": str(event.id),
+                    "cluster_id": str(cluster.id),
+                    "cluster_category": cluster.category,
+                    "is_travel_alert": bool(cluster.is_travel_alert),
+                    "trust_score": trust_val,
+                },
+            }
+            await _upsert_and_emit_incident_alert(
+                session,
+                source_id=source_id,
+                external_id=external_id,
+                payload=payload,
+                coords=coords,
+                stats=stats,
+            )
+            await _retire_superseded_cluster_alerts(
+                session,
+                source_id=source_id,
+                event_id=event.id,
+                now_utc=now_utc,
+                stats=stats,
+            )
+            continue
 
-        payload: dict[str, Any] = {
+        precision, primary_district_id, affected_ids, coords, geom_wkt = (
+            _resolve_alert_geography(cluster, lon, lat)
+        )
+        external_id = f"cluster:{cluster.id}"
+        payload = {
             "source_id": source_id,
             "external_id": external_id,
             "alert_category": alert_category,
@@ -333,59 +537,13 @@ async def extract_news_incident_alerts(
                 "trust_score": trust_val,
             },
         }
-
-        alert, changed = await upsert_alert(session, payload)
-        stats["upserted_alerts"] += 1
-        if not changed:
-            continue
-
-        stats["changed_alerts"] += 1
-        if alert.is_active:
-            await insert_outbox_event(
-                session,
-                event_type="alert_upserted",
-                district_id=alert.primary_district_id,
-                affected_dates=_compute_affected_dates(alert.issued_at),
-                payload={
-                    "id": str(alert.id),
-                    "source_id": alert.source_id,
-                    "external_id": alert.external_id,
-                    "alert_category": alert.alert_category,
-                    "severity": alert.severity,
-                    "urgency": alert.urgency,
-                    "certainty": alert.certainty,
-                    "is_high_priority": bool(alert.is_high_priority),
-                    "headline_en": alert.headline_en,
-                    "headline_bn": alert.headline_bn,
-                    "summary_en": alert.summary_en,
-                    "summary_bn": alert.summary_bn,
-                    "instruction_en": alert.instruction_en,
-                    "instruction_bn": alert.instruction_bn,
-                    "source_url": alert.source_url,
-                    "district_id": alert.primary_district_id,
-                    "affected_district_ids": list(alert.affected_district_ids or []),
-                    "location_precision": alert.location_precision,
-                    "coordinates": coords,
-                    "issued_at": _to_bst_iso(alert.issued_at),
-                    "expires_at": _to_bst_iso(alert.expires_at) if alert.expires_at else None,
-                    "is_active": bool(alert.is_active),
-                },
-            )
-        elif existing_was_active is True:
-            stats["expired_alerts"] += 1
-            await insert_outbox_event(
-                session,
-                event_type="alert_expired",
-                district_id=alert.primary_district_id,
-                affected_dates=_compute_affected_dates(alert.issued_at, alert.expires_at),
-                payload={
-                    "id": str(alert.id),
-                    "source_id": alert.source_id,
-                    "alert_category": alert.alert_category,
-                    "severity": alert.severity,
-                    "is_high_priority": bool(alert.is_high_priority),
-                    "district_id": alert.primary_district_id,
-                },
-            )
+        await _upsert_and_emit_incident_alert(
+            session,
+            source_id=source_id,
+            external_id=external_id,
+            payload=payload,
+            coords=coords,
+            stats=stats,
+        )
 
     return stats

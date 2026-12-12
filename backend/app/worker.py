@@ -23,7 +23,14 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import ClusterMerge, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+from app.db.models import (
+    ClusterMerge,
+    DevelopingEvent,
+    NewsArticle,
+    NewsCluster,
+    Outlet,
+    RealtimeOutbox,
+)
 from app.db.repositories import (
     get_today_llm_spend_usd,
     insert_outbox_event,
@@ -53,6 +60,7 @@ from app.pipeline.dedup_cluster import (
     find_parent_cluster,
     update_centroid,
 )
+from app.pipeline.developing_events import sync_developing_events
 from app.pipeline.event_time import (
     EventTimeResult,
     extract_event_time_detailed,
@@ -1623,6 +1631,15 @@ async def consolidate_recent_clusters(
                 )
                 else None
             )
+            inherited_event_id = (
+                newer.developing_event_id
+                if (
+                    older.developing_event_id is None
+                    and newer.developing_event_id is not None
+                    and not getattr(older, "event_membership_locked", False)
+                )
+                else None
+            )
 
             moved_articles = await list_cluster_articles(
                 session, absorbed_id, include_wire_duplicates=True
@@ -1661,6 +1678,8 @@ async def consolidate_recent_clusters(
                 older.parent_cluster_id = None
             elif inherited_parent_id is not None:
                 older.parent_cluster_id = inherited_parent_id
+            if inherited_event_id is not None:
+                older.developing_event_id = inherited_event_id
 
             # 3. Record redirect absorbed -> survivor before deleting absorbed.
             await record_cluster_merge(session, absorbed_id, older.id)
@@ -1864,6 +1883,28 @@ async def prune_stale_storage(
     return summary
 
 
+async def prune_archived_event_vectors(
+    session: AsyncSession,
+    *,
+    now_utc: datetime | None = None,
+) -> int:
+    """Clear centroid_embedding on archived developing events older than retention window."""
+    ref_now = now_utc or datetime.now(UTC)
+    cluster_cutoff = ref_now - timedelta(
+        days=max(1, settings.PRUNE_CLUSTER_VECTOR_RETENTION_DAYS)
+    )
+    res = await session.execute(
+        update(DevelopingEvent)
+        .where(
+            DevelopingEvent.status == "archived",
+            DevelopingEvent.last_development_at < cluster_cutoff,
+            DevelopingEvent.centroid_embedding.is_not(None),
+        )
+        .values(centroid_embedding=None)
+    )
+    return int(res.rowcount or 0)
+
+
 async def run_alert_pipeline_once(
     *,
     force_all: bool = False,
@@ -1947,6 +1988,7 @@ async def run_pipeline_once(
         "failed": 0,
         "consolidated": 0,
         "summarized": 0,
+        "events_synced": 0,
         "alerts_polled": 0,
         "alerts_succeeded": 0,
         "alerts_failed": 0,
@@ -2368,11 +2410,48 @@ async def run_pipeline_once(
                 gazetteer,
             )
 
+        events_t0 = time.monotonic()
+        emit(StageEvent("developing_events", "started"))
+        try:
+            ev_stats = await sync_developing_events(session, allow_llm=True)
+            if hasattr(session, "commit"):
+                await session.commit()
+            stats["events_synced"] = (
+                ev_stats.get("promoted_events", 0)
+                + ev_stats.get("updated_events", 0)
+                + ev_stats.get("retired_events", 0)
+            )
+            emit(
+                StageEvent(
+                    stage="developing_events",
+                    status="done",
+                    detail=(
+                        f"attached={ev_stats.get('attached_clusters', 0)} "
+                        f"promoted={ev_stats.get('promoted_events', 0)} "
+                        f"updated={ev_stats.get('updated_events', 0)}"
+                    ),
+                    elapsed_s=time.monotonic() - events_t0,
+                )
+            )
+        except Exception as exc:
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            emit(
+                StageEvent(
+                    stage="developing_events",
+                    status="error",
+                    detail=str(exc) or type(exc).__name__,
+                    elapsed_s=time.monotonic() - events_t0,
+                )
+            )
+            logger.exception("End-of-tick developing events sync failed.")
+
         if target_date is None:
             prune_t0 = time.monotonic()
             emit(StageEvent("prune", "started"))
             try:
                 await prune_stale_storage(session)
+                await prune_archived_event_vectors(session)
                 await session.commit()
                 emit(
                     StageEvent(
