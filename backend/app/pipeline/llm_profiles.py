@@ -11,8 +11,12 @@ import hashlib
 from dataclasses import dataclass
 from typing import Literal
 
-ProfileName = Literal["free", "paid"]
+ProfileName = Literal["free", "paid", "proxy"]
 TaskName = Literal["summarizer", "alert_batch", "alert_single", "pair_verifier"]
+InstructorModeName = Literal["tools", "json", "md_json"]
+
+DEFAULT_PROXY_API_BASE = "http://127.0.0.1:3010/v1"
+DEFAULT_PROXY_MODEL = "openai/auto"
 
 PRIMARY_FLASH_LITE_MODELS: tuple[str, ...] = (
     "gemini/gemini-3.5-flash-lite",
@@ -60,6 +64,8 @@ class LlmProfile:
     alert_backfill_cap_per_source: int
     models: dict[str, ModelSpec]
     lanes: dict[TaskName, list[str]]
+    allow_daily_parking: bool = True
+    default_instructor_mode: InstructorModeName | None = None
 
 
 def is_gemma4_model(model: str) -> bool:
@@ -196,6 +202,33 @@ def _build_default_model_spec(model: str) -> ModelSpec:
     )
 
 
+def _build_proxy_model_spec(model: str) -> ModelSpec:
+    """Build a proxy ModelSpec allowing multi-provider failover latency and moderate batches."""
+    gemma4 = is_gemma4_model(model)
+    return ModelSpec(
+        model=model,
+        rpm=None,
+        tpm=None,
+        rpd=None,
+        timeout_s=45.0,
+        omit_temperature=_should_omit_temperature(model),
+        omit_thinking_params=gemma4,
+        omit_max_tokens=gemma4,
+        alert_max_batch_items=8,
+        alert_max_batch_chars=6_000,
+    )
+
+
+def normalize_proxy_model(model: str) -> str:
+    """Ensure proxy model aliases carry LiteLLM's ``openai/`` adapter prefix."""
+    cleaned = (model or "").strip()
+    if not cleaned:
+        return DEFAULT_PROXY_MODEL
+    if cleaned.startswith("openai/"):
+        return cleaned
+    return f"openai/{cleaned}"
+
+
 def _prefer_in_tier(tier: tuple[str, ...], preferred: str) -> list[str]:
     """Return ``tier`` with ``preferred`` moved to index 0 if present."""
     if preferred in tier:
@@ -216,8 +249,10 @@ def _paid_candidate_models(primary_model: str) -> list[str]:
 def get_llm_profile(
     profile_name: str,
     primary_model: str = "gemini/gemini-3.5-flash-lite",
+    *,
+    task_models: dict[str, str] | None = None,
 ) -> LlmProfile:
-    """Return the immutable ``LlmProfile`` for ``profile_name`` (``free`` or ``paid``)."""
+    """Return the immutable ``LlmProfile`` for ``profile_name`` (``free``, ``paid``, or ``proxy``)."""
     normalized = (profile_name or "").strip().lower()
     cleaned_primary = (primary_model or "gemini/gemini-3.5-flash-lite").strip()
 
@@ -261,8 +296,38 @@ def get_llm_profile(
             },
         )
 
+    if normalized == "proxy":
+        overrides = task_models or {}
+        base_model = normalize_proxy_model(primary_model or "")
+        tasks: tuple[TaskName, ...] = (
+            "summarizer",
+            "alert_batch",
+            "alert_single",
+            "pair_verifier",
+        )
+        lanes: dict[TaskName, list[str]] = {}
+        proxy_models: dict[str, ModelSpec] = {}
+        for task in tasks:
+            raw_override = (overrides.get(task) or "").strip()
+            resolved = normalize_proxy_model(raw_override) if raw_override else base_model
+            lanes[task] = [resolved]
+            if resolved not in proxy_models:
+                proxy_models[resolved] = _build_proxy_model_spec(resolved)
+        return LlmProfile(
+            name="proxy",
+            enforce_usd_budget=False,
+            coalesce_summaries_per_tick=True,
+            summary_rpd_reserve_floor=0,
+            pair_verifier_gemma_cap_per_tick=0,
+            alert_backfill_cap_per_source=15,
+            models=proxy_models,
+            lanes=lanes,
+            allow_daily_parking=False,
+            default_instructor_mode="json",
+        )
+
     raise ValueError(
-        f"Unsupported LLM_PROFILE {profile_name!r}; expected 'free' or 'paid'"
+        f"Unsupported LLM_PROFILE {profile_name!r}; expected 'free', 'paid', or 'proxy'"
     )
 
 
@@ -272,6 +337,8 @@ def get_model_spec(model: str, profile: LlmProfile | None = None) -> ModelSpec:
         spec = profile.models.get(model)
         if spec is not None:
             return spec
+        if profile.name == "proxy":
+            return _build_proxy_model_spec(model)
         if profile.name == "paid":
             return _build_default_model_spec(model)
     spec = FREE_MODEL_SPECS.get(model)

@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.pipeline import llm_utils, pair_verifier
+from app.pipeline import llm_profiles, llm_utils, pair_verifier
 
 
 @pytest.fixture(autouse=True)
@@ -52,3 +52,44 @@ def test_settings_proxy_profile_and_defaults(monkeypatch: pytest.MonkeyPatch) ->
 
     with pytest.raises(ValidationError):
         Settings(_env_file=(), LLM_INSTRUCTOR_MODE="invalid_mode")
+
+
+def test_normalize_proxy_model_handles_bare_prefixed_and_provider_ids() -> None:
+    assert llm_profiles.normalize_proxy_model("") == "openai/auto"
+    assert llm_profiles.normalize_proxy_model("   ") == "openai/auto"
+    assert llm_profiles.normalize_proxy_model("auto:bangla") == "openai/auto:bangla"
+    assert llm_profiles.normalize_proxy_model("openai/auto:bangla") == "openai/auto:bangla"
+    assert llm_profiles.normalize_proxy_model("groq/llama-3.3-70b") == "openai/groq/llama-3.3-70b"
+
+
+def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
+    prof = llm_profiles.get_llm_profile(
+        "proxy",
+        primary_model="auto:bangla",
+        task_models={"pair_verifier": "auto:fast"},
+    )
+    assert prof.name == "proxy"
+    assert prof.enforce_usd_budget is False
+    assert prof.coalesce_summaries_per_tick is True
+    assert prof.summary_rpd_reserve_floor == 0
+    assert prof.pair_verifier_gemma_cap_per_tick == 0
+    assert prof.alert_backfill_cap_per_source == 15
+    assert prof.allow_daily_parking is False
+    assert prof.default_instructor_mode == "json"
+
+    assert prof.lanes["summarizer"] == ["openai/auto:bangla"]
+    assert prof.lanes["alert_batch"] == ["openai/auto:bangla"]
+    assert prof.lanes["alert_single"] == ["openai/auto:bangla"]
+    assert prof.lanes["pair_verifier"] == ["openai/auto:fast"]
+
+    spec = prof.models["openai/auto:bangla"]
+    assert spec.rpm is None
+    assert spec.tpm is None
+    assert spec.rpd is None
+    assert spec.timeout_s == 45.0
+    assert spec.alert_max_batch_items == 8
+    assert spec.alert_max_batch_chars == 6000
+
+    fallback_spec = llm_profiles.get_model_spec("openai/custom-alias", prof)
+    assert fallback_spec.timeout_s == 45.0
+    assert fallback_spec.alert_max_batch_items == 8
