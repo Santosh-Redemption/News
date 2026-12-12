@@ -164,7 +164,8 @@ def test_alembic_0009_revision_chain_and_ddl() -> None:
     script_dir = ScriptDirectory.from_config(alembic_cfg)
 
     heads = script_dir.get_heads()
-    assert heads == ["0009"]
+    assert len(heads) == 1
+    assert "0009" in {r.revision for r in script_dir.walk_revisions()}
 
     rev_0009 = script_dir.get_revision("0009")
     assert rev_0009 is not None
