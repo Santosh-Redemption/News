@@ -185,10 +185,14 @@ cp .env.example .env
 | `EMBEDDER_ONNX_DIR` | `~/.cache/news-pipeline/bge-m3-onnx-int8` | Directory for quantized `model_int8.onnx` and tokenizer files |
 | `GREY_ZONE_VERIFIER` | `hybrid` | Grey-zone pair verifier mode (`hybrid` rules + optional LiteLLM tie-breaker, or `rules`) |
 | `GREY_ZONE_LLM_ENABLED` | `true` | Allow `HybridLlmPairVerifier` to invoke `CLOUD_LLM_MODEL` when `LLM_API_KEY` is set |
-| `LLM_PROFILE` | `paid` (`free` in `.env*.example`) | LLM key profile: `free` (8-model Gemini/Gemma 4 routing, RPM/TPM pacing, midnight-PT parking, coalesced summarization; recommended for Free-tier Gemini keys) or `paid` (primary `CLOUD_LLM_MODEL` with USD hard cap); overridable via `--llm-profile {free,paid}` |
-| `CLOUD_LLM_MODEL` | `gemini/gemini-3.5-flash-lite` | Primary LiteLLM model ID (preferred first candidate within its tier on `free`; primary model on `paid` with Gemini Flash-Lite fallback) |
-| `LLM_API_KEY` | *(empty)* | Optional API key; if empty, rate-limited, daily-parked, or over budget, worker falls back offline |
-| `DAILY_LLM_BUDGET_USD` | `2.0` | Daily spend cap tracked in `llm_usage_ledger` by `Asia/Dhaka` date (enforced as a hard stop on `paid`; recorded for visibility only on `free` where RPD/RPM/TPM limits govern) |
+| `LLM_PROFILE` | `paid` (`free` in `.env*.example`) | LLM key profile: `free` (8-model Gemini/Gemma 4 routing, RPM/TPM pacing, midnight-PT parking, coalesced summarization), `paid` (primary `CLOUD_LLM_MODEL` with USD hard cap), or `proxy` (local FreeLLMAPI `/v1` router with multi-provider failover, coalesced summarization, and 60s cooldowns); overridable via `--llm-profile {free,paid,proxy}` |
+| `CLOUD_LLM_MODEL` | `gemini/gemini-3.5-flash-lite` | Primary LiteLLM model ID (or proxy alias like `openai/auto:bangla` on `proxy`; bare names auto-prefix with `openai/` on `proxy`) |
+| `LLM_API_KEY` | *(empty)* | Optional API key (or unified `freellmapi-...` bearer token on `proxy`); if empty, rate-limited, daily-parked, or over budget, worker falls back offline |
+| `LLM_API_BASE` | *(empty; `http://127.0.0.1:3010/v1` on `proxy`)* | OpenAI-compatible proxy base URL passed to LiteLLM/Instructor across all LLM callers |
+| `LLM_SUMMARIZER_MODEL` / `LLM_ALERT_MODEL` / `LLM_VERIFIER_MODEL` | *(empty)* | Optional per-task model overrides (fall back to `CLOUD_LLM_MODEL` when unset) |
+| `LLM_INSTRUCTOR_MODE` | `auto` | Structured-output mode override (`auto`, `tools`, `json`, `md_json`); `auto` defaults to `json` on `proxy` |
+| `FREELLMAPI_PORT` / `FREELLMAPI_ENCRYPTION_KEY` | `3010` / *(unset)* | Host loopback port (`127.0.0.1:3010`, avoiding Portal's `3001`) and AES-256-GCM master key (`openssl rand -hex 32`) when starting `docker compose --profile freellmapi up -d` |
+| `DAILY_LLM_BUDGET_USD` | `2.0` | Daily spend cap tracked in `llm_usage_ledger` by `Asia/Dhaka` date (enforced as a hard stop on `paid`; recorded for visibility only on `free`/`proxy`) |
 | `MAP_BASE_URL` | `http://localhost:3000` | Base URL for `"View on Map"` deep links |
 | `NEWS_PORTAL_BASE_URL` | `https://news.aparajeyo.com` | Base URL emitted in `NewsPinDetail.portal_url` |
 | `CORS_ORIGINS` | `http://localhost:3000,http://localhost:3001` | Comma-separated allowed CORS origins |
@@ -208,6 +212,28 @@ uv sync --python 3.12
 uv run alembic upgrade head
 uv run python -m app.scripts.seed_all
 ```
+
+#### Optional: FreeLLMAPI Local Proxy Setup (Multi-Provider Free-Tier Failover)
+
+To avoid single-provider Google AI Studio `503` / `429` stalls, you can run [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) locally alongside ParadeDB on loopback port `3010` (avoiding `portal`'s `3001`):
+
+1. Generate an encryption key and add it to `.env`:
+   ```bash
+   echo "FREELLMAPI_ENCRYPTION_KEY=$(openssl rand -hex 32)" >> .env
+   ```
+2. Start the FreeLLMAPI sidecar container:
+   ```bash
+   docker compose --profile freellmapi up -d
+   ```
+3. Open **`http://127.0.0.1:3010`**, register free API keys from 3–5 providers (e.g. Groq, Cerebras, Mistral, OpenRouter, NVIDIA NIM, Google AI Studio), create a custom Bangla-safe profile (e.g. `bangla` restricted to strong multilingual models such as Gemini Flash-Lite, Gemma 4, Qwen 2.5/3 32B–72B, Llama 3.3 70B / Llama 4, Mistral Small/Large, or DeepSeek V3), and copy the generated unified bearer token (`freellmapi-...`).
+4. Configure `.env` (or `.env.railway`) for proxy routing:
+   ```env
+   LLM_PROFILE=proxy
+   LLM_API_BASE=http://127.0.0.1:3010/v1
+   LLM_API_KEY=freellmapi-your-token
+   CLOUD_LLM_MODEL=openai/auto:bangla
+   LLM_VERIFIER_MODEL=openai/auto:fast
+   ```
 
 `alembic upgrade head` applies `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table` → `0004_clustering_v22_dual_vectors` → `0005_drop_article_dense_hnsw` → `0006_outlet_scope_and_alerts` → `0007_article_filtered_status` → `0008_alert_categories_and_news_alerts` → `0009_llm_model_daily_usage` (adds the `llm_model_daily_usage` Pacific-Time quota ledger scoped by `(usage_date_pt, profile, key_fingerprint, model)` in `America/Los_Angeles`). `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and loads **8** divisions, **64** districts, **507** upazilas/city corporations, **4,540** ADM4 unions (`seed/unions_seed.json`), **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **135** curated outlets (`seed/outlets.json`: **91** active, **44** inactive, plus inactive legacy contract-mock outlets `somoy-news`, `risingbd`, `sylhetview24`), **18** official & news-derived alert sources (`seed/alert_sources.json`: **10** active, **8** inactive templates), and **7** contract mock clusters, while runtime geocoding also loads **80** metro thanas (`seed/thanas_seed.json`).
 

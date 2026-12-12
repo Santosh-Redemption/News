@@ -18,5 +18,29 @@ services:
       retries: 12
       start_period: 10s
 
+  freellmapi:
+    image: ghcr.io/tashfeenahmed/freellmapi:latest
+    container_name: aparajeyo-freellmapi
+    profiles: ["freellmapi"]
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      FREELLMAPI_HOST_BIND: 127.0.0.1
+      ENCRYPTION_KEY: "${FREELLMAPI_ENCRYPTION_KEY:-}"
+    ports:
+      - "127.0.0.1:${FREELLMAPI_PORT:-3010}:3001"
+    volumes:
+      - freellmapi-data:/app/server/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/ping').then((res) => { if (!res.ok) process.exit(1); }).catch(() => process.exit(1));"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
 volumes:
   pgdata:
+  freellmapi-data:
