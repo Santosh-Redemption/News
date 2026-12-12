@@ -1,0 +1,678 @@
+"""Unit and integration tests for Developing Events pipeline (Task 3)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import numpy as np
+from sqlalchemy import delete, select
+
+from app.db.models import DevelopingEvent, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+from app.db.session import AsyncSessionLocal
+from app.pipeline.developing_events import (
+    classify_event_cluster_eligibility,
+    compute_event_spotlight_score,
+    recompute_event_aggregates,
+    sync_developing_events,
+    synthesize_event_dossier_fallback,
+)
+from app.schemas.map_contract import DevelopingEventSummary
+
+
+def _unit_vec(
+    seed_idx: int, second_idx: int | None = None, second_weight: float = 0.0
+) -> list[float]:
+    vec = np.zeros(1024, dtype=np.float64)
+    vec[seed_idx] = 1.0
+    if second_idx is not None:
+        vec[second_idx] = second_weight
+    vec /= np.linalg.norm(vec)
+    return vec.tolist()
+
+
+def _make_memory_cluster(
+    *,
+    cluster_id: uuid.UUID | None = None,
+    parent_cluster_id: uuid.UUID | None = None,
+    category: str = "crime",
+    subcategory: str | None = None,
+    is_travel_alert: bool = False,
+    location_precision: str = "District-wide",
+    district_id: str | None = "BD2003",
+    event_time: datetime | None = None,
+    headline_en: str = "Test headline",
+    headline_bn: str = "পরীক্ষা শিরোনাম",
+    summary_en: str = "Summary sentence [Prothom Alo].",
+    summary_bn: str = "সারাংশ বাক্য [প্রথম আলো]।",
+    trust_score: float = 75.0,
+    unique_original_count: int = 3,
+    tier1_count: int = 1,
+    fact_attributions: list[dict[str, Any]] | None = None,
+) -> NewsCluster:
+    now = event_time or datetime.now(UTC)
+    return NewsCluster(
+        id=cluster_id or uuid.uuid4(),
+        parent_cluster_id=parent_cluster_id,
+        district_id=district_id if location_precision != "National" else None,
+        location_precision=location_precision,
+        category=category,
+        subcategory=subcategory,
+        content_type="news",
+        is_travel_alert=is_travel_alert,
+        event_time=now,
+        event_time_confidence="high",
+        published_time=now,
+        headline_en=headline_en,
+        headline_bn=headline_bn,
+        summary_en=summary_en,
+        summary_bn=summary_bn,
+        trust_score=Decimal(f"{trust_score:.2f}"),
+        source_tier_breakdown={
+            "tier1_count": tier1_count,
+            "tier2_count": max(0, unique_original_count - tier1_count),
+            "tier3_count": 0,
+            "unique_original_count": unique_original_count,
+            "syndicated_duplicate_count": 0,
+        },
+        fact_attributions=fact_attributions or [],
+        mentioned_district_ids=[],
+        cluster_languages=["en", "bn"],
+        is_seeded_mock=False,
+        event_membership_locked=False,
+        current_revision_no=1,
+    )
+
+
+def test_spotlight_score_crisis_outranks_trending_and_monitoring_stays_sticky() -> None:
+    dev_crisis = compute_event_spotlight_score(
+        status="developing",
+        sensitivity_tier="crisis",
+        unique_original_sources_count=8,
+        tier1_count=3,
+        distinct_bst_days=2,
+        max_trust_score=85.0,
+        quiet_hours=2.0,
+    )
+    dev_trending = compute_event_spotlight_score(
+        status="developing",
+        sensitivity_tier="trending",
+        unique_original_sources_count=12,
+        tier1_count=4,
+        distinct_bst_days=3,
+        max_trust_score=88.0,
+        quiet_hours=2.0,
+    )
+    mon_crisis = compute_event_spotlight_score(
+        status="monitoring",
+        sensitivity_tier="crisis",
+        unique_original_sources_count=10,
+        tier1_count=3,
+        distinct_bst_days=3,
+        max_trust_score=86.0,
+        quiet_hours=49.0,
+    )
+    mon_trending = compute_event_spotlight_score(
+        status="monitoring",
+        sensitivity_tier="trending",
+        unique_original_sources_count=10,
+        tier1_count=3,
+        distinct_bst_days=3,
+        max_trust_score=86.0,
+        quiet_hours=49.0,
+    )
+
+    assert dev_crisis >= 1050.0
+    assert 550.0 <= dev_trending < dev_crisis
+    assert 440.0 <= mon_crisis < dev_trending
+    assert mon_trending < mon_crisis
+    assert dev_crisis > dev_trending > mon_crisis > mon_trending
+
+
+def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainment() -> None:
+    base_time = datetime(2026, 4, 2, 10, 0, tzinfo=UTC)
+    c1 = _make_memory_cluster(
+        category="politics",
+        subcategory="politics",
+        event_time=base_time,
+        headline_en="Parliament debate intensifies over reform bill",
+        headline_bn="সংস্কার বিল নিয়ে সংসদে বিতর্ক তীব্র",
+        trust_score=78.0,
+        unique_original_count=3,
+        tier1_count=1,
+    )
+    c2 = _make_memory_cluster(
+        parent_cluster_id=c1.id,
+        category="politics",
+        subcategory="politics",
+        event_time=base_time + timedelta(hours=2),
+        headline_en="Opposition calls talks over reform bill",
+        headline_bn="সংস্কার বিল নিয়ে আলোচনার আহ্বান",
+        trust_score=76.0,
+        unique_original_count=3,
+        tier1_count=1,
+    )
+    c3 = _make_memory_cluster(
+        parent_cluster_id=c2.id,
+        category="politics",
+        subcategory="politics",
+        event_time=base_time + timedelta(days=1, hours=3),
+        headline_en="Committee submits revised draft of reform bill",
+        headline_bn="কমিটি সংশোধিত খসড়া জমা দিয়েছে",
+        trust_score=79.0,
+        unique_original_count=2,
+        tier1_count=1,
+    )
+
+    assert classify_event_cluster_eligibility([c1, c2, c3]) == ("trending", None)
+
+    # Same-day only (1 BST day) should NOT promote to trending
+    c3_same_day = _make_memory_cluster(
+        parent_cluster_id=c2.id,
+        category="politics",
+        subcategory="politics",
+        event_time=base_time + timedelta(hours=4),
+        headline_en="Committee submits revised draft",
+        trust_score=79.0,
+        unique_original_count=2,
+        tier1_count=1,
+    )
+    assert classify_event_cluster_eligibility([c1, c2, c3_same_day]) is None
+
+    # Sports and entertainment must be excluded
+    c3.subcategory = "sports"
+    assert classify_event_cluster_eligibility([c1, c2, c3]) is None
+    c3.subcategory = "entertainment"
+    assert classify_event_cluster_eligibility([c1, c2, c3]) is None
+
+
+def test_llm_synthesis_fallback_preserves_outlet_citations() -> None:
+    t0 = datetime(2026, 4, 2, 8, 0, tzinfo=UTC)
+    c1 = _make_memory_cluster(
+        event_time=t0,
+        headline_en="KNF attack on BGB camp in Ruma",
+        headline_bn="রুমায় বিজিবি ক্যাম্পে কেএনএফ হামলা",
+        summary_en=(
+            "Armed KNF members attacked a BGB post in Ruma [Prothom Alo]. Local residents fled."
+        ),
+        summary_bn="রুমায় বিজিবি ক্যাম্পে কেএনএফ সদস্যরা হামলা চালিয়েছে [প্রথম আলো]। স্থানীয়রা সরে গেছেন।",
+        fact_attributions=[
+            {
+                "claim_en": "KNF attacked the Ruma post.",
+                "claim_bn": "কেএনএফ রুমা পোস্টে হামলা চালিয়েছে।",
+                "outlet_ids": ["prothom-alo"],
+            }
+        ],
+    )
+    c2 = _make_memory_cluster(
+        event_time=t0 + timedelta(days=1),
+        headline_en="Joint Army-BGB combing operation launched in Bandarban",
+        headline_bn="বান্দরবানে সেনাবাহিনী ও বিজিবির যৌথ চিরুনি অভিযান",
+        summary_en=(
+            "Army and BGB launched a joint combing operation [The Daily Star]. "
+            "Checkpoints are active."
+        ),
+        summary_bn="সেনাবাহিনী ও বিজিবি যৌথ চিরুনি অভিযান শুরু করেছে [ডেইলি স্টার]।",
+        fact_attributions=[
+            {
+                "claim_en": "Joint forces began combing operations.",
+                "claim_bn": "যৌথ বাহিনী চিরুনি অভিযান শুরু করেছে।",
+                "outlet_ids": ["daily-star"],
+            }
+        ],
+    )
+
+    title_en, title_bn, sum_en, sum_bn, claims = synthesize_event_dossier_fallback(
+        [c2, c1],
+        outlet_names_by_cluster={c1.id: ["Prothom Alo"], c2.id: ["The Daily Star"]},
+    )
+    assert title_en == c2.headline_en
+    assert title_bn == c2.headline_bn
+    assert "[Prothom Alo]" in sum_en
+    assert "[The Daily Star]" in sum_en
+    assert "[প্রথম আলো]" in sum_bn
+    assert "[ডেইলি স্টার]" in sum_bn
+    assert len(claims) == 2
+
+
+async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db: None) -> None:
+    _ = seeded_db
+    from zoneinfo import ZoneInfo
+
+    bst = ZoneInfo("Asia/Dhaka")
+    now = datetime.now(UTC)
+    day3_time = now
+    day2_bst = (now.astimezone(bst) - timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    day2_time = day2_bst.astimezone(UTC)
+    day1_time = (day2_bst - timedelta(days=1)).astimezone(UTC)
+
+    c1_id = uuid.uuid4()
+    c2_id = uuid.uuid4()
+    c3_id = uuid.uuid4()
+    created_cluster_ids = [c1_id, c2_id, c3_id]
+    created_event_ids: list[uuid.UUID] = []
+
+    base_vec = _unit_vec(10)
+    # Cosine similarity with base_vec: 1 / sqrt(1 + 0.55^2) ~= 0.876 >= 0.76
+    followup_vec = _unit_vec(10, 11, 0.55)
+    briefing_vec = _unit_vec(10, 12, 0.50)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            outlets = (
+                (await session.execute(select(Outlet).where(Outlet.is_active.is_(True)).limit(4)))
+                .scalars()
+                .all()
+            )
+            assert len(outlets) >= 4
+
+        # Day 1: single severe crisis cluster with 4 original outlets (>=1 Tier-1)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                c1 = NewsCluster(
+                    id=c1_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=day1_time,
+                    event_time_confidence="high",
+                    published_time=day1_time,
+                    headline_en="KNF gunfight and hostage crisis at Bandarban BGB post",
+                    headline_bn="বান্দরবানে বিজিবি ক্যাম্পে কেএনএফ গোলাগুলি ও জিম্মি সংকট",
+                    summary_en=(
+                        "KNF fighters attacked a BGB post in Bandarban causing casualties "
+                        "[Prothom Alo]."
+                    ),
+                    summary_bn="বান্দরবানে বিজিবি ক্যাম্পে কেএনএফ হামলা চালিয়েছে [প্রথম আলো]।",
+                    trust_score=Decimal("72.00"),
+                    source_tier_breakdown={
+                        "tier1_count": 1,
+                        "tier2_count": 3,
+                        "tier3_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[
+                        {
+                            "claim_en": "KNF attacked BGB post in Bandarban.",
+                            "claim_bn": "বান্দরবানে বিজিবি ক্যাম্পে কেএনএফ হামলা।",
+                            "outlet_ids": [outlets[0].id],
+                        }
+                    ],
+                    centroid_embedding=base_vec,
+                    mentioned_district_ids=["BD2003"],
+                    cluster_languages=["en", "bn"],
+                    is_seeded_mock=False,
+                )
+                session.add(c1)
+                await session.flush()
+
+                for idx, outlet in enumerate(outlets[:4]):
+                    session.add(
+                        NewsArticle(
+                            id=uuid.uuid4(),
+                            outlet_id=outlet.id,
+                            url=f"https://example.test/c1-{c1_id}-{idx}",
+                            title=f"Bandarban KNF report {idx}",
+                            title_norm=f"bandarban knf report {idx}",
+                            body="KNF attack in Bandarban BGB post.",
+                            body_norm="knf attack in bandarban bgb post",
+                            language=outlet.language,
+                            published_time=day1_time,
+                            minhash_sig=b"\x00" * 16,
+                            cluster_id=c1_id,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        )
+                    )
+
+            async with session.begin():
+                stats1 = await sync_developing_events(
+                    session, now_utc=day1_time + timedelta(hours=1), allow_llm=False
+                )
+                assert stats1["promoted_events"] >= 1
+
+            async with session.begin():
+                c1_ref = (
+                    await session.execute(select(NewsCluster).where(NewsCluster.id == c1_id))
+                ).scalar_one()
+                assert c1_ref.developing_event_id is not None
+                ev_id = c1_ref.developing_event_id
+                created_event_ids.append(ev_id)
+                ev = (
+                    await session.execute(
+                        select(DevelopingEvent).where(DevelopingEvent.id == ev_id)
+                    )
+                ).scalar_one()
+                assert ev.sensitivity_tier == "crisis"
+                assert ev.status == "developing"
+                assert ev.unique_original_sources_count == 4
+
+                # Check outbox payload for this event parses cleanly as DevelopingEventSummary
+                ob = (
+                    await session.execute(
+                        select(RealtimeOutbox)
+                        .where(
+                            RealtimeOutbox.event_type == "developing_event_upserted",
+                            RealtimeOutbox.payload["id"].astext == str(ev_id),
+                        )
+                        .order_by(RealtimeOutbox.seq.desc())
+                        .limit(1)
+                    )
+                ).scalar_one()
+                parsed_summary = DevelopingEventSummary.model_validate(ob.payload)
+                assert parsed_summary.id == str(ev_id)
+
+        # Day 2 (overlapping district, parent=None) + Day 3 (National briefing, parent=None)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                c2 = NewsCluster(
+                    id=c2_id,
+                    parent_cluster_id=None,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=day2_time,
+                    event_time_confidence="high",
+                    published_time=day2_time,
+                    headline_en="Army and BGB combing operation continues in Bandarban against KNF",
+                    headline_bn="বান্দরবানে কেএনএফ বিরোধী যৌথ অভিযান অব্যাহত",
+                    summary_en="Joint forces expanded raids in Bandarban [The Daily Star].",
+                    summary_bn="বান্দরবানে যৌথ বাহিনীর অভিযান জোরদার [ডেইলি স্টার]।",
+                    trust_score=Decimal("81.00"),
+                    source_tier_breakdown={
+                        "tier1_count": 1,
+                        "tier2_count": 0,
+                        "tier3_count": 0,
+                        "unique_original_count": 1,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    centroid_embedding=followup_vec,
+                    mentioned_district_ids=["BD2003"],
+                    cluster_languages=["en", "bn"],
+                    is_seeded_mock=False,
+                )
+                c3 = NewsCluster(
+                    id=c3_id,
+                    parent_cluster_id=None,
+                    district_id=None,
+                    location_precision="National",
+                    geom=None,
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=day3_time,
+                    event_time_confidence="high",
+                    published_time=day3_time,
+                    headline_en="Dhaka ISPR briefing on Bandarban KNF security operations",
+                    headline_bn="বান্দরবানে কেএনএফ অভিযান নিয়ে ঢাকায় আইএসপিআর ব্রিফিং",
+                    summary_en=(
+                        "ISPR briefed reporters on Bandarban security operations [Prothom Alo]."
+                    ),
+                    summary_bn="বান্দরবানের নিরাপত্তা অভিযান নিয়ে আইএসপিআর ব্রিফ করেছে [প্রথম আলো]।",
+                    trust_score=Decimal("84.00"),
+                    source_tier_breakdown={
+                        "tier1_count": 1,
+                        "tier2_count": 0,
+                        "tier3_count": 0,
+                        "unique_original_count": 1,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    centroid_embedding=briefing_vec,
+                    mentioned_district_ids=["BD2003"],
+                    cluster_languages=["en", "bn"],
+                    is_seeded_mock=False,
+                )
+                session.add_all([c2, c3])
+                await session.flush()
+
+                # Reuse outlets[0] on Day 3 to verify deduplicated outlet counting across days!
+                session.add_all(
+                    [
+                        NewsArticle(
+                            id=uuid.uuid4(),
+                            outlet_id=outlets[0].id,
+                            url=f"https://example.test/c3-{c3_id}",
+                            title="ISPR Bandarban KNF briefing",
+                            title_norm="ispr bandarban knf briefing",
+                            body="ISPR briefed on Bandarban KNF operation.",
+                            body_norm="ispr briefed on bandarban knf operation",
+                            language=outlets[0].language,
+                            published_time=day3_time,
+                            minhash_sig=b"\x00" * 16,
+                            cluster_id=c3_id,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        ),
+                    ]
+                )
+
+            async with session.begin():
+                stats2 = await sync_developing_events(session, now_utc=now, allow_llm=False)
+                assert stats2["attached_clusters"] >= 2
+
+            async with session.begin():
+                c2_ref = (
+                    await session.execute(select(NewsCluster).where(NewsCluster.id == c2_id))
+                ).scalar_one()
+                c3_ref = (
+                    await session.execute(select(NewsCluster).where(NewsCluster.id == c3_id))
+                ).scalar_one()
+                assert c2_ref.developing_event_id == created_event_ids[0]
+                assert c3_ref.developing_event_id == created_event_ids[0]
+                ev = (
+                    await session.execute(
+                        select(DevelopingEvent).where(DevelopingEvent.id == created_event_ids[0])
+                    )
+                ).scalar_one()
+                assert ev.cluster_count == 3
+                assert ev.distinct_bst_days == 3
+                # outlets[0] appeared on Day 1 and Day 3 -> 4 unique original outlets total
+                assert ev.unique_original_sources_count == 4
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(NewsArticle).where(NewsArticle.cluster_id.in_(created_cluster_ids))
+                )
+                await session.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(created_cluster_ids))
+                )
+                if created_event_ids:
+                    await session.execute(
+                        delete(DevelopingEvent).where(DevelopingEvent.id.in_(created_event_ids))
+                    )
+                    await session.execute(
+                        delete(RealtimeOutbox).where(
+                            RealtimeOutbox.event_type.in_(
+                                ("developing_event_upserted", "developing_event_retired")
+                            ),
+                            RealtimeOutbox.payload["id"].astext.in_(
+                                [str(eid) for eid in created_event_ids]
+                            ),
+                        )
+                    )
+
+
+async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: None) -> None:
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_id = uuid.uuid4()
+    ev_retired_id = uuid.uuid4()
+    c1_id = uuid.uuid4()
+    c_locked_id = uuid.uuid4()
+    created_ev_ids = [ev_id, ev_retired_id]
+    created_cluster_ids = [c1_id, c_locked_id]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev = DevelopingEvent(
+                    id=ev_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Operator Title",
+                    title_bn="অপারেটর শিরোনাম",
+                    situation_summary_en="Operator Summary [Prothom Alo].",
+                    situation_summary_bn="অপারেটর সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    source_tier_breakdown={"tier1_count": 1, "unique_original_count": 4},
+                    max_trust_score=Decimal("80.00"),
+                    spotlight_score=Decimal("1000.00"),
+                    started_at=now - timedelta(hours=50),
+                    last_development_at=now - timedelta(hours=49),
+                    centroid_embedding=_unit_vec(20),
+                    entity_anchors=["bandarban", "knf"],
+                    is_manual_title=True,
+                    is_manual_summary=True,
+                )
+                ev_retired = DevelopingEvent(
+                    id=ev_retired_id,
+                    status="archived",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Retired Event",
+                    title_bn="অবসরপ্রাপ্ত",
+                    situation_summary_en="Retired",
+                    situation_summary_bn="অবসরপ্রাপ্ত",
+                    fact_attributions=[],
+                    affected_district_ids=[],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    source_tier_breakdown={},
+                    max_trust_score=Decimal("70.00"),
+                    spotlight_score=Decimal("0.00"),
+                    started_at=now - timedelta(hours=2),
+                    last_development_at=now - timedelta(hours=1),
+                    is_force_retired=True,
+                )
+                session.add_all([ev, ev_retired])
+                await session.flush()
+
+                c1 = NewsCluster(
+                    id=c1_id,
+                    developing_event_id=ev_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now - timedelta(hours=49),
+                    event_time_confidence="high",
+                    published_time=now - timedelta(hours=49),
+                    headline_en="Auto headline should not overwrite manual",
+                    headline_bn="স্বয়ংক্রিয় শিরোনাম",
+                    summary_en="Auto summary [Daily Star].",
+                    summary_bn="স্বয়ংক্রিয় সারাংশ।",
+                    trust_score=Decimal("80.00"),
+                    source_tier_breakdown={"tier1_count": 1, "unique_original_count": 4},
+                    fact_attributions=[],
+                    centroid_embedding=_unit_vec(20),
+                )
+                c_locked = NewsCluster(
+                    id=c_locked_id,
+                    developing_event_id=None,
+                    event_membership_locked=True,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now - timedelta(hours=1),
+                    event_time_confidence="high",
+                    published_time=now - timedelta(hours=1),
+                    headline_en="Locked cluster in Bandarban KNF",
+                    headline_bn="লকড ক্লাস্টার",
+                    summary_en="Locked summary.",
+                    summary_bn="লকড সারাংশ।",
+                    trust_score=Decimal("80.00"),
+                    source_tier_breakdown={"tier1_count": 1, "unique_original_count": 4},
+                    fact_attributions=[],
+                    centroid_embedding=_unit_vec(20),
+                )
+                session.add_all([c1, c_locked])
+
+            # 49h quiet -> monitoring; manual locks preserved; locked cluster untouched
+            async with session.begin():
+                with patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_llm",
+                    new=AsyncMock(
+                        return_value=("LLM Title", "LLM BN", "LLM Sum", "LLM Sum BN", [])
+                    ),
+                ):
+                    await sync_developing_events(session, now_utc=now, allow_llm=True)
+
+            async with session.begin():
+                ev_ref = (
+                    await session.execute(
+                        select(DevelopingEvent).where(DevelopingEvent.id == ev_id)
+                    )
+                ).scalar_one()
+                assert ev_ref.status == "monitoring"
+                assert ev_ref.title_en == "Operator Title"
+                assert ev_ref.title_bn == "অপারেটর শিরোনাম"
+                assert ev_ref.situation_summary_en == "Operator Summary [Prothom Alo]."
+                assert ev_ref.situation_summary_bn == "অপারেটর সারাংশ [প্রথম আলো]।"
+
+                c_locked_ref = (
+                    await session.execute(select(NewsCluster).where(NewsCluster.id == c_locked_id))
+                ).scalar_one()
+                assert c_locked_ref.developing_event_id is None
+
+                ev_ret_ref = (
+                    await session.execute(
+                        select(DevelopingEvent).where(DevelopingEvent.id == ev_retired_id)
+                    )
+                ).scalar_one()
+                assert ev_ret_ref.status == "archived"
+
+                # 15d quiet -> archived + developing_event_retired
+                await recompute_event_aggregates(
+                    session,
+                    ev_ref,
+                    now_utc=now + timedelta(days=15),
+                    allow_llm=False,
+                )
+                assert ev_ref.status == "archived"
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(created_cluster_ids))
+                )
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(created_ev_ids))
+                )
+                await session.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.event_type.in_(
+                            ("developing_event_upserted", "developing_event_retired")
+                        ),
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(eid) for eid in created_ev_ids]
+                        ),
+                    )
+                )

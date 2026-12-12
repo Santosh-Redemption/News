@@ -1,0 +1,1322 @@
+"""Multi-day Developing Events grouping, two-tier promotion, scoring, and synthesis."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections import Counter
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+import instructor
+import litellm
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.db.models import (
+    DevelopingEvent,
+    District,
+    NewsArticle,
+    NewsCluster,
+    Outlet,
+)
+from app.db.repositories import (
+    get_today_llm_spend_usd,
+    insert_outbox_event,
+    record_llm_usage,
+)
+from app.pipeline.alerts.news_extractor import (
+    _SEVERE_INCIDENT_RE,
+    classify_news_incident_alert,
+)
+from app.pipeline.dedup_cluster import cosine_similarity, update_centroid
+from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
+from app.pipeline.llm_utils import (
+    acquire_model_slot,
+    build_instructor_client,
+    build_llm_request_kwargs,
+    estimate_messages_tokens,
+    get_model_daily_exhausted_until,
+    persist_model_exhausted_safe,
+    persist_model_usage_safe,
+    record_model_error,
+    record_model_success,
+    resolve_instructor_mode,
+    select_candidates_for_task,
+)
+from app.pipeline.normalize import normalize_bangla
+from app.pipeline.pair_verifier import extract_entity_tokens
+from app.pipeline.summarizer import (
+    _append_citation,
+    extract_bracket_citations,
+    normalize_citation_brackets,
+)
+from app.worker_telemetry import LlmCallEvent, emit
+
+logger = logging.getLogger(__name__)
+litellm.drop_params = True
+
+BST = ZoneInfo("Asia/Dhaka")
+DHAKA_DISTRICT_ID = "BD3026"
+
+_BASE_SPOTLIGHT_WEIGHTS: dict[tuple[str, str], float] = {
+    ("developing", "crisis"): 1000.0,
+    ("developing", "trending"): 500.0,
+    ("monitoring", "crisis"): 420.0,
+    ("monitoring", "trending"): 150.0,
+}
+
+_EXCLUDED_TRENDING_SUBCATEGORIES = frozenset({"sports", "entertainment"})
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
+_FALLBACK_INPUT_PRICE_PER_1M = 0.15
+_FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
+
+CENTROID_OVERLAP_MIN_COSINE = 0.72
+CENTROID_NATIONAL_MIN_COSINE = 0.76
+
+
+class _LlmEventClaim(BaseModel):
+    claim_en: str
+    claim_bn: str
+    outlet_ids: list[str] = Field(default_factory=list)
+
+
+class _LlmEventSynthesis(BaseModel):
+    title_en: str
+    title_bn: str
+    situation_summary_en: str
+    situation_summary_bn: str
+    claims: list[_LlmEventClaim] = Field(default_factory=list)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _to_bst(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=BST)
+    return dt.astimezone(BST)
+
+
+def _to_bst_iso(dt: datetime) -> str:
+    return _to_bst(dt).isoformat(timespec="seconds")
+
+
+def _to_epoch(dt: datetime) -> int:
+    return int(_ensure_utc(dt).timestamp())
+
+
+def _cluster_sort_key(cluster: NewsCluster) -> tuple[datetime, datetime, str]:
+    created = getattr(cluster, "created_at", None) or cluster.published_time
+    return (_ensure_utc(cluster.event_time), _ensure_utc(created), str(cluster.id))
+
+
+def _first_sentence(text: str, fallback: str) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return fallback.strip()
+    parts = _SENTENCE_SPLIT_RE.split(cleaned)
+    first = parts[0].strip() if parts else cleaned
+    if len(first) > 320:
+        first = first[:317].rstrip() + "..."
+    return first or fallback.strip()
+
+
+def compute_event_spotlight_score(
+    *,
+    status: str,
+    sensitivity_tier: str,
+    unique_original_sources_count: int,
+    tier1_count: int,
+    distinct_bst_days: int,
+    max_trust_score: float,
+    quiet_hours: float,
+) -> float:
+    """Compute deterministic spotlight ranking score per Design Spec §5.2.C.3."""
+    base = _BASE_SPOTLIGHT_WEIGHTS.get((status, sensitivity_tier), 0.0)
+    if base <= 0.0:
+        return 0.0
+    score = (
+        base
+        + min(max(0, unique_original_sources_count), 40) * 3.0
+        + min(max(0, tier1_count), 15) * 8.0
+        + min(max(0, distinct_bst_days), 10) * 12.0
+        + float(max_trust_score) * 0.5
+        - max(0.0, float(quiet_hours) - 12.0) * 1.5
+    )
+    return round(max(0.0, score), 2)
+
+
+def _is_severe_weather_cluster(cluster: NewsCluster) -> bool:
+    if cluster.category != "weather_disaster":
+        return False
+    combined = normalize_bangla(
+        f"{cluster.headline_en or ''}\n{cluster.headline_bn or ''}\n"
+        f"{(cluster.summary_en or '')[:280]}\n{(cluster.summary_bn or '')[:280]}"
+    )
+    return bool(_SEVERE_INCIDENT_RE.search(combined))
+
+
+def _matches_severe_incident_re(cluster: NewsCluster) -> bool:
+    combined = normalize_bangla(
+        f"{cluster.headline_en or ''}\n{cluster.headline_bn or ''}\n"
+        f"{(cluster.summary_en or '')[:280]}\n{(cluster.summary_bn or '')[:280]}"
+    )
+    return bool(_SEVERE_INCIDENT_RE.search(combined))
+
+
+def classify_event_cluster_eligibility(
+    clusters: Sequence[NewsCluster],
+    *,
+    unique_original_sources_count: int | None = None,
+    tier1_count: int | None = None,
+) -> tuple[Literal["crisis", "trending"], str | None] | None:
+    """Evaluate a connected cluster component against Hybrid Two-Tier promotion gates."""
+    eligible = [
+        c
+        for c in clusters
+        if getattr(c, "content_type", "news") == "news" and not getattr(c, "is_seeded_mock", False)
+    ]
+    if not eligible:
+        return None
+
+    ordered = sorted(eligible, key=_cluster_sort_key)
+
+    # 1. Tier-1 Crisis gate
+    classifications: list[tuple[NewsCluster, tuple[str, str, str, str] | None]] = []
+    best_alert_category: str | None = None
+    has_multi_crisis_signal = False
+
+    for c in ordered:
+        trust = float(c.trust_score)
+        classified = classify_news_incident_alert(
+            c.headline_en,
+            c.headline_bn,
+            c.summary_en,
+            c.summary_bn,
+            category=c.category,
+            is_travel_alert=bool(c.is_travel_alert),
+            trust_score=trust,
+            district_id=c.district_id,
+            location_precision=c.location_precision,
+        )
+        classifications.append((c, classified))
+        if classified is not None:
+            alert_cat, severity, _, _ = classified
+            if alert_cat in ("unrest", "law_enforcement") or (
+                alert_cat == "transport" and severity == "severe"
+            ):
+                has_multi_crisis_signal = True
+                best_alert_category = alert_cat
+        if (c.category == "weather_disaster" and trust >= 60.0) or (
+            _matches_severe_incident_re(c) and trust >= 60.0
+        ):
+            has_multi_crisis_signal = True
+
+    if len(ordered) >= 2 and has_multi_crisis_signal:
+        return ("crisis", best_alert_category)
+
+    if len(ordered) == 1:
+        c = ordered[0]
+        classified = classifications[0][1]
+        stb = c.source_tier_breakdown or {}
+        single_orig = (
+            unique_original_sources_count
+            if unique_original_sources_count is not None
+            else int(stb.get("unique_original_count", 0) or 0)
+        )
+        single_t1 = tier1_count if tier1_count is not None else int(stb.get("tier1_count", 0) or 0)
+        trust = float(c.trust_score)
+        is_single_severe = (classified is not None and classified[1] == "severe") or (
+            _is_severe_weather_cluster(c)
+        )
+        if is_single_severe and single_orig >= 4 and single_t1 >= 1 and trust >= 65.0:
+            return ("crisis", classified[0] if classified is not None else None)
+
+    # 2. Tier-2 Trending gate
+    if any(
+        (getattr(c, "subcategory", None) or "").strip().lower() in _EXCLUDED_TRENDING_SUBCATEGORIES
+        for c in ordered
+    ):
+        return None
+
+    distinct_days = len({_to_bst(c.event_time).date() for c in ordered})
+    max_trust = max(float(c.trust_score) for c in ordered)
+    total_orig = (
+        unique_original_sources_count
+        if unique_original_sources_count is not None
+        else sum(
+            int((c.source_tier_breakdown or {}).get("unique_original_count", 0) or 0)
+            for c in ordered
+        )
+    )
+    total_tier1 = (
+        tier1_count
+        if tier1_count is not None
+        else sum(int((c.source_tier_breakdown or {}).get("tier1_count", 0) or 0) for c in ordered)
+    )
+
+    if (
+        len(ordered) >= 3
+        and distinct_days >= 2
+        and total_orig >= 8
+        and total_tier1 >= 3
+        and max_trust >= 75.0
+    ):
+        return ("trending", None)
+
+    return None
+
+
+def _ensure_citation_if_missing(
+    sentence: str,
+    cluster_id: UUID,
+    outlet_names_by_cluster: dict[UUID, list[str]],
+) -> str:
+    if extract_bracket_citations(sentence):
+        return sentence
+    names = outlet_names_by_cluster.get(cluster_id) or []
+    if names:
+        return _append_citation(sentence, names[0])
+    return sentence
+
+
+def synthesize_event_dossier_fallback(
+    event_clusters: Sequence[NewsCluster],
+    *,
+    outlet_names_by_cluster: dict[UUID, list[str]],
+) -> tuple[str, str, str, str, list[dict[str, Any]]]:
+    """Deterministic extractive fallback for event title, Situation So Far, and claims."""
+    ordered = sorted(event_clusters, key=_cluster_sort_key)
+    if not ordered:
+        return ("", "", "", "", [])
+
+    root = ordered[0]
+    latest = ordered[-1]
+
+    title_en = (latest.headline_en or root.headline_en).strip()
+    title_bn = (latest.headline_bn or root.headline_bn).strip()
+
+    root_en = _ensure_citation_if_missing(
+        _first_sentence(root.summary_en, root.headline_en),
+        root.id,
+        outlet_names_by_cluster,
+    )
+    root_bn = _ensure_citation_if_missing(
+        _first_sentence(root.summary_bn, root.headline_bn),
+        root.id,
+        outlet_names_by_cluster,
+    )
+
+    if len(ordered) >= 2:
+        latest_en = _ensure_citation_if_missing(
+            _first_sentence(latest.summary_en, latest.headline_en),
+            latest.id,
+            outlet_names_by_cluster,
+        )
+        latest_bn = _ensure_citation_if_missing(
+            _first_sentence(latest.summary_bn, latest.headline_bn),
+            latest.id,
+            outlet_names_by_cluster,
+        )
+        situation_en = f"{root_en} {latest_en}" if latest_en != root_en else root_en
+        situation_bn = f"{root_bn} {latest_bn}" if latest_bn != root_bn else root_bn
+    else:
+        situation_en = root_en
+        situation_bn = root_bn
+
+    claims: list[dict[str, Any]] = []
+    seen_claims: set[tuple[str, str]] = set()
+    source_clusters = [root] if root.id == latest.id else [root, latest]
+    for cluster in source_clusters:
+        for item in cluster.fact_attributions or []:
+            claim_en = str(item.get("claim_en", "")).strip()
+            claim_bn = str(item.get("claim_bn", "")).strip()
+            if not claim_en or not claim_bn:
+                continue
+            key = (claim_en, claim_bn)
+            if key in seen_claims:
+                continue
+            seen_claims.add(key)
+            claims.append(
+                {
+                    "claim_en": claim_en,
+                    "claim_bn": claim_bn,
+                    "outlet_ids": list(item.get("outlet_ids", [])),
+                }
+            )
+            if len(claims) >= 5:
+                break
+        if len(claims) >= 5:
+            break
+
+    return (title_en, title_bn, situation_en, situation_bn, claims)
+
+
+async def synthesize_event_dossier_llm(
+    session: AsyncSession,
+    event: DevelopingEvent,
+    event_clusters: Sequence[NewsCluster],
+    *,
+    sources: list[dict[str, Any]],
+) -> tuple[str, str, str, str, list[dict[str, Any]]] | None:
+    """Synthesize overarching bilingual Situation So Far via Instructor + LiteLLM."""
+    api_key = settings.LLM_API_KEY.strip()
+    if not api_key or not event_clusters:
+        return None
+
+    ordered = sorted(event_clusters, key=_cluster_sort_key)
+    root_date = _to_bst(ordered[0].event_time).date()
+
+    dist_ids = {c.district_id for c in ordered if c.district_id}
+    district_names: dict[str, str] = {}
+    if dist_ids:
+        dist_rows = (
+            (await session.execute(select(District).where(District.id.in_(dist_ids))))
+            .scalars()
+            .all()
+        )
+        district_names = {d.id: d.name_en for d in dist_rows}
+
+    valid_outlet_ids = {str(s["outlet_id"]) for s in sources if s.get("outlet_id")}
+    valid_en = {str(s["outlet_name_en"]) for s in sources if s.get("outlet_name_en")}
+    valid_bn = {str(s["outlet_name_bn"]) for s in sources if s.get("outlet_name_bn")}
+    outlet_names_text = ", ".join(sorted(valid_en)) if valid_en else "Verified Outlets"
+
+    timeline_lines: list[str] = []
+    for idx, c in enumerate(ordered[:12], start=1):
+        bst_dt = _to_bst(c.event_time)
+        day_no = (bst_dt.date() - root_date).days + 1
+        loc = district_names.get(c.district_id, "National") if c.district_id else "National"
+        timeline_lines.append(
+            f"Step {idx} (Day {day_no}, {bst_dt.date().isoformat()}, {loc}):\n"
+            f"  headline_en: {c.headline_en}\n"
+            f"  headline_bn: {c.headline_bn}\n"
+            f"  summary_en: {c.summary_en[:450]}\n"
+            f"  summary_bn: {c.summary_bn[:450]}"
+        )
+
+    prompt = (
+        "Synthesize an overarching bilingual (English & Bangla) Situation So Far dossier "
+        f"for a multi-day Bangladesh developing event (tier={event.sensitivity_tier}, "
+        f"category={event.primary_category}).\n"
+        "Rules:\n"
+        "1. title_en and title_bn must be concise overarching event headlines.\n"
+        "2. situation_summary_en and situation_summary_bn must be 2-4 factual sentences "
+        "tracing Day 1 through the latest development.\n"
+        "3. Cite EVERY factual sentence using inline [Outlet] tags matching the verified "
+        f"outlets ({outlet_names_text}); separate multiple outlets as [A] [B].\n"
+        "4. Never fabricate facts, dates, casualties, or coordinates outside the steps below.\n"
+        f"5. Return 3-5 top claims citing valid outlet_ids "
+        f"({', '.join(sorted(valid_outlet_ids))}).\n\n"
+        "Chronological developments:\n" + "\n".join(timeline_lines)
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a precise bilingual Bangladeshi crisis & news intelligence editor.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    estimated_tokens = estimate_messages_tokens(messages)
+    profile = get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
+    candidate_models = select_candidates_for_task(
+        "summarizer",
+        profile=profile,
+        estimated_tokens=estimated_tokens,
+    )
+    if not candidate_models:
+        return None
+
+    if profile.enforce_usd_budget:
+        today_spend = await get_today_llm_spend_usd(session)
+        if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+            emit(
+                LlmCallEvent(
+                    caller="summarizer",
+                    model=candidate_models[0],
+                    status="budget_skip",
+                    detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+                )
+            )
+            return None
+
+    client = build_instructor_client(
+        instructor,
+        litellm.acompletion,
+        mode_name=resolve_instructor_mode(settings.LLM_INSTRUCTOR_MODE, profile),
+    )
+    api_base = settings.effective_llm_api_base
+    parsed: _LlmEventSynthesis | None = None
+    raw_completion: Any = None
+    used_model = ""
+
+    for candidate_model in candidate_models:
+        spec = get_model_spec(candidate_model, profile)
+        if not await acquire_model_slot(
+            candidate_model,
+            spec=spec,
+            estimated_tokens=estimated_tokens,
+        ):
+            continue
+        llm_kwargs = build_llm_request_kwargs(
+            candidate_model,
+            spec=spec,
+            api_key=api_key,
+            messages=messages,
+            default_timeout=15,
+            temperature=0.1,
+            api_base=api_base,
+            extra={"response_model": _LlmEventSynthesis},
+        )
+        try:
+            candidate_parsed, raw_completion = await client.chat.completions.create_with_completion(
+                **llm_kwargs
+            )
+        except Exception as exc:
+            classified = record_model_error(
+                candidate_model,
+                exc,
+                spec=spec,
+                allow_daily_parking=profile.allow_daily_parking,
+            )
+            if profile.allow_daily_parking and classified.kind == "daily_quota":
+                until_utc = get_model_daily_exhausted_until(candidate_model)
+                if until_utc is not None:
+                    await persist_model_exhausted_safe(
+                        session,
+                        profile_name=profile.name,
+                        api_key=api_key,
+                        model=candidate_model,
+                        exhausted_until=until_utc,
+                    )
+            emit(
+                LlmCallEvent(
+                    caller="summarizer",
+                    model=candidate_model,
+                    status="error",
+                    items=len(ordered),
+                    detail=str(exc) or type(exc).__name__,
+                )
+            )
+            continue
+        if candidate_parsed is not None:
+            parsed = candidate_parsed
+            used_model = candidate_model
+            break
+
+    if parsed is None:
+        return None
+
+    usage = getattr(raw_completion, "usage", None)
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    active_model = used_model or candidate_models[0]
+    record_model_success(
+        active_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+    await persist_model_usage_safe(
+        session,
+        profile_name=profile.name,
+        api_key=api_key,
+        model=active_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+    try:
+        cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
+    except Exception:
+        cost_usd = (
+            (prompt_tokens * _FALLBACK_INPUT_PRICE_PER_1M)
+            + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
+        ) / 1_000_000.0
+    await record_llm_usage(
+        session,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cost_usd=cost_usd,
+    )
+    emit(
+        LlmCallEvent(
+            caller="summarizer",
+            model=active_model,
+            status="ok",
+            items=len(ordered),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+        )
+    )
+
+    title_en = parsed.title_en.strip() or ordered[-1].headline_en
+    title_bn = parsed.title_bn.strip() or ordered[-1].headline_bn
+    summary_en = normalize_citation_brackets(
+        parsed.situation_summary_en,
+        valid_en or None,
+    )
+    summary_bn = normalize_citation_brackets(
+        parsed.situation_summary_bn,
+        valid_bn or None,
+    )
+    if not extract_bracket_citations(summary_en) and sources:
+        summary_en = _append_citation(summary_en or title_en, str(sources[0]["outlet_name_en"]))
+    if not extract_bracket_citations(summary_bn) and sources:
+        summary_bn = _append_citation(summary_bn or title_bn, str(sources[0]["outlet_name_bn"]))
+
+    fallback_oid = [str(sources[0]["outlet_id"])] if sources else []
+    claims: list[dict[str, Any]] = []
+    for claim in parsed.claims[:5]:
+        c_en = claim.claim_en.strip()
+        c_bn = claim.claim_bn.strip()
+        if not c_en or not c_bn:
+            continue
+        kept_oids = [oid for oid in dict.fromkeys(claim.outlet_ids) if oid in valid_outlet_ids]
+        claims.append(
+            {
+                "claim_en": c_en,
+                "claim_bn": c_bn,
+                "outlet_ids": kept_oids or list(fallback_oid),
+            }
+        )
+
+    return (title_en, title_bn, summary_en, summary_bn, claims)
+
+
+async def _collect_cluster_source_stats(
+    session: AsyncSession,
+    clusters: Sequence[NewsCluster],
+) -> tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]:
+    """Compute deduplicated (outlet_id, tier) breakdown & ArticleSource dicts across clusters."""
+    if not clusters:
+        return (
+            {
+                "tier1_count": 0,
+                "tier2_count": 0,
+                "tier3_count": 0,
+                "unique_original_count": 0,
+                "syndicated_duplicate_count": 0,
+            },
+            {},
+            [],
+        )
+
+    cluster_ids = [c.id for c in clusters]
+    art_rows = (
+        await session.execute(
+            select(NewsArticle, Outlet)
+            .join(Outlet, NewsArticle.outlet_id == Outlet.id)
+            .where(NewsArticle.cluster_id.in_(cluster_ids))
+            .order_by(Outlet.tier.asc(), NewsArticle.published_time.asc(), NewsArticle.id.asc())
+        )
+    ).all()
+
+    if not art_rows:
+        # Synthetic/unit-test fallback when clusters have no persisted NewsArticle rows.
+        t1 = sum(int((c.source_tier_breakdown or {}).get("tier1_count", 0) or 0) for c in clusters)
+        t2 = sum(int((c.source_tier_breakdown or {}).get("tier2_count", 0) or 0) for c in clusters)
+        t3 = sum(int((c.source_tier_breakdown or {}).get("tier3_count", 0) or 0) for c in clusters)
+        orig = sum(
+            int((c.source_tier_breakdown or {}).get("unique_original_count", 0) or 0)
+            for c in clusters
+        )
+        dup = sum(
+            int((c.source_tier_breakdown or {}).get("syndicated_duplicate_count", 0) or 0)
+            for c in clusters
+        )
+        return (
+            {
+                "tier1_count": t1,
+                "tier2_count": t2,
+                "tier3_count": t3,
+                "unique_original_count": orig,
+                "syndicated_duplicate_count": dup,
+            },
+            {},
+            [],
+        )
+
+    unique_outlets: dict[str, int] = {}
+    dup_count = 0
+    outlet_names_by_cluster: dict[UUID, list[str]] = {cid: [] for cid in cluster_ids}
+    seen_outlet_in_cluster: dict[UUID, set[str]] = {cid: set() for cid in cluster_ids}
+    dedup_sources: list[dict[str, Any]] = []
+    seen_source_outlets: set[str] = set()
+
+    for article, outlet in art_rows:
+        if article.is_wire_duplicate:
+            dup_count += 1
+            continue
+        unique_outlets[outlet.id] = int(outlet.tier)
+        if article.cluster_id is not None:
+            cid = article.cluster_id
+            if outlet.id not in seen_outlet_in_cluster[cid]:
+                seen_outlet_in_cluster[cid].add(outlet.id)
+                outlet_names_by_cluster[cid].append(outlet.name_en)
+        if outlet.id not in seen_source_outlets:
+            seen_source_outlets.add(outlet.id)
+            dedup_sources.append(
+                {
+                    "outlet_id": outlet.id,
+                    "outlet_name_en": outlet.name_en,
+                    "outlet_name_bn": outlet.name_bn,
+                    "tier": int(outlet.tier),
+                    "language": article.language,
+                    "is_wire_duplicate": False,
+                    "title": article.title,
+                    "url": article.url,
+                    "published_time": _to_bst_iso(article.published_time),
+                }
+            )
+
+    t1 = sum(1 for tier in unique_outlets.values() if tier == 1)
+    t2 = sum(1 for tier in unique_outlets.values() if tier == 2)
+    t3 = sum(1 for tier in unique_outlets.values() if tier == 3)
+    breakdown = {
+        "tier1_count": t1,
+        "tier2_count": t2,
+        "tier3_count": t3,
+        "unique_original_count": len(unique_outlets),
+        "syndicated_duplicate_count": dup_count,
+    }
+    return (breakdown, outlet_names_by_cluster, dedup_sources[:12])
+
+
+async def _build_event_outbox_summary(
+    session: AsyncSession,
+    event: DevelopingEvent,
+    clusters: Sequence[NewsCluster],
+    sources: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Serialize a DevelopingEventSummary dict matching Contract v2.5."""
+    ordered = sorted(clusters, key=_cluster_sort_key)
+    dist_ids = {
+        d for d in [event.primary_district_id, *(c.district_id for c in ordered)] if d is not None
+    }
+    districts_by_id: dict[str, District] = {}
+    if dist_ids:
+        rows = (
+            (await session.execute(select(District).where(District.id.in_(dist_ids))))
+            .scalars()
+            .all()
+        )
+        districts_by_id = {d.id: d for d in rows}
+
+    n = len(ordered)
+    if n <= 3:
+        chosen_indices = list(range(n))
+    else:
+        mid_idx = max(
+            range(1, n - 1),
+            key=lambda i: (float(ordered[i].trust_score), i),
+        )
+        chosen_indices = [0, mid_idx, n - 1]
+
+    root_date = (
+        _to_bst(ordered[0].event_time).date() if ordered else _to_bst(event.started_at).date()
+    )
+    recent_steps: list[dict[str, Any]] = []
+    for idx in chosen_indices:
+        c = ordered[idx]
+        c_bst = _to_bst(c.event_time)
+        dist = districts_by_id.get(c.district_id) if c.district_id else None
+        recent_steps.append(
+            {
+                "cluster_id": str(c.id),
+                "step_no": idx + 1,
+                "day_number": (c_bst.date() - root_date).days + 1,
+                "bst_date": c_bst.date().isoformat(),
+                "headline_en": c.headline_en,
+                "headline_bn": c.headline_bn,
+                "location_precision": c.location_precision,
+                "district_name_en": dist.name_en if dist else None,
+                "district_name_bn": dist.name_bn if dist else None,
+                "original_sources_count": int(
+                    (c.source_tier_breakdown or {}).get("unique_original_count", 0) or 0
+                ),
+                "trust_score": float(c.trust_score),
+            }
+        )
+
+    prim_dist = (
+        districts_by_id.get(event.primary_district_id) if event.primary_district_id else None
+    )
+    portal_base = settings.NEWS_PORTAL_BASE_URL.rstrip("/")
+    return {
+        "id": str(event.id),
+        "status": event.status,
+        "sensitivity_tier": event.sensitivity_tier,
+        "is_pinned_spotlight": bool(event.is_pinned_spotlight),
+        "primary_category": event.primary_category,
+        "alert_category": event.alert_category,
+        "title_en": event.title_en,
+        "title_bn": event.title_bn,
+        "situation_summary_en": event.situation_summary_en,
+        "situation_summary_bn": event.situation_summary_bn,
+        "primary_district_id": event.primary_district_id,
+        "primary_district_name_en": prim_dist.name_en if prim_dist else None,
+        "primary_district_name_bn": prim_dist.name_bn if prim_dist else None,
+        "affected_district_ids": list(event.affected_district_ids or []),
+        "cluster_count": int(event.cluster_count),
+        "distinct_bst_days": int(event.distinct_bst_days),
+        "unique_original_sources_count": int(event.unique_original_sources_count),
+        "source_tier_breakdown": dict(event.source_tier_breakdown or {}),
+        "max_trust_score": float(event.max_trust_score),
+        "spotlight_score": float(event.spotlight_score),
+        "started_at": _to_bst_iso(event.started_at),
+        "started_at_epoch": _to_epoch(event.started_at),
+        "last_development_at": _to_bst_iso(event.last_development_at),
+        "last_development_at_epoch": _to_epoch(event.last_development_at),
+        "recent_steps": recent_steps,
+        "sources": sources,
+        "portal_url": f"{portal_base}/events/{event.id}",
+    }
+
+
+def _event_affected_dates(
+    event: DevelopingEvent,
+    clusters: Sequence[NewsCluster],
+) -> list[str]:
+    dates = sorted({_to_bst(c.event_time).date().isoformat() for c in clusters})
+    if dates:
+        return dates
+    return [_to_bst(event.last_development_at).date().isoformat()]
+
+
+async def _emit_event_outbox(
+    session: AsyncSession,
+    event: DevelopingEvent,
+    clusters: Sequence[NewsCluster],
+    sources: list[dict[str, Any]],
+    *,
+    retired: bool,
+) -> None:
+    affected_dates = _event_affected_dates(event, clusters)
+    if retired:
+        await insert_outbox_event(
+            session,
+            event_type="developing_event_retired",
+            district_id=event.primary_district_id,
+            affected_dates=affected_dates,
+            payload={"id": str(event.id), "status": event.status},
+        )
+        return
+    summary_payload = await _build_event_outbox_summary(session, event, clusters, sources)
+    await insert_outbox_event(
+        session,
+        event_type="developing_event_upserted",
+        district_id=event.primary_district_id,
+        affected_dates=affected_dates,
+        payload=summary_payload,
+    )
+
+
+async def recompute_event_aggregates(
+    session: AsyncSession,
+    event: DevelopingEvent,
+    *,
+    now_utc: datetime | None = None,
+    allow_llm: bool = True,
+) -> bool:
+    """Recompute stats, lifecycle status, spotlight_score, and dossier synthesis for one event."""
+    now = _ensure_utc(now_utc or datetime.now(UTC))
+    raw_clusters = (
+        (
+            await session.execute(
+                select(NewsCluster).where(NewsCluster.developing_event_id == event.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    ordered = sorted(raw_clusters, key=_cluster_sort_key)
+
+    if not ordered:
+        changed = False
+        if event.cluster_count != 0:
+            event.cluster_count = 0
+            changed = True
+        if event.status not in ("resolved", "archived"):
+            event.status = "archived"
+            changed = True
+        if float(event.spotlight_score) != 0.0:
+            event.spotlight_score = Decimal("0.00")
+            changed = True
+        if changed:
+            event.updated_at = now
+            await session.flush()
+        return changed
+
+    old_cluster_count = int(event.cluster_count)
+    old_last_dev = _ensure_utc(event.last_development_at) if event.last_development_at else None
+    old_status = event.status
+    old_updated_at = _ensure_utc(event.updated_at) if event.updated_at else now
+
+    root = ordered[0]
+    latest = ordered[-1]
+
+    started_at = root.event_time
+    last_dev = latest.event_time
+    distinct_days = len({_to_bst(c.event_time).date() for c in ordered})
+    max_trust = max(Decimal(str(c.trust_score)) for c in ordered)
+
+    category_counts = Counter(c.category for c in ordered)
+    best_cat_count = max(category_counts.values())
+    primary_category = next(
+        c.category for c in reversed(ordered) if category_counts[c.category] == best_cat_count
+    )
+
+    affected_dists: list[str] = []
+    seen_dists: set[str] = set()
+    district_counts: Counter[str] = Counter()
+    for c in ordered:
+        if c.district_id:
+            district_counts[c.district_id] += 1
+        for d in [c.district_id, *(c.mentioned_district_ids or [])]:
+            if d and d not in seen_dists:
+                seen_dists.add(d)
+                affected_dists.append(d)
+
+    primary_district_id: str | None = None
+    if district_counts:
+        top_dist_count = max(district_counts.values())
+        primary_district_id = next(
+            c.district_id
+            for c in reversed(ordered)
+            if c.district_id and district_counts[c.district_id] == top_dist_count
+        )
+
+    breakdown, outlet_names_by_cluster, dedup_sources = await _collect_cluster_source_stats(
+        session, ordered
+    )
+    unique_orig = int(breakdown.get("unique_original_count", 0) or 0)
+    tier1_count = int(breakdown.get("tier1_count", 0) or 0)
+
+    running_centroid: list[float] | None = None
+    centroid_count = 0
+    entity_tokens: set[str] = set()
+    detected_alert_cat: str | None = None
+
+    for c in ordered:
+        if c.centroid_embedding is not None:
+            running_centroid = update_centroid(
+                running_centroid, c.centroid_embedding, centroid_count
+            )
+            centroid_count += 1
+        entity_tokens.update(
+            extract_entity_tokens(
+                f"{c.headline_en} {c.headline_bn}",
+                f"{c.summary_en} {c.summary_bn}",
+            )
+        )
+        if event.sensitivity_tier == "crisis":
+            classified = classify_news_incident_alert(
+                c.headline_en,
+                c.headline_bn,
+                c.summary_en,
+                c.summary_bn,
+                category=c.category,
+                is_travel_alert=bool(c.is_travel_alert),
+                trust_score=float(c.trust_score),
+                district_id=c.district_id,
+                location_precision=c.location_precision,
+            )
+            if classified is not None:
+                detected_alert_cat = classified[0]
+
+    # Lifecycle transition per Design Spec §5.2.C.1
+    quiet_delta = now - _ensure_utc(last_dev)
+    if event.is_force_retired:
+        if event.status not in ("resolved", "archived"):
+            event.status = "archived"
+    elif event.status == "resolved":
+        pass
+    elif quiet_delta > timedelta(days=settings.EVENT_ARCHIVE_AFTER_DAYS):
+        event.status = "archived"
+    elif quiet_delta > timedelta(hours=settings.EVENT_MONITORING_AFTER_HOURS):
+        event.status = "monitoring"
+    else:
+        event.status = "developing"
+
+    quiet_hours = max(0.0, quiet_delta.total_seconds() / 3600.0)
+    score = compute_event_spotlight_score(
+        status=event.status,
+        sensitivity_tier=event.sensitivity_tier,
+        unique_original_sources_count=unique_orig,
+        tier1_count=tier1_count,
+        distinct_bst_days=distinct_days,
+        max_trust_score=float(max_trust),
+        quiet_hours=quiet_hours,
+    )
+
+    event.root_cluster_id = root.id
+    event.latest_cluster_id = latest.id
+    event.primary_category = primary_category
+    if event.sensitivity_tier == "crisis" and detected_alert_cat is not None:
+        event.alert_category = detected_alert_cat
+    elif event.sensitivity_tier != "crisis":
+        event.alert_category = None
+    event.primary_district_id = primary_district_id
+    event.affected_district_ids = affected_dists
+    event.cluster_count = len(ordered)
+    event.distinct_bst_days = distinct_days
+    event.unique_original_sources_count = unique_orig
+    event.source_tier_breakdown = breakdown
+    event.max_trust_score = max_trust
+    event.spotlight_score = Decimal(f"{score:.2f}")
+    event.started_at = started_at
+    event.last_development_at = last_dev
+    if running_centroid is not None:
+        event.centroid_embedding = running_centroid
+    event.entity_anchors = sorted(entity_tokens)[:64]
+
+    cluster_updated_newer = any(
+        _ensure_utc(c.updated_at) > old_updated_at
+        for c in ordered
+        if getattr(c, "updated_at", None) is not None
+    )
+    is_dirty = (
+        not (event.title_en or "").strip()
+        or not (event.situation_summary_en or "").strip()
+        or old_cluster_count != len(ordered)
+        or old_last_dev != _ensure_utc(last_dev)
+        or cluster_updated_newer
+    )
+
+    synthesis_ran = False
+    if is_dirty and (not event.is_manual_title or not event.is_manual_summary):
+        synth: tuple[str, str, str, str, list[dict[str, Any]]] | None = None
+        if allow_llm:
+            synth = await synthesize_event_dossier_llm(
+                session,
+                event,
+                ordered,
+                sources=dedup_sources,
+            )
+        if synth is None:
+            synth = synthesize_event_dossier_fallback(
+                ordered,
+                outlet_names_by_cluster=outlet_names_by_cluster,
+            )
+        new_title_en, new_title_bn, new_sum_en, new_sum_bn, new_claims = synth
+        if not event.is_manual_title:
+            event.title_en = new_title_en
+            event.title_bn = new_title_bn
+        if not event.is_manual_summary:
+            event.situation_summary_en = new_sum_en
+            event.situation_summary_bn = new_sum_bn
+            event.fact_attributions = new_claims
+        if old_cluster_count > 0:
+            event.current_revision_no = int(event.current_revision_no or 1) + 1
+        synthesis_ran = True
+
+    materially_changed = (
+        synthesis_ran
+        or old_status != event.status
+        or old_cluster_count != event.cluster_count
+        or old_last_dev != _ensure_utc(last_dev)
+    )
+    if materially_changed:
+        event.updated_at = now
+    await session.flush()
+    return materially_changed
+
+
+def _cluster_matches_active_event(
+    cluster: NewsCluster,
+    event: DevelopingEvent,
+) -> float | None:
+    """Return centroid cosine similarity if cluster passes geo + entity fallback gate."""
+    if cluster.centroid_embedding is None or event.centroid_embedding is None:
+        return None
+    sim = cosine_similarity(cluster.centroid_embedding, event.centroid_embedding)
+
+    cluster_dists = {d for d in [cluster.district_id, *(cluster.mentioned_district_ids or [])] if d}
+    event_dists = set(event.affected_district_ids or [])
+    has_geo_overlap = bool(cluster_dists & event_dists)
+    is_national_or_dhaka = (cluster.location_precision == "National") or (
+        cluster.district_id == DHAKA_DISTRICT_ID
+    )
+
+    if has_geo_overlap and sim >= CENTROID_OVERLAP_MIN_COSINE:
+        pass
+    elif is_national_or_dhaka and sim >= CENTROID_NATIONAL_MIN_COSINE:
+        pass
+    else:
+        return None
+
+    cluster_tokens = extract_entity_tokens(
+        f"{cluster.headline_en} {cluster.headline_bn}",
+        f"{cluster.summary_en} {cluster.summary_bn}",
+    )
+    event_tokens = set(event.entity_anchors or [])
+    if not (cluster_tokens & event_tokens):
+        return None
+    return sim
+
+
+def _connected_unattached_components(
+    clusters: Sequence[NewsCluster],
+) -> list[list[NewsCluster]]:
+    """Group unattached clusters into connected parent_cluster_id components."""
+    by_id = {c.id: c for c in clusters}
+    parent: dict[UUID, UUID] = {c.id: c.id for c in clusters}
+
+    def find(node: UUID) -> UUID:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(a: UUID, b: UUID) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for c in clusters:
+        if c.parent_cluster_id is not None and c.parent_cluster_id in by_id:
+            union(c.id, c.parent_cluster_id)
+
+    groups: dict[UUID, list[NewsCluster]] = {}
+    for c in clusters:
+        groups.setdefault(find(c.id), []).append(c)
+    return sorted(
+        (sorted(comp, key=_cluster_sort_key) for comp in groups.values()),
+        key=lambda comp: _cluster_sort_key(comp[0]),
+    )
+
+
+async def sync_developing_events(
+    session: AsyncSession,
+    *,
+    now_utc: datetime | None = None,
+    allow_llm: bool = True,
+) -> dict[str, int]:
+    """Attach eligible clusters, promote qualifying events, refresh scores, and emit SSE."""
+    now = _ensure_utc(now_utc or datetime.now(UTC))
+    archive_cutoff = now - timedelta(days=settings.EVENT_ARCHIVE_AFTER_DAYS)
+    stats = {
+        "attached_clusters": 0,
+        "promoted_events": 0,
+        "updated_events": 0,
+        "retired_events": 0,
+    }
+
+    active_events = list(
+        (
+            await session.execute(
+                select(DevelopingEvent).where(
+                    DevelopingEvent.status.in_(("developing", "monitoring")),
+                    DevelopingEvent.is_force_retired.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    active_by_id = {ev.id: ev for ev in active_events}
+
+    eligible_unattached = list(
+        (
+            await session.execute(
+                select(NewsCluster)
+                .where(
+                    NewsCluster.developing_event_id.is_(None),
+                    NewsCluster.content_type == "news",
+                    NewsCluster.is_seeded_mock.is_(False),
+                    NewsCluster.event_membership_locked.is_(False),
+                    NewsCluster.event_time >= archive_cutoff,
+                )
+                .order_by(NewsCluster.event_time.asc(), NewsCluster.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    attached_event_ids: set[UUID] = set()
+
+    # Step A1: Lineage attachment via parent_cluster_id chain
+    if eligible_unattached and active_by_id:
+        parent_ids = {
+            c.parent_cluster_id for c in eligible_unattached if c.parent_cluster_id is not None
+        }
+        known_cluster_events: dict[UUID, UUID | None] = {}
+        known_cluster_parents: dict[UUID, UUID | None] = {
+            c.id: c.parent_cluster_id for c in eligible_unattached
+        }
+        frontier = set(parent_ids) - set(known_cluster_parents.keys())
+        for _ in range(10):
+            if not frontier:
+                break
+            rows = (
+                await session.execute(
+                    select(
+                        NewsCluster.id,
+                        NewsCluster.developing_event_id,
+                        NewsCluster.parent_cluster_id,
+                    ).where(NewsCluster.id.in_(frontier))
+                )
+            ).all()
+            next_frontier: set[UUID] = set()
+            for cid, dev_id, pid in rows:
+                known_cluster_events[cid] = dev_id
+                known_cluster_parents[cid] = pid
+                if pid is not None and pid not in known_cluster_parents:
+                    next_frontier.add(pid)
+            frontier = next_frontier
+
+        def resolve_active_ancestor_event(cluster: NewsCluster) -> UUID | None:
+            curr: UUID | None = cluster.parent_cluster_id
+            seen: set[UUID] = {cluster.id}
+            for _ in range(10):
+                if curr is None or curr in seen:
+                    return None
+                seen.add(curr)
+                ev_id = known_cluster_events.get(curr)
+                if ev_id is not None and ev_id in active_by_id:
+                    return ev_id
+                curr = known_cluster_parents.get(curr)
+            return None
+
+        changed = True
+        while changed:
+            changed = False
+            for c in eligible_unattached:
+                if c.developing_event_id is not None:
+                    continue
+                ev_id = resolve_active_ancestor_event(c)
+                if ev_id is not None:
+                    c.developing_event_id = ev_id
+                    known_cluster_events[c.id] = ev_id
+                    attached_event_ids.add(ev_id)
+                    stats["attached_clusters"] += 1
+                    changed = True
+
+    # Step A2: Event-centroid & entity-anchor fallback attachment
+    active_centroid_events = [
+        ev
+        for ev in active_events
+        if ev.centroid_embedding is not None
+        and _ensure_utc(ev.last_development_at) >= archive_cutoff
+    ]
+    for c in eligible_unattached:
+        if c.developing_event_id is not None or not active_centroid_events:
+            continue
+        best_ev: DevelopingEvent | None = None
+        best_sim = -1.0
+        for ev in active_centroid_events:
+            sim = _cluster_matches_active_event(c, ev)
+            if sim is not None and sim > best_sim:
+                best_sim = sim
+                best_ev = ev
+        if best_ev is not None:
+            c.developing_event_id = best_ev.id
+            attached_event_ids.add(best_ev.id)
+            stats["attached_clusters"] += 1
+
+    await session.flush()
+
+    # Step B: Evaluate remaining unattached components for Two-Tier promotion
+    remaining_unattached = [c for c in eligible_unattached if c.developing_event_id is None]
+    promoted_event_ids: set[UUID] = set()
+    for component in _connected_unattached_components(remaining_unattached):
+        breakdown, _, _ = await _collect_cluster_source_stats(session, component)
+        eligibility = classify_event_cluster_eligibility(
+            component,
+            unique_original_sources_count=int(breakdown.get("unique_original_count", 0) or 0),
+            tier1_count=int(breakdown.get("tier1_count", 0) or 0),
+        )
+        if eligibility is None:
+            continue
+        tier, alert_cat = eligibility
+        ordered_comp = sorted(component, key=_cluster_sort_key)
+        ev = DevelopingEvent(
+            id=uuid4(),
+            status="developing",
+            sensitivity_tier=tier,
+            primary_category=ordered_comp[-1].category,
+            alert_category=alert_cat,
+            title_en="",
+            title_bn="",
+            situation_summary_en="",
+            situation_summary_bn="",
+            fact_attributions=[],
+            affected_district_ids=[],
+            started_at=ordered_comp[0].event_time,
+            last_development_at=ordered_comp[-1].event_time,
+            entity_anchors=[],
+        )
+        session.add(ev)
+        await session.flush()
+        for c in ordered_comp:
+            c.developing_event_id = ev.id
+        await session.flush()
+        await recompute_event_aggregates(session, ev, now_utc=now, allow_llm=allow_llm)
+        _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
+        await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
+        promoted_event_ids.add(ev.id)
+        stats["promoted_events"] += 1
+
+    # Step C: Refresh all existing non-archived events
+    existing_events = (
+        (await session.execute(select(DevelopingEvent).where(DevelopingEvent.status != "archived")))
+        .scalars()
+        .all()
+    )
+    for ev in existing_events:
+        if ev.id in promoted_event_ids:
+            continue
+        prev_status = ev.status
+        prev_rev = int(ev.current_revision_no or 1)
+        prev_count = int(ev.cluster_count)
+        prev_last = _ensure_utc(ev.last_development_at)
+
+        await recompute_event_aggregates(session, ev, now_utc=now, allow_llm=allow_llm)
+
+        retired_now = ev.status in ("resolved", "archived") and prev_status in (
+            "developing",
+            "monitoring",
+        )
+        updated_now = (
+            ev.id in attached_event_ids
+            or int(ev.current_revision_no or 1) != prev_rev
+            or int(ev.cluster_count) != prev_count
+            or _ensure_utc(ev.last_development_at) != prev_last
+            or (prev_status != ev.status and ev.status in ("developing", "monitoring"))
+        )
+        if not retired_now and not updated_now:
+            continue
+
+        member_clusters = (
+            (
+                await session.execute(
+                    select(NewsCluster).where(NewsCluster.developing_event_id == ev.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        _, _, sources = await _collect_cluster_source_stats(session, member_clusters)
+        await _emit_event_outbox(session, ev, member_clusters, sources, retired=retired_now)
+        if retired_now:
+            stats["retired_events"] += 1
+        else:
+            stats["updated_events"] += 1
+
+    return stats
