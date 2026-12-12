@@ -2,13 +2,13 @@
 
 # Aparajeyo News Intelligence Engine & Portal
 
-**Bilingual (`Bangla / English`) Bangladesh news intelligence backend, cross-lingual event-clustering pipeline, Contract v2.4 Map & Search Integration API, and Ground-News-inspired `Next.js 16` editorial portal.**
+**Bilingual (`Bangla / English`) Bangladesh news intelligence backend, cross-lingual event-clustering pipeline, Contract v2.5 Map, Search & Developing Events API, and `Next.js 16` editorial portal.**
 
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-Contract_v2.4-009688?style=flat-square&logo=fastapi&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Contract_v2.5-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Next.js 16](https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=nextdotjs&logoColor=white)
 ![ParadeDB PG 17](https://img.shields.io/badge/ParadeDB-PG_17-336791?style=flat-square&logo=postgresql&logoColor=white)
-![Tests 355 across 29 modules](https://img.shields.io/badge/tests-355_across_29_modules-2EA44F?style=flat-square)
+![Tests 387 across 35 modules](https://img.shields.io/badge/tests-387_across_35_modules-2EA44F?style=flat-square)
 ![Languages Bangla | English](https://img.shields.io/badge/languages-Bangla_%C2%B7_English-0A7E8C?style=flat-square)
 
 <p>
@@ -34,7 +34,8 @@
 - **Aho-Corasick Bangladesh Geocoder, Local-Outlet Prior & BST Event Time:** Resolves coverage across `Exact` → `Upazila` (`locality_name_en/bn`) → `District-wide` → `National` against **HDX COD-AB v03** P-codes (**8** divisions, **64** districts, **507** upazilas/city corporations, **80** metro thanas, **4,540** ADM4 unions) plus **4,189** landmarks (**60** curated + **4,129** OSM `ODbL-1.0`), applies `outlet_district_id` for `scope='local'` outlets both as a soft disambiguation tie-breaker (e.g. `সদর উপজেলা`, common-noun upazilas like `বন্দর`, thanas, unions, and tied landmarks) and as a fallback prior when text has no Bangladesh place hits, and pairs locations with scored `Asia/Dhaka` (`UTC+06:00`) event-time extraction and verbatim evidence spans.
 - **Official Public-Safety Alerts Overlay & 5-Adapter Poller:** Polls **18 curated official & news-derived alert sources** (**10** active: `bmd-cap`, `bmd-usf-weather`, `usgs-bd-quakes`, `bamis-ag-alerts`, `cirt-cyber-alerts`, `dmp-traffic-alerts`, `rumor-scanner`, `dismislab`, `fact-watch`, `news-incident-alerts`; **8** inactive templates) across `cap_xml` (WMO/OASIS CAP v1.2), `json_api` (`usf_bmd` district warnings, `usgs_geojson` quakes & generic JSON), `rss_alert`, `html_bulletin` (with embedded PDF text extraction via `pypdf`/`pdftotext` + `ttl_days`/`max_age_days`/`require_date` 14-day bulletin cutoff for BAMIS), and `news_derived` ([`news_extractor.py`](./backend/app/pipeline/alerts/news_extractor.py) promoting verified `unrest`, `law_enforcement`, and `transport` clusters from `news_clusters`), renders deterministic Bangla headlines/summaries for `bmd-usf-weather` & `usgs-bd-quakes` (`raw_payload["template_meta"]` + `GeoGazetteer` `District.name_bn` at zero LLM cost), runs model-adaptive batch LLM translation for free-text alerts (`maybe_translate_alert_batch`: `<= 5` items / `<= 3,800` chars on Gemma 4 vs. `<= 18` items / `<= 18,000` chars on free-tier Gemini with automatic sub-batch spill re-slicing; `<= 6` / `<= 5,000` on `paid`, grouped by direction, partial-success ID mapping) outside DB savepoints, normalizes the 12-category Contract v2.3 `AlertCategory` enum + severity/urgency/certainty (`is_high_priority`), geocodes multi-district & 7-district Haor-region impacts (`primary_district_id` populated from `affected_district_ids[0]`), expires stale rows, filters disabled sources out of `/api/v1/alerts` and `overlay=alerts`, and emits `alert_upserted`/`alert_expired` SSE events to `alerts:high` and `alerts:all` channels.
 - **O(T) Classifier, Ridge Fusion, Trust Score & Profile-Aware Synthesis:** Combines an O(T) Bangla stem/phrase matcher, per-outlet `section_map` + URL/RSS rules, and a calibrated pure-NumPy `bge-m3` ridge head (`seed/category_classifier_bge_m3.npz`) with deterministic `0–100` source-tier Trust Scoring and `LLM_PROFILE=free|paid` `Instructor` + `LiteLLM` synthesis ([`llm_profiles.py`](./backend/app/pipeline/llm_profiles.py) 8-model free-tier catalog & task-matched lanes for `summarizer`, `alert_batch`/`alert_single`, and `pair_verifier`; [`llm_utils.py`](./backend/app/pipeline/llm_utils.py) sliding-window RPM/TPM pacing with tier interleaving, midnight-PT daily-429 parking persisted in `llm_model_daily_usage`, `100`-RPD summary reserve floor, Gemma 4 safe parameters & `4`/tick verifier cap, coalesced end-of-tick `summarize` stage with `require_llm=True` fallback guard, `on_synthesis` low-confidence verification, novelty-gated same-outlet & in-place `ClusterRevision` triggers, and offline extractive fallback).
-- **Contract v2.4 API & Bilingual Portal:** Serves an ML/ONNX-free `FastAPI` HTTP + SSE backend (`ETag`/`304`, `GET /api/v1/news/search` + `/api/v1/news/clusters` sharing a pre-filtered 3-way SQL RRF engine across ParadeDB BM25 + `pg_trgm` + gazetteer/outlet matches with `q_alt` bilingual expansion, `mentioned_district_ids` corridor matching, and `X-Query-Time`, append-only `cluster_revisions`, transparent `cluster_merges` `B → A` redirects on `/pins/news/{id}` and `/news/clusters/{id}/trace`, plus `/api/v1/pins?overlay=alerts` and `/api/v1/alerts`) alongside a dark-themed `Next.js 16` Ground-News-style portal (`/bn`, `/en`, `/alerts`, `BLINDSPOT` cards, Interactive Claim Evidence Drawer, and `Asia/Dhaka` News/Alerts Map deep links).
+- **Multi-Day High-Profile & Sensitive Developing Events ([`developing_events.py`](./backend/app/pipeline/developing_events.py), [`events.py`](./backend/app/api/events.py), [`admin_events.py`](./backend/app/api/admin_events.py)):** Tracks concurrent multi-day storylines (`developing_events`) across a Hybrid Two-Tier scope (`crisis` vs. `trending`), attaching follow-ups via `parent_cluster_id` lineage or event-centroid/entity-anchor matching, synthesizing bilingual *"Situation So Far"* summaries with deterministic extractive fallback, maintaining sticky `developing` → `monitoring` (`48h`) → `archived` (`14d`) lifecycles and `spotlight_score` ranking, unifying follow-up `news-incident-alerts` into event-scoped `event:<uuid>` alerts, emitting `developing_event_upserted` / `developing_event_retired` SSE events on `news:breaking` & `events:developing`, and supporting `ADMIN_API_KEY`-protected operator overrides.
+- **Contract v2.5 API & Bilingual Portal:** Serves an ML/ONNX-free `FastAPI` HTTP + SSE backend (`ETag`/`304`, `GET /api/v1/news/search` + `/api/v1/news/clusters` sharing a pre-filtered 3-way SQL RRF engine across ParadeDB BM25 + `pg_trgm` + gazetteer/outlet matches with `q_alt` bilingual expansion, `mentioned_district_ids` corridor matching, and `X-Query-Time`, `GET /api/v1/news/events` & `/api/v1/news/events/{id}`, `/api/v1/admin/news/events*`, append-only `cluster_revisions`, transparent `cluster_merges` `B → A` redirects on `/pins/news/{id}` and `/news/clusters/{id}/trace`, plus `/api/v1/pins?overlay=alerts` and `/api/v1/alerts`) alongside the `Next.js 16` editorial broadsheet portal (`/bn`, `/en`, `/events`, `/events/[id]`, `/alerts`, `DevelopingEventSpotlightBand`, `BLINDSPOT` cards, Interactive Claim Evidence Drawer, and `Asia/Dhaka` News/Alerts/Event Map deep links).
 
 ---
 
@@ -84,7 +85,8 @@ News/
 │   │   ├── 0006_outlet_scope_and_alerts.py     # outlets.scope/district/division, alert_sources, alerts, outbox alert types
 │   │   ├── 0007_article_filtered_status.py     # Adds 'filtered' tombstone status to news_articles.pipeline_status
 │   │   ├── 0008_alert_categories_and_news_alerts.py # Adds unrest/law_enforcement alert categories and news_derived adapter
-│   │   └── 0009_llm_model_daily_usage.py       # Pacific-Time per-model daily quota & exhaustion ledger (llm_model_daily_usage)
+│   │   ├── 0009_llm_model_daily_usage.py       # Pacific-Time per-model daily quota & exhaustion ledger (llm_model_daily_usage)
+│   │   └── 0010_developing_events.py           # developing_events table, news_clusters.developing_event_id & event_membership_locked, outbox event types
 │   ├── seed/
 │   │   ├── geo_codes.json                  # Vendored HDX COD-AB v03 fallback lookup
 │   │   ├── outlets.json                    # 135 curated BD outlets (91 active: 29 National, 62 Local across 37 districts) + 13 section_maps
@@ -95,24 +97,26 @@ News/
 │   │   ├── category_classifier_bge_m3.npz  # Trained pure-NumPy 1024-d ridge head over bge-m3
 │   │   └── gold_clustering_pairs.jsonl     # 205 stratified real pairs for clustering & threading eval
 │   ├── app/
-│   │   ├── config.py                       # Pydantic Settings (LLM_PROFILE free|paid, ASYNC_DATABASE_URL/PG_DSN normalization, CONTRACT_DIR fallback)
-│   │   ├── main.py                         # FastAPI app, CORS (expose ETag, X-Query-Time), 400/404 handlers, LISTEN hub (day_slice + alerts + search cache eviction)
+│   │   ├── config.py                       # Pydantic Settings (LLM_PROFILE, ADMIN_API_KEY, EVENT_MONITORING_AFTER_HOURS/ARCHIVE_AFTER_DAYS, ASYNC_DATABASE_URL/PG_DSN)
+│   │   ├── main.py                         # FastAPI app, CORS (expose ETag, X-Query-Time), 400/404 handlers, LISTEN hub (day_slice + alerts + search + developing_events cache eviction)
 │   │   ├── worker.py                       # CLI (--once / --date / --alerts-only / --skip-alerts / --llm-profile / --tui / --no-tui / --hold / --log-file / --verbose / daemon), coalesced summarize stage & alert_pipeline_tick
 │   │   ├── worker_telemetry.py             # Zero-ML telemetry event bus, free-tier quota formatter, third-party log noise filter & rotating logs/worker.log
 │   │   ├── worker_tui.py                   # Interactive Textual TUI (4 tabs, pipeline stepper incl. Summ, profile=<name> meta bar, / filter, q quit) & Rich summary (LLM + conditional Quota row)
 │   │   ├── api/
 │   │   │   ├── pins.py                     # GET /api/v1/pins (overlay=news | overlay=alerts), GET /api/v1/pins/news/{id} (+ merge redirect)
 │   │   │   ├── alerts.py                   # GET /api/v1/alerts, GET /api/v1/alerts/{alert_id}, alerts overlay builder
-│   │   │   ├── clusters.py                 # GET /api/v1/news/clusters (content_type filter, pre-filtered RRF), /{id}/trace (+ cluster_merges redirect)
+│   │   │   ├── clusters.py                 # GET /api/v1/news/clusters (content_type filter, pre-filtered RRF), /{id}/trace (+ cluster_merges redirect & developing_event)
+│   │   │   ├── events.py                   # GET /api/v1/news/events & /{event_id} (Contract v2.5 multi-day Developing Events + ETag)
+│   │   │   ├── admin_events.py             # POST/PATCH /api/v1/admin/news/events* (fail-closed ADMIN_API_KEY overrides)
 │   │   │   ├── search_engine.py            # Shared pre-filtered 3-way SQL RRF engine (ParadeDB BM25 + pg_trgm + Gazetteer/Outlet)
 │   │   │   ├── search.py                   # GET /api/v1/news/search (Contract v2.4 multi-day bounded search, q_alt, X-Query-Time, TTLCache)
-│   │   │   └── stream.py                   # GET /api/v1/events/stream (SSE: news:breaking, district:*, alerts:high, alerts:all)
+│   │   │   └── stream.py                   # GET /api/v1/events/stream (SSE: news:breaking, events:developing, district:*, alerts:high, alerts:all)
 │   │   ├── db/
-│   │   │   ├── models.py                   # 15 SQLAlchemy/GeoAlchemy2/pgvector models (incl. AlertSource, Alert, UnionArea, ClusterMerge, LlmModelDailyUsage)
-│   │   │   ├── repositories.py             # Outbox, usage & Pacific-Time quota ledgers, merge redirects, alert & union/cluster query helpers
+│   │   │   ├── models.py                   # 16 SQLAlchemy/GeoAlchemy2/pgvector models (incl. DevelopingEvent, AlertSource, Alert, UnionArea, ClusterMerge, LlmModelDailyUsage)
+│   │   │   ├── repositories.py             # Outbox, usage & Pacific-Time quota ledgers, merge redirects, developing_events, alert & union/cluster query helpers
 │   │   │   └── session.py                  # Async engine (pool_pre_ping=True, pool_recycle=300) & session factory
 │   │   ├── schemas/
-│   │   │   ├── map_contract.py             # 1:1 Pydantic schemas matching Map contract v2.4 types.ts
+│   │   │   ├── map_contract.py             # 1:1 Pydantic schemas matching Map contract v2.5 types.ts
 │   │   │   ├── alerts_api.py               # AlertOverlayFeatureCollection, AlertDetail, AlertListResponse
 │   │   │   └── portal_api.py               # ClusterTraceResponse & portal query schemas
 │   │   ├── pipeline/
@@ -128,6 +132,7 @@ News/
 │   │   │   ├── classifier.py               # O(T) stem matcher, per-outlet section_map + URL/RSS mapping, content_type, subcategory, ridge classifier + fusion, cluster vote
 │   │   │   ├── scope_filter.py             # Two-gate ingestion scope filter (keeps BD hard news, sports, BD travel; drops opinion/feature/health/slugless entertainment/tech/poems/comics/non-BD travel)
 │   │   │   ├── trust_score.py              # Deterministic tier-weighted Trust Score (0-100)
+│   │   │   ├── developing_events.py        # Multi-day event attachment, Two-Tier promotion, sticky spotlight scoring & Situation So Far synthesis
 │   │   │   └── summarizer.py               # Profile-routed multi-source & update-aware LLM + on_synthesis hook + require_llm guard + offline fallback + revisions + v2.1 outbox
 │   │   └── scripts/
 │   │       ├── seed_all.py                 # Idempotent seeder (geo_codes, 4,540 unions, 135 outlets + 3 legacy mocks, 18 alert sources, 4,189 landmarks, 7 mocks)
@@ -138,23 +143,27 @@ News/
 │   │       ├── eval_pipeline.py            # Gold Evaluation Harness (--export, --eval, --eval-clustering, --smoke, --use-embeddings)
 │   │       ├── recluster_backfill.py       # Idempotent live DB cleaner, dual-vector backfill & consolidation CLI (--dry-run / --apply)
 │   │       └── cleanup_out_of_scope.py     # Out-of-scope DB purge/tombstone CLI (--dry-run / --apply)
-│   └── tests/                              # conftest.py + 29 test modules (355 tests)
+│   └── tests/                              # conftest.py + 35 test modules (387 tests)
 └── portal/
     ├── package.json
-    ├── tests/mapLink.test.mjs              # Deep-link builder unit tests (news + alerts)
+    ├── tests/mapLink.test.mjs              # Deep-link builder unit tests (news + alerts + developing events)
     └── src/
         ├── types/{contract.ts,trace.ts}
         ├── lib/{api.ts,geo.ts,i18n.ts,mapLink.ts}
         ├── app/
         │   ├── page.tsx                    # Redirects / -> /bn
         │   ├── alerts/page.tsx             # Redirects /alerts -> /bn/alerts
+        │   ├── events/page.tsx             # Redirects /events -> /bn/events
+        │   ├── events/[id]/page.tsx        # Redirects /events/:id -> /bn/events/:id
         │   ├── cluster/[id]/page.tsx       # Redirects /cluster/:id -> /bn/cluster/:id
         │   └── [locale]/
-        │       ├── page.tsx                # Dark editorial briefing, blindspots, spotlights, filters, search
+        │       ├── page.tsx                # Broadsheet briefing, DevelopingEventSpotlightBand, blindspots, filters, search
+        │       ├── events/page.tsx         # All tracked & recent Developing Events ledger
+        │       ├── events/[id]/page.tsx    # Multi-day Event Dossier + DevelopingEventTimeline
         │       ├── alerts/page.tsx         # Official Public-Safety Alerts board + View Alerts on Map
-        │       └── cluster/[id]/page.tsx     # Story detail + Interactive Event Traceback + View on Map
-        └── components/                     # PortalShell, LeftSidebar, StoryRow, SourceTierBar,
-                                            # LocalNewsWidget, TracebackWorkspace, ClaimEvidenceDrawer, etc.
+        │       └── cluster/[id]/page.tsx     # Story detail + Interactive Event Traceback + parent-event banner + View on Map
+        └── components/                     # PortalShell, LeftSidebar, DevelopingEventSpotlightBand, DevelopingEventTimeline,
+                                            # StoryRow, SourceTierBar, LocalNewsWidget, TracebackWorkspace, ClaimEvidenceDrawer, etc.
 ```
 
 </details>
@@ -196,6 +205,8 @@ cp .env.example .env
 | `MAP_BASE_URL` | `http://localhost:3000` | Base URL for `"View on Map"` deep links |
 | `NEWS_PORTAL_BASE_URL` | `https://news.aparajeyo.com` | Base URL emitted in `NewsPinDetail.portal_url` |
 | `CORS_ORIGINS` | `http://localhost:3000,http://localhost:3001` | Comma-separated allowed CORS origins |
+| `ADMIN_API_KEY` | *(empty)* | Optional Bearer secret gating `POST/PATCH /api/v1/admin/news/events*` (endpoints fail closed with `503 ADMIN_DISABLED` when blank) |
+| `EVENT_MONITORING_AFTER_HOURS` / `EVENT_ARCHIVE_AFTER_DAYS` | `48` / `14` | Hours of quiet before a `developing` event transitions to `monitoring`, and days before `monitoring` archives |
 | `NEXT_PUBLIC_NEWS_API_URL` | `http://localhost:8000` | Backend API base URL consumed by `news/portal` |
 
 ### 2. Start Database, Migrate & Seed
@@ -240,7 +251,7 @@ To avoid single-provider Google AI Studio `503` / `429` stalls, you can run [Fre
    LLM_INSTRUCTOR_MODE=auto
    ```
 
-`alembic upgrade head` applies `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table` → `0004_clustering_v22_dual_vectors` → `0005_drop_article_dense_hnsw` → `0006_outlet_scope_and_alerts` → `0007_article_filtered_status` → `0008_alert_categories_and_news_alerts` → `0009_llm_model_daily_usage` (adds the `llm_model_daily_usage` Pacific-Time quota ledger scoped by `(usage_date_pt, profile, key_fingerprint, model)` in `America/Los_Angeles`). `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and loads **8** divisions, **64** districts, **507** upazilas/city corporations, **4,540** ADM4 unions (`seed/unions_seed.json`), **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **135** curated outlets (`seed/outlets.json`: **91** active, **44** inactive, plus inactive legacy contract-mock outlets `somoy-news`, `risingbd`, `sylhetview24`), **18** official & news-derived alert sources (`seed/alert_sources.json`: **10** active, **8** inactive templates), and **7** contract mock clusters, while runtime geocoding also loads **80** metro thanas (`seed/thanas_seed.json`).
+`alembic upgrade head` applies `0001_initial_schema` → `0002_pipeline_v21_columns` → `0003_adm4_unions_table` → `0004_clustering_v22_dual_vectors` → `0005_drop_article_dense_hnsw` → `0006_outlet_scope_and_alerts` → `0007_article_filtered_status` → `0008_alert_categories_and_news_alerts` → `0009_llm_model_daily_usage` → `0010_developing_events` (adds `developing_events`, `news_clusters.developing_event_id` & `event_membership_locked`, and `realtime_outbox` Developing Event event types). `seed_all` is idempotent (`ON CONFLICT DO UPDATE`) and loads **8** divisions, **64** districts, **507** upazilas/city corporations, **4,540** ADM4 unions (`seed/unions_seed.json`), **4,189** landmarks (`seed/landmarks_seed.json`: 60 curated + 4,129 OSM `ODbL-1.0`), **135** curated outlets (`seed/outlets.json`: **91** active, **44** inactive, plus inactive legacy contract-mock outlets `somoy-news`, `risingbd`, `sylhetview24`), **18** official & news-derived alert sources (`seed/alert_sources.json`: **10** active, **8** inactive templates), and **7** contract mock clusters, while runtime geocoding also loads **80** metro thanas (`seed/thanas_seed.json`).
 
 ### 3. Launch the Services
 
@@ -308,7 +319,7 @@ $$W = 3.5 n_1 + 1.8 n_2 + 0.4 n_3, \qquad S = \min\left(98.0,\ \text{round}\left
 
 ## API Reference
 
-All endpoints speak Contract v2.4 `snake_case` JSON with `Asia/Dhaka` (`+06:00`) timestamps, SHA-256 `ETag` (`If-None-Match` → `304`, `Access-Control-Expose-Headers: ETag, X-Query-Time`), and HTTP `400` `ApiErrorResponse` validation envelopes (`INVALID_DATE`, `INVALID_ID`, `INVALID_PARAMETER` with structured `details`). Map and search endpoints (`/api/v1/pins`, `/api/v1/news/search`, `/api/v1/news/clusters?precision=National` by default, and SSE upserts) strictly scope to `content_type = 'news'`.
+All endpoints speak Contract v2.5 `snake_case` JSON with `Asia/Dhaka` (`+06:00`) timestamps, SHA-256 `ETag` (`If-None-Match` → `304`, `Access-Control-Expose-Headers: ETag, X-Query-Time`), and HTTP `400` `ApiErrorResponse` validation envelopes (`INVALID_DATE`, `INVALID_ID`, `INVALID_PARAMETER` with structured `details`). Map and search endpoints (`/api/v1/pins`, `/api/v1/news/search`, `/api/v1/news/clusters?precision=National` by default, and SSE upserts) strictly scope to `content_type = 'news'`.
 
 | Method & Path | Purpose |
 | :--- | :--- |
@@ -319,14 +330,18 @@ All endpoints speak Contract v2.4 `snake_case` JSON with `Asia/Dhaka` (`+06:00`)
 | `GET /api/v1/alerts/{alert_id}` | Full `AlertDetail` payload (`404 ALERT_NOT_FOUND` if missing, `400 INVALID_ID` on malformed UUID, `ETag`/`304`) |
 | `GET /api/v1/news/clusters` | Paginated feed & Map National banner (`precision`, `date`, `division_id`, `district_id`, `upazila_id`, `category`, `content_type`, `min_trust_score`, `travel_alerts_only`, `q` pre-filtered BM25+trigram+gazetteer RRF search, `limit`, `cursor`) |
 | `GET /api/v1/news/search` | Bounded multi-day (max 30 BST days) relevance-ranked search for RAG Chatbot (`q`, optional `q_alt`, `division_id`, `district_id` + `include_mentioned_districts`, `upazila_id`, `category`, `from`/`to`, `precision`, `min_trust_score`, `travel_alerts_only`, `include_claims`, `sort`, `limit` `1..10`; returns `NewsSearchResponse` with `retrieval_mode`, `cluster_languages`, original `sources[]`, `X-Query-Time`, `ETag`/`304`) |
-| `GET /api/v1/news/clusters/{id}/trace` | Full `ClusterTraceResponse`: `fact_attributions_detailed` with `verbatim_quote` evidence, `revisions` (`1..N`), `all_articles` (including wire duplicates), `parent_cluster`, and `followup_clusters` (resolves `cluster_merges` `B → A` redirects transparently) |
-| `GET /api/v1/events/stream?channels=news:breaking` | Real-time SSE stream (`: connected`, `25s` `: heartbeat`, `Last-Event-ID` replay from `realtime_outbox`; supports `news:breaking`, `district:{PCODE}`, `alerts:high`, `alerts:all`; emits `cluster_upserted`, `national_cluster_upserted`, `cluster_removed`, `alert_upserted`, `alert_expired`) |
+| `GET /api/v1/news/clusters/{id}/trace` | Full `ClusterTraceResponse`: `fact_attributions_detailed` with `verbatim_quote` evidence, `revisions` (`1..N`), `all_articles` (including wire duplicates), `parent_cluster`, `followup_clusters`, and optional `developing_event` summary (resolves `cluster_merges` `B → A` redirects transparently) |
+| `GET /api/v1/news/events` | Contract v2.5 Developing Events overview (`spotlight_event`, `other_active_events`, and optional `recent_events` via `?include_recent=true`, `ETag`/`304`) |
+| `GET /api/v1/news/events/{event_id}` | Full `DevelopingEventDetail` with aggregated `fact_attributions` and chronological `developments[]` (`step_no`, `day_number`, `bst_date`, `cluster: NewsPinDetail`, `ETag`/`304`, `404 EVENT_NOT_FOUND`) |
+| `POST / PATCH /api/v1/admin/news/events*` | `ADMIN_API_KEY`-gated operator overrides (`503 ADMIN_DISABLED` when unconfigured; manual create, spotlight pin, retire, attach/detach clusters, title/summary overrides) |
+| `GET /api/v1/events/stream?channels=news:breaking` | Real-time SSE stream (`: connected`, `25s` `: heartbeat`, `Last-Event-ID` replay from `realtime_outbox`; supports `news:breaking`, `events:developing`, `district:{PCODE}`, `alerts:high`, `alerts:all`; emits `cluster_upserted`, `national_cluster_upserted`, `cluster_removed`, `developing_event_upserted`, `developing_event_retired`, `alert_upserted`, `alert_expired`) |
 
 **Cross-Product Deep Links (formatted strictly in `Asia/Dhaka`):**
 - **Localized Cluster → Map:** `{MAP_BASE_URL}/?overlay=news&date={YYYY-MM-DD}&time={HH:mm}&district={district_id}&pin={id}`
 - **National Cluster → Map:** `{MAP_BASE_URL}/?overlay=news&date={YYYY-MM-DD}&time={HH:mm}`
+- **Developing Event → Map:** `{MAP_BASE_URL}/?overlay=news&event={event_id}` *(optional `&date={YYYY-MM-DD}`)*
 - **Alerts → Map:** `{MAP_BASE_URL}/?overlay=alerts&district={district_id}` *(omit `district` for National alerts)*
-- **Map → Portal:** `{NEWS_PORTAL_BASE_URL}/cluster/{UUID}` (automatically redirects `/cluster/:id` → `/bn/cluster/:id`) and `{NEWS_PORTAL_BASE_URL}/alerts` (automatically redirects `/alerts` → `/bn/alerts`)
+- **Map → Portal:** `{NEWS_PORTAL_BASE_URL}/cluster/{UUID}` (`/cluster/:id` → `/bn/cluster/:id`), `{NEWS_PORTAL_BASE_URL}/events/{UUID}` (`/events/:id` → `/bn/events/:id`), and `{NEWS_PORTAL_BASE_URL}/alerts` (`/alerts` → `/bn/alerts`)
 
 ---
 
@@ -378,7 +393,7 @@ Configured in [`backend/seed/alert_sources.json`](./backend/seed/alert_sources.j
 Run all commands relative to the `news/` project root:
 
 ```bash
-# Backend lint & full test suite (349 tests across 28 modules)
+# Backend lint & full test suite (387 tests across 35 modules)
 cd backend
 uv run ruff check .
 uv run python -m pytest -v
@@ -403,7 +418,7 @@ node --test tests/mapLink.test.mjs && pnpm exec tsc --noEmit && pnpm build
 ```
 
 <details>
-<summary>Test suite breakdown (355 backend tests across 29 modules)</summary>
+<summary>Test suite breakdown (387 backend tests across 35 modules)</summary>
 
 | Test Suite | Tests | Coverage |
 | :--- | :---: | :--- |
@@ -428,14 +443,18 @@ node --test tests/mapLink.test.mjs && pnpm exec tsc --noEmit && pnpm build
 | [`tests/test_worker_alerts_integration.py`](./backend/tests/test_worker_alerts_integration.py) | 7 | `--alerts-only` / `--skip-alerts` worker flags, isolated `alert_pipeline_tick` daemon job, and `outlet_district_id` worker integration |
 | [`tests/test_alerts_api.py`](./backend/tests/test_alerts_api.py) | 6 | `GET /api/v1/pins?overlay=alerts`, `GET /api/v1/alerts`, `GET /api/v1/alerts/{id}`, disabled-source filtering, and SSE `alerts:high` / `alerts:all` channel isolation |
 | [`tests/test_scope_filter.py`](./backend/tests/test_scope_filter.py) | 36 | Two-gate ingestion scope filter (Gate 1 URL/RSS + Gate 2 post-extract BD hard news / `sports` / BD-nexus `travel` & `international` vs. hyphenated e-papers, `onnoalo`/poems, `comics`, non-BD travel, and slugless entertainment tombstones) |
-| [`tests/test_news_incident_alerts.py`](./backend/tests/test_news_incident_alerts.py) | 3 | News-derived incident alert extraction (`unrest`, `law_enforcement`, `transport`), severity/priority mapping, and travel-alert tightening |
+| [`tests/test_news_incident_alerts.py`](./backend/tests/test_news_incident_alerts.py) | 5 | News-derived incident alert extraction (`unrest`, `law_enforcement`, `transport`), event-scoped `event:<uuid>` continuity, deterministic `expires_at`, `cluster:<id>` retirement, and `weather_disaster` exclusion |
 | [`tests/test_bamis_pdf_bulletin.py`](./backend/tests/test_bamis_pdf_bulletin.py) | 2 | BAMIS embedded PDF text extraction, `/YYYY/MM/DD/` URL date parsing, and 14-day `max_age_days`/`ttl_days`/`require_date` expiry enforcement |
 | [`tests/test_llm_resilience.py`](./backend/tests/test_llm_resilience.py) | 10 | Per-model cooldown & Gemini 3.5→3.1 Lite fallback, Gemini 3 temperature omission, deterministic `usf_bmd`/`usgs_quake` Bangla rendering, `maybe_translate_alert_batch` chunking/partial-success mapping, and `poller.py` mirrored-row upgrade outside savepoints |
 | [`tests/test_worker_tui.py`](./backend/tests/test_worker_tui.py) | 17 | Telemetry pub/sub, zero-ML free-tier quota formatting, third-party noise filtering & traceback capture, `get_cooldown_snapshot`, CLI flags, DB credential masking, rotating file logs, headless Textual TUI (masthead/stepper incl. `Summ`, `profile=<name>` meta bar, tabs/filter/pause/`--hold`/`--once` auto-exit + Rich `LLM` & conditional `Quota` rows), and `app.main` `textual`/ML isolation |
 | [`tests/test_llm_profiles.py`](./backend/tests/test_llm_profiles.py) | 18 | Zero-ML `llm_profiles.py` registry, `LLM_PROFILE` settings validation, 8-model `free`/`paid` lanes, error classification (daily `429` vs burst `429` vs `503` vs `404` vs `400`), midnight-PT parking, RPM/TPM interleaving, `100`-RPD summary reserve floor, Gemma 4 safe params, `require_llm=True` fallback guard, and `pair_verifier` Gemma 4 per-tick cap (`4`) |
 | [`tests/test_llm_quota_db.py`](./backend/tests/test_llm_quota_db.py) | 4 | `LlmModelDailyUsage` ORM metadata & composite PK, Alembic migration `0009` revision chain/DDL, and quota repository SQL binding & isolation across `(usage_date_pt, profile, key_fingerprint, model)` |
-| [`tests/test_llm_alerts_profile.py`](./backend/tests/test_llm_alerts_profile.py) | 8 | Free-tier Gemma 4 compact alert batches (`5`/`3,800`), Gemini spill large batches (`18`/`18,000`) honoring summary reserve floor, sub-batch spill re-slicing to Gemma 4, `paid` USD budget enforcement, profile alert backfill cap (`10` free / `20` paid), and poller quota hydration |
-| [`tests/test_worker_coalescing.py`](./backend/tests/test_worker_coalescing.py) | 9 | `--llm-profile` CLI override & collector/TUI propagation, chained merge survivor resolution, coalesced end-of-tick `summarize` stage (`allow_llm=False` → single `require_llm=True` pass), fallback no-op & error isolation, and `free`/`paid` `run_pipeline_once` wiring |
+| [`tests/test_llm_proxy_profile.py`](./backend/tests/test_llm_proxy_profile.py) | 13 | Proxy profile (`LLM_PROFILE=proxy`), `openai/` alias normalization, task overrides, `allow_daily_parking=False`, `Mode.JSON` + 1-arg `from_litellm` compatibility, and fenced JSON parsing |
+| [`tests/test_developing_events_contract.py`](./backend/tests/test_developing_events_contract.py) | 1 | Contract v2.5 `developing_events_list.json` & `developing_event_detail.json` parity, `geo_codes.json` P-codes, epoch consistency, and `ClusterTraceResponse.developing_event` |
+| [`tests/test_developing_events_db.py`](./backend/tests/test_developing_events_db.py) | 5 | Migration `0010_developing_events`, `DevelopingEvent` ORM constraints, `ON DELETE SET NULL` FK behavior, repository queries, and `ADMIN_API_KEY` / lifecycle settings |
+| [`tests/test_developing_events_pipeline.py`](./backend/tests/test_developing_events_pipeline.py) | 5 | `spotlight_score` crisis-over-trending ranking, lineage + centroid/anchor attachment, Two-Tier qualification gates, `48h`/`14d` lifecycle transitions, operator locks, and LLM + extractive fallback synthesis |
+| [`tests/test_developing_events_worker.py`](./backend/tests/test_developing_events_worker.py) | 2 | `consolidate_recent_clusters()` `developing_event_id` preservation and `prune_archived_event_vectors()` 30-day archived cleanup |
+| [`tests/test_developing_events_api.py`](./backend/tests/test_developing_events_api.py) | 4 | `GET /api/v1/news/events`, `/api/v1/news/events/{id}` (`ETag`/`304`, `400`/`404`), `ClusterTraceResponse.developing_event`, `ADMIN_API_KEY` fail-closed overrides, and SSE `events:developing` isolation |
 
 </details>
 

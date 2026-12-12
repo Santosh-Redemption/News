@@ -85,7 +85,7 @@
   - `RelatedDevelopingEventSummary`, `DevelopingEventRetiredPayload`
   - Optional `developing_event: RelatedDevelopingEventSummary | null = None` on `ClusterTraceResponse`
 
-- [ ] **Step 1: Write the failing contract-parity test `News/backend/tests/test_developing_events_contract.py`**
+- [x] **Step 1: Write the failing contract-parity test `News/backend/tests/test_developing_events_contract.py`**
 
 ```python
 import json
@@ -145,19 +145,19 @@ def test_developing_events_mocks_match_contract_and_geo_codes() -> None:
     )
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_contract.py -v`
 Expected: FAIL with `ImportError` (`DevelopingEventListResponse` not defined).
 
-- [ ] **Step 3: Update `master_plan/contracts/news_map/news_map_integration_contract.md` and `types.ts`**
+- [x] **Step 3: Update `master_plan/contracts/news_map/news_map_integration_contract.md` and `types.ts`**
   - Add v2.5 additive changelog, §2.8 (`GET /api/v1/news/events`, `GET /api/v1/news/events/:id`), §2.5 SSE additions (`events:developing` channel + `developing_event_upserted` / `developing_event_retired`), and §3 deep link `{MAP_BASE_URL}/?overlay=news&event={UUID}`.
   - Add exact `snake_case` TypeScript types to `types.ts` matching §5.3 of the design spec.
 
-- [ ] **Step 4: Create `mocks/developing_events_list.json` and `mocks/developing_event_detail.json`**
+- [x] **Step 4: Create `mocks/developing_events_list.json` and `mocks/developing_event_detail.json`**
   - Use verified HDX COD-AB v03 codes: `BD2003` (Bandarban), `BD20030091` (Ruma, `[92.448552, 22.007778]`), `BD2084` (Rangamati), `BD3026` (Dhaka) for a 3-day CHT KNF–BGB–Army `crisis` spotlight + 1 secondary `trending` active event (`other_active_events`), plus a `National` Day 3 ISPR briefing step (`coordinates: null`) in `developing_event_detail.json`. Ensure every `+06:00` ISO timestamp matches its `*_epoch` integer exactly.
 
-- [ ] **Step 5: Write `master_plan/contracts/news_map/DEVELOPING_EVENTS_MAP_HANDOFF.md`**
+- [x] **Step 5: Write `master_plan/contracts/news_map/DEVELOPING_EVENTS_MAP_HANDOFF.md`**
   - Follow the format of `contracts/rag_chatbot/FRONTEND_HANDOFF.md`. Document:
     1. Production (`https://news-api-production-217c6d84.up.railway.app`) & local (`http://localhost:8000`) endpoints (`GET /api/v1/news/events`, `GET /api/v1/news/events/:id`, `GET /api/v1/events/stream?channels=news:breaking,events:developing`).
     2. Contract v2.5 types (`types.ts`) and mock fixture paths (`mocks/developing_events_list.json`, `mocks/developing_event_detail.json`) for offline/mock fallback (`src/data/mockData.ts`).
@@ -166,16 +166,16 @@ Expected: FAIL with `ImportError` (`DevelopingEventListResponse` not defined).
     5. Multi-day **Event Story Mode**: `useMapStore` fields (`developingEvents`, `activeDevelopingEventId`, `activeDevelopingEventDetail`, `selectedEventBstDate`, `selectedEventStepId`), `mapUrlState.ts` (`?lens=news&event=<uuid>&eday=YYYY-MM-DD` and legacy `/?overlay=news&event=<uuid>`), MapLibre layer (`developingEvent.ts`: numbered pins `1..N`, dashed trajectory `LineString` across distinct coordinates, `affected_district_ids` boundary highlight, dimmed non-interactive `news-pins`, `fitBounds` on entry), `DevelopingEventStepper.tsx` (replacing `NewsTimeBar`), and `DevelopingEventDrawer.tsx` (inline step source/claim inspection without opening `NewsPinDrawer`, `National` briefings rendered without fake Dhaka pins, and auto-exit on switching away from `news` or opening a district/place/alert).
     6. Pre-merge verification checklist (`typecheck`, `lint`, `test:unit`, `build`, `test:e2e`).
 
-- [ ] **Step 6: Add Contract v2.5 Pydantic v2 models to `News/backend/app/schemas/map_contract.py` and `portal_api.py`**
+- [x] **Step 6: Add Contract v2.5 Pydantic v2 models to `News/backend/app/schemas/map_contract.py` and `portal_api.py`**
   - Add `DevelopingEventStatus`, `DevelopingEventTier`, `DevelopingEventStepPreview`, `DevelopingEventSummary`, `DevelopingEventListResponse`, `DevelopingEventDevelopmentItem`, `DevelopingEventDetail`, `DevelopingEventRetiredPayload` in `map_contract.py`.
   - Add `RelatedDevelopingEventSummary` and `developing_event: RelatedDevelopingEventSummary | None = None` on `ClusterTraceResponse` in `portal_api.py`.
 
-- [ ] **Step 7: Run contract test and verify it passes**
+- [x] **Step 7: Run contract test and verify it passes**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_contract.py -v`
 Expected: PASS (1 passed).
 
-- [ ] **Step 8: Commit Contract v2.5 + Handoff in `master_plan` and schemas in `News`**
+- [x] **Step 8: Commit Contract v2.5 + Handoff in `master_plan` and schemas in `News`**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/master_plan add contracts/news_map/news_map_integration_contract.md contracts/news_map/types.ts contracts/news_map/mocks/developing_events_list.json contracts/news_map/mocks/developing_event_detail.json contracts/news_map/DEVELOPING_EVENTS_MAP_HANDOFF.md
@@ -205,7 +205,7 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(schemas): add Con
     - `list_active_developing_events(session: AsyncSession, *, include_recent: bool = False, limit: int = 20) -> tuple[list[DevelopingEvent], list[DevelopingEvent]]`
     - `get_developing_event_with_clusters(session: AsyncSession, event_id: UUID) -> tuple[DevelopingEvent, list[tuple[NewsCluster, str | None, str | None, str | None, str | None, float | None, float | None]]] | None`
 
-- [ ] **Step 1: Write failing DB/schema/config tests in `News/backend/tests/test_developing_events_db.py`**
+- [x] **Step 1: Write failing DB/schema/config tests in `News/backend/tests/test_developing_events_db.py`**
 
 ```python
 import uuid
@@ -293,27 +293,27 @@ async def test_developing_event_model_constraints_and_set_null_fk(seeded_db: Non
             await session.execute(delete(NewsCluster).where(NewsCluster.id == cluster_id))
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_db.py -v`
 Expected: FAIL (`ImportError: cannot import name 'DevelopingEvent'`).
 
-- [ ] **Step 3: Add settings to `app/config.py` and document in `.env.example` / `.env.railway.example`**
+- [x] **Step 3: Add settings to `app/config.py` and document in `.env.example` / `.env.railway.example`**
   - Add `ADMIN_API_KEY: str = ""`, `EVENT_MONITORING_AFTER_HOURS: int = 48`, `EVENT_ARCHIVE_AFTER_DAYS: int = 14` to `Settings`.
 
-- [ ] **Step 4: Add `DevelopingEvent` and `NewsCluster` columns in `app/db/models.py` and create `alembic/versions/0010_developing_events.py`**
+- [x] **Step 4: Add `DevelopingEvent` and `NewsCluster` columns in `app/db/models.py` and create `alembic/versions/0010_developing_events.py`**
   - Match every column, CheckConstraint (`status IN ('developing','monitoring','resolved','archived')`, `sensitivity_tier IN ('crisis','trending')`), FK (`ON DELETE SET NULL`), and index from Design Spec §5.1.
   - Note: in `NewsCluster`, `developing_event_id` has `ForeignKey("developing_events.id", ondelete="SET NULL")`, and `DevelopingEvent.root_cluster_id` / `latest_cluster_id` have `ForeignKey("news_clusters.id", ondelete="SET NULL", use_alter=True)` to avoid circular DDL creation ordering issues during migration/downgrade.
 
-- [ ] **Step 5: Add `list_active_developing_events` and `get_developing_event_with_clusters` to `app/db/repositories.py`**
+- [x] **Step 5: Add `list_active_developing_events` and `get_developing_event_with_clusters` to `app/db/repositories.py`**
   - Ensure zero ML imports (`app/db/repositories.py` must stay SQLAlchemy-only).
 
-- [ ] **Step 6: Run Alembic migration and verify DB tests pass**
+- [x] **Step 6: Run Alembic migration and verify DB tests pass**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run alembic upgrade head && uv run pytest tests/test_developing_events_db.py -v`
 Expected: Migration upgrades to `0010` cleanly and all tests PASS.
 
-- [ ] **Step 7: Commit Task 2**
+- [x] **Step 7: Commit Task 2**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/News add backend/app/config.py .env.example .env.railway.example backend/app/db/models.py backend/alembic/versions/0010_developing_events.py backend/app/db/repositories.py backend/tests/test_developing_events_db.py
@@ -338,7 +338,7 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(db): add developi
   - `recompute_event_aggregates(session: AsyncSession, event: DevelopingEvent, *, now_utc: datetime | None = None, allow_llm: bool = True) -> bool`
   - `sync_developing_events(session: AsyncSession, *, now_utc: datetime | None = None, allow_llm: bool = True) -> dict[str, int]`
 
-- [ ] **Step 1: Write failing unit & integration tests in `News/backend/tests/test_developing_events_pipeline.py`**
+- [x] **Step 1: Write failing unit & integration tests in `News/backend/tests/test_developing_events_pipeline.py`**
 
 Include tests pinning Spec §5.2 & Review Focus #4:
 - `test_spotlight_score_crisis_outranks_trending_and_monitoring_stays_sticky()`: asserts `developing+crisis` (~1100+) > `developing+trending` (~600+) > `monitoring+crisis` (~500+, decaying slowly after 12h quiet) > `monitoring+trending`.
@@ -347,12 +347,12 @@ Include tests pinning Spec §5.2 & Review Focus #4:
 - `test_lifecycle_transitions_and_operator_locks_respected()`: 49h quiet moves `developing` → `monitoring`; 15d quiet moves `monitoring` → `archived`; `is_force_retired=True` stays `archived`; `is_manual_title=True` and `is_manual_summary=True` are never overwritten by LLM/fallback synthesis; `event_membership_locked=True` cluster is never re-attached by automated grouping.
 - `test_llm_synthesis_fallback_preserves_outlet_citations()`: when LLM client raises or `allow_llm=False`, `synthesize_event_dossier_fallback` produces bilingual title + *"Situation So Far"* combining root + latest cluster opening sentences with `[Outlet]` citations.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_pipeline.py -v`
 Expected: FAIL (`ModuleNotFoundError: No module named 'app.pipeline.developing_events'`).
 
-- [ ] **Step 3: Implement `News/backend/app/pipeline/developing_events.py`**
+- [x] **Step 3: Implement `News/backend/app/pipeline/developing_events.py`**
   - Implement all 6 exported functions cleanly with shallow helpers:
     - Filter only `content_type == "news"`, `is_seeded_mock == False`, `event_membership_locked == False`.
     - Attach via `parent_cluster_id` lineage first, then event-centroid + `entity_anchors` fallback (`>= 0.72` overlapping districts, `>= 0.76` National/`BD3026`).
@@ -361,12 +361,12 @@ Expected: FAIL (`ModuleNotFoundError: No module named 'app.pipeline.developing_e
     - Run LLM synthesis (or deterministic fallback) when dirty (`cluster_count` or member revision signature changed), respecting `is_manual_title` / `is_manual_summary`.
     - Emit `developing_event_upserted` / `developing_event_retired` via `insert_outbox_event` when created, updated, or archived/retired.
 
-- [ ] **Step 4: Run pipeline tests and verify they pass**
+- [x] **Step 4: Run pipeline tests and verify they pass**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_pipeline.py -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 3**
+- [x] **Step 5: Commit Task 3**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/News add backend/app/pipeline/developing_events.py backend/tests/test_developing_events_pipeline.py
@@ -389,7 +389,7 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(pipeline): add mu
   - `run_pipeline_once` emits `events_synced` in returned `stats` dict
   - `extract_news_incident_alerts` upserts event-scoped `external_id = f"event:{event.id}"` alerts with deterministic `expires_at = latest_cluster.event_time + timedelta(hours=expiry_hours)` and retires superseded `cluster:{member_id}` rows
 
-- [ ] **Step 1: Write failing worker & alert continuity tests (Review Focus #3 & #4)**
+- [x] **Step 1: Write failing worker & alert continuity tests (Review Focus #3 & #4)**
 
 In `tests/test_developing_events_worker.py`:
 - `test_consolidate_recent_clusters_preserves_developing_event_id()`: merging cluster A (with `developing_event_id`) into cluster B transfers `developing_event_id` cleanly instead of dropping event membership.
@@ -399,12 +399,12 @@ In `tests/test_news_incident_alerts.py`:
 - `test_followup_crisis_cluster_in_developing_event_updates_single_event_alert_without_churn()`: Day 1 cluster (`cluster:<id>`) + Day 2 follow-up (`parent_cluster_id != None`) inside a `DevelopingEvent` (`status="developing"`) produce a **single** active alert (`external_id == f"event:{event.id}"`, `source_url == f"{portal_base}/events/{event.id}"`), expire the prior `cluster:<day1_id>` alert with `alert_expired` outbox event, and re-running `extract_news_incident_alerts()` on a second tick yields `changed_alerts == 0` (deterministic `expires_at`, no `now_utc` drift).
 - `test_weather_disaster_event_does_not_emit_news_incident_alert()`: `weather_disaster` `DevelopingEvent` clusters still return `None` from `classify_news_incident_alert()`.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_worker.py tests/test_news_incident_alerts.py -v`
 Expected: FAIL on new assertions.
 
-- [ ] **Step 3: Update `app/worker.py` and `app/pipeline/alerts/news_extractor.py`**
+- [x] **Step 3: Update `app/worker.py` and `app/pipeline/alerts/news_extractor.py`**
   - In `worker.py`:
     - Inside `consolidate_recent_clusters()`: copy `developing_event_id` from absorbed duplicate cluster to surviving cluster if surviving cluster has `None` (without overriding an `event_membership_locked=True` cluster).
     - Inside `run_pipeline_once()`: call `sync_developing_events(session, allow_llm=True)` right after `_run_coalesced_llm_summaries()` (or consolidation) and commit; record `stats["events_synced"]`.
@@ -413,12 +413,12 @@ Expected: FAIL on new assertions.
     - Query clusters where `(NewsCluster.parent_cluster_id.is_(None)) | (NewsCluster.developing_event_id.is_not(None))`.
     - Left-join `DevelopingEvent`: for qualifying `unrest`/`law_enforcement`/`transport` clusters attached to an active (`developing`/`monitoring`) `DevelopingEvent`, group by `event.id` (taking the latest qualifying cluster), upsert `external_id = f"event:{event.id}"` with deterministic `expires_utc = issued_utc + timedelta(hours=expiry_hours)` (using `latest_cluster.event_time`, never `now_utc`), `source_url = f"{portal_base}/events/{event.id}"`, unioned `event.affected_district_ids`, and mark any existing active `cluster:{member_id}` alerts under `source_id` as `is_active=False` + emit `alert_expired`.
 
-- [ ] **Step 4: Run worker & alert tests and verify they pass**
+- [x] **Step 4: Run worker & alert tests and verify they pass**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_worker.py tests/test_news_incident_alerts.py -v`
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 4**
+- [x] **Step 5: Commit Task 4**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/News add backend/app/worker.py backend/app/pipeline/alerts/news_extractor.py backend/tests/test_developing_events_worker.py backend/tests/test_news_incident_alerts.py
@@ -446,7 +446,7 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(worker,alerts): s
   - `GET /api/v1/events/stream?channels=events:developing` → accepts `events:developing` alongside `news:breaking` and routes `developing_event_upserted` / `developing_event_retired`
   - `POST /api/v1/admin/news/events` & `PATCH /api/v1/admin/news/events/{event_id}` → protected by `Authorization: Bearer <ADMIN_API_KEY>` (`503 ADMIN_DISABLED` when blank, `401 UNAUTHORIZED` on mismatch)
 
-- [ ] **Step 1: Write failing API, SSE, Auth & Zero-ML tests in `tests/test_developing_events_api.py` and `tests/test_contract_parity.py`**
+- [x] **Step 1: Write failing API, SSE, Auth & Zero-ML tests in `tests/test_developing_events_api.py` and `tests/test_contract_parity.py`**
 
 Pin Review Focus #1 & #2:
 - `test_events_list_and_detail_etag_and_errors()`: verifies `GET /api/v1/news/events`, `GET /api/v1/news/events/{id}`, `304 Not Modified` on matching `If-None-Match`, `400 INVALID_ID` on `/api/v1/news/events/not-a-uuid`, `404 EVENT_NOT_FOUND` on unknown UUID, AND verifies `GET /api/v1/events/stream?channels=events:developing` stays distinct and parses cleanly.
@@ -454,24 +454,24 @@ Pin Review Focus #1 & #2:
 - `test_admin_events_auth_fail_closed_and_overrides()`: blank `ADMIN_API_KEY` → `503 ADMIN_DISABLED` even with `Authorization: Bearer `; wrong token → `401 UNAUTHORIZED`; valid token creates event via `POST`, pins spotlight via `PATCH` (`is_pinned_spotlight=True` clears prior pin), overrides/clears manual title lock, and emits `developing_event_upserted` outbox event.
 - `test_sse_events_developing_channel_isolation()`: `events:developing` receives `developing_event_upserted` and `developing_event_retired`, while `alerts:high` does not.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_api.py -v`
 Expected: FAIL (`404` / `ModuleNotFoundError`).
 
-- [ ] **Step 3: Implement `app/api/events.py`, `app/api/admin_events.py`, and update `clusters.py`, `stream.py`, `main.py`**
+- [x] **Step 3: Implement `app/api/events.py`, `app/api/admin_events.py`, and update `clusters.py`, `stream.py`, `main.py`**
   - Keep `events.py` and `admin_events.py` strictly zero-ML; reuse `hydrate_pin_details()`, `build_etag_json_response()`, `parse_uuid()`, `to_bst_iso()`, `to_epoch()`, and `ApiException`.
   - In `events.py`, serialize `DevelopingEventSummary.sources` from deduplicated original (`is_wire_duplicate == False`) member articles so `[Outlet]` chips in `situation_summary_*` are immediately clickable on the Portal homepage without a second fetch.
   - Add `app.state.developing_events_cache = TTLCache(maxsize=64, ttl=30)` in `main.py` and clear it when `developing_event_upserted` / `developing_event_retired` arrives in `_outbox_listener_loop`.
   - Update CORS `allow_methods=["GET", "POST", "PATCH", "OPTIONS"]` and bump `FastAPI(..., version="2.5.0")`.
   - Update `stream.py`: add `has_events_developing: bool` to `ChannelSubscription`, parse `"events:developing"`, and route `developing_event_upserted` / `developing_event_retired` to `subs.has_breaking or subs.has_events_developing`.
 
-- [ ] **Step 4: Run API + contract parity + Ruff checks and verify they pass**
+- [x] **Step 4: Run API + contract parity + Ruff checks and verify they pass**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_api.py tests/test_contract_parity.py -v && uv run ruff check app tests`
 Expected: PASS with 0 lint errors (including `test_app_main_has_zero_ml_imports`).
 
-- [ ] **Step 5: Commit Task 5**
+- [x] **Step 5: Commit Task 5**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/News add backend/app/api/events.py backend/app/api/admin_events.py backend/app/api/clusters.py backend/app/api/stream.py backend/app/main.py backend/tests/test_developing_events_api.py backend/tests/test_contract_parity.py
@@ -497,30 +497,30 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(api): add public 
   - `fetchDevelopingEvents(opts?: { includeRecent?: boolean; limit?: number }): Promise<ApiResult<DevelopingEventListResponse>>` and `fetchDevelopingEventDetail(id: string): Promise<ApiResult<DevelopingEventDetail>>` in `api.ts`
   - `buildEventMapDeepLink(eventId: string, bstDate?: string): string` in `mapLink.ts`
 
-- [ ] **Step 1: Add failing unit test for `buildEventMapDeepLink` in `portal/tests/mapLink.test.mjs`**
+- [x] **Step 1: Add failing unit test for `buildEventMapDeepLink` in `portal/tests/mapLink.test.mjs`**
   - Import `buildEventMapDeepLink` and assert `buildEventMapDeepLink(eventId)` sets `overlay=news`, `event=${eventId}` (and `buildEventMapDeepLink(eventId, "2026-04-02")` also sets `date=2026-04-02` without `pin`).
 
-- [ ] **Step 2: Run Node test to verify it fails**
+- [x] **Step 2: Run Node test to verify it fails**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/portal && node --test tests/mapLink.test.mjs`
 Expected: FAIL (`buildEventMapDeepLink` not exported).
 
-- [ ] **Step 3: Add Contract v2.5 types to `portal/src/types/contract.ts` and `portal/src/types/trace.ts`**
+- [x] **Step 3: Add Contract v2.5 types to `portal/src/types/contract.ts` and `portal/src/types/trace.ts`**
   - Mirror `master_plan/contracts/news_map/types.ts` 1:1; add optional `developing_event?: RelatedDevelopingEventSummary | null` on `ClusterTraceResponse`.
 
-- [ ] **Step 4: Add `fetchDevelopingEvents` & `fetchDevelopingEventDetail` to `portal/src/lib/api.ts` and `buildEventMapDeepLink` to `portal/src/lib/mapLink.ts`**
+- [x] **Step 4: Add `fetchDevelopingEvents` & `fetchDevelopingEventDetail` to `portal/src/lib/api.ts` and `buildEventMapDeepLink` to `portal/src/lib/mapLink.ts`**
   - `buildEventMapDeepLink(eventId, bstDate?)` produces `{MAP_BASE_URL}/?overlay=news&event=${encodeURIComponent(eventId)}` (and appends `&date=${bstDate}` when provided).
 
-- [ ] **Step 5: Add complete `bn` / `en` strings to `portal/src/lib/i18n.ts` and nav link in `LeftSidebar.tsx`**
+- [x] **Step 5: Add complete `bn` / `en` strings to `portal/src/lib/i18n.ts` and nav link in `LeftSidebar.tsx`**
   - Add labels for *"Developing Events / চলমান ঘটনা"*, tier labels (`Sensitive Crisis` / `Major Storyline` & Bangla equivalents), status labels (`Developing`, `Monitoring`, `Resolved`, `Archived`), *"Situation So Far / এখন পর্যন্ত পরিস্থিতি"*, *"Other Developing Events / অন্যান্য চলমান ঘটনা"*, *"Open Full Event Dossier / পূর্ণ ঘটনা ডসিয়ার"*, *"Track on Map / মানচিত্রে দেখুন"*, and offline/empty messages.
   - Add Developing Events entry in `LeftSidebar.tsx` linking to `/${locale}/events`.
 
-- [ ] **Step 6: Run Portal tests & TypeScript check**
+- [x] **Step 6: Run Portal tests & TypeScript check**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/portal && node --test tests/mapLink.test.mjs && npm run lint`
 Expected: PASS (`tests/mapLink.test.mjs` passes and `tsc --noEmit` exits 0).
 
-- [ ] **Step 7: Commit Task 6**
+- [x] **Step 7: Commit Task 6**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/News add portal/src/types/contract.ts portal/src/types/trace.ts portal/src/lib/api.ts portal/src/lib/mapLink.ts portal/src/lib/i18n.ts portal/src/components/LeftSidebar.tsx portal/tests/mapLink.test.mjs
@@ -544,7 +544,7 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(portal): add Cont
 **Interfaces:**
 - Consumes: `fetchDevelopingEvents`, `fetchDevelopingEventDetail` (`@/lib/api`), `buildEventMapDeepLink`, `buildMapDeepLink`, `formatDhakaDateTime` (`@/lib/mapLink`), `AttributedSummary`, `TrustScoreBadge`, `SourceTierBar`, `PortalShell`
 
-- [ ] **Step 1: Build `DevelopingEventSpotlightBand.tsx` (`"use client"`)**
+- [x] **Step 1: Build `DevelopingEventSpotlightBand.tsx` (`"use client"`)**
   - Strict `DESIGN.md` structure:
     - Sharp `0px` corners (`rounded-none`) on outer archival plate (`bg-[var(--bg-surface)] border border-[var(--border-rule)] border-t-2` — `#b93224` for `crisis`, `#165b9e` for `trending`), **zero box-shadows**.
     - **Heading-First:** `<h2>` (`font-editorial`) sits as the very first visual element (zero eyebrows/kickers above it); tier/status badge, `Day N`, total unique sources (`Tier-1` count), `max_trust_score` (`tabular-nums`), and affected districts render directly **below** the heading.
@@ -552,21 +552,21 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(portal): add Cont
     - **3-Step Progression Strip:** Hairline-divided 3-column grid (`recent_steps`) linking each step to `/${locale}/cluster/${step.cluster_id}`.
     - **Action Bar + Event Switcher:** Primary forest button **Open Full Event Dossier →** (`/${locale}/events/${activeEvent.id}`), outline **Track on Aparajeyo Map →** (`buildEventMapDeepLink(activeEvent.id)`), and an accessible **"Other Developing Events (N) ▾"** toggle that lets the reader preview any event in `otherEvents` in-place or jump to `/${locale}/events`.
 
-- [ ] **Step 2: Build `DevelopingEventTimeline.tsx` and the `/[locale]/events` + `/[locale]/events/[id]` routes (plus `/events` & `/events/[id]` redirects)**
+- [x] **Step 2: Build `DevelopingEventTimeline.tsx` and the `/[locale]/events` + `/[locale]/events/[id]` routes (plus `/events` & `/events/[id]` redirects)**
   - `DevelopingEventTimeline.tsx`: Renders chronological developments grouped by `bst_date` (`Day 1`, `Day 2`, …) with Oldest-First / Latest-First sort toggle, per-step location precision & district badge, headline, `<AttributedSummary>`, `<TrustScoreBadge>`, **Inspect Cluster Traceback →** (`/${locale}/cluster/${cluster.id}`), and **View Step on Map →** (`buildMapDeepLink(cluster)`).
   - `/[locale]/events/[id]/page.tsx`: Server component calling `fetchDevelopingEventDetail(id)` with resilient `notFound` and `apiOffline` broadsheet error cards (Review Focus #5), rendering Event Masthead (`<h1>` first), *"Situation So Far"* plate + aggregated `fact_attributions`, right-rail `SourceTierBar` & affected districts list, and `<DevelopingEventTimeline />`.
   - `/[locale]/events/page.tsx`: Lists spotlight, active tracked events, and recent 14-day `resolved`/`archived` events (`includeRecent: true`), filterable by tier (`All | Crisis | Trending`).
 
-- [ ] **Step 3: Wire `DevelopingEventSpotlightBand` into `/[locale]/page.tsx` and parent-event banner into `/[locale]/cluster/[id]/page.tsx`**
+- [x] **Step 3: Wire `DevelopingEventSpotlightBand` into `/[locale]/page.tsx` and parent-event banner into `/[locale]/cluster/[id]/page.tsx`**
   - In `page.tsx`: on `isDefaultBriefing`, include `fetchDevelopingEvents({ limit: 10 })` inside `Promise.all(...)`. If `eventsResult?.ok && eventsResult.data.spotlight_event`, render `<DevelopingEventSpotlightBand spotlight={...} otherEvents={...} locale={locale} />` directly above `LeadDispatchCarousel`. When offline or `spotlight_event === null`, render nothing extra so the existing homepage degrades cleanly (Review Focus #5).
   - In `cluster/[id]/page.tsx`: when `result.data.developing_event` is non-null, render a compact flat archival banner above the dossier linking to `/${locale}/events/${developing_event.id}`.
 
-- [ ] **Step 4: Run Portal typecheck & Next.js production build**
+- [x] **Step 4: Run Portal typecheck & Next.js production build**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/portal && npm run lint && npm run build`
 Expected: `tsc --noEmit` exits 0 and `next build` succeeds with `/[locale]/events`, `/[locale]/events/[id]`, `/events`, `/events/[id]` compiled cleanly.
 
-- [ ] **Step 5: Commit Task 7**
+- [x] **Step 5: Commit Task 7**
 
 ```bash
 git -C /home/bad/Documents/Labs/Hackathon/News add portal/src/components/DevelopingEventSpotlightBand.tsx portal/src/components/DevelopingEventTimeline.tsx portal/src/app/events portal/src/app/'[locale]'/events portal/src/app/'[locale]'/page.tsx portal/src/app/'[locale]'/cluster/'[id]'/page.tsx
@@ -580,17 +580,17 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(portal): add deve
 **Files:**
 - Verify only (no product edits unless fixing a verification failure)
 
-- [ ] **Step 1: Run full `News/backend` test suite and linter**
+- [x] **Step 1: Run full `News/backend` test suite and linter**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest && uv run ruff check app tests`
 Expected: Full suite passes with 0 failures and 0 Ruff errors.
 
-- [ ] **Step 2: Run full `News/portal` tests, typecheck, and production build**
+- [x] **Step 2: Run full `News/portal` tests, typecheck, and production build**
 
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/portal && node --test tests/mapLink.test.mjs && npm run lint && npm run build`
 Expected: Clean exit 0.
 
-- [ ] **Step 3: Validate `master_plan` mock JSON & cross-repo git cleanliness**
+- [x] **Step 3: Validate `master_plan` mock JSON & cross-repo git cleanliness**
 
 Run:
 ```bash
