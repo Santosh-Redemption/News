@@ -1,8 +1,10 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Clock,
   EyeOff,
   Languages,
@@ -20,6 +22,8 @@ import { fetchClusterTrace } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
 import {
   CATEGORY_LABELS,
+  EVENT_STATUS_LABELS,
+  EVENT_TIER_LABELS,
   getDictionary,
   isSupportedLocale,
   PRECISION_LABELS,
@@ -112,6 +116,7 @@ export default async function ClusterDetailPage({
               all_articles,
               parent_cluster,
               followup_clusters,
+              developing_event,
             } = result.data;
 
             const headline = cleanDisplayText(
@@ -198,6 +203,64 @@ export default async function ClusterDetailPage({
                     />
                   </div>
                 </div>
+
+                {/* Parent Developing Event Context Banner (when cluster belongs to a DevelopingEvent) */}
+                {developing_event && (
+                  <aside
+                    aria-label={dict.partOfDevelopingEventLabel}
+                    className={`rounded-none border border-[var(--border-rule)] border-t-2 ${
+                      developing_event.sensitivity_tier === "crisis"
+                        ? "border-t-[var(--tier-3)]"
+                        : "border-t-[var(--tier-1)]"
+                    } bg-[var(--bg-surface)] px-4 py-3.5 sm:px-5 flex flex-wrap items-center justify-between gap-3`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <h2 className="font-editorial text-base font-bold text-[var(--ink-primary)] truncate">
+                        <Link
+                          href={`/${locale}/events/${developing_event.id}`}
+                          className="hover:text-[var(--brand-forest-accent)] hover:underline"
+                        >
+                          {cleanDisplayText(
+                            locale === "bn"
+                              ? developing_event.title_bn
+                              : developing_event.title_en,
+                          )}
+                        </Link>
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-0.5 font-bold ${
+                            developing_event.sensitivity_tier === "crisis"
+                              ? "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
+                              : "border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]"
+                          }`}
+                        >
+                          <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>
+                            {EVENT_TIER_LABELS[developing_event.sensitivity_tier][locale]} ·{" "}
+                            {EVENT_STATUS_LABELS[developing_event.status][locale]}
+                          </span>
+                        </span>
+                        <span>{dict.partOfDevelopingEventLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-[11.5px] tabular-nums">
+                          {fmtNum(developing_event.distinct_bst_days)}{" "}
+                          {dict.daysSpanSuffix} ·{" "}
+                          {fmtNum(developing_event.cluster_count)}{" "}
+                          {dict.updatesCountSuffix}
+                        </span>
+                      </div>
+                    </div>
+
+                    <Link
+                      href={`/${locale}/events/${developing_event.id}`}
+                      className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--brand-forest)] px-3.5 py-1.5 text-xs font-bold text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)] transition-colors shrink-0"
+                    >
+                      <span>{dict.viewFullTimelineCta}</span>
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Link>
+                  </aside>
+                )}
 
                 {/* 2-Column Editorial Dossier */}
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">

@@ -11,6 +11,7 @@ import {
   ServerOff,
   X,
 } from "lucide-react";
+import { DevelopingEventSpotlightBand } from "@/components/DevelopingEventSpotlightBand";
 import {
   DivisionActivityPulse,
   type DivisionPulseRow,
@@ -32,7 +33,7 @@ import {
 } from "@/components/RegionalDivisionDesk";
 import { SourceTierBar } from "@/components/SourceTierBar";
 import { StoryRow } from "@/components/StoryRow";
-import { fetchAlerts, fetchClusters } from "@/lib/api";
+import { fetchAlerts, fetchClusters, fetchDevelopingEvents } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
 import { DIVISIONS, getDistrictById, getDivisionById } from "@/lib/geo";
 import {
@@ -343,6 +344,7 @@ export default async function LocaleFeedPage({
     opinionResult,
     featureResult,
     alertsResult,
+    eventsResult,
     ...divisionResults
   ] = isDefaultBriefing
     ? await Promise.all([
@@ -358,6 +360,7 @@ export default async function LocaleFeedPage({
         fetchClusters({ content_type: "opinion", limit: 3 }),
         fetchClusters({ content_type: "feature", limit: 3 }),
         fetchAlerts({ limit: 6 }),
+        fetchDevelopingEvents({ limit: 10 }),
         ...DIVISIONS.map((div) =>
           fetchClusters({
             division_id: div.id,
@@ -368,6 +371,7 @@ export default async function LocaleFeedPage({
       ])
     : [
         await fetchClusters(filters),
+        null,
         null,
         null,
         null,
@@ -857,6 +861,13 @@ export default async function LocaleFeedPage({
     ? buildNextCursorHref(locale, rawQuery, result.data.next_cursor)
     : null;
 
+  const spotlightEvent = eventsResult?.ok
+    ? eventsResult.data.spotlight_event
+    : null;
+  const otherActiveEvents = eventsResult?.ok
+    ? eventsResult.data.other_active_events
+    : [];
+
   return (
     <PortalShell
       locale={locale}
@@ -864,6 +875,15 @@ export default async function LocaleFeedPage({
       switchHrefEn={switchHrefEn}
     >
       <div className="space-y-10">
+        {spotlightEvent && (
+          <DevelopingEventSpotlightBand
+            spotlight={spotlightEvent}
+            otherEvents={otherActiveEvents}
+            locale={locale}
+            referenceNowMs={referenceNowMs}
+          />
+        )}
+
         {/* 1) Above-the-Fold 12-Column Broadsheet Grid */}
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
           {/* Left Main Column (8 cols): 5-Story Lead Dispatch Carousel + Top Corroborated Rows */}
