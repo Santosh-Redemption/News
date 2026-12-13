@@ -6,9 +6,9 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       ADMIN_API_KEY: ${ADMIN_API_KEY:-}
-      CORS_ORIGINS: https://aparajeyobangla.live,https://aparajeyo-news-portal.vercel.app,http://localhost:3000,http://localhost:3001
+      CORS_ORIGINS: https://aparajeyobangla.live,https://news.aparajeyobangla.live,https://aparajeyo-news-portal.vercel.app,http://localhost:3000,http://localhost:3001
       MAP_BASE_URL: https://aparajeyobangla.live
-      NEWS_PORTAL_BASE_URL: https://aparajeyo-news-portal.vercel.app
+      NEWS_PORTAL_BASE_URL: https://news.aparajeyobangla.live
       PORT: "8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"]
