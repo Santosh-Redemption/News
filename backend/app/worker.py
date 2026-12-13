@@ -35,7 +35,9 @@ from app.db.repositories import (
     get_today_llm_spend_usd,
     insert_outbox_event,
     list_cluster_articles,
+    list_cluster_revisions,
     record_cluster_merge,
+    record_llm_usage,
 )
 from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.alerts.poller import poll_due_alert_sources
@@ -73,8 +75,12 @@ from app.pipeline.geocoder import (
     LocationNerProtocol,
 )
 from app.pipeline.ingest import poll_due_outlets
-from app.pipeline.llm_profiles import get_llm_profile
-from app.pipeline.llm_utils import hydrate_model_quota_state
+from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
+from app.pipeline.llm_utils import (
+    hydrate_model_quota_state,
+    persist_model_exhausted_safe,
+    persist_model_usage_safe,
+)
 from app.pipeline.normalize import clean_headline_for_matching
 from app.pipeline.pair_verifier import (
     ClusterPairVerifierProtocol,
@@ -83,9 +89,13 @@ from app.pipeline.pair_verifier import (
 )
 from app.pipeline.scope_filter import check_article_scope
 from app.pipeline.summarizer import (
+    ClusterSummaryInput,
     SummarySynthesisResult,
     apply_cluster_summary_and_emit,
     compute_affected_dates,
+    slice_summary_batches,
+    snapshot_cluster_sources,
+    synthesize_cluster_batch_llm,
 )
 from app.worker_telemetry import (
     StageEvent,
@@ -98,6 +108,7 @@ from app.worker_telemetry import (
 )
 
 logger = logging.getLogger("app.worker")
+_DEFAULT_APPLY_CLUSTER_SUMMARY = apply_cluster_summary_and_emit
 
 BST = ZoneInfo("Asia/Dhaka")
 _TIME_CONF_RANK: dict[str, int] = {"fallback": 0, "medium": 1, "high": 2}
@@ -1339,6 +1350,267 @@ async def _run_coalesced_llm_summaries(
     emit(StageEvent("summarize", "started", current=0, total=total))
     summarized = 0
     failed = 0
+
+    active_profile = get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
+    concurrency = settings.effective_summary_concurrency(active_profile)
+    lead_model = (active_profile.lanes.get("summarizer") or [settings.CLOUD_LLM_MODEL])[0]
+    lead_spec = get_model_spec(lead_model, active_profile)
+    batch_items, batch_chars = settings.effective_summary_batch_limits(lead_spec)
+    api_key = settings.LLM_API_KEY.strip()
+
+    use_batch_concurrent = (
+        apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY
+        and bool(api_key)
+        and (batch_items > 1 or concurrency > 1)
+        and total > 0
+    )
+
+    if use_batch_concurrent:
+        if active_profile.enforce_usd_budget:
+            today_spend = await get_today_llm_spend_usd(session)
+            if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                logger.info(
+                    "Daily LLM budget reached (%.4f >= %.4f); skipping coalesced summaries.",
+                    today_spend,
+                    settings.DAILY_LLM_BUDGET_USD,
+                )
+                emit(
+                    StageEvent(
+                        stage="summarize",
+                        status="done",
+                        current=0,
+                        total=total,
+                        detail="budget_skip",
+                        elapsed_s=time.monotonic() - sum_t0,
+                    )
+                )
+                return 0
+
+        meta_by_id: dict[UUID, dict[str, Any]] = {}
+        summary_inputs: list[ClusterSummaryInput] = []
+        for survivor_id, meta in eligible:
+            cluster = await session.get(NewsCluster, survivor_id)
+            if cluster is None or getattr(cluster, "content_type", "news") != "news":
+                continue
+            articles_with_outlets = await list_cluster_articles(
+                session, survivor_id, include_wire_duplicates=True
+            )
+            if not articles_with_outlets:
+                continue
+            existing_revs = await list_cluster_revisions(session, survivor_id)
+            is_new_cluster = len(existing_revs) == 0
+            meta_by_id[survivor_id] = meta
+            summary_inputs.append(
+                ClusterSummaryInput(
+                    cluster_id=survivor_id,
+                    sources=snapshot_cluster_sources(articles_with_outlets),
+                    existing_summary_en=cluster.summary_en if not is_new_cluster else None,
+                    is_update=not is_new_cluster,
+                )
+            )
+
+        batches = slice_summary_batches(
+            summary_inputs, max_items=batch_items, max_chars=batch_chars
+        )
+        if batches:
+            logger.info(
+                "Summarizing %d clusters in %d batches "
+                "(max_items=%d, max_chars=%d, concurrency=%d)",
+                len(summary_inputs),
+                len(batches),
+                batch_items,
+                batch_chars,
+                concurrency,
+            )
+
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _run_one_batch(
+            batch: list[ClusterSummaryInput],
+        ) -> tuple[
+            list[ClusterSummaryInput],
+            dict[UUID, SummarySynthesisResult],
+            list[Any],
+            list[tuple[str, datetime]],
+        ]:
+            async with sem:
+                res_map, usage_recs, exh_list = await synthesize_cluster_batch_llm(
+                    batch,
+                    profile=active_profile,
+                    api_key=api_key,
+                    cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
+                )
+                return batch, res_map, usage_recs, exh_list
+
+        tasks = [asyncio.create_task(_run_one_batch(b)) for b in batches]
+        completed_count = 0
+
+        for done_task in asyncio.as_completed(tasks):
+            try:
+                batch_list, res_map, usage_recs, exh_list = await done_task
+            except Exception as exc:
+                failed += 1
+                logger.exception("Concurrent summary batch task failed: %s", exc)
+                continue
+
+            if usage_recs or exh_list:
+                try:
+                    async with session.begin_nested():
+                        for u in usage_recs:
+                            await persist_model_usage_safe(
+                                session,
+                                profile_name=active_profile.name,
+                                api_key=api_key,
+                                model=u.model,
+                                prompt_tokens=u.prompt_tokens,
+                                completion_tokens=u.completion_tokens,
+                            )
+                            await record_llm_usage(
+                                session,
+                                prompt_tokens=u.prompt_tokens,
+                                completion_tokens=u.completion_tokens,
+                                cost_usd=u.cost_usd,
+                            )
+                        for exh_model, until_utc in exh_list:
+                            await persist_model_exhausted_safe(
+                                session,
+                                profile_name=active_profile.name,
+                                api_key=api_key,
+                                model=exh_model,
+                                exhausted_until=until_utc,
+                            )
+                    await session.commit()
+                except Exception as exc:
+                    await session.rollback()
+                    logger.warning("Failed to persist batch LLM usage: %s", exc)
+
+            for item in batch_list:
+                completed_count += 1
+                meta = meta_by_id[item.cluster_id]
+                synth = res_map.get(item.cluster_id)
+                if synth is not None:
+                    try:
+                        updated = False
+                        async with session.begin_nested():
+                            cluster = await session.get(NewsCluster, item.cluster_id)
+                            if (
+                                cluster is not None
+                                and getattr(cluster, "content_type", "news") == "news"
+                            ):
+                                pre_event_time = (
+                                    meta.get("previous_event_time")
+                                    if cluster.event_time is None
+                                    else cluster.event_time
+                                )
+                                pre_precision = (
+                                    meta.get("previous_location_precision")
+                                    if cluster.location_precision is None
+                                    else cluster.location_precision
+                                )
+                                pre_district_id = (
+                                    meta.get("previous_district_id")
+                                    if cluster.district_id is None
+                                    and cluster.location_precision is None
+                                    else cluster.district_id
+                                )
+                                cls_conf = (
+                                    float(meta["max_cls_conf"])
+                                    if meta.get("max_cls_conf") is not None
+                                    else 0.0
+                                )
+                                ambig_upazilas: list[str] | None = (
+                                    meta.get("ambiguous_upazilas") or None
+                                )
+                                rep_lang = (
+                                    meta.get("language")
+                                    or (
+                                        cluster.cluster_languages[0]
+                                        if cluster.cluster_languages
+                                        else None
+                                    )
+                                    or "bn"
+                                )
+                                trigger_ids: list[UUID] = list(
+                                    meta.get("trigger_article_ids") or []
+                                )
+
+                                def _verify_on_batched(
+                                    s_res: SummarySynthesisResult,
+                                    *,
+                                    _cluster: NewsCluster = cluster,
+                                    _gaz: GeoGazetteer = gazetteer,
+                                    _conf: float = cls_conf,
+                                    _ambig: list[str] | None = ambig_upazilas,
+                                    _lang: str = rep_lang,
+                                ) -> None:
+                                    apply_llm_low_confidence_verification(
+                                        _cluster,
+                                        s_res,
+                                        gazetteer=_gaz,
+                                        cls_confidence=_conf,
+                                        ambiguous_upazilas=_ambig,
+                                        language=_lang,
+                                    )
+
+                                updated = await apply_cluster_summary_and_emit(
+                                    session,
+                                    cluster,
+                                    trigger_article_ids=trigger_ids,
+                                    previous_event_time=pre_event_time,
+                                    previous_location_precision=pre_precision,
+                                    previous_district_id=pre_district_id,
+                                    force_revision=True,
+                                    allow_llm=True,
+                                    require_llm=True,
+                                    on_synthesis=_verify_on_batched,
+                                    precomputed_synthesis=synth,
+                                )
+                        await session.commit()
+                        if updated:
+                            summarized += 1
+                    except Exception as exc:
+                        await session.rollback()
+                        failed += 1
+                        logger.exception(
+                            "Coalesced LLM commit failed for cluster %s: %s",
+                            item.cluster_id,
+                            exc,
+                        )
+
+                emit(
+                    StageEvent(
+                        stage="summarize",
+                        status="progress",
+                        current=completed_count,
+                        total=total,
+                        detail=(
+                            f"ok={summarized} fail={failed}"
+                            if failed
+                            else f"ok={summarized}"
+                        ),
+                        elapsed_s=time.monotonic() - sum_t0,
+                    )
+                )
+
+        emit(
+            StageEvent(
+                stage="summarize",
+                status="done",
+                current=total,
+                total=total,
+                detail=(
+                    f"ok={summarized}/{total} fail={failed}"
+                    if failed
+                    else f"ok={summarized}/{total}"
+                ),
+                elapsed_s=time.monotonic() - sum_t0,
+            )
+        )
+        return summarized
 
     for idx, (survivor_id, meta) in enumerate(eligible, start=1):
         try:

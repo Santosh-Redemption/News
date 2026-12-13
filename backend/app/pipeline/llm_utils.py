@@ -563,6 +563,62 @@ def select_candidates_for_task(
     return ordered
 
 
+async def select_or_wait_candidates_for_task(
+    task: TaskName,
+    *,
+    profile: LlmProfile,
+    estimated_tokens: int = 0,
+    pair_verifier_gemma_used: int = 0,
+    max_cooldown_wait_s: float = 0.0,
+    exclude_models: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """Select candidates for ``task``, optionally waiting out short proxy cooldowns."""
+    excluded = set(exclude_models) if exclude_models else set()
+    candidates = [
+        m
+        for m in select_candidates_for_task(
+            task,
+            profile=profile,
+            estimated_tokens=estimated_tokens,
+            pair_verifier_gemma_used=pair_verifier_gemma_used,
+        )
+        if m not in excluded
+    ]
+    if candidates or max_cooldown_wait_s <= 0.0:
+        return candidates
+
+    lane = profile.lanes.get(task, [])
+    now_mono = time.monotonic()
+    min_remaining: float | None = None
+    for model in lane:
+        if model in excluded or is_model_daily_exhausted(model):
+            continue
+        until = _model_cooldown_until.get(model, 0.0)
+        rem = until - now_mono
+        if rem > 0.0 and (min_remaining is None or rem < min_remaining):
+            min_remaining = rem
+
+    if min_remaining is None or min_remaining > max_cooldown_wait_s:
+        return []
+
+    logger.info(
+        "All %s LLM candidates in cooldown; waiting %.1fs for recovery...",
+        task,
+        min_remaining,
+    )
+    await asyncio.sleep(min_remaining + 0.1)
+    return [
+        m
+        for m in select_candidates_for_task(
+            task,
+            profile=profile,
+            estimated_tokens=estimated_tokens,
+            pair_verifier_gemma_used=pair_verifier_gemma_used,
+        )
+        if m not in excluded
+    ]
+
+
 async def acquire_model_slot(
     model: str,
     *,

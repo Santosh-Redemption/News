@@ -1,7 +1,7 @@
 """Application settings and derived database connection strings."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     LLM_ALERT_MODEL: str = ""
     LLM_VERIFIER_MODEL: str = ""
     LLM_INSTRUCTOR_MODE: Literal["auto", "tools", "json", "md_json"] = "auto"
+    LLM_SUMMARY_CONCURRENCY: int = 0
+    LLM_SUMMARY_BATCH_ITEMS: int = 0
+    LLM_SUMMARY_BATCH_CHARS: int = 0
+    LLM_SUMMARY_MAX_TOKENS: int = 0
     DAILY_LLM_BUDGET_USD: float = 2.0
     MAP_BASE_URL: str = "http://localhost:3000"
     NEWS_PORTAL_BASE_URL: str = "https://news.aparajeyo.com"
@@ -118,6 +122,40 @@ class Settings(BaseSettings):
         if verifier_model:
             overrides["pair_verifier"] = verifier_model
         return overrides
+
+    def effective_summary_concurrency(self, profile: Any) -> int:
+        """Return effective concurrent summary task count from env override or profile."""
+        if self.LLM_SUMMARY_CONCURRENCY > 0:
+            return max(1, int(self.LLM_SUMMARY_CONCURRENCY))
+        return max(1, int(getattr(profile, "summary_concurrency", 1) or 1))
+
+    def effective_summary_batch_limits(self, spec: Any) -> tuple[int, int]:
+        """Return ``(max_items, max_chars)`` for multi-cluster/event summary batching."""
+        items = (
+            int(self.LLM_SUMMARY_BATCH_ITEMS)
+            if self.LLM_SUMMARY_BATCH_ITEMS > 0
+            else int(getattr(spec, "summary_max_batch_items", 1) or 1)
+        )
+        chars = (
+            int(self.LLM_SUMMARY_BATCH_CHARS)
+            if self.LLM_SUMMARY_BATCH_CHARS > 0
+            else int(getattr(spec, "summary_max_batch_chars", 0) or 0)
+        )
+        if items > 1 and chars <= 0:
+            chars = items * 4_000
+        return (max(1, items), max(0, chars))
+
+    def effective_summary_max_tokens(self, spec: Any, *, batch_size: int = 1) -> int | None:
+        """Return explicit output-token cap scaled to batch size, or None when unset."""
+        if self.LLM_SUMMARY_MAX_TOKENS > 0:
+            return int(self.LLM_SUMMARY_MAX_TOKENS)
+        cap = getattr(spec, "summary_max_output_tokens", None)
+        if cap is None:
+            return None
+        n = max(1, int(batch_size))
+        if n == 1:
+            return min(int(cap), 2048)
+        return min(int(cap), max(2048, 1200 * n))
 
 
 settings = Settings()

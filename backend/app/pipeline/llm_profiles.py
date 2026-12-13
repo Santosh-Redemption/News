@@ -50,6 +50,9 @@ class ModelSpec:
     omit_max_tokens: bool
     alert_max_batch_items: int
     alert_max_batch_chars: int
+    summary_max_batch_items: int = 1
+    summary_max_batch_chars: int = 0
+    summary_max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +69,8 @@ class LlmProfile:
     lanes: dict[TaskName, list[str]]
     allow_daily_parking: bool = True
     default_instructor_mode: InstructorModeName | None = None
+    summary_concurrency: int = 1
+    summary_cooldown_wait_cap_s: float = 0.0
 
 
 def is_gemma4_model(model: str) -> bool:
@@ -203,19 +208,22 @@ def _build_default_model_spec(model: str) -> ModelSpec:
 
 
 def _build_proxy_model_spec(model: str) -> ModelSpec:
-    """Build a proxy ModelSpec allowing multi-provider failover latency and moderate batches."""
+    """Build a proxy ModelSpec allowing multi-provider failover latency and high-TPM batches."""
     gemma4 = is_gemma4_model(model)
     return ModelSpec(
         model=model,
         rpm=None,
         tpm=None,
         rpd=None,
-        timeout_s=45.0,
+        timeout_s=60.0,
         omit_temperature=_should_omit_temperature(model),
         omit_thinking_params=gemma4,
         omit_max_tokens=gemma4,
-        alert_max_batch_items=8,
-        alert_max_batch_chars=6_000,
+        alert_max_batch_items=18,
+        alert_max_batch_chars=18_000,
+        summary_max_batch_items=6,
+        summary_max_batch_chars=24_000,
+        summary_max_output_tokens=6_144,
     )
 
 
@@ -324,6 +332,8 @@ def get_llm_profile(
             lanes=lanes,
             allow_daily_parking=False,
             default_instructor_mode="json",
+            summary_concurrency=4,
+            summary_cooldown_wait_cap_s=65.0,
         )
 
     raise ValueError(

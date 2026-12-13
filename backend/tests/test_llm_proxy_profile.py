@@ -31,21 +31,24 @@ def _reset_llm_utils_state() -> None:
 def test_settings_proxy_profile_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LLM_PROFILE", raising=False)
     monkeypatch.delenv("LLM_API_BASE", raising=False)
+    monkeypatch.delenv("LLM_SUMMARIZER_MODEL", raising=False)
+    monkeypatch.delenv("LLM_ALERT_MODEL", raising=False)
+    monkeypatch.delenv("LLM_VERIFIER_MODEL", raising=False)
 
-    proxy_settings = Settings(_env_file=(), LLM_PROFILE=" PROXY ")
+    proxy_settings = Settings(_env_file=None, LLM_PROFILE=" PROXY ")
     assert proxy_settings.LLM_PROFILE == "proxy"
     assert proxy_settings.effective_llm_api_base == "http://127.0.0.1:3010/v1"
     assert proxy_settings.LLM_INSTRUCTOR_MODE == "auto"
     assert proxy_settings.llm_task_models == {}
 
-    free_settings = Settings(_env_file=(), LLM_PROFILE="free", LLM_API_BASE="")
+    free_settings = Settings(_env_file=None, LLM_PROFILE="free", LLM_API_BASE="")
     assert free_settings.effective_llm_api_base is None
 
-    paid_settings = Settings(_env_file=(), LLM_PROFILE="paid", LLM_API_BASE="")
+    paid_settings = Settings(_env_file=None, LLM_PROFILE="paid", LLM_API_BASE="")
     assert paid_settings.effective_llm_api_base is None
 
     custom_settings = Settings(
-        _env_file=(),
+        _env_file=None,
         LLM_PROFILE="proxy",
         LLM_API_BASE=" http://localhost:3010/v1/ ",
         LLM_SUMMARIZER_MODEL=" auto:bangla ",
@@ -88,6 +91,8 @@ def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
     assert prof.alert_backfill_cap_per_source == 15
     assert prof.allow_daily_parking is False
     assert prof.default_instructor_mode == "json"
+    assert prof.summary_concurrency == 4
+    assert prof.summary_cooldown_wait_cap_s == 65.0
 
     assert prof.lanes["summarizer"] == ["openai/auto:bangla"]
     assert prof.lanes["alert_batch"] == ["openai/auto:bangla"]
@@ -98,13 +103,17 @@ def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
     assert spec.rpm is None
     assert spec.tpm is None
     assert spec.rpd is None
-    assert spec.timeout_s == 45.0
-    assert spec.alert_max_batch_items == 8
-    assert spec.alert_max_batch_chars == 6000
+    assert spec.timeout_s == 60.0
+    assert spec.alert_max_batch_items == 18
+    assert spec.alert_max_batch_chars == 18_000
+    assert spec.summary_max_batch_items == 6
+    assert spec.summary_max_batch_chars == 24_000
+    assert spec.summary_max_output_tokens == 6_144
 
     fallback_spec = llm_profiles.get_model_spec("openai/custom-alias", prof)
-    assert fallback_spec.timeout_s == 45.0
-    assert fallback_spec.alert_max_batch_items == 8
+    assert fallback_spec.timeout_s == 60.0
+    assert fallback_spec.alert_max_batch_items == 18
+    assert fallback_spec.summary_max_batch_items == 6
 
 
 def test_record_model_error_proxy_skips_daily_parking() -> None:
@@ -198,9 +207,11 @@ def test_strip_json_markdown_fences() -> None:
 
 def _make_two_outlet_articles() -> list[tuple[Any, Any]]:
     now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
-    outlet_a = SimpleNamespace(id="outlet-a", name_en="Prothom Alo", name_bn="প্রথম আলো", tier=1)
+    outlet_a = SimpleNamespace(
+        id="outlet-a", name_en="Prothom Alo", name_bn="প্রথম আলো", tier=1, scope="national"
+    )
     outlet_b = SimpleNamespace(
-        id="outlet-b", name_en="The Daily Star", name_bn="ডেইলি স্টার", tier=1
+        id="outlet-b", name_en="The Daily Star", name_bn="ডেইলি স্টার", tier=1, scope="national"
     )
     art_a = SimpleNamespace(
         id=uuid4(),

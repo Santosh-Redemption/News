@@ -37,12 +37,14 @@ from app.pipeline.llm_utils import (
     record_model_success,
     resolve_instructor_mode,
     select_candidates_for_task,
+    select_or_wait_candidates_for_task,
     strip_json_markdown_fences,
 )
 from app.pipeline.normalize import normalize_bangla
 from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
+_DEFAULT_SELECT_CANDIDATES_FOR_TASK = select_candidates_for_task
 
 _BANGLA_SCRIPT_RE = re.compile(r"[\u0980-\u09ff]")
 _HAOR_DISTRICT_IDS: tuple[str, ...] = (
@@ -737,7 +739,33 @@ async def maybe_translate_alert_batch(
         settings.CLOUD_LLM_MODEL,
         task_models=settings.llm_task_models,
     )
-    initial_candidates = select_candidates_for_task("alert_batch", profile=profile)
+
+    async def _pick_alert_candidates(
+        *, estimated_tokens: int = 0, exclude_models: set[str] | None = None
+    ) -> list[str]:
+        if (
+            select_candidates_for_task is _DEFAULT_SELECT_CANDIDATES_FOR_TASK
+            and profile.summary_cooldown_wait_cap_s > 0.0
+        ):
+            return await select_or_wait_candidates_for_task(
+                "alert_batch",
+                profile=profile,
+                estimated_tokens=estimated_tokens,
+                max_cooldown_wait_s=profile.summary_cooldown_wait_cap_s,
+                exclude_models=exclude_models,
+            )
+        excluded = exclude_models or set()
+        return [
+            m
+            for m in select_candidates_for_task(
+                "alert_batch",
+                profile=profile,
+                estimated_tokens=estimated_tokens,
+            )
+            if m not in excluded
+        ]
+
+    initial_candidates = await _pick_alert_candidates()
     if not initial_candidates:
         return payloads
 
@@ -791,6 +819,7 @@ async def maybe_translate_alert_batch(
             messages=messages,
             default_timeout=timeout,
             temperature=0.1,
+            max_tokens=4096 if profile.name == "proxy" else None,
             api_base=api_base,
             extra={"response_model": _TranslatedAlertBatch},
         )
@@ -887,11 +916,7 @@ async def maybe_translate_alert_batch(
 
         while pending:
             first_est = max(64, _estimate_alert_item_chars(pending[0], src_lang) // 3 + 64)
-            active_candidates = select_candidates_for_task(
-                "alert_batch",
-                profile=profile,
-                estimated_tokens=first_est,
-            )
+            active_candidates = await _pick_alert_candidates(estimated_tokens=first_est)
             if not active_candidates:
                 return payloads
 
@@ -913,15 +938,10 @@ async def maybe_translate_alert_batch(
 
             while sub_pending:
                 sub_est = max(64, _estimate_alert_item_chars(sub_pending[0], src_lang) // 3 + 64)
-                sub_candidates = [
-                    m
-                    for m in select_candidates_for_task(
-                        "alert_batch",
-                        profile=profile,
-                        estimated_tokens=sub_est,
-                    )
-                    if m not in failed_models
-                ]
+                sub_candidates = await _pick_alert_candidates(
+                    estimated_tokens=sub_est,
+                    exclude_models=failed_models,
+                )
                 if not sub_candidates:
                     logger.warning(
                         "Alert batch translation failed across candidates; offline fallback: %s",

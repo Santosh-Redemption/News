@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -36,7 +38,7 @@ from app.pipeline.alerts.news_extractor import (
     classify_news_incident_alert,
 )
 from app.pipeline.dedup_cluster import cosine_similarity, update_centroid
-from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
+from app.pipeline.llm_profiles import LlmProfile, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
     acquire_model_slot,
     build_instructor_client,
@@ -48,11 +50,12 @@ from app.pipeline.llm_utils import (
     record_model_error,
     record_model_success,
     resolve_instructor_mode,
-    select_candidates_for_task,
+    select_or_wait_candidates_for_task,
 )
 from app.pipeline.normalize import normalize_bangla
 from app.pipeline.pair_verifier import extract_entity_tokens
 from app.pipeline.summarizer import (
+    LlmUsageRecord,
     _append_citation,
     extract_bracket_citations,
     normalize_citation_brackets,
@@ -93,6 +96,40 @@ class _LlmEventSynthesis(BaseModel):
     situation_summary_en: str
     situation_summary_bn: str
     claims: list[_LlmEventClaim] = Field(default_factory=list)
+
+
+class _LlmBatchEventSynthesisItem(_LlmEventSynthesis):
+    event_id: str
+
+
+class _LlmEventSynthesisBatch(BaseModel):
+    items: list[_LlmBatchEventSynthesisItem] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class EventTimelineStepSnapshot:
+    """Detached timeline step snapshot safe for concurrent LLM dossier batching."""
+
+    day_no: int
+    date_iso: str
+    loc_name: str
+    headline_en: str
+    headline_bn: str
+    summary_en: str
+    summary_bn: str
+
+
+@dataclass(slots=True)
+class EventDossierInput:
+    """Detached input payload for one developing event's dossier synthesis."""
+
+    event_id: UUID
+    sensitivity_tier: str
+    primary_category: str
+    steps: list[EventTimelineStepSnapshot]
+    sources: list[dict[str, Any]]
+    latest_headline_en: str
+    latest_headline_bn: str
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -354,6 +391,393 @@ def synthesize_event_dossier_fallback(
     return (title_en, title_bn, situation_en, situation_bn, claims)
 
 
+def _build_event_dossier_snapshots(
+    ordered: Sequence[NewsCluster],
+    district_names: dict[str, str],
+) -> list[EventTimelineStepSnapshot]:
+    root_date = _to_bst(ordered[0].event_time).date()
+    steps: list[EventTimelineStepSnapshot] = []
+    for c in ordered[:12]:
+        bst_dt = _to_bst(c.event_time)
+        day_no = (bst_dt.date() - root_date).days + 1
+        loc = district_names.get(c.district_id, "National") if c.district_id else "National"
+        steps.append(
+            EventTimelineStepSnapshot(
+                day_no=day_no,
+                date_iso=bst_dt.date().isoformat(),
+                loc_name=loc,
+                headline_en=c.headline_en,
+                headline_bn=c.headline_bn,
+                summary_en=(c.summary_en or "")[:450],
+                summary_bn=(c.summary_bn or "")[:450],
+            )
+        )
+    return steps
+
+
+def _format_event_timeline_lines(steps: Sequence[EventTimelineStepSnapshot]) -> str:
+    lines: list[str] = []
+    for idx, step in enumerate(steps, start=1):
+        lines.append(
+            f"Step {idx} (Day {step.day_no}, {step.date_iso}, {step.loc_name}):\n"
+            f"  headline_en: {step.headline_en}\n"
+            f"  headline_bn: {step.headline_bn}\n"
+            f"  summary_en: {step.summary_en}\n"
+            f"  summary_bn: {step.summary_bn}"
+        )
+    return "\n".join(lines)
+
+
+def _build_single_event_prompt(dossier_input: EventDossierInput) -> str:
+    valid_outlet_ids = {
+        str(s["outlet_id"]) for s in dossier_input.sources if s.get("outlet_id")
+    }
+    valid_en = {
+        str(s["outlet_name_en"]) for s in dossier_input.sources if s.get("outlet_name_en")
+    }
+    outlet_names_text = ", ".join(sorted(valid_en)) if valid_en else "Verified Outlets"
+    timeline_text = _format_event_timeline_lines(dossier_input.steps)
+    return (
+        "Synthesize an overarching bilingual (English & Bangla) Situation So Far dossier "
+        f"for a multi-day Bangladesh developing event (tier={dossier_input.sensitivity_tier}, "
+        f"category={dossier_input.primary_category}).\n"
+        "Rules:\n"
+        "1. title_en and title_bn must be concise overarching event headlines.\n"
+        "2. situation_summary_en and situation_summary_bn must be 2-4 factual sentences "
+        "tracing Day 1 through the latest development.\n"
+        "3. Cite EVERY factual sentence using inline [Outlet] tags matching the verified "
+        f"outlets ({outlet_names_text}); separate multiple outlets as [A] [B].\n"
+        "4. Never fabricate facts, dates, casualties, or coordinates outside the steps below.\n"
+        f"5. Return 3-5 top claims citing valid outlet_ids "
+        f"({', '.join(sorted(valid_outlet_ids))}).\n\n"
+        "Chronological developments:\n" + timeline_text
+    )
+
+
+def _build_batch_event_prompt(entries: Sequence[tuple[str, EventDossierInput]]) -> str:
+    sections: list[str] = []
+    for short_id, item in entries:
+        valid_outlet_ids = {str(s["outlet_id"]) for s in item.sources if s.get("outlet_id")}
+        valid_en = {str(s["outlet_name_en"]) for s in item.sources if s.get("outlet_name_en")}
+        outlet_names_text = ", ".join(sorted(valid_en)) if valid_en else "Verified Outlets"
+        timeline_text = _format_event_timeline_lines(item.steps)
+        sections.append(
+            f"=== EVENT event_id={short_id} (tier={item.sensitivity_tier}, "
+            f"category={item.primary_category}) ===\n"
+            f"Verified outlets: {outlet_names_text}\n"
+            f"Valid outlet_ids: {', '.join(sorted(valid_outlet_ids))}\n"
+            f"Chronological developments:\n{timeline_text}"
+        )
+    return (
+        "Synthesize overarching bilingual (English & Bangla) Situation So Far dossiers "
+        "for EACH developing event below.\n"
+        "Rules:\n"
+        "1. Return one entry in `items` for EVERY event_id listed below, copying "
+        "`event_id` verbatim (e.g. '0', '1'). Never mix facts, outlets, or claims across events.\n"
+        "2. For each event, title_en and title_bn must be concise overarching event headlines, "
+        "and situation_summary_en / situation_summary_bn must be 2-4 factual sentences tracing "
+        "Day 1 through the latest development.\n"
+        "3. Cite EVERY factual sentence using inline [Outlet] tags matching ONLY that event's "
+        "verified outlets; separate multiple outlets as [A] [B].\n"
+        "4. Never fabricate facts, dates, casualties, or coordinates outside that event's steps.\n"
+        "5. Return 3-5 top claims per event citing ONLY that event's valid outlet_ids.\n\n"
+        + "\n\n".join(sections)
+    )
+
+
+def _parse_event_synthesis_output(
+    parsed: _LlmEventSynthesis,
+    dossier_input: EventDossierInput,
+) -> tuple[str, str, str, str, list[dict[str, Any]]]:
+    sources = dossier_input.sources
+    valid_outlet_ids = {str(s["outlet_id"]) for s in sources if s.get("outlet_id")}
+    valid_en = {str(s["outlet_name_en"]) for s in sources if s.get("outlet_name_en")}
+    valid_bn = {str(s["outlet_name_bn"]) for s in sources if s.get("outlet_name_bn")}
+
+    title_en = parsed.title_en.strip() or dossier_input.latest_headline_en
+    title_bn = parsed.title_bn.strip() or dossier_input.latest_headline_bn
+    summary_en = normalize_citation_brackets(
+        parsed.situation_summary_en,
+        valid_en or None,
+    )
+    summary_bn = normalize_citation_brackets(
+        parsed.situation_summary_bn,
+        valid_bn or None,
+    )
+    if not extract_bracket_citations(summary_en) and sources:
+        summary_en = _append_citation(summary_en or title_en, str(sources[0]["outlet_name_en"]))
+    if not extract_bracket_citations(summary_bn) and sources:
+        summary_bn = _append_citation(summary_bn or title_bn, str(sources[0]["outlet_name_bn"]))
+
+    fallback_oid = [str(sources[0]["outlet_id"])] if sources else []
+    claims: list[dict[str, Any]] = []
+    for claim in parsed.claims[:5]:
+        c_en = claim.claim_en.strip()
+        c_bn = claim.claim_bn.strip()
+        if not c_en or not c_bn:
+            continue
+        kept_oids = [oid for oid in dict.fromkeys(claim.outlet_ids) if oid in valid_outlet_ids]
+        claims.append(
+            {
+                "claim_en": c_en,
+                "claim_bn": c_bn,
+                "outlet_ids": kept_oids or list(fallback_oid),
+            }
+        )
+    return (title_en, title_bn, summary_en, summary_bn, claims)
+
+
+def _estimate_event_dossier_chars(item: EventDossierInput) -> int:
+    total = 400
+    for step in item.steps:
+        total += (
+            120
+            + len(step.headline_en)
+            + len(step.headline_bn)
+            + len(step.summary_en)
+            + len(step.summary_bn)
+        )
+    return total
+
+
+def slice_event_dossier_batches(
+    items: Sequence[EventDossierInput],
+    *,
+    max_items: int,
+    max_chars: int,
+) -> list[list[EventDossierInput]]:
+    """Greedily pack ``EventDossierInput`` items into batches bounded by item and char caps."""
+    if not items:
+        return []
+    cap_items = max(1, int(max_items))
+    cap_chars = max(0, int(max_chars))
+    batches: list[list[EventDossierInput]] = []
+    current: list[EventDossierInput] = []
+    current_chars = 0
+
+    for item in items:
+        item_chars = _estimate_event_dossier_chars(item)
+        if current and (
+            len(current) >= cap_items
+            or (cap_chars > 0 and current_chars + item_chars > cap_chars)
+        ):
+            batches.append(current)
+            current = [item]
+            current_chars = item_chars
+        else:
+            current.append(item)
+            current_chars += item_chars
+
+    if current:
+        batches.append(current)
+    return batches
+
+
+async def synthesize_event_dossier_batch_llm(
+    items: Sequence[EventDossierInput],
+    *,
+    profile: LlmProfile | None = None,
+    api_key: str | None = None,
+    cooldown_wait_cap_s: float | None = None,
+    _allow_missing_retry: bool = True,
+) -> tuple[
+    dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]],
+    list[LlmUsageRecord],
+    list[tuple[str, datetime]],
+]:
+    """Synthesize 1..N event dossiers in one pure-Python LLM call with bisect fallback."""
+    resolved_key = (api_key if api_key is not None else settings.LLM_API_KEY).strip()
+    prepared = [item for item in items if item.steps]
+    if not resolved_key or not prepared:
+        return {}, [], []
+
+    active_profile = profile or get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
+    wait_cap = (
+        active_profile.summary_cooldown_wait_cap_s
+        if cooldown_wait_cap_s is None
+        else float(cooldown_wait_cap_s)
+    )
+
+    is_batch = len(prepared) > 1
+    if is_batch:
+        prompt = _build_batch_event_prompt(
+            [(str(idx), item) for idx, item in enumerate(prepared)]
+        )
+        response_model: type[BaseModel] = _LlmEventSynthesisBatch
+    else:
+        prompt = _build_single_event_prompt(prepared[0])
+        response_model = _LlmEventSynthesis
+
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a precise bilingual Bangladeshi crisis & news intelligence editor.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    estimated_tokens = estimate_messages_tokens(messages)
+    candidate_models = await select_or_wait_candidates_for_task(
+        "summarizer",
+        profile=active_profile,
+        estimated_tokens=estimated_tokens,
+        max_cooldown_wait_s=wait_cap,
+    )
+    if not candidate_models:
+        return {}, [], []
+
+    client = build_instructor_client(
+        instructor,
+        litellm.acompletion,
+        mode_name=resolve_instructor_mode(settings.LLM_INSTRUCTOR_MODE, active_profile),
+    )
+    api_base = settings.effective_llm_api_base
+    parsed: Any = None
+    raw_completion: Any = None
+    used_model = ""
+    exhausted_models: list[tuple[str, datetime]] = []
+
+    for candidate_model in candidate_models:
+        spec = get_model_spec(candidate_model, active_profile)
+        if not await acquire_model_slot(
+            candidate_model,
+            spec=spec,
+            estimated_tokens=estimated_tokens,
+        ):
+            continue
+        max_tokens = settings.effective_summary_max_tokens(spec, batch_size=len(prepared))
+        llm_kwargs = build_llm_request_kwargs(
+            candidate_model,
+            spec=spec,
+            api_key=resolved_key,
+            messages=messages,
+            default_timeout=18.0 if is_batch else 15.0,
+            temperature=0.1,
+            max_tokens=max_tokens,
+            api_base=api_base,
+            extra={"response_model": response_model},
+        )
+        try:
+            candidate_parsed, raw_completion = await asyncio.wait_for(
+                client.chat.completions.create_with_completion(**llm_kwargs),
+                timeout=float(llm_kwargs["timeout"]) + 5.0,
+            )
+        except Exception as exc:
+            classified = record_model_error(
+                candidate_model,
+                exc,
+                spec=spec,
+                allow_daily_parking=active_profile.allow_daily_parking,
+            )
+            if active_profile.allow_daily_parking and classified.kind == "daily_quota":
+                until_utc = get_model_daily_exhausted_until(candidate_model)
+                if until_utc is not None:
+                    exhausted_models.append((candidate_model, until_utc))
+            emit(
+                LlmCallEvent(
+                    caller="summarizer",
+                    model=candidate_model,
+                    status="error",
+                    items=len(prepared),
+                    detail=str(exc) or type(exc).__name__,
+                )
+            )
+            continue
+        if candidate_parsed is not None:
+            parsed = candidate_parsed
+            used_model = candidate_model
+            break
+
+    if parsed is None:
+        if is_batch:
+            mid = len(prepared) // 2
+            l_res, l_usage, l_exh = await synthesize_event_dossier_batch_llm(
+                prepared[:mid],
+                profile=active_profile,
+                api_key=resolved_key,
+                cooldown_wait_cap_s=wait_cap,
+                _allow_missing_retry=_allow_missing_retry,
+            )
+            r_res, r_usage, r_exh = await synthesize_event_dossier_batch_llm(
+                prepared[mid:],
+                profile=active_profile,
+                api_key=resolved_key,
+                cooldown_wait_cap_s=wait_cap,
+                _allow_missing_retry=_allow_missing_retry,
+            )
+            return {**l_res, **r_res}, [*l_usage, *r_usage], [*exhausted_models, *l_exh, *r_exh]
+        return {}, [], exhausted_models
+
+    usage = getattr(raw_completion, "usage", None)
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    active_model = used_model or candidate_models[0]
+    record_model_success(
+        active_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+    try:
+        cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
+    except Exception:
+        cost_usd = (
+            (prompt_tokens * _FALLBACK_INPUT_PRICE_PER_1M)
+            + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
+        ) / 1_000_000.0
+    usage_records = [
+        LlmUsageRecord(
+            model=active_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+            items=len(prepared),
+            caller="summarizer",
+        )
+    ]
+    emit(
+        LlmCallEvent(
+            caller="summarizer",
+            model=active_model,
+            status="ok",
+            items=len(prepared),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+        )
+    )
+
+    results: dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]] = {}
+    if not is_batch:
+        results[prepared[0].event_id] = _parse_event_synthesis_output(parsed, prepared[0])
+        return results, usage_records, exhausted_models
+
+    key_to_item = {str(idx): item for idx, item in enumerate(prepared)}
+    for b_item in getattr(parsed, "items", []) or ():
+        key = str(getattr(b_item, "event_id", "") or "").strip()
+        item = key_to_item.get(key)
+        if item is None or item.event_id in results:
+            continue
+        results[item.event_id] = _parse_event_synthesis_output(b_item, item)
+
+    missing_items = [item for item in prepared if item.event_id not in results]
+    if missing_items and _allow_missing_retry:
+        m_res, m_usage, m_exh = await synthesize_event_dossier_batch_llm(
+            missing_items,
+            profile=active_profile,
+            api_key=resolved_key,
+            cooldown_wait_cap_s=wait_cap,
+            _allow_missing_retry=False,
+        )
+        results.update(m_res)
+        usage_records.extend(m_usage)
+        exhausted_models.extend(m_exh)
+
+    return results, usage_records, exhausted_models
+
+
 async def synthesize_event_dossier_llm(
     session: AsyncSession,
     event: DevelopingEvent,
@@ -367,8 +791,6 @@ async def synthesize_event_dossier_llm(
         return None
 
     ordered = sorted(event_clusters, key=_cluster_sort_key)
-    root_date = _to_bst(ordered[0].event_time).date()
-
     dist_ids = {c.district_id for c in ordered if c.district_id}
     district_names: dict[str, str] = {}
     if dist_ids:
@@ -379,39 +801,16 @@ async def synthesize_event_dossier_llm(
         )
         district_names = {d.id: d.name_en for d in dist_rows}
 
-    valid_outlet_ids = {str(s["outlet_id"]) for s in sources if s.get("outlet_id")}
-    valid_en = {str(s["outlet_name_en"]) for s in sources if s.get("outlet_name_en")}
-    valid_bn = {str(s["outlet_name_bn"]) for s in sources if s.get("outlet_name_bn")}
-    outlet_names_text = ", ".join(sorted(valid_en)) if valid_en else "Verified Outlets"
-
-    timeline_lines: list[str] = []
-    for idx, c in enumerate(ordered[:12], start=1):
-        bst_dt = _to_bst(c.event_time)
-        day_no = (bst_dt.date() - root_date).days + 1
-        loc = district_names.get(c.district_id, "National") if c.district_id else "National"
-        timeline_lines.append(
-            f"Step {idx} (Day {day_no}, {bst_dt.date().isoformat()}, {loc}):\n"
-            f"  headline_en: {c.headline_en}\n"
-            f"  headline_bn: {c.headline_bn}\n"
-            f"  summary_en: {c.summary_en[:450]}\n"
-            f"  summary_bn: {c.summary_bn[:450]}"
-        )
-
-    prompt = (
-        "Synthesize an overarching bilingual (English & Bangla) Situation So Far dossier "
-        f"for a multi-day Bangladesh developing event (tier={event.sensitivity_tier}, "
-        f"category={event.primary_category}).\n"
-        "Rules:\n"
-        "1. title_en and title_bn must be concise overarching event headlines.\n"
-        "2. situation_summary_en and situation_summary_bn must be 2-4 factual sentences "
-        "tracing Day 1 through the latest development.\n"
-        "3. Cite EVERY factual sentence using inline [Outlet] tags matching the verified "
-        f"outlets ({outlet_names_text}); separate multiple outlets as [A] [B].\n"
-        "4. Never fabricate facts, dates, casualties, or coordinates outside the steps below.\n"
-        f"5. Return 3-5 top claims citing valid outlet_ids "
-        f"({', '.join(sorted(valid_outlet_ids))}).\n\n"
-        "Chronological developments:\n" + "\n".join(timeline_lines)
+    dossier_input = EventDossierInput(
+        event_id=event.id,
+        sensitivity_tier=event.sensitivity_tier,
+        primary_category=event.primary_category,
+        steps=_build_event_dossier_snapshots(ordered, district_names),
+        sources=sources,
+        latest_headline_en=ordered[-1].headline_en,
+        latest_headline_bn=ordered[-1].headline_bn,
     )
+    prompt = _build_single_event_prompt(dossier_input)
 
     messages = [
         {
@@ -426,10 +825,11 @@ async def synthesize_event_dossier_llm(
         settings.CLOUD_LLM_MODEL,
         task_models=settings.llm_task_models,
     )
-    candidate_models = select_candidates_for_task(
+    candidate_models = await select_or_wait_candidates_for_task(
         "summarizer",
         profile=profile,
         estimated_tokens=estimated_tokens,
+        max_cooldown_wait_s=profile.summary_cooldown_wait_cap_s,
     )
     if not candidate_models:
         return None
@@ -472,12 +872,14 @@ async def synthesize_event_dossier_llm(
             messages=messages,
             default_timeout=15,
             temperature=0.1,
+            max_tokens=settings.effective_summary_max_tokens(spec, batch_size=1),
             api_base=api_base,
             extra={"response_model": _LlmEventSynthesis},
         )
         try:
-            candidate_parsed, raw_completion = await client.chat.completions.create_with_completion(
-                **llm_kwargs
+            candidate_parsed, raw_completion = await asyncio.wait_for(
+                client.chat.completions.create_with_completion(**llm_kwargs),
+                timeout=float(llm_kwargs["timeout"]) + 5.0,
             )
         except Exception as exc:
             classified = record_model_error(
@@ -556,38 +958,10 @@ async def synthesize_event_dossier_llm(
         )
     )
 
-    title_en = parsed.title_en.strip() or ordered[-1].headline_en
-    title_bn = parsed.title_bn.strip() or ordered[-1].headline_bn
-    summary_en = normalize_citation_brackets(
-        parsed.situation_summary_en,
-        valid_en or None,
-    )
-    summary_bn = normalize_citation_brackets(
-        parsed.situation_summary_bn,
-        valid_bn or None,
-    )
-    if not extract_bracket_citations(summary_en) and sources:
-        summary_en = _append_citation(summary_en or title_en, str(sources[0]["outlet_name_en"]))
-    if not extract_bracket_citations(summary_bn) and sources:
-        summary_bn = _append_citation(summary_bn or title_bn, str(sources[0]["outlet_name_bn"]))
+    return _parse_event_synthesis_output(parsed, dossier_input)
 
-    fallback_oid = [str(sources[0]["outlet_id"])] if sources else []
-    claims: list[dict[str, Any]] = []
-    for claim in parsed.claims[:5]:
-        c_en = claim.claim_en.strip()
-        c_bn = claim.claim_bn.strip()
-        if not c_en or not c_bn:
-            continue
-        kept_oids = [oid for oid in dict.fromkeys(claim.outlet_ids) if oid in valid_outlet_ids]
-        claims.append(
-            {
-                "claim_en": c_en,
-                "claim_bn": c_bn,
-                "outlet_ids": kept_oids or list(fallback_oid),
-            }
-        )
 
-    return (title_en, title_bn, summary_en, summary_bn, claims)
+_DEFAULT_SYNTHESIZE_EVENT_DOSSIER_LLM = synthesize_event_dossier_llm
 
 
 async def _collect_cluster_source_stats(
@@ -824,6 +1198,7 @@ async def recompute_event_aggregates(
     *,
     now_utc: datetime | None = None,
     allow_llm: bool = True,
+    precomputed_synthesis: tuple[str, str, str, str, list[dict[str, Any]]] | None = None,
 ) -> bool:
     """Recompute stats, lifecycle status, spotlight_score, and dossier synthesis for one event."""
     now = _ensure_utc(now_utc or datetime.now(UTC))
@@ -996,8 +1371,8 @@ async def recompute_event_aggregates(
 
     synthesis_ran = False
     if is_dirty and (not event.is_manual_title or not event.is_manual_summary):
-        synth: tuple[str, str, str, str, list[dict[str, Any]]] | None = None
-        if allow_llm:
+        synth: tuple[str, str, str, str, list[dict[str, Any]]] | None = precomputed_synthesis
+        if synth is None and allow_llm:
             synth = await synthesize_event_dossier_llm(
                 session,
                 event,
@@ -1231,6 +1606,26 @@ async def sync_developing_events(
     # Step B: Evaluate remaining unattached components for Two-Tier promotion
     remaining_unattached = [c for c in eligible_unattached if c.developing_event_id is None]
     promoted_event_ids: set[UUID] = set()
+    promoted_pairs: list[tuple[DevelopingEvent, list[NewsCluster]]] = []
+
+    active_profile = get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
+    concurrency = settings.effective_summary_concurrency(active_profile)
+    lead_model = (active_profile.lanes.get("summarizer") or [settings.CLOUD_LLM_MODEL])[0]
+    lead_spec = get_model_spec(lead_model, active_profile)
+    batch_items, batch_chars = settings.effective_summary_batch_limits(lead_spec)
+    event_batch_items = min(4, batch_items)
+    api_key = settings.LLM_API_KEY.strip()
+    use_batch_concurrent = (
+        allow_llm
+        and synthesize_event_dossier_llm is _DEFAULT_SYNTHESIZE_EVENT_DOSSIER_LLM
+        and bool(api_key)
+        and (concurrency > 1 or event_batch_items > 1)
+    )
+
     for component in _connected_unattached_components(remaining_unattached):
         breakdown, _, _ = await _collect_cluster_source_stats(session, component)
         eligibility = classify_event_cluster_eligibility(
@@ -1262,18 +1657,183 @@ async def sync_developing_events(
         for c in ordered_comp:
             c.developing_event_id = ev.id
         await session.flush()
-        await recompute_event_aggregates(session, ev, now_utc=now, allow_llm=allow_llm)
-        _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
-        await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
         promoted_event_ids.add(ev.id)
-        stats["promoted_events"] += 1
+        if use_batch_concurrent:
+            promoted_pairs.append((ev, ordered_comp))
+        else:
+            await recompute_event_aggregates(session, ev, now_utc=now, allow_llm=allow_llm)
+            _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
+            await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
+            stats["promoted_events"] += 1
 
-    # Step C: Refresh all existing non-archived events
     existing_events = (
         (await session.execute(select(DevelopingEvent).where(DevelopingEvent.status != "archived")))
         .scalars()
         .all()
     )
+
+    precomputed_dossiers: dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]] = {}
+    attempted_event_ids: set[UUID] = set()
+
+    if use_batch_concurrent:
+        budget_ok = True
+        if active_profile.enforce_usd_budget:
+            today_spend = await get_today_llm_spend_usd(session)
+            if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                budget_ok = False
+
+        if budget_ok:
+            dirty_event_clusters: list[
+                tuple[DevelopingEvent, list[NewsCluster], list[dict[str, Any]]]
+            ] = []
+            for ev, ordered_comp in promoted_pairs:
+                if not ev.is_manual_title or not ev.is_manual_summary:
+                    _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
+                    dirty_event_clusters.append((ev, ordered_comp, sources))
+
+            for ev in existing_events:
+                if ev.id in promoted_event_ids:
+                    continue
+                if ev.is_manual_title and ev.is_manual_summary:
+                    continue
+                raw_clusters = (
+                    (
+                        await session.execute(
+                            select(NewsCluster).where(NewsCluster.developing_event_id == ev.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                ordered = sorted(raw_clusters, key=_cluster_sort_key)
+                if not ordered:
+                    continue
+                old_cluster_count = int(ev.cluster_count)
+                old_last_dev = (
+                    _ensure_utc(ev.last_development_at) if ev.last_development_at else None
+                )
+                old_updated_at = _ensure_utc(ev.updated_at) if ev.updated_at else now
+                last_dev = ordered[-1].event_time
+                cluster_updated_newer = any(
+                    _ensure_utc(c.updated_at) > old_updated_at
+                    for c in ordered
+                    if getattr(c, "updated_at", None) is not None
+                )
+                is_dirty = (
+                    not (ev.title_en or "").strip()
+                    or not (ev.situation_summary_en or "").strip()
+                    or old_cluster_count != len(ordered)
+                    or old_last_dev != _ensure_utc(last_dev)
+                    or cluster_updated_newer
+                )
+                if is_dirty:
+                    _, _, sources = await _collect_cluster_source_stats(session, ordered)
+                    dirty_event_clusters.append((ev, ordered, sources))
+
+            if dirty_event_clusters:
+                all_dist_ids = {
+                    c.district_id
+                    for _, ordered_c, _ in dirty_event_clusters
+                    for c in ordered_c
+                    if c.district_id
+                }
+                district_names: dict[str, str] = {}
+                if all_dist_ids:
+                    dist_rows = (
+                        (
+                            await session.execute(
+                                select(District).where(District.id.in_(all_dist_ids))
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    district_names = {d.id: d.name_en for d in dist_rows}
+
+                dossier_inputs: list[EventDossierInput] = []
+                for ev, ordered_c, sources in dirty_event_clusters:
+                    attempted_event_ids.add(ev.id)
+                    dossier_inputs.append(
+                        EventDossierInput(
+                            event_id=ev.id,
+                            sensitivity_tier=ev.sensitivity_tier,
+                            primary_category=ev.primary_category,
+                            steps=_build_event_dossier_snapshots(ordered_c, district_names),
+                            sources=sources,
+                            latest_headline_en=ordered_c[-1].headline_en,
+                            latest_headline_bn=ordered_c[-1].headline_bn,
+                        )
+                    )
+
+                ev_batches = slice_event_dossier_batches(
+                    dossier_inputs,
+                    max_items=event_batch_items,
+                    max_chars=batch_chars,
+                )
+                sem = asyncio.Semaphore(concurrency)
+
+                async def _run_ev_batch(
+                    batch: list[EventDossierInput],
+                ) -> tuple[
+                    dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]],
+                    list[LlmUsageRecord],
+                    list[tuple[str, datetime]],
+                ]:
+                    async with sem:
+                        return await synthesize_event_dossier_batch_llm(
+                            batch,
+                            profile=active_profile,
+                            api_key=api_key,
+                            cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
+                        )
+
+                batch_outputs = await asyncio.gather(
+                    *(_run_ev_batch(b) for b in ev_batches),
+                    return_exceptions=True,
+                )
+                for out in batch_outputs:
+                    if isinstance(out, Exception):
+                        logger.warning("Concurrent event dossier batch failed: %s", out)
+                        continue
+                    res_map, usage_recs, exh_list = out
+                    precomputed_dossiers.update(res_map)
+                    for u in usage_recs:
+                        await persist_model_usage_safe(
+                            session,
+                            profile_name=active_profile.name,
+                            api_key=api_key,
+                            model=u.model,
+                            prompt_tokens=u.prompt_tokens,
+                            completion_tokens=u.completion_tokens,
+                        )
+                        await record_llm_usage(
+                            session,
+                            prompt_tokens=u.prompt_tokens,
+                            completion_tokens=u.completion_tokens,
+                            cost_usd=u.cost_usd,
+                        )
+                    for exh_model, until_utc in exh_list:
+                        await persist_model_exhausted_safe(
+                            session,
+                            profile_name=active_profile.name,
+                            api_key=api_key,
+                            model=exh_model,
+                            exhausted_until=until_utc,
+                        )
+
+        for ev, ordered_comp in promoted_pairs:
+            await recompute_event_aggregates(
+                session,
+                ev,
+                now_utc=now,
+                allow_llm=allow_llm and ev.id not in attempted_event_ids,
+                precomputed_synthesis=precomputed_dossiers.get(ev.id),
+            )
+            _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
+            await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
+            stats["promoted_events"] += 1
+
+    # Step C: Refresh all existing non-archived events
     for ev in existing_events:
         if ev.id in promoted_event_ids:
             continue
@@ -1282,7 +1842,13 @@ async def sync_developing_events(
         prev_count = int(ev.cluster_count)
         prev_last = _ensure_utc(ev.last_development_at)
 
-        await recompute_event_aggregates(session, ev, now_utc=now, allow_llm=allow_llm)
+        await recompute_event_aggregates(
+            session,
+            ev,
+            now_utc=now,
+            allow_llm=allow_llm and ev.id not in attempted_event_ids,
+            precomputed_synthesis=precomputed_dossiers.get(ev.id),
+        )
 
         retired_now = ev.status in ("resolved", "archived") and prev_status in (
             "developing",

@@ -38,8 +38,9 @@ from app.db.repositories import (
     record_llm_usage,
 )
 from app.pipeline.classifier import NEWS_CATEGORIES
+from app.pipeline.corroboration import count_original_outlets_and_breakdown
 from app.pipeline.ingest import minhash_from_bytes
-from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
+from app.pipeline.llm_profiles import LlmProfile, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
     acquire_model_slot,
     build_instructor_client,
@@ -51,10 +52,9 @@ from app.pipeline.llm_utils import (
     record_model_error,
     record_model_success,
     resolve_instructor_mode,
-    select_candidates_for_task,
+    select_or_wait_candidates_for_task,
 )
 from app.pipeline.pair_verifier import extract_significant_numbers
-from app.pipeline.corroboration import count_original_outlets_and_breakdown
 from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,56 @@ class _LlmClusterSummary(BaseModel):
     suggested_subcategory: str | None = None
     event_time_phrase: str | None = None
     location_phrase: str | None = None
+
+
+class _LlmBatchClusterSummaryItem(_LlmClusterSummary):
+    cluster_id: str
+
+
+class _LlmClusterSummaryBatch(BaseModel):
+    items: list[_LlmBatchClusterSummaryItem] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class SummarySourceSnapshot:
+    """Detached, immutable article+outlet snapshot safe for concurrent LLM batching."""
+
+    id: UUID
+    outlet_id: str
+    outlet_name_en: str
+    outlet_name_bn: str
+    outlet_scope: str
+    language: str
+    title: str
+    body: str
+    url: str
+    published_time: datetime
+    content_updated_at: datetime | None = None
+    update_count: int = 0
+    is_wire_duplicate: bool = False
+    body_quality: str = "full"
+
+
+@dataclass(slots=True)
+class ClusterSummaryInput:
+    """Detached input payload for one cluster's LLM synthesis."""
+
+    cluster_id: UUID
+    sources: list[SummarySourceSnapshot]
+    existing_summary_en: str | None = None
+    is_update: bool = False
+
+
+@dataclass(slots=True)
+class LlmUsageRecord:
+    """Token and USD usage metadata returned from a pure-Python LLM batch call."""
+
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    cost_usd: float
+    items: int
+    caller: str = "summarizer"
 
 
 @dataclass(slots=True)
@@ -228,12 +278,39 @@ def _article_recency_key(art: NewsArticle) -> tuple[datetime, int, datetime]:
     )
 
 
+def snapshot_cluster_sources(
+    articles_with_outlets: Sequence[tuple[Any, Any]],
+) -> list[SummarySourceSnapshot]:
+    """Copy ORM/stub ``(article, outlet)`` pairs into detached immutable snapshots."""
+    snapshots: list[SummarySourceSnapshot] = []
+    for art, outlet in articles_with_outlets:
+        snapshots.append(
+            SummarySourceSnapshot(
+                id=art.id,
+                outlet_id=str(getattr(outlet, "id", None) or getattr(art, "outlet_id", "")),
+                outlet_name_en=str(getattr(outlet, "name_en", "")),
+                outlet_name_bn=str(getattr(outlet, "name_bn", "")),
+                outlet_scope=str(getattr(outlet, "scope", "national") or "national"),
+                language=str(getattr(art, "language", "bn") or "bn"),
+                title=str(getattr(art, "title", "") or ""),
+                body=str(getattr(art, "body", "") or ""),
+                url=str(getattr(art, "url", "") or ""),
+                published_time=art.published_time,
+                content_updated_at=getattr(art, "content_updated_at", None),
+                update_count=int(getattr(art, "update_count", 0) or 0),
+                is_wire_duplicate=bool(getattr(art, "is_wire_duplicate", False)),
+                body_quality=str(getattr(art, "body_quality", "full") or "full"),
+            )
+        )
+    return snapshots
+
+
 def _select_summary_sources(
-    originals: Sequence[tuple[NewsArticle, Outlet]],
+    originals: Sequence[tuple[Any, Any]],
     *,
     max_items: int,
     is_update: bool = False,
-) -> list[tuple[NewsArticle, Outlet]]:
+) -> list[tuple[Any, Any]]:
     """Select up to max_items originals balancing latest update, scope/lang diversity, and time."""
     if not originals:
         return []
@@ -560,6 +637,602 @@ def has_material_fact_diff(
     return False
 
 
+def _select_snapshot_sources(
+    originals: Sequence[SummarySourceSnapshot],
+    *,
+    max_items: int,
+    is_update: bool = False,
+) -> list[SummarySourceSnapshot]:
+    """Select up to max_items original snapshots balancing latest update, scope/lang, and time."""
+    if not originals:
+        return []
+    chronological = sorted(
+        originals,
+        key=lambda snap: (_normalize_bst(snap.published_time), str(snap.id)),
+    )
+    if len(chronological) <= max_items:
+        return chronological
+
+    selected: list[SummarySourceSnapshot] = []
+    selected_ids: set[UUID] = set()
+    seen_outlets: set[str] = set()
+    seen_scopes: set[str] = set()
+    seen_langs: set[str] = set()
+
+    latest_snap = max(originals, key=_article_recency_key)
+    if is_update or latest_snap.update_count > 0:
+        selected.append(latest_snap)
+        selected_ids.add(latest_snap.id)
+        seen_outlets.add(latest_snap.outlet_id)
+        seen_scopes.add(latest_snap.outlet_scope)
+        if latest_snap.language:
+            seen_langs.add(latest_snap.language)
+
+    for snap in chronological:
+        if len(selected) >= max_items:
+            break
+        if snap.id in selected_ids or snap.outlet_id in seen_outlets:
+            continue
+        if snap.outlet_scope not in seen_scopes or (
+            snap.language and snap.language not in seen_langs
+        ):
+            selected.append(snap)
+            selected_ids.add(snap.id)
+            seen_outlets.add(snap.outlet_id)
+            seen_scopes.add(snap.outlet_scope)
+            if snap.language:
+                seen_langs.add(snap.language)
+
+    for snap in chronological:
+        if len(selected) >= max_items:
+            break
+        if snap.id in selected_ids or snap.outlet_id in seen_outlets:
+            continue
+        selected.append(snap)
+        selected_ids.add(snap.id)
+        seen_outlets.add(snap.outlet_id)
+
+    if len(selected) < max_items:
+        by_recency = sorted(originals, key=_article_recency_key, reverse=True)
+        for snap in by_recency:
+            if len(selected) >= max_items:
+                break
+            if snap.id in selected_ids:
+                continue
+            selected.append(snap)
+            selected_ids.add(snap.id)
+
+    return sorted(
+        selected,
+        key=lambda snap: (_normalize_bst(snap.published_time), str(snap.id)),
+    )
+
+
+def _format_source_blocks(
+    originals: Sequence[SummarySourceSnapshot],
+) -> tuple[str, dict[str, list[SummarySourceSnapshot]]]:
+    """Format prompt source blocks (omitting unused UUIDs) and index by outlet_id."""
+    source_blocks: list[str] = []
+    articles_by_outlet: dict[str, list[SummarySourceSnapshot]] = {}
+    for snap in originals:
+        articles_by_outlet.setdefault(snap.outlet_id, []).append(snap)
+        pub_str = _normalize_bst(snap.published_time).isoformat()
+        source_blocks.append(
+            f"- outlet_id: {snap.outlet_id} | name_en: {snap.outlet_name_en} "
+            f"| name_bn: {snap.outlet_name_bn} | scope: {snap.outlet_scope} "
+            f"| lang: {snap.language} | published: {pub_str} | updates: {snap.update_count}\n"
+            f"  title: {snap.title}\n"
+            f"  body: {snap.body[:1200]}"
+        )
+    return "\n".join(source_blocks), articles_by_outlet
+
+
+def _build_single_cluster_prompt(
+    sources_text: str,
+    *,
+    existing_summary_en: str | None = None,
+) -> str:
+    categories_csv = ", ".join(NEWS_CATEGORIES)
+    prev_line = f"Previous summary_en: {existing_summary_en}\n" if existing_summary_en else ""
+    return (
+        "Synthesize a neutral, factual bilingual (English & Bangla) news cluster summary.\n"
+        "Rules:\n"
+        "1. In summary_en, cite every factual sentence with inline [outlet_name_en] brackets "
+        "(separate multiple outlets as [Outlet A] [Outlet B], never comma-joined).\n"
+        "2. In summary_bn, cite every factual sentence with inline [outlet_name_bn] brackets.\n"
+        "3. Provide structured claims with outlet_ids and supporting verbatim quotes copied "
+        "character-for-character from the source bodies.\n"
+        "4. Optionally populate suggested_category strictly from this closed list: "
+        f"[{categories_csv}] (or null if unsure), and optional suggested_subcategory slug.\n"
+        "5. Optionally populate event_time_phrase and location_phrase ONLY as short verbatim "
+        "phrases copied directly from the source text (never invent timestamps, coordinates, "
+        "or P-codes; return null if not explicitly stated).\n"
+        f"{prev_line}\n"
+        f"Sources:\n{sources_text}"
+    )
+
+
+def _build_batch_cluster_prompt(
+    entries: Sequence[tuple[str, str, str | None]],
+) -> str:
+    """Build multi-cluster prompt keyed by short cluster_id strings ('0', '1', ...)."""
+    categories_csv = ", ".join(NEWS_CATEGORIES)
+    cluster_sections: list[str] = []
+    for short_id, sources_text, existing_summary_en in entries:
+        prev_line = (
+            f"Previous summary_en: {existing_summary_en}\n" if existing_summary_en else ""
+        )
+        cluster_sections.append(
+            f"=== CLUSTER cluster_id={short_id} ===\n"
+            f"{prev_line}"
+            f"Sources:\n{sources_text}"
+        )
+    return (
+        "Synthesize neutral, factual bilingual (English & Bangla) summaries for EACH "
+        "news cluster below.\n"
+        "Rules:\n"
+        "1. Return one entry in `items` for EVERY cluster_id listed below, copying "
+        "`cluster_id` verbatim (e.g. '0', '1'). Never merge or mix facts, outlets, or "
+        "quotes across different clusters.\n"
+        "2. For each cluster, cite every factual sentence in summary_en with inline "
+        "[outlet_name_en] brackets (separate multiple outlets as [Outlet A] [Outlet B], "
+        "never comma-joined), and in summary_bn with inline [outlet_name_bn] brackets, "
+        "using ONLY outlets from that cluster.\n"
+        "3. Provide structured claims with outlet_ids and supporting verbatim quotes copied "
+        "character-for-character from that cluster's source bodies.\n"
+        "4. Optionally populate suggested_category strictly from this closed list: "
+        f"[{categories_csv}] (or null if unsure), and optional suggested_subcategory slug.\n"
+        "5. Optionally populate event_time_phrase and location_phrase ONLY as short verbatim "
+        "phrases copied directly from that cluster's source text (never invent timestamps, "
+        "coordinates, or P-codes; return null if not explicitly stated).\n\n"
+        + "\n\n".join(cluster_sections)
+    )
+
+
+def _build_extractive_attributions_from_snapshots(
+    originals: Sequence[SummarySourceSnapshot],
+    *,
+    is_update: bool,
+) -> list[dict[str, Any]]:
+    selected = _select_snapshot_sources(originals, max_items=3, is_update=is_update)
+    attributions: list[dict[str, Any]] = []
+    for snap in selected:
+        verbatim = _first_lead_sentence(snap.body, snap.title)
+        pub_bst = _normalize_bst(snap.published_time)
+        attributions.append(
+            {
+                "claim_en": verbatim,
+                "claim_bn": verbatim,
+                "outlet_ids": [snap.outlet_id],
+                "evidence": [
+                    {
+                        "article_id": str(snap.id),
+                        "outlet_id": snap.outlet_id,
+                        "outlet_name_en": snap.outlet_name_en,
+                        "outlet_name_bn": snap.outlet_name_bn,
+                        "outlet_scope": snap.outlet_scope,
+                        "verbatim_quote": verbatim,
+                        "article_url": snap.url,
+                        "published_time": pub_bst.isoformat(),
+                    }
+                ],
+            }
+        )
+    return attributions
+
+
+def _build_synthesis_result_from_parsed(
+    parsed: _LlmClusterSummary,
+    *,
+    originals: Sequence[SummarySourceSnapshot],
+    articles_by_outlet: dict[str, list[SummarySourceSnapshot]],
+    effective_update: bool,
+) -> SummarySynthesisResult:
+    """Validate citations & quotes strictly against ``originals`` for one cluster."""
+    valid_en = {s.outlet_name_en for s in originals}
+    valid_bn = {s.outlet_name_bn for s in originals}
+    summary_en = normalize_citation_brackets(parsed.summary_en, valid_en)
+    summary_bn = normalize_citation_brackets(parsed.summary_bn, valid_bn)
+
+    if not extract_bracket_citations(summary_en):
+        summary_en = _append_citation(summary_en or parsed.headline_en, originals[0].outlet_name_en)
+    if not extract_bracket_citations(summary_bn):
+        summary_bn = _append_citation(summary_bn or parsed.headline_bn, originals[0].outlet_name_bn)
+
+    fact_attributions: list[dict[str, Any]] = []
+    for claim in parsed.claims:
+        valid_oids = list(
+            dict.fromkeys(oid for oid in claim.outlet_ids if oid in articles_by_outlet)
+        )
+        if not valid_oids:
+            valid_oids = [originals[0].outlet_id]
+        evidence: list[dict[str, Any]] = []
+        for oid in valid_oids:
+            outlet_articles = articles_by_outlet[oid]
+            raw_quote = claim.supporting_quotes.get(oid, "")
+            chosen: SummarySourceSnapshot | None = None
+            if raw_quote:
+                for cand in reversed(outlet_articles):
+                    if raw_quote in cand.body:
+                        chosen = cand
+                        break
+            if chosen is None:
+                chosen = (
+                    max(outlet_articles, key=_article_recency_key)
+                    if effective_update
+                    else outlet_articles[0]
+                )
+            verbatim = _select_verbatim_quote(chosen.body, raw_quote, chosen.title)
+            pub_bst = _normalize_bst(chosen.published_time)
+            evidence.append(
+                {
+                    "article_id": str(chosen.id),
+                    "outlet_id": chosen.outlet_id,
+                    "outlet_name_en": chosen.outlet_name_en,
+                    "outlet_name_bn": chosen.outlet_name_bn,
+                    "outlet_scope": chosen.outlet_scope,
+                    "verbatim_quote": verbatim,
+                    "article_url": chosen.url,
+                    "published_time": pub_bst.isoformat(),
+                }
+            )
+        fact_attributions.append(
+            {
+                "claim_en": claim.claim_en,
+                "claim_bn": claim.claim_bn,
+                "outlet_ids": valid_oids,
+                "evidence": evidence,
+            }
+        )
+
+    if not fact_attributions:
+        fact_attributions = _build_extractive_attributions_from_snapshots(
+            originals, is_update=effective_update
+        )
+
+    (
+        suggested_category,
+        suggested_subcategory,
+        event_time_phrase,
+        location_phrase,
+    ) = _normalize_llm_suggestions(parsed)
+
+    return SummarySynthesisResult(
+        headline_en=parsed.headline_en.strip() or originals[0].title,
+        headline_bn=parsed.headline_bn.strip() or originals[0].title,
+        summary_en=summary_en,
+        summary_bn=summary_bn,
+        what_changed_en=parsed.what_changed_en.strip(),
+        what_changed_bn=parsed.what_changed_bn.strip(),
+        fact_attributions=fact_attributions,
+        used_llm=True,
+        suggested_category=suggested_category,
+        suggested_subcategory=suggested_subcategory,
+        event_time_phrase=event_time_phrase,
+        location_phrase=location_phrase,
+    )
+
+
+def _estimate_cluster_input_chars(item: ClusterSummaryInput) -> int:
+    originals = [s for s in item.sources if not s.is_wire_duplicate]
+    effective_update = item.is_update or bool(item.existing_summary_en)
+    selected = _select_snapshot_sources(originals, max_items=6, is_update=effective_update)
+    total = 300 + len(item.existing_summary_en or "")
+    for snap in selected:
+        total += 180 + len(snap.title) + min(len(snap.body), 1200)
+    return total
+
+
+def slice_summary_batches(
+    items: Sequence[ClusterSummaryInput],
+    *,
+    max_items: int,
+    max_chars: int,
+) -> list[list[ClusterSummaryInput]]:
+    """Greedily pack ``ClusterSummaryInput`` items into batches bounded by item and char caps."""
+    if not items:
+        return []
+    cap_items = max(1, int(max_items))
+    cap_chars = max(0, int(max_chars))
+    batches: list[list[ClusterSummaryInput]] = []
+    current: list[ClusterSummaryInput] = []
+    current_chars = 0
+
+    for item in items:
+        item_chars = _estimate_cluster_input_chars(item)
+        if current and (
+            len(current) >= cap_items
+            or (cap_chars > 0 and current_chars + item_chars > cap_chars)
+        ):
+            batches.append(current)
+            current = [item]
+            current_chars = item_chars
+        else:
+            current.append(item)
+            current_chars += item_chars
+
+    if current:
+        batches.append(current)
+    return batches
+
+
+async def synthesize_cluster_batch_llm(
+    items: Sequence[ClusterSummaryInput],
+    *,
+    profile: LlmProfile | None = None,
+    api_key: str | None = None,
+    cooldown_wait_cap_s: float | None = None,
+    _allow_missing_retry: bool = True,
+) -> tuple[dict[UUID, SummarySynthesisResult], list[LlmUsageRecord], list[tuple[str, datetime]]]:
+    """Synthesize 1..N clusters in one LLM call (pure Python, zero DB session access).
+
+    Automatically bisects failing multi-cluster batches and retries missing items once.
+    """
+    resolved_key = (api_key if api_key is not None else settings.LLM_API_KEY).strip()
+    if not resolved_key or not items:
+        return {}, [], []
+
+    if time.monotonic() < _llm_cooldown_until:
+        return {}, [], []
+
+    prepared: list[
+        tuple[
+            ClusterSummaryInput,
+            list[SummarySourceSnapshot],
+            str,
+            dict[str, list[SummarySourceSnapshot]],
+            bool,
+        ]
+    ] = []
+    for item in items:
+        originals = [s for s in item.sources if not s.is_wire_duplicate]
+        effective_update = item.is_update or bool(item.existing_summary_en)
+        distinct_outlets = {s.outlet_id for s in originals}
+        if len(distinct_outlets) < 2 and not (effective_update and len(originals) >= 2):
+            continue
+        selected = _select_snapshot_sources(
+            originals, max_items=6, is_update=effective_update
+        )
+        if not selected:
+            continue
+        sources_text, articles_by_outlet = _format_source_blocks(selected)
+        prepared.append((item, selected, sources_text, articles_by_outlet, effective_update))
+
+    if not prepared:
+        return {}, [], []
+
+    active_profile = profile or get_llm_profile(
+        settings.LLM_PROFILE,
+        settings.CLOUD_LLM_MODEL,
+        task_models=settings.llm_task_models,
+    )
+    wait_cap = (
+        active_profile.summary_cooldown_wait_cap_s
+        if cooldown_wait_cap_s is None
+        else float(cooldown_wait_cap_s)
+    )
+
+    is_batch = len(prepared) > 1
+    if is_batch:
+        prompt_entries = [
+            (str(idx), sources_text, item.existing_summary_en)
+            for idx, (item, _sel, sources_text, _by_out, _upd) in enumerate(prepared)
+        ]
+        prompt = _build_batch_cluster_prompt(prompt_entries)
+        response_model: type[BaseModel] = _LlmClusterSummaryBatch
+    else:
+        only_item, _sel, sources_text, _by_out, _upd = prepared[0]
+        prompt = _build_single_cluster_prompt(
+            sources_text, existing_summary_en=only_item.existing_summary_en
+        )
+        response_model = _LlmClusterSummary
+
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a precise bilingual Bangladeshi news intelligence editor.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    estimated_tokens = estimate_messages_tokens(messages)
+    candidate_models = await select_or_wait_candidates_for_task(
+        "summarizer",
+        profile=active_profile,
+        estimated_tokens=estimated_tokens,
+        max_cooldown_wait_s=wait_cap,
+    )
+    if not candidate_models:
+        return {}, [], []
+
+    client = build_instructor_client(
+        instructor,
+        litellm.acompletion,
+        mode_name=resolve_instructor_mode(settings.LLM_INSTRUCTOR_MODE, active_profile),
+    )
+    api_base = settings.effective_llm_api_base
+    parsed: Any = None
+    raw_completion: Any = None
+    last_exc: Exception | None = None
+    used_model = ""
+    exhausted_models: list[tuple[str, datetime]] = []
+
+    for candidate_model in candidate_models:
+        spec = get_model_spec(candidate_model, active_profile)
+        if not await acquire_model_slot(
+            candidate_model,
+            spec=spec,
+            estimated_tokens=estimated_tokens,
+        ):
+            continue
+
+        max_tokens = settings.effective_summary_max_tokens(spec, batch_size=len(prepared))
+        llm_kwargs = build_llm_request_kwargs(
+            candidate_model,
+            spec=spec,
+            api_key=resolved_key,
+            messages=messages,
+            default_timeout=15.0 if is_batch else 12.0,
+            temperature=0.1,
+            max_tokens=max_tokens,
+            api_base=api_base,
+            extra={"response_model": response_model},
+        )
+        try:
+            candidate_parsed, raw_completion = await asyncio.wait_for(
+                client.chat.completions.create_with_completion(**llm_kwargs),
+                timeout=float(llm_kwargs["timeout"]) + 5.0,
+            )
+        except Exception as exc:
+            last_exc = exc
+            classified = record_model_error(
+                candidate_model,
+                exc,
+                spec=spec,
+                allow_daily_parking=active_profile.allow_daily_parking,
+            )
+            if active_profile.allow_daily_parking and classified.kind == "daily_quota":
+                until_utc = get_model_daily_exhausted_until(candidate_model)
+                if until_utc is not None:
+                    exhausted_models.append((candidate_model, until_utc))
+            emit(
+                LlmCallEvent(
+                    caller="summarizer",
+                    model=candidate_model,
+                    status="error",
+                    items=len(prepared),
+                    detail=str(exc) or type(exc).__name__,
+                )
+            )
+            continue
+
+        if candidate_parsed is not None:
+            parsed = candidate_parsed
+            used_model = candidate_model
+            break
+
+    if parsed is None:
+        if is_batch:
+            mid = len(prepared) // 2
+            left_items = [entry[0] for entry in prepared[:mid]]
+            right_items = [entry[0] for entry in prepared[mid:]]
+            logger.info(
+                "Batch summarization failed for %d clusters (%s); bisecting into %d + %d.",
+                len(prepared),
+                last_exc,
+                len(left_items),
+                len(right_items),
+            )
+            l_res, l_usage, l_exh = await synthesize_cluster_batch_llm(
+                left_items,
+                profile=active_profile,
+                api_key=resolved_key,
+                cooldown_wait_cap_s=wait_cap,
+                _allow_missing_retry=_allow_missing_retry,
+            )
+            r_res, r_usage, r_exh = await synthesize_cluster_batch_llm(
+                right_items,
+                profile=active_profile,
+                api_key=resolved_key,
+                cooldown_wait_cap_s=wait_cap,
+                _allow_missing_retry=_allow_missing_retry,
+            )
+            merged_res = {**l_res, **r_res}
+            return merged_res, [*l_usage, *r_usage], [*exhausted_models, *l_exh, *r_exh]
+
+        logger.warning(
+            "LLM summarization failed across candidate models; falling back offline: %s",
+            last_exc,
+        )
+        return {}, [], exhausted_models
+
+    usage = getattr(raw_completion, "usage", None)
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    active_model = used_model or candidate_models[0]
+
+    record_model_success(
+        active_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+    try:
+        cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
+    except Exception:
+        cost_usd = (
+            (prompt_tokens * _FALLBACK_INPUT_PRICE_PER_1M)
+            + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
+        ) / 1_000_000.0
+
+    usage_records = [
+        LlmUsageRecord(
+            model=active_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+            items=len(prepared),
+            caller="summarizer",
+        )
+    ]
+    emit(
+        LlmCallEvent(
+            caller="summarizer",
+            model=active_model,
+            status="ok",
+            items=len(prepared),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost_usd,
+        )
+    )
+
+    results: dict[UUID, SummarySynthesisResult] = {}
+    if not is_batch:
+        only_item, selected, _txt, articles_by_outlet, effective_update = prepared[0]
+        results[only_item.cluster_id] = _build_synthesis_result_from_parsed(
+            parsed,
+            originals=selected,
+            articles_by_outlet=articles_by_outlet,
+            effective_update=effective_update,
+        )
+        return results, usage_records, exhausted_models
+
+    key_to_entry = {str(idx): entry for idx, entry in enumerate(prepared)}
+    for b_item in getattr(parsed, "items", []) or ():
+        key = str(getattr(b_item, "cluster_id", "") or "").strip()
+        entry = key_to_entry.get(key)
+        if entry is None:
+            continue
+        item, selected, _txt, articles_by_outlet, effective_update = entry
+        if item.cluster_id in results:
+            continue
+        results[item.cluster_id] = _build_synthesis_result_from_parsed(
+            b_item,
+            originals=selected,
+            articles_by_outlet=articles_by_outlet,
+            effective_update=effective_update,
+        )
+
+    missing_inputs = [entry[0] for entry in prepared if entry[0].cluster_id not in results]
+    if missing_inputs and _allow_missing_retry:
+        logger.info(
+            "Batch summary omitted %d/%d clusters; retrying missing items.",
+            len(missing_inputs),
+            len(prepared),
+        )
+        m_res, m_usage, m_exh = await synthesize_cluster_batch_llm(
+            missing_inputs,
+            profile=active_profile,
+            api_key=resolved_key,
+            cooldown_wait_cap_s=wait_cap,
+            _allow_missing_retry=False,
+        )
+        results.update(m_res)
+        usage_records.extend(m_usage)
+        exhausted_models.extend(m_exh)
+
+    return results, usage_records, exhausted_models
+
+
 async def _call_llm_summarizer(
     session: AsyncSession,
     articles_with_outlets: Sequence[tuple[NewsArticle, Outlet]],
@@ -576,48 +1249,19 @@ async def _call_llm_summarizer(
     if time.monotonic() < _llm_cooldown_until:
         return None
 
-    originals = [
-        (a, o) for a, o in articles_with_outlets if not a.is_wire_duplicate
-    ]
+    snapshots = snapshot_cluster_sources(articles_with_outlets)
+    originals = [s for s in snapshots if not s.is_wire_duplicate]
     effective_update = is_update or bool(existing_summary_en)
-    distinct_outlets = {a.outlet_id for a, _ in originals}
+    distinct_outlets = {s.outlet_id for s in originals}
     if len(distinct_outlets) < 2 and not (effective_update and len(originals) >= 2):
         return None
 
-    originals = _select_summary_sources(
+    selected = _select_snapshot_sources(
         originals, max_items=6, is_update=effective_update
     )
-
-    source_blocks = []
-    articles_by_outlet: dict[str, list[tuple[NewsArticle, Outlet]]] = {}
-    for art, outlet in originals:
-        articles_by_outlet.setdefault(outlet.id, []).append((art, outlet))
-        pub_str = _normalize_bst(art.published_time).isoformat()
-        upd_count = int(getattr(art, "update_count", 0) or 0)
-        source_blocks.append(
-            f"- outlet_id: {outlet.id} | article_id: {art.id} | name_en: {outlet.name_en} "
-            f"| name_bn: {outlet.name_bn} | scope: {outlet.scope} | lang: {art.language} "
-            f"| published: {pub_str} | updates: {upd_count}\n"
-            f"  title: {art.title}\n"
-            f"  body: {art.body[:1200]}"
-        )
-
-    categories_csv = ", ".join(NEWS_CATEGORIES)
-    prompt = (
-        "Synthesize a neutral, factual bilingual (English & Bangla) news cluster summary.\n"
-        "Rules:\n"
-        "1. In summary_en, cite every factual sentence with inline [outlet_name_en] brackets "
-        "(separate multiple outlets as [Outlet A] [Outlet B], never comma-joined).\n"
-        "2. In summary_bn, cite every factual sentence with inline [outlet_name_bn] brackets.\n"
-        "3. Provide structured claims with outlet_ids and supporting verbatim quotes copied "
-        "character-for-character from the source bodies.\n"
-        "4. Optionally populate suggested_category strictly from this closed list: "
-        f"[{categories_csv}] (or null if unsure), and optional suggested_subcategory slug.\n"
-        "5. Optionally populate event_time_phrase and location_phrase ONLY as short verbatim "
-        "phrases copied directly from the source text (never invent timestamps, coordinates, "
-        "or P-codes; return null if not explicitly stated).\n"
-        f"{'Previous summary_en: ' + existing_summary_en if existing_summary_en else ''}\n\n"
-        "Sources:\n" + "\n".join(source_blocks)
+    sources_text, articles_by_outlet = _format_source_blocks(selected)
+    prompt = _build_single_cluster_prompt(
+        sources_text, existing_summary_en=existing_summary_en
     )
 
     messages = [
@@ -636,10 +1280,11 @@ async def _call_llm_summarizer(
         settings.CLOUD_LLM_MODEL,
         task_models=settings.llm_task_models,
     )
-    candidate_models = select_candidates_for_task(
+    candidate_models = await select_or_wait_candidates_for_task(
         "summarizer",
         profile=profile,
         estimated_tokens=estimated_tokens,
+        max_cooldown_wait_s=profile.summary_cooldown_wait_cap_s,
     )
     if not candidate_models:
         return None
@@ -689,12 +1334,14 @@ async def _call_llm_summarizer(
             messages=messages,
             default_timeout=12,
             temperature=0.1,
+            max_tokens=settings.effective_summary_max_tokens(spec, batch_size=1),
             api_base=api_base,
             extra={"response_model": _LlmClusterSummary},
         )
         try:
-            candidate_parsed, raw_completion = (
-                await client.chat.completions.create_with_completion(**llm_kwargs)
+            candidate_parsed, raw_completion = await asyncio.wait_for(
+                client.chat.completions.create_with_completion(**llm_kwargs),
+                timeout=float(llm_kwargs["timeout"]) + 5.0,
             )
         except Exception as exc:
             last_exc = exc
@@ -719,7 +1366,7 @@ async def _call_llm_summarizer(
                     caller="summarizer",
                     model=candidate_model,
                     status="error",
-                    items=len(originals),
+                    items=len(selected),
                     detail=str(exc) or type(exc).__name__,
                 )
             )
@@ -775,97 +1422,18 @@ async def _call_llm_summarizer(
             caller="summarizer",
             model=active_model,
             status="ok",
-            items=len(originals),
+            items=len(selected),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_usd=cost_usd,
         )
     )
 
-    valid_en = {o.name_en for _, o in originals}
-    valid_bn = {o.name_bn for _, o in originals}
-    summary_en = normalize_citation_brackets(parsed.summary_en, valid_en)
-    summary_bn = normalize_citation_brackets(parsed.summary_bn, valid_bn)
-
-    # Guarantee non-empty valid citation tags even if LLM omitted them
-    if not extract_bracket_citations(summary_en):
-        summary_en = _append_citation(summary_en or parsed.headline_en, originals[0][1].name_en)
-    if not extract_bracket_citations(summary_bn):
-        summary_bn = _append_citation(summary_bn or parsed.headline_bn, originals[0][1].name_bn)
-
-    fact_attributions: list[dict[str, Any]] = []
-    for claim in parsed.claims:
-        valid_oids = list(
-            dict.fromkeys(
-                oid for oid in claim.outlet_ids if oid in articles_by_outlet
-            )
-        )
-        if not valid_oids:
-            valid_oids = [originals[0][1].id]
-        evidence: list[dict[str, Any]] = []
-        for oid in valid_oids:
-            outlet_articles = articles_by_outlet[oid]
-            raw_quote = claim.supporting_quotes.get(oid, "")
-            chosen_pair: tuple[NewsArticle, Outlet] | None = None
-            if raw_quote:
-                for cand_art, cand_outlet in reversed(outlet_articles):
-                    if raw_quote in cand_art.body:
-                        chosen_pair = (cand_art, cand_outlet)
-                        break
-            if chosen_pair is None:
-                chosen_pair = (
-                    max(outlet_articles, key=lambda pair: _article_recency_key(pair[0]))
-                    if effective_update
-                    else outlet_articles[0]
-                )
-            art, outlet = chosen_pair
-            verbatim = _select_verbatim_quote(art.body, raw_quote, art.title)
-            pub_bst = _normalize_bst(art.published_time)
-            evidence.append(
-                {
-                    "article_id": str(art.id),
-                    "outlet_id": outlet.id,
-                    "outlet_name_en": outlet.name_en,
-                    "outlet_name_bn": outlet.name_bn,
-                    "outlet_scope": outlet.scope,
-                    "verbatim_quote": verbatim,
-                    "article_url": art.url,
-                    "published_time": pub_bst.isoformat(),
-                }
-            )
-        fact_attributions.append(
-            {
-                "claim_en": claim.claim_en,
-                "claim_bn": claim.claim_bn,
-                "outlet_ids": valid_oids,
-                "evidence": evidence,
-            }
-        )
-
-    if not fact_attributions:
-        fallback = synthesize_extractive_fallback(originals, is_update=effective_update)
-        fact_attributions = fallback.fact_attributions
-
-    (
-        suggested_category,
-        suggested_subcategory,
-        event_time_phrase,
-        location_phrase,
-    ) = _normalize_llm_suggestions(parsed)
-
-    return SummarySynthesisResult(
-        headline_en=parsed.headline_en.strip() or originals[0][0].title,
-        headline_bn=parsed.headline_bn.strip() or originals[0][0].title,
-        summary_en=summary_en,
-        summary_bn=summary_bn,
-        what_changed_en=parsed.what_changed_en.strip(),
-        what_changed_bn=parsed.what_changed_bn.strip(),
-        fact_attributions=fact_attributions,
-        used_llm=True,
-        suggested_category=suggested_category,
-        suggested_subcategory=suggested_subcategory,
-        event_time_phrase=event_time_phrase,
-        location_phrase=location_phrase,
+    return _build_synthesis_result_from_parsed(
+        parsed,
+        originals=selected,
+        articles_by_outlet=articles_by_outlet,
+        effective_update=effective_update,
     )
 
 
@@ -1029,6 +1597,7 @@ async def apply_cluster_summary_and_emit(
     allow_llm: bool = True,
     require_llm: bool = False,
     on_synthesis: Callable[[SummarySynthesisResult], Awaitable[None] | None] | None = None,
+    precomputed_synthesis: SummarySynthesisResult | None = None,
 ) -> bool:
     """Recompute corroboration index, synthesize summary on fact-diff, append revision, emit outbox.
 
@@ -1047,7 +1616,8 @@ async def apply_cluster_summary_and_emit(
     is_new_cluster = len(existing_revs) == 0
 
     diff_detected = (
-        force_revision
+        precomputed_synthesis is not None
+        or force_revision
         or is_new_cluster
         or has_material_fact_diff(
             cluster,
@@ -1060,13 +1630,16 @@ async def apply_cluster_summary_and_emit(
 
     synth: SummarySynthesisResult | None = None
     if diff_detected:
-        synth = await synthesize_cluster_summary(
-            session,
-            articles_with_outlets,
-            is_update=not is_new_cluster,
-            existing_summary_en=cluster.summary_en if not is_new_cluster else None,
-            allow_llm=allow_llm,
-        )
+        if precomputed_synthesis is not None:
+            synth = precomputed_synthesis
+        else:
+            synth = await synthesize_cluster_summary(
+                session,
+                articles_with_outlets,
+                is_update=not is_new_cluster,
+                existing_summary_en=cluster.summary_en if not is_new_cluster else None,
+                allow_llm=allow_llm,
+            )
         if require_llm and not synth.used_llm:
             return False
     elif require_llm:
