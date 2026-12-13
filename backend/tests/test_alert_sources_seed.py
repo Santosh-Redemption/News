@@ -60,6 +60,9 @@ def test_alert_sources_json_schema_and_adapters() -> None:
     inactive_count = sum(1 for item in items if not item["is_active"])
     assert active_count >= 2
     assert inactive_count >= 1
+    news_src = next(item for item in items if item["id"] == "news-incident-alerts")
+    assert news_src["adapter_config"]["min_corroboration"] == 50.0
+    assert "min_trust_score" not in news_src["adapter_config"]
 
 
 async def test_seed_alert_sources_deactivates_removed_rows() -> None:

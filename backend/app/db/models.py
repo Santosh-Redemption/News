@@ -168,9 +168,11 @@ class Outlet(Base):
             "feed_type IN ('rss','sitemap','gnews_rss')",
             name="ck_outlets_feed_type",
         ),
-        CheckConstraint("tier IN (1,2,3)", name="ck_outlets_tier"),
         CheckConstraint("language IN ('bn','en')", name="ck_outlets_language"),
-        CheckConstraint("scope IN ('national','local')", name="ck_outlets_scope"),
+        CheckConstraint(
+            "scope IN ('international','national','local')",
+            name="ck_outlets_scope",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -179,7 +181,6 @@ class Outlet(Base):
     domain: Mapped[str] = mapped_column(Text, nullable=False)
     feed_url: Mapped[str] = mapped_column(Text, nullable=False)
     feed_type: Mapped[str] = mapped_column(String(16), nullable=False)
-    tier: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
     scope: Mapped[str] = mapped_column(
         String(16), nullable=False, default="national", server_default="national"
@@ -417,10 +418,10 @@ class DevelopingEvent(Base):
     unique_original_sources_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
-    source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(
+    coverage_breakdown: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
-    max_trust_score: Mapped[Decimal] = mapped_column(
+    max_corroboration_index: Mapped[Decimal] = mapped_column(
         Numeric(5, 2), nullable=False, default=Decimal("0"), server_default="0"
     )
     spotlight_score: Mapped[Decimal] = mapped_column(
@@ -463,7 +464,7 @@ class DevelopingEvent(Base):
 
 
 class NewsCluster(Base):
-    """Clustered bilingual news event with deterministic Trust Score and provenance."""
+    """Clustered bilingual news event with equal-weight Corroboration Index and provenance."""
 
     __tablename__ = "news_clusters"
     __table_args__ = (
@@ -550,8 +551,8 @@ class NewsCluster(Base):
     headline_bn: Mapped[str] = mapped_column(Text, nullable=False)
     summary_en: Mapped[str] = mapped_column(Text, nullable=False)
     summary_bn: Mapped[str] = mapped_column(Text, nullable=False)
-    trust_score: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
-    source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    corroboration_index: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    coverage_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
     centroid_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
     title_centroid_embedding: Mapped[Any | None] = mapped_column(Vector(1024), nullable=True)
@@ -696,8 +697,8 @@ class ClusterRevision(Base):
     headline_bn: Mapped[str] = mapped_column(Text, nullable=False)
     summary_en: Mapped[str] = mapped_column(Text, nullable=False)
     summary_bn: Mapped[str] = mapped_column(Text, nullable=False)
-    trust_score: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
-    source_tier_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    corroboration_index: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    coverage_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     fact_attributions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

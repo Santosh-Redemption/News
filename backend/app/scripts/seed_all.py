@@ -11,7 +11,7 @@ from uuid import UUID
 
 import numpy as np
 from datasketch import MinHash
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -195,7 +195,6 @@ _CONTRACT_MOCK_LEGACY_OUTLETS: tuple[dict[str, Any], ...] = (
         "domain": "www.somoynews.tv",
         "feed_url": "https://news.google.com/rss/search?q=site:somoynews.tv+when:2d&hl=bn&gl=BD&ceid=BD:bn",
         "feed_type": "gnews_rss",
-        "tier": 2,
         "language": "bn",
         "scope": "national",
         "district_id": None,
@@ -211,7 +210,6 @@ _CONTRACT_MOCK_LEGACY_OUTLETS: tuple[dict[str, Any], ...] = (
         "domain": "www.risingbd.com",
         "feed_url": "https://www.risingbd.com/sitemap/news-sitemap.xml",
         "feed_type": "sitemap",
-        "tier": 3,
         "language": "bn",
         "scope": "national",
         "district_id": None,
@@ -227,7 +225,6 @@ _CONTRACT_MOCK_LEGACY_OUTLETS: tuple[dict[str, Any], ...] = (
         "domain": "www.sylhetview24.news",
         "feed_url": "https://news.google.com/rss/search?q=site:sylhetview24.news+when:3d&hl=bn&gl=BD&ceid=BD:bn",
         "feed_type": "gnews_rss",
-        "tier": 3,
         "language": "bn",
         "scope": "local",
         "district_id": "BD6091",
@@ -248,7 +245,6 @@ async def _upsert_outlet(session: AsyncSession, item: dict[str, Any]) -> None:
         domain=item["domain"],
         feed_url=item["feed_url"],
         feed_type=item["feed_type"],
-        tier=item["tier"],
         language=item["language"],
         scope=item.get("scope", "national"),
         district_id=item.get("district_id"),
@@ -265,7 +261,6 @@ async def _upsert_outlet(session: AsyncSession, item: dict[str, Any]) -> None:
             "domain": stmt.excluded.domain,
             "feed_url": stmt.excluded.feed_url,
             "feed_type": stmt.excluded.feed_type,
-            "tier": stmt.excluded.tier,
             "language": stmt.excluded.language,
             "scope": stmt.excluded.scope,
             "district_id": stmt.excluded.district_id,
@@ -441,7 +436,7 @@ def _build_evidence(
         "outlet_id": outlet_id,
         "outlet_name_en": outlet["name_en"],
         "outlet_name_bn": outlet["name_bn"],
-        "tier": outlet["tier"],
+        "outlet_scope": outlet.get("scope", "national"),
         "verbatim_quote": verbatim_quote,
         "article_url": article_url,
         "published_time": published_time,
@@ -671,11 +666,11 @@ def _build_mock_cluster_bundles(
                 "বিকল হয়ে পড়ায় ঢাকা-টাঙ্গাইল মহাসড়কের এলেঙ্গা পর্যন্ত প্রায় ১৪ কিলোমিটার "
                 "যানজটের সৃষ্টি হয় [প্রথম আলো]।"
             ),
-            "trust_score": 56.8,
-            "source_tier_breakdown": {
-                "tier1_count": 1,
-                "tier2_count": 0,
-                "tier3_count": 0,
+            "corroboration_index": 30.2,
+            "coverage_breakdown": {
+                "international_count": 0,
+                "national_count": 1,
+                "local_count": 0,
                 "unique_original_count": 1,
                 "syndicated_duplicate_count": 0,
             },
@@ -703,8 +698,8 @@ def _build_mock_cluster_bundles(
             "headline_bn": pin_0001["headline_bn"],
             "summary_en": pin_0001["summary_en"],
             "summary_bn": pin_0001["summary_bn"],
-            "trust_score": pin_0001["trust_score"],
-            "source_tier_breakdown": pin_0001["source_tier_breakdown"],
+            "corroboration_index": pin_0001["corroboration_index"],
+            "coverage_breakdown": pin_0001["coverage_breakdown"],
             "fact_attributions": c1_fact_attrs,
             "created_at": "2026-11-26T10:30:00+06:00",
         },
@@ -728,8 +723,8 @@ def _build_mock_cluster_bundles(
                 "headline_bn": pin_0001["headline_bn"],
                 "summary_en": pin_0001["summary_en"],
                 "summary_bn": pin_0001["summary_bn"],
-                "trust_score": pin_0001["trust_score"],
-                "source_tier_breakdown": pin_0001["source_tier_breakdown"],
+                "corroboration_index": pin_0001["corroboration_index"],
+                "coverage_breakdown": pin_0001["coverage_breakdown"],
                 "fact_attributions": c1_fact_attrs,
                 "current_revision_no": 2,
             },
@@ -758,10 +753,10 @@ def _build_mock_cluster_bundles(
                 "৪০ মিনিট মেট্রোরেল চলাচল বন্ধ ছিল [প্রথম আলো]। ডিএমটিসিএলের প্রকৌশলী দল মেরামত শেষে "
                 "বেলা ১১টা ১৫ মিনিটে ট্রেন চলাচল স্বাভাবিক করে [টিবিএস]।"
             ),
-            "source_tier_breakdown": {
-                "tier1_count": 2,
-                "tier2_count": 1,
-                "tier3_count": 0,
+            "coverage_breakdown": {
+                "international_count": 0,
+                "national_count": 3,
+                "local_count": 0,
                 "unique_original_count": 3,
                 "syndicated_duplicate_count": 2,
             },
@@ -866,10 +861,10 @@ def _build_mock_cluster_bundles(
                 "নিচে নেমে আসায় ফেরি ও নৌযান চলাচল ধীর হয়ে যায় [সিলেটভিউ২৪]। দৃষ্টিসীমা স্বাভাবিক না হওয়া "
                 "পর্যন্ত ঘাটে অবস্থান করার পরামর্শ দেয় নৌ পুলিশ [প্রথম আলো]।"
             ),
-            "source_tier_breakdown": {
-                "tier1_count": 1,
-                "tier2_count": 1,
-                "tier3_count": 0,
+            "coverage_breakdown": {
+                "international_count": 0,
+                "national_count": 1,
+                "local_count": 1,
                 "unique_original_count": 2,
                 "syndicated_duplicate_count": 1,
             },
@@ -955,10 +950,10 @@ def _build_mock_cluster_bundles(
                 "চট্টগ্রামের পাইকারি বাজারে বিকেলের লেনদেনে পেঁয়াজের দাম কেজিতে ৮ টাকা বাড়ার অসমর্থিত "
                 "খবর জানিয়েছে একটি সূত্র [রাইজিংবিডি]।"
             ),
-            "source_tier_breakdown": {
-                "tier1_count": 0,
-                "tier2_count": 0,
-                "tier3_count": 1,
+            "coverage_breakdown": {
+                "international_count": 0,
+                "national_count": 1,
+                "local_count": 0,
                 "unique_original_count": 1,
                 "syndicated_duplicate_count": 0,
             },
@@ -995,10 +990,10 @@ def _build_mock_cluster_bundles(
                 },
             ],
             "what_changed_en": (
-                "Single Tier-3 report logged under low-confidence unverified status."
+                "Single-source report logged under uncorroborated status."
             ),
             "what_changed_bn": (
-                "একটি তৃতীয় স্তরের সংবাদমাধ্যম থেকে অসমর্থিত বাজার তথ্য নথিভুক্ত হয়েছে।"
+                "একটি সংবাদমাধ্যম থেকে অসমর্থিত বাজার তথ্য নথিভুক্ত হয়েছে।"
             ),
         },
         {
@@ -1018,10 +1013,10 @@ def _build_mock_cluster_bundles(
                 "দূরপাল্লার বাসগুলো ধীরগতিতে চলাচল করে [প্রথম আলো]। দুর্ঘটনা এড়াতে পদুয়ার বাজার মোড়ে হাইওয়ে "
                 "পুলিশের টহল দল সতর্ক অবস্থান নেয় [দ্য ডেইলি স্টার]।"
             ),
-            "source_tier_breakdown": {
-                "tier1_count": 2,
-                "tier2_count": 0,
-                "tier3_count": 0,
+            "coverage_breakdown": {
+                "international_count": 0,
+                "national_count": 2,
+                "local_count": 0,
                 "unique_original_count": 2,
                 "syndicated_duplicate_count": 2,
             },
@@ -1148,8 +1143,8 @@ def _build_mock_cluster_bundles(
                 "headline_bn": props["headline_bn"],
                 "summary_en": spec["summary_en"],
                 "summary_bn": spec["summary_bn"],
-                "trust_score": props["trust_score"],
-                "source_tier_breakdown": spec["source_tier_breakdown"],
+                "corroboration_index": props["corroboration_index"],
+                "coverage_breakdown": spec["coverage_breakdown"],
                 "fact_attributions": fact_attrs,
                 "created_at": spec["published_time"],
             }
@@ -1173,8 +1168,8 @@ def _build_mock_cluster_bundles(
                     "headline_bn": props["headline_bn"],
                     "summary_en": spec["summary_en"],
                     "summary_bn": spec["summary_bn"],
-                    "trust_score": props["trust_score"],
-                    "source_tier_breakdown": spec["source_tier_breakdown"],
+                    "corroboration_index": props["corroboration_index"],
+                    "coverage_breakdown": spec["coverage_breakdown"],
                     "fact_attributions": fact_attrs,
                     "current_revision_no": 1,
                 },
@@ -1294,8 +1289,8 @@ def _build_mock_cluster_bundles(
                 "headline_bn": item["headline_bn"],
                 "summary_en": item["summary_en"],
                 "summary_bn": item["summary_bn"],
-                "trust_score": item["trust_score"],
-                "source_tier_breakdown": item["source_tier_breakdown"],
+                "corroboration_index": item["corroboration_index"],
+                "coverage_breakdown": item["coverage_breakdown"],
                 "fact_attributions": fact_attrs,
                 "created_at": item["published_time"],
             }
@@ -1319,8 +1314,8 @@ def _build_mock_cluster_bundles(
                     "headline_bn": item["headline_bn"],
                     "summary_en": item["summary_en"],
                     "summary_bn": item["summary_bn"],
-                    "trust_score": item["trust_score"],
-                    "source_tier_breakdown": item["source_tier_breakdown"],
+                    "corroboration_index": item["corroboration_index"],
+                    "coverage_breakdown": item["coverage_breakdown"],
                     "fact_attributions": fact_attrs,
                     "current_revision_no": 1,
                 },
@@ -1360,8 +1355,8 @@ async def seed_mock_clusters(
             headline_bn=cl["headline_bn"],
             summary_en=cl["summary_en"],
             summary_bn=cl["summary_bn"],
-            trust_score=Decimal(str(cl["trust_score"])),
-            source_tier_breakdown=cl["source_tier_breakdown"],
+            corroboration_index=Decimal(str(cl["corroboration_index"])),
+            coverage_breakdown=cl["coverage_breakdown"],
             fact_attributions=cl["fact_attributions"],
             is_seeded_mock=True,
             current_revision_no=cl["current_revision_no"],
@@ -1383,14 +1378,25 @@ async def seed_mock_clusters(
                 "headline_bn": cl_stmt.excluded.headline_bn,
                 "summary_en": cl_stmt.excluded.summary_en,
                 "summary_bn": cl_stmt.excluded.summary_bn,
-                "trust_score": cl_stmt.excluded.trust_score,
-                "source_tier_breakdown": cl_stmt.excluded.source_tier_breakdown,
+                "corroboration_index": cl_stmt.excluded.corroboration_index,
+                "coverage_breakdown": cl_stmt.excluded.coverage_breakdown,
                 "fact_attributions": cl_stmt.excluded.fact_attributions,
                 "is_seeded_mock": cl_stmt.excluded.is_seeded_mock,
                 "current_revision_no": cl_stmt.excluded.current_revision_no,
             },
         )
         await session.execute(cl_stmt)
+
+        # Clear existing mock articles for this cluster so reordering mock sources never
+        # collides on news_articles_url_key during idempotent re-seeding.
+        await session.execute(
+            update(NewsArticle)
+            .where(NewsArticle.cluster_id == cl["id"])
+            .values(duplicate_of_article_id=None)
+        )
+        await session.execute(
+            delete(NewsArticle).where(NewsArticle.cluster_id == cl["id"])
+        )
 
         # Insert original articles first so FK duplicate_of_article_id resolves cleanly
         ordered_articles = sorted(bundle["articles"], key=lambda a: a["is_wire_duplicate"])
@@ -1460,8 +1466,8 @@ async def seed_mock_clusters(
                 headline_bn=rev["headline_bn"],
                 summary_en=rev["summary_en"],
                 summary_bn=rev["summary_bn"],
-                trust_score=Decimal(str(rev["trust_score"])),
-                source_tier_breakdown=rev["source_tier_breakdown"],
+                corroboration_index=Decimal(str(rev["corroboration_index"])),
+                coverage_breakdown=rev["coverage_breakdown"],
                 fact_attributions=rev["fact_attributions"],
                 created_at=_parse_iso(rev["created_at"]),
             )
@@ -1475,8 +1481,8 @@ async def seed_mock_clusters(
                     "headline_bn": rev_stmt.excluded.headline_bn,
                     "summary_en": rev_stmt.excluded.summary_en,
                     "summary_bn": rev_stmt.excluded.summary_bn,
-                    "trust_score": rev_stmt.excluded.trust_score,
-                    "source_tier_breakdown": rev_stmt.excluded.source_tier_breakdown,
+                    "corroboration_index": rev_stmt.excluded.corroboration_index,
+                    "coverage_breakdown": rev_stmt.excluded.coverage_breakdown,
                     "fact_attributions": rev_stmt.excluded.fact_attributions,
                     "created_at": rev_stmt.excluded.created_at,
                 },

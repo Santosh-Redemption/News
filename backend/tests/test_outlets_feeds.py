@@ -53,13 +53,14 @@ class TestOutletsSeedAndSectionMaps:
         geo = json.loads((settings.CONTRACT_DIR / "geo_codes.json").read_text(encoding="utf-8"))
         valid_districts = {d["id"]: d["division_id"] for d in geo["districts"]}
 
-        assert len(outlets) >= 40
-        scopes = {"national": 0, "local": 0}
+        assert len(outlets) == 135
+        scopes = {"international": 0, "national": 0, "local": 0}
         seen_ids: set[str] = set()
         for outlet in outlets:
             oid = outlet["id"]
             assert oid not in seen_ids
             seen_ids.add(oid)
+            assert "tier" not in outlet
             assert outlet["scope"] in scopes
             scopes[outlet["scope"]] += 1
 
@@ -73,14 +74,13 @@ class TestOutletsSeedAndSectionMaps:
                 assert "news.google.com" not in feed_url
 
             assert outlet["language"] in ("bn", "en")
-            assert outlet["tier"] in (1, 2, 3)
             assert isinstance(outlet["poll_interval_minutes"], int)
             assert outlet["poll_interval_minutes"] > 0
             assert isinstance(outlet["rate_limit_rpm"], int)
             assert outlet["rate_limit_rpm"] > 0
             assert isinstance(outlet["is_active"], bool)
 
-            if outlet["scope"] == "national":
+            if outlet["scope"] in ("international", "national"):
                 assert outlet.get("district_id") is None
                 assert outlet.get("division_id") is None
             else:
@@ -93,8 +93,12 @@ class TestOutletsSeedAndSectionMaps:
         assert "somoy-news" not in seen_ids
         assert "risingbd" not in seen_ids
 
-        assert scopes["national"] >= 20
-        assert scopes["local"] >= 20
+        assert {
+            o["id"] for o in outlets if o["scope"] == "international"
+        } == {"bbc-bangla", "dw-bengali", "bss-news", "unb"}
+        assert scopes["international"] == 4
+        assert scopes["national"] == 50
+        assert scopes["local"] == 81
 
     def test_section_map_entries_are_valid_regex_and_labels(self) -> None:
         outlets = json.loads(_SEED_OUTLETS_PATH.read_text(encoding="utf-8"))
@@ -298,7 +302,6 @@ class TestSeedOutletsSyncBehavior:
                             domain="removed.example.com",
                             feed_url="https://removed.example.com/feed",
                             feed_type="rss",
-                            tier=3,
                             language="bn",
                             scope="local",
                             district_id="BD3093",
@@ -340,6 +343,12 @@ class TestSeedOutletsSyncBehavior:
                         ).scalar_one()
                         assert legacy_row.is_active is False
                         assert legacy_row.scope == "national"
+
+                    # International outlet persists scope='international'.
+                    bbc_row = (
+                        await session.execute(select(Outlet).where(Outlet.id == "bbc-bangla"))
+                    ).scalar_one()
+                    assert bbc_row.scope == "international"
 
                     # Curated local outlet persists district_id & division_id.
                     local_sample = next(

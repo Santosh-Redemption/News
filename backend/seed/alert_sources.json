@@ -420,7 +420,7 @@
     "adapter_config": {
       "lookback_hours": 72,
       "expiry_hours": 48,
-      "min_trust_score": 40.0
+      "min_corroboration": 50.0
     },
     "notes": "Internal news-derived alert extractor promoting verified travel, unrest, and law-enforcement incidents from news_clusters."
   }

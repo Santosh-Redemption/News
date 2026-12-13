@@ -61,9 +61,9 @@ async def list_landmarks(session: AsyncSession) -> list[GazetteerLandmark]:
 
 
 async def list_active_outlets(session: AsyncSession) -> list[Outlet]:
-    """Return all active news outlets ordered by tier and id."""
+    """Return all active news outlets ordered by scope and id."""
     result = await session.execute(
-        select(Outlet).where(Outlet.is_active.is_(True)).order_by(Outlet.tier, Outlet.id)
+        select(Outlet).where(Outlet.is_active.is_(True)).order_by(Outlet.scope, Outlet.id)
     )
     return list(result.scalars().all())
 
@@ -264,7 +264,7 @@ async def list_cluster_articles(
     )
     if not include_wire_duplicates:
         stmt = stmt.where(NewsArticle.is_wire_duplicate.is_(False))
-    stmt = stmt.order_by(Outlet.tier.asc(), NewsArticle.published_time.asc())
+    stmt = stmt.order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
     result = await session.execute(stmt)
     return list(result.all())
 
