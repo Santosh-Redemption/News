@@ -58,9 +58,9 @@ export function CopyCitationMenu({ cluster, locale }: CopyCitationMenuProps) {
     const shortId = cluster.id.slice(0, 8);
     const sourceCount =
       cluster.sources.length ||
-      cluster.source_tier_breakdown.tier1_count +
-        cluster.source_tier_breakdown.tier2_count +
-        cluster.source_tier_breakdown.tier3_count;
+      cluster.coverage_breakdown.international_count +
+        cluster.coverage_breakdown.national_count +
+        cluster.coverage_breakdown.local_count;
     const canonicalUrl =
       typeof window !== "undefined" ? window.location.href : cluster.portal_url;
 
@@ -78,7 +78,7 @@ export function CopyCitationMenu({ cluster, locale }: CopyCitationMenuProps) {
         }).format(parsedDate);
 
     if (format === "markdown") {
-      return `[${headline}](${canonicalUrl}) — Aparajeyo News Intelligence (Trust: ${cluster.trust_score.toFixed(1)}/100, ${sourceCount} sources, ${eventTimeStr})`;
+      return `[${headline}](${canonicalUrl}) — Aparajeyo News Intelligence (Corroboration: ${cluster.corroboration_index.toFixed(1)}/100, ${sourceCount} sources, ${eventTimeStr})`;
     }
 
     if (format === "apa") {
@@ -87,7 +87,7 @@ export function CopyCitationMenu({ cluster, locale }: CopyCitationMenuProps) {
 
     if (format === "bibtex") {
       const safeTitle = headline.replace(/[{}]/g, "");
-      return `@misc{aparajeyo_${shortId},\n  title = {{${safeTitle}}},\n  author = {{Aparajeyo News Intelligence}},\n  year = {${year}},\n  howpublished = {\\url{${canonicalUrl}}},\n  note = {Trust Score: ${cluster.trust_score.toFixed(1)}/100; Sources: ${sourceCount}; Event Time: ${eventTimeStr}}\n}`;
+      return `@misc{aparajeyo_${shortId},\n  title = {{${safeTitle}}},\n  author = {{Aparajeyo News Intelligence}},\n  year = {${year}},\n  howpublished = {\\url{${canonicalUrl}}},\n  note = {Corroboration Index: ${cluster.corroboration_index.toFixed(1)}/100; Sources: ${sourceCount}; Event Time: ${eventTimeStr}}\n}`;
     }
 
     const outletNames = cluster.sources
@@ -95,7 +95,7 @@ export function CopyCitationMenu({ cluster, locale }: CopyCitationMenuProps) {
       .filter((v, i, a) => a.indexOf(v) === i)
       .join(", ");
     const bullets = takeaways.map((t) => `- ${t}`).join("\n");
-    return `${headline}\n${eventTimeStr} · Trust: ${cluster.trust_score.toFixed(1)}/100 (${sourceCount} sources)\n\n${bullets}\n\nSources: ${outletNames || "—"}\nURL: ${canonicalUrl}`;
+    return `${headline}\n${eventTimeStr} · Corroboration: ${cluster.corroboration_index.toFixed(1)}/100 (${sourceCount} sources)\n\n${bullets}\n\nSources: ${outletNames || "—"}\nURL: ${canonicalUrl}`;
   };
 
   const handleCopy = async (format: CitationFormat) => {

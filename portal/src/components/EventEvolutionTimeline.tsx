@@ -9,11 +9,12 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { cleanDisplayText } from "@/lib/editorialText";
-import { getDictionary } from "@/lib/i18n";
+import { getDictionary, SCOPE_SHORT_LABELS } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
-import { SourceTierBar } from "./SourceTierBar";
-import { TrustScoreBadge } from "./TrustScoreBadge";
-import type { LanguageCode, OutletTier } from "@/types/contract";
+import { scopeChipSolidClass, scopeOutlineHoverClass } from "@/lib/scopeUi";
+import { CorroborationBadge } from "./CorroborationBadge";
+import { CoverageScopeBar } from "./CoverageScopeBar";
+import type { LanguageCode } from "@/types/contract";
 import type { ClusterRevisionItem, TraceArticleItem } from "@/types/trace";
 
 interface EventEvolutionTimelineProps {
@@ -25,26 +26,6 @@ interface EventEvolutionTimelineProps {
 }
 
 const INITIAL_VISIBLE = 5;
-
-function tierBadgeClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1)] text-white";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2)] text-white";
-  }
-  return "bg-[var(--tier-3)] text-white";
-}
-
-function outletChipBorderClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] hover:border-[var(--tier-1)]";
-  }
-  if (tier === 2) {
-    return "border-[var(--tier-2)]/35 bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)] hover:border-[var(--tier-2)]";
-  }
-  return "border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)] hover:border-[var(--tier-3)]";
-}
 
 export function EventEvolutionTimeline({
   revisions,
@@ -169,7 +150,9 @@ export function EventEvolutionTimeline({
       {displayed.map((rev) => {
         const prevRev = prevByRevNo.get(rev.revision_no) ?? null;
         const scoreDelta = prevRev
-          ? Number((rev.trust_score - prevRev.trust_score).toFixed(1))
+          ? Number(
+              (rev.corroboration_index - prevRev.corroboration_index).toFixed(1),
+            )
           : null;
         const isExpanded = !!expandedRevs[rev.revision_no];
         const isLatest =
@@ -202,7 +185,7 @@ export function EventEvolutionTimeline({
                         ? `${dict.newSourceAddedPrefix}: ${outletName}`
                         : `${dict.initialSourcePrefix}: ${outletName}`
                     }
-                    className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold transition-colors ${outletChipBorderClass(art.tier)}`}
+                    className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold transition-colors ${scopeOutlineHoverClass(art.outlet_scope)}`}
                   >
                     {rev.revision_no > 1 && (
                       <span aria-hidden="true" className="font-mono font-bold">
@@ -211,9 +194,9 @@ export function EventEvolutionTimeline({
                     )}
                     <span>{outletName}</span>
                     <span
-                      className={`rounded-[1px] px-1 font-mono text-[9.5px] font-bold ${tierBadgeClass(art.tier)}`}
+                      className={`rounded-[1px] px-1 font-mono text-[9.5px] font-bold ${scopeChipSolidClass(art.outlet_scope)}`}
                     >
-                      T{art.tier}
+                      {SCOPE_SHORT_LABELS[art.outlet_scope][locale]}
                     </span>
                     <ExternalLink
                       className="h-2.5 w-2.5 opacity-75"
@@ -264,8 +247,8 @@ export function EventEvolutionTimeline({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <TrustScoreBadge
-                      score={rev.trust_score}
+                    <CorroborationBadge
+                      score={rev.corroboration_index}
                       locale={locale}
                       size="sm"
                       showLabel={false}
@@ -275,7 +258,7 @@ export function EventEvolutionTimeline({
                         className={`inline-flex items-center gap-0.5 rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono text-[10.5px] font-bold tabular-nums ${
                           scoreDelta > 0
                             ? "bg-[var(--status-verified-tint)] text-[var(--status-verified-ink)]"
-                            : "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
+                            : "bg-[var(--corr-single-tint)] text-[var(--corr-single-ink)]"
                         }`}
                       >
                         <TrendingUp className="h-2.5 w-2.5" aria-hidden="true" />
@@ -298,8 +281,8 @@ export function EventEvolutionTimeline({
                 </p>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <SourceTierBar
-                    breakdown={rev.source_tier_breakdown}
+                  <CoverageScopeBar
+                    breakdown={rev.coverage_breakdown}
                     locale={locale}
                     variant="mini"
                   />
@@ -365,8 +348,8 @@ export function EventEvolutionTimeline({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <TrustScoreBadge
-                    score={rev.trust_score}
+                  <CorroborationBadge
+                    score={rev.corroboration_index}
                     locale={locale}
                     size="sm"
                     showLabel={false}
@@ -376,7 +359,7 @@ export function EventEvolutionTimeline({
                       className={`inline-flex items-center gap-0.5 rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
                         scoreDelta > 0
                           ? "bg-[var(--status-verified-tint)] text-[var(--status-verified-ink)]"
-                          : "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
+                          : "bg-[var(--corr-single-tint)] text-[var(--corr-single-ink)]"
                       }`}
                     >
                       <TrendingUp className="h-3 w-3" aria-hidden="true" />
@@ -396,8 +379,8 @@ export function EventEvolutionTimeline({
 
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                 <div className="flex flex-wrap items-center gap-3">
-                  <SourceTierBar
-                    breakdown={rev.source_tier_breakdown}
+                  <CoverageScopeBar
+                    breakdown={rev.coverage_breakdown}
                     locale={locale}
                     variant="mini"
                   />

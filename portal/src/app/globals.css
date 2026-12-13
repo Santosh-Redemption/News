@@ -24,23 +24,30 @@
   --border-strong: #1d2420;
   --rail-border: #1f4a3e;
 
-  /* Brand & Source-Tier Semantic Signals */
+  /* Brand, Outlet Scope & Corroboration Semantic Signals */
   --brand-forest: #0e2b23;
   --brand-forest-accent: #145340;
   --brand-forest-tint: #e6f0ec;
-  --tier-1: #165b9e;
-  --tier-1-tint: #e8f1fa;
-  --tier-1-ink: #0f4377;
-  --tier-2: #57615d;
-  --tier-2-tint: #eaeceb;
-  --tier-2-ink: #3b4440;
-  --tier-3: #b93224;
-  --tier-3-tint: #fcece9;
-  --tier-3-ink: #8e2116;
+  --scope-intl: #434d8a;
+  --scope-intl-tint: #eceef8;
+  --scope-intl-ink: #2c3466;
+  --scope-national: #165b9e;
+  --scope-national-tint: #e8f1fa;
+  --scope-national-ink: #0f4377;
+  --scope-local: #9a6523;
+  --scope-local-tint: #f8f0e4;
+  --scope-local-ink: #6e4512;
+  --corr-single: #4a524d;
+  --corr-single-tint: #eceee9;
+  --corr-single-ink: #333a36;
   --status-verified: #0e6648;
   --status-verified-tint: #e6f4ee;
   --status-verified-ink: #0a4d36;
-  --tier-track: #e3ddd0;
+  --scope-track: #e3ddd0;
+  /* Public-safety / hazard / crisis alert signals */
+  --alert-hazard: #b93224;
+  --alert-hazard-tint: #fcece9;
+  --alert-hazard-ink: #8e2116;
 
   /* Press Radii */
   --radius-xs: 2px;

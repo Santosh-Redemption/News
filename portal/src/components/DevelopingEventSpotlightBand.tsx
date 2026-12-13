@@ -18,7 +18,7 @@ import {
   EVENT_TIER_LABELS,
   getDictionary,
   PRECISION_LABELS,
-  TIER_LABELS,
+  SCOPE_LABELS,
 } from "@/lib/i18n";
 import {
   buildEventMapDeepLink,
@@ -26,7 +26,7 @@ import {
   formatRelativeDhakaTime,
 } from "@/lib/mapLink";
 import { AttributedSummary } from "./AttributedSummary";
-import { TrustScoreBadge } from "./TrustScoreBadge";
+import { CorroborationBadge } from "./CorroborationBadge";
 import type {
   DevelopingEventSummary,
   LanguageCode,
@@ -118,11 +118,11 @@ export function DevelopingEventSpotlightBand({
 
   const isCrisis = activeEvent.sensitivity_tier === "crisis";
   const topBorderClass = isCrisis
-    ? "border-t-[var(--tier-3)]"
-    : "border-t-[var(--tier-1)]";
+    ? "border-t-[var(--alert-hazard)]"
+    : "border-t-[var(--scope-national)]";
   const tierPillClass = isCrisis
-    ? "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
-    : "border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]";
+    ? "border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] text-[var(--alert-hazard-ink)]"
+    : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]";
 
   const title = cleanDisplayText(
     locale === "bn" ? activeEvent.title_bn : activeEvent.title_en,
@@ -201,12 +201,16 @@ export function DevelopingEventSpotlightBand({
 
           <span className="font-mono text-[11.5px] tabular-nums">
             {fmtNum(activeEvent.unique_original_sources_count)}{" "}
-            {dict.sourcesWord} ({dict.tier1Short}:{" "}
-            {fmtNum(activeEvent.source_tier_breakdown.tier1_count)})
+            {dict.sourcesWord} ({dict.scopeIntlShort}:{" "}
+            {fmtNum(activeEvent.coverage_breakdown.international_count)} ·{" "}
+            {dict.scopeNationalShort}:{" "}
+            {fmtNum(activeEvent.coverage_breakdown.national_count)} ·{" "}
+            {dict.scopeLocalShort}:{" "}
+            {fmtNum(activeEvent.coverage_breakdown.local_count)})
           </span>
 
-          <TrustScoreBadge
-            score={activeEvent.max_trust_score}
+          <CorroborationBadge
+            score={activeEvent.max_corroboration_index}
             locale={locale}
             size="sm"
             showLabel={false}
@@ -214,7 +218,7 @@ export function DevelopingEventSpotlightBand({
 
           <span className="inline-flex items-center gap-1 font-medium text-[var(--ink-primary)]">
             <MapPin
-              className="h-3 w-3 shrink-0 text-[var(--tier-3)]"
+              className="h-3 w-3 shrink-0 text-[var(--scope-local)]"
               aria-hidden="true"
             />
             <span>{districtSummary}</span>
@@ -258,7 +262,7 @@ export function DevelopingEventSpotlightBand({
                   : activeSource.outlet_name_en}
               </span>
               <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
-                ({TIER_LABELS[activeSource.tier][locale]})
+                ({SCOPE_LABELS[activeSource.outlet_scope][locale]})
               </span>
               <span className="truncate text-[var(--ink-primary)]">
                 — {cleanDisplayText(activeSource.title)}
@@ -309,7 +313,7 @@ export function DevelopingEventSpotlightBand({
                     {stepLoc} · {fmtNum(step.original_sources_count)}{" "}
                     {dict.sourcesWord} ·{" "}
                     <strong className="font-mono tabular-nums text-[var(--ink-primary)]">
-                      {Math.round(step.trust_score)}
+                      {Math.round(step.corroboration_index)}
                     </strong>
                   </span>
                 </div>
@@ -337,7 +341,7 @@ export function DevelopingEventSpotlightBand({
             className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs font-bold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] hover:text-[var(--brand-forest)] transition-colors"
           >
             <MapPin
-              className="h-3.5 w-3.5 text-[var(--tier-3)]"
+              className="h-3.5 w-3.5 text-[var(--scope-local)]"
               aria-hidden="true"
             />
             <span>{dict.trackOnMap}</span>
@@ -394,8 +398,8 @@ export function DevelopingEventSpotlightBand({
                           <span
                             className={`font-bold ${
                               candCrisis
-                                ? "text-[var(--tier-3-ink)]"
-                                : "text-[var(--tier-1-ink)]"
+                                ? "text-[var(--alert-hazard-ink)]"
+                                : "text-[var(--scope-national-ink)]"
                             }`}
                           >
                             {EVENT_TIER_LABELS[cand.sensitivity_tier][locale]}

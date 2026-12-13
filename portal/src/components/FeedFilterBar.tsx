@@ -33,9 +33,9 @@ export function FeedFilterBar({
   const [districtId, setDistrictId] = useState(initialFilters.district_id ?? "");
   const [precision, setPrecision] = useState(initialFilters.precision ?? "");
   const [category, setCategory] = useState(initialFilters.category ?? "");
-  const [minTrust, setMinTrust] = useState(
-    initialFilters.min_trust_score !== undefined
-      ? String(initialFilters.min_trust_score)
+  const [minCorr, setMinCorr] = useState(
+    initialFilters.min_corroboration !== undefined
+      ? String(initialFilters.min_corroboration)
       : "",
   );
   const [date, setDate] = useState(initialFilters.date ?? "");
@@ -52,7 +52,7 @@ export function FeedFilterBar({
       districtId: string;
       precision: string;
       category: string;
-      minTrust: string;
+      minCorr: string;
       date: string;
       travelOnly: boolean;
     }>,
@@ -63,7 +63,7 @@ export function FeedFilterBar({
       districtId: overrides?.districtId ?? districtId,
       precision: overrides?.precision ?? precision,
       category: overrides?.category ?? category,
-      minTrust: overrides?.minTrust ?? minTrust,
+      minCorr: overrides?.minCorr ?? minCorr,
       date: overrides?.date ?? date,
       travelOnly: overrides?.travelOnly ?? travelOnly,
     };
@@ -75,7 +75,7 @@ export function FeedFilterBar({
     if (next.districtId) params.set("district_id", next.districtId);
     if (next.precision) params.set("precision", next.precision);
     if (next.category) params.set("category", next.category);
-    if (next.minTrust) params.set("min_trust_score", next.minTrust);
+    if (next.minCorr) params.set("min_corroboration", next.minCorr);
     if (next.date) params.set("date", next.date);
     if (next.travelOnly) params.set("travel_alerts_only", "true");
 
@@ -103,7 +103,7 @@ export function FeedFilterBar({
     setDistrictId("");
     setPrecision("");
     setCategory("");
-    setMinTrust("");
+    setMinCorr("");
     setDate("");
     setTravelOnly(false);
     router.push(`/${locale}`);
@@ -116,7 +116,7 @@ export function FeedFilterBar({
       districtId ||
       precision ||
       category ||
-      minTrust ||
+      minCorr ||
       date ||
       travelOnly,
   );
@@ -168,8 +168,8 @@ export function FeedFilterBar({
             }}
             className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
               travelOnly
-                ? "border-[var(--tier-3)] bg-[var(--tier-3)] text-white"
-                : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--tier-3)] hover:text-[var(--tier-3-ink)]"
+                ? "border-[var(--alert-hazard)] bg-[var(--alert-hazard)] text-white"
+                : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--alert-hazard)] hover:text-[var(--alert-hazard-ink)]"
             }`}
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -284,25 +284,25 @@ export function FeedFilterBar({
 
         <div>
           <label
-            htmlFor="filter-trust"
+            htmlFor="filter-corroboration"
             className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]"
           >
-            {dict.trustFilterLabel}
+            {dict.corrFilterLabel}
           </label>
           <select
-            id="filter-trust"
-            value={minTrust}
+            id="filter-corroboration"
+            value={minCorr}
             onChange={(e) => {
-              const nextTrust = e.target.value;
-              setMinTrust(nextTrust);
-              navigateWithFilters({ minTrust: nextTrust });
+              const nextCorr = e.target.value;
+              setMinCorr(nextCorr);
+              navigateWithFilters({ minCorr: nextCorr });
             }}
             className={selectClass}
           >
-            <option value="">{dict.trustAll}</option>
-            <option value="50">{dict.trust50}</option>
-            <option value="75">{dict.trust75}</option>
-            <option value="85">{dict.trust85}</option>
+            <option value="">{dict.corrAll}</option>
+            <option value="50">{dict.corr50}</option>
+            <option value="70">{dict.corr70}</option>
+            <option value="85">{dict.corr85}</option>
           </select>
         </div>
 

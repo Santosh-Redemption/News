@@ -17,28 +17,28 @@ interface HomepageFeedStreamProps {
 
 type StreamTab = "all" | "verified" | "local" | "blindspot";
 type ScriptFilter = "all" | "bn" | "en";
-type StreamSort = "newest" | "trust" | "sources";
+type StreamSort = "newest" | "corroboration" | "sources";
 
 const INITIAL_STREAM_ROWS = 12;
 
 function getSourceCount(item: NewsPinDetail): number {
   return (
     item.sources.length ||
-    item.source_tier_breakdown.tier1_count +
-      item.source_tier_breakdown.tier2_count +
-      item.source_tier_breakdown.tier3_count
+    item.coverage_breakdown.international_count +
+      item.coverage_breakdown.national_count +
+      item.coverage_breakdown.local_count
   );
 }
 
 function isVerifiedItem(item: NewsPinDetail): boolean {
-  return getSourceCount(item) >= 2 || item.trust_score >= 70;
+  return getSourceCount(item) >= 2 || item.corroboration_index >= 70;
 }
 
 function isBlindspotItem(item: NewsPinDetail): boolean {
   return (
-    item.trust_score < 65 ||
-    item.source_tier_breakdown.tier1_count === 0 ||
-    item.source_tier_breakdown.unique_original_count <= 1
+    item.coverage_breakdown.local_count > 0 &&
+    item.coverage_breakdown.national_count === 0 &&
+    item.coverage_breakdown.international_count === 0
   );
 }
 
@@ -92,8 +92,10 @@ export function HomepageFeedStream({
         (a, b) => b.event_time_epoch - a.event_time_epoch,
       );
     }
-    if (sortBy === "trust") {
-      return [...filtered].sort((a, b) => b.trust_score - a.trust_score);
+    if (sortBy === "corroboration") {
+      return [...filtered].sort(
+        (a, b) => b.corroboration_index - a.corroboration_index,
+      );
     }
     return [...filtered].sort((a, b) => getSourceCount(b) - getSourceCount(a));
   }, [items, activeTab, scriptFilter, sortBy, locale]);
@@ -237,7 +239,7 @@ export function HomepageFeedStream({
             className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--ink-primary)] focus:border-[var(--brand-forest-accent)]"
           >
             <option value="newest">{dict.sortNewest}</option>
-            <option value="trust">{dict.sortHighestTrust}</option>
+            <option value="corroboration">{dict.sortHighestCorroboration}</option>
             <option value="sources">{dict.sortMostSources}</option>
           </select>
         </div>

@@ -9,8 +9,8 @@ import {
   Pin,
   ServerOff,
 } from "lucide-react";
+import { CorroborationBadge } from "@/components/CorroborationBadge";
 import { PortalShell } from "@/components/PortalShell";
-import { TrustScoreBadge } from "@/components/TrustScoreBadge";
 import { fetchDevelopingEvents } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
 import { getDistrictById } from "@/lib/geo";
@@ -95,11 +95,11 @@ function EventLedgerCard({
   const dict = getDictionary(locale);
   const isCrisis = event.sensitivity_tier === "crisis";
   const topBorderClass = isCrisis
-    ? "border-t-[var(--tier-3)]"
-    : "border-t-[var(--tier-1)]";
+    ? "border-t-[var(--alert-hazard)]"
+    : "border-t-[var(--scope-national)]";
   const tierPillClass = isCrisis
-    ? "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
-    : "border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]";
+    ? "border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] text-[var(--alert-hazard-ink)]"
+    : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]";
 
   const title = cleanDisplayText(
     locale === "bn" ? event.title_bn : event.title_en,
@@ -160,15 +160,15 @@ function EventLedgerCard({
           {fmtNum(event.cluster_count)} {dict.updatesCountSuffix}
         </span>
 
-        <TrustScoreBadge
-          score={event.max_trust_score}
+        <CorroborationBadge
+          score={event.max_corroboration_index}
           locale={locale}
           size="sm"
           showLabel={false}
         />
 
         <span className="inline-flex items-center gap-1 font-medium text-[var(--ink-primary)]">
-          <MapPin className="h-3 w-3 shrink-0 text-[var(--tier-3)]" aria-hidden="true" />
+          <MapPin className="h-3 w-3 shrink-0 text-[var(--scope-local)]" aria-hidden="true" />
           <span>{districts}</span>
         </span>
 
@@ -310,8 +310,8 @@ export default async function DevelopingEventsLedgerPage({
             href={buildLocaleEventsHref(locale, "crisis")}
             className={`rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-bold transition-colors ${
               tierFilter === "crisis"
-                ? "border-[var(--tier-3)] bg-[var(--tier-3)] text-white"
-                : "border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--tier-3-ink)] hover:border-[var(--tier-3)]"
+                ? "border-[var(--alert-hazard)] bg-[var(--alert-hazard)] text-white"
+                : "border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--alert-hazard-ink)] hover:border-[var(--alert-hazard)]"
             }`}
           >
             {dict.eventTierCrisis}
@@ -320,8 +320,8 @@ export default async function DevelopingEventsLedgerPage({
             href={buildLocaleEventsHref(locale, "trending")}
             className={`rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-bold transition-colors ${
               tierFilter === "trending"
-                ? "border-[var(--tier-1)] bg-[var(--tier-1)] text-white"
-                : "border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--tier-1-ink)] hover:border-[var(--tier-1)]"
+                ? "border-[var(--scope-national)] bg-[var(--scope-national)] text-white"
+                : "border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--scope-national-ink)] hover:border-[var(--scope-national)]"
             }`}
           >
             {dict.eventTierTrending}
@@ -331,7 +331,7 @@ export default async function DevelopingEventsLedgerPage({
         {!result.ok ? (
           <div
             role="alert"
-            className="rounded-none border border-[var(--tier-3)]/40 border-t-2 border-t-[var(--tier-3)] bg-[var(--tier-3-tint)] p-6 text-[var(--tier-3-ink)]"
+            className="rounded-none border border-[var(--alert-hazard)]/40 border-t-2 border-t-[var(--alert-hazard)] bg-[var(--alert-hazard-tint)] p-6 text-[var(--alert-hazard-ink)]"
           >
             <div className="flex items-start gap-3">
               <ServerOff className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />

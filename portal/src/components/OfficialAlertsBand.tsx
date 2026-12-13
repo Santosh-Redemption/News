@@ -25,12 +25,12 @@ interface OfficialAlertsBandProps {
 
 function severityBadgeClass(severity: AlertSeverity): string {
   if (severity === "extreme" || severity === "severe") {
-    return "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]";
+    return "border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] text-[var(--alert-hazard-ink)]";
   }
   if (severity === "moderate") {
-    return "border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]";
+    return "border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]";
   }
-  return "border-[var(--tier-2)]/35 bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)]";
+  return "border-[var(--corr-single)]/35 bg-[var(--corr-single-tint)] text-[var(--corr-single-ink)]";
 }
 
 function formatAlertAreaLabel(
@@ -91,7 +91,7 @@ export function OfficialAlertsBand({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
             <ShieldAlert
-              className="h-4.5 w-4.5 shrink-0 text-[var(--tier-3)]"
+              className="h-4.5 w-4.5 shrink-0 text-[var(--alert-hazard)]"
               aria-hidden="true"
             />
             <h2
@@ -100,7 +100,7 @@ export function OfficialAlertsBand({
             >
               {dict.officialAlertsTitle}
             </h2>
-            <span className="rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums text-[var(--tier-3-ink)]">
+            <span className="rounded-[var(--radius-xs)] border border-[var(--alert-hazard)]/35 bg-[var(--alert-hazard-tint)] px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums text-[var(--alert-hazard-ink)]">
               {formattedTotal}
             </span>
           </div>
@@ -122,7 +122,7 @@ export function OfficialAlertsBand({
 
           <Link
             href={`/${locale}/alerts`}
-            className="inline-flex items-center gap-1 text-xs font-bold text-[var(--tier-3-ink)] hover:underline"
+            className="inline-flex items-center gap-1 text-xs font-bold text-[var(--alert-hazard-ink)] hover:underline"
           >
             <span>{dict.viewAllOfficialAlerts}</span>
             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -157,7 +157,7 @@ export function OfficialAlertsBand({
           );
 
           const cardShapeClass = alert.is_high_priority
-            ? "rounded-none border border-[var(--border-rule)] border-t-2 border-t-[var(--tier-3)]"
+            ? "rounded-none border border-[var(--border-rule)] border-t-2 border-t-[var(--alert-hazard)]"
             : "rounded-[var(--radius-sm)] border border-[var(--border-rule)]";
 
           return (
@@ -193,7 +193,7 @@ export function OfficialAlertsBand({
                     {categoryLabel}
                   </span>
                   {alert.is_high_priority && (
-                    <span className="rounded-[var(--radius-xs)] bg-[var(--tier-3)] px-2 py-0.5 text-white">
+                    <span className="rounded-[var(--radius-xs)] bg-[var(--alert-hazard)] px-2 py-0.5 text-white">
                       {dict.highPriorityBadge}
                     </span>
                   )}
@@ -202,7 +202,7 @@ export function OfficialAlertsBand({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
                   <span className="inline-flex items-center gap-1 font-medium text-[var(--ink-primary)] min-w-0 truncate">
                     <MapPin
-                      className="h-3 w-3 shrink-0 text-[var(--tier-3)]"
+                      className="h-3 w-3 shrink-0 text-[var(--alert-hazard)]"
                       aria-hidden="true"
                     />
                     <span className="truncate">{areaLabel}</span>
@@ -239,7 +239,7 @@ export function OfficialAlertsBand({
                         href={alert.source_url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-bold text-[var(--tier-1-ink)] hover:underline"
+                        className="inline-flex items-center gap-1 font-bold text-[var(--scope-national-ink)] hover:underline"
                       >
                         <span>{dict.openOfficialSource}</span>
                         <ExternalLink className="h-3 w-3" aria-hidden="true" />

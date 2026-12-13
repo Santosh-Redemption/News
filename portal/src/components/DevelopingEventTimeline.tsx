@@ -14,7 +14,7 @@ import {
   CATEGORY_LABELS,
   getDictionary,
   PRECISION_LABELS,
-  TIER_LABELS,
+  SCOPE_LABELS,
 } from "@/lib/i18n";
 import {
   buildEventMapDeepLink,
@@ -23,7 +23,7 @@ import {
   formatRelativeDhakaTime,
 } from "@/lib/mapLink";
 import { AttributedSummary } from "./AttributedSummary";
-import { TrustScoreBadge } from "./TrustScoreBadge";
+import { CorroborationBadge } from "./CorroborationBadge";
 import type {
   ArticleSource,
   DevelopingEventDevelopmentItem,
@@ -105,7 +105,7 @@ export function DevelopingEventSituationPlate({
                 : activeSource.outlet_name_en}
             </span>
             <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
-              ({TIER_LABELS[activeSource.tier][locale]})
+              ({SCOPE_LABELS[activeSource.outlet_scope][locale]})
             </span>
             <span className="truncate text-[var(--ink-primary)]">
               — {cleanDisplayText(activeSource.title)}
@@ -159,7 +159,7 @@ export function DevelopingEventSituationPlate({
                             className={`rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
                               activeOutletId === oid
                                 ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
-                                : "border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] hover:border-[var(--brand-forest)]"
+                                : "border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)]"
                             }`}
                           >
                             {label}
@@ -290,7 +290,7 @@ export function DevelopingEventTimeline({
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-xs font-bold text-[var(--brand-forest-accent)] hover:underline"
               >
-                <MapPin className="h-3 w-3 text-[var(--tier-3)]" aria-hidden="true" />
+                <MapPin className="h-3 w-3 text-[var(--scope-local)]" aria-hidden="true" />
                 <span>{dict.trackOnMap}</span>
                 <ExternalLink className="h-3 w-3" aria-hidden="true" />
               </a>
@@ -355,12 +355,12 @@ export function DevelopingEventTimeline({
                       <span
                         className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold ${
                           isNational
-                            ? "border-[var(--tier-2)]/35 bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)]"
+                            ? "border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]"
                             : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)]"
                         }`}
                       >
                         <MapPin
-                          className="h-3 w-3 shrink-0 text-[var(--tier-3)]"
+                          className="h-3 w-3 shrink-0 text-[var(--scope-local)]"
                           aria-hidden="true"
                         />
                         <span>
@@ -369,8 +369,8 @@ export function DevelopingEventTimeline({
                         </span>
                       </span>
 
-                      <TrustScoreBadge
-                        score={cluster.trust_score}
+                      <CorroborationBadge
+                        score={cluster.corroboration_index}
                         locale={locale}
                         size="sm"
                         showLabel={false}

@@ -9,13 +9,13 @@ import {
   Pin,
   ServerOff,
 } from "lucide-react";
+import { CorroborationBadge } from "@/components/CorroborationBadge";
+import { CoverageScopeBar } from "@/components/CoverageScopeBar";
 import {
   DevelopingEventSituationPlate,
   DevelopingEventTimeline,
 } from "@/components/DevelopingEventTimeline";
 import { PortalShell } from "@/components/PortalShell";
-import { SourceTierBar } from "@/components/SourceTierBar";
-import { TrustScoreBadge } from "@/components/TrustScoreBadge";
 import { fetchDevelopingEventDetail, fetchDevelopingEvents } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
 import { getDistrictById } from "@/lib/geo";
@@ -25,7 +25,7 @@ import {
   EVENT_TIER_LABELS,
   getDictionary,
   isSupportedLocale,
-  TIER_LABELS,
+  SCOPE_LABELS,
 } from "@/lib/i18n";
 import {
   buildEventMapDeepLink,
@@ -111,7 +111,7 @@ export default async function DevelopingEventDetailPage({
             ) : (
               <div
                 role="alert"
-                className="rounded-none border border-[var(--tier-3)]/40 border-t-2 border-t-[var(--tier-3)] bg-[var(--tier-3-tint)] p-6 text-[var(--tier-3-ink)]"
+                className="rounded-none border border-[var(--alert-hazard)]/40 border-t-2 border-t-[var(--alert-hazard)] bg-[var(--alert-hazard-tint)] p-6 text-[var(--alert-hazard-ink)]"
               >
                 <div className="flex items-start gap-3">
                   <ServerOff className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
@@ -139,11 +139,11 @@ export default async function DevelopingEventDetailPage({
             const event = detailResult.data;
             const isCrisis = event.sensitivity_tier === "crisis";
             const topBorderClass = isCrisis
-              ? "border-t-[var(--tier-3)]"
-              : "border-t-[var(--tier-1)]";
+              ? "border-t-[var(--alert-hazard)]"
+              : "border-t-[var(--scope-national)]";
             const tierPillClass = isCrisis
-              ? "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
-              : "border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]";
+              ? "border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] text-[var(--alert-hazard-ink)]"
+              : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]";
 
             const title = cleanDisplayText(
               locale === "bn" ? event.title_bn : event.title_en,
@@ -266,8 +266,8 @@ export default async function DevelopingEventDetailPage({
                           {fmtNum(event.cluster_count)} {dict.updatesCountSuffix}
                         </span>
 
-                        <TrustScoreBadge
-                          score={event.max_trust_score}
+                        <CorroborationBadge
+                          score={event.max_corroboration_index}
                           locale={locale}
                           size="sm"
                         />
@@ -325,14 +325,14 @@ export default async function DevelopingEventDetailPage({
                         {dict.credibilityTitle}
                       </h2>
 
-                      <TrustScoreBadge
-                        score={event.max_trust_score}
+                      <CorroborationBadge
+                        score={event.max_corroboration_index}
                         locale={locale}
                         size="md"
                       />
 
-                      <SourceTierBar
-                        breakdown={event.source_tier_breakdown}
+                      <CoverageScopeBar
+                        breakdown={event.coverage_breakdown}
                         locale={locale}
                         variant="detailed"
                         compact
@@ -404,7 +404,7 @@ export default async function DevelopingEventDetailPage({
                                     : src.outlet_name_en}
                                 </span>
                                 <span className="font-mono text-[10.5px] text-[var(--ink-secondary)]">
-                                  {TIER_LABELS[src.tier][locale]}
+                                  {SCOPE_LABELS[src.outlet_scope][locale]}
                                 </span>
                               </div>
                               <a

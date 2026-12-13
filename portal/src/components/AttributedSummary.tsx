@@ -2,6 +2,8 @@
 
 import { Fragment } from "react";
 import { cleanDisplayText, splitSummaryIntoTakeaways } from "@/lib/editorialText";
+import { SCOPE_LABELS, SCOPE_SHORT_LABELS } from "@/lib/i18n";
+import { scopeChipSolidClass } from "@/lib/scopeUi";
 import type { ArticleSource, LanguageCode } from "@/types/contract";
 
 interface AttributedSummaryProps {
@@ -58,12 +60,9 @@ export function AttributedSummary({
       const displayName =
         locale === "bn" ? source.outlet_name_bn : source.outlet_name_en;
 
-      const tierChipColor =
-        source.tier === 1
-          ? "bg-[var(--tier-1)] text-white"
-          : source.tier === 2
-            ? "bg-[var(--tier-2)] text-white"
-            : "bg-[var(--tier-3)] text-white";
+      const scopeChipColor = scopeChipSolidClass(source.outlet_scope);
+      const scopeFull = SCOPE_LABELS[source.outlet_scope][locale];
+      const scopeShort = SCOPE_SHORT_LABELS[source.outlet_scope][locale];
 
       const nextToken = tokens[idx + 1] ?? "";
       const followedByPunct = /^[.।,?!;:]/.test(nextToken);
@@ -74,11 +73,11 @@ export function AttributedSummary({
           type="button"
           aria-pressed={isActive}
           onClick={() => onSelectOutlet?.(source.outlet_id)}
-          title={`${displayName} (Tier ${source.tier})`}
+          title={`${displayName} (${scopeFull})`}
           className={`ml-1 ${followedByPunct ? "mr-0" : "mr-1"} inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-xs font-semibold transition-colors align-baseline cursor-pointer ${
             isActive
               ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
-              : "border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest-tint)] hover:text-[var(--brand-forest)]"
+              : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest-tint)] hover:text-[var(--brand-forest)]"
           }`}
         >
           <span>{inner}</span>
@@ -86,10 +85,10 @@ export function AttributedSummary({
             className={`rounded-[1px] px-1 font-mono text-[10px] font-bold ${
               isActive
                 ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
-                : tierChipColor
+                : scopeChipColor
             }`}
           >
-            T{source.tier}
+            {scopeShort}
           </span>
         </button>
       );

@@ -10,7 +10,7 @@ import type {
   LanguageCode,
   LocationPrecision,
   NewsCategory,
-  OutletTier,
+  OutletScope,
 } from "@/types/contract";
 import type { ContentType } from "@/types/trace";
 
@@ -67,10 +67,16 @@ export const TIME_CONFIDENCE_LABELS: Record<
   fallback: { bn: "প্রকাশের সময় অনুযায়ী", en: "Published fallback" },
 };
 
-export const TIER_LABELS: Record<OutletTier, { bn: string; en: string }> = {
-  1: { bn: "স্তর ১ (জাতীয়/শীর্ষ)", en: "Tier 1 (National Record)" },
-  2: { bn: "স্তর ২ (সম্প্রচার/আঞ্চলিক)", en: "Tier 2 (Broadcast/Regional)" },
-  3: { bn: "স্তর ৩ (স্থানীয়/অনলাইন)", en: "Tier 3 (Local/Online)" },
+export const SCOPE_LABELS: Record<OutletScope, { bn: string; en: string }> = {
+  international: { bn: "আন্তর্জাতিক ও ওয়্যার", en: "International & Wire" },
+  national: { bn: "জাতীয়", en: "National" },
+  local: { bn: "স্থানীয় / জেলা", en: "Local / District" },
+};
+
+export const SCOPE_SHORT_LABELS: Record<OutletScope, { bn: string; en: string }> = {
+  international: { bn: "আন্তর্জাতিক", en: "Intl" },
+  national: { bn: "জাতীয়", en: "National" },
+  local: { bn: "স্থানীয়", en: "Local" },
 };
 
 export const CONTENT_TYPE_LABELS: Record<ContentType, { bn: string; en: string }> = {
@@ -145,11 +151,11 @@ export interface Dictionary {
   allDistricts: string;
   allPrecisions: string;
   allCategories: string;
-  trustAll: string;
-  trust50: string;
-  trust75: string;
-  trust85: string;
-  trustFilterLabel: string;
+  corrAll: string;
+  corr50: string;
+  corr70: string;
+  corr85: string;
+  corrFilterLabel: string;
   divisionLabel: string;
   districtLabel: string;
   precisionLabel: string;
@@ -169,16 +175,16 @@ export interface Dictionary {
   viewOnMap: string;
   viewNationalOnMap: string;
   loadNextPage: string;
-  trustScoreLabel: string;
-  trustVerified: string;
-  trustHigh: string;
-  trustModerate: string;
-  trustLow: string;
+  corroborationLabel: string;
+  corrBroadlyConfirmed: string;
+  corrCorroborated: string;
+  corrMultiSource: string;
+  corrSingleSource: string;
   originalSources: string;
   syndicatedDuplicates: string;
-  tier1Short: string;
-  tier2Short: string;
-  tier3Short: string;
+  scopeIntlShort: string;
+  scopeNationalShort: string;
+  scopeLocalShort: string;
   attributedSummaryTitle: string;
   attributedSummaryHint: string;
   claimsTitle: string;
@@ -241,7 +247,7 @@ export interface Dictionary {
   loadMoreStories: string;
   exploreTopicsDivisions: string;
   sourcesWord: string;
-  trustWord: string;
+  corroborationWord: string;
   storiesWord: string;
   minRead: string;
   andMore: string;
@@ -262,9 +268,9 @@ export interface Dictionary {
   filterAll: string;
   filterOriginal: string;
   filterWire: string;
-  allTiers: string;
+  allScopes: string;
   allLanguages: string;
-  sortByTier: string;
+  sortByScope: string;
   sortChronological: string;
   showMoreArticles: string;
   noMatchingArticles: string;
@@ -278,6 +284,8 @@ export interface Dictionary {
   languagesLabel: string;
   credibilityTitle: string;
   blindspotWarning: string;
+  blindspotEmptyTitle: string;
+  blindspotEmptyBody: string;
   copyCitationLabel: string;
   copiedLabel: string;
   citeMarkdown: string;
@@ -297,7 +305,7 @@ export interface Dictionary {
   streamTabLocal: string;
   streamTabBlindspot: string;
   sortNewest: string;
-  sortHighestTrust: string;
+  sortHighestCorroboration: string;
   sortMostSources: string;
   toggleFiltersLabel: string;
   noStreamMatches: string;
@@ -411,7 +419,7 @@ export const EVENT_TIER_LABELS: Record<
 const DICTIONARIES: Record<LanguageCode, Dictionary> = {
   bn: {
     brandTitle: "অপরাজেয় সংবাদ বিশ্লেষণ",
-    brandSubtitle: "সূত্রের স্তরবিন্যাস, বিশ্বাসযোগ্যতা স্কোর ও ইভেন্ট ট্রেসব্যাক পোর্টাল",
+    brandSubtitle: "সূত্রের পরিসর, সহ-প্রতিবেদন সূচক ও ইভেন্ট ট্রেসব্যাক পোর্টাল",
     editionBadge: "বাংলাদেশ • BST (Asia/Dhaka)",
     backToFeed: "সংবাদ ফিডে ফিরুন",
     searchPlaceholder: "খবর, জেলা বা সূত্র খুঁজুন...",
@@ -421,11 +429,11 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     allDistricts: "সব জেলা (৬৪টি)",
     allPrecisions: "সব অবস্থান স্তর",
     allCategories: "সব বিষয়",
-    trustAll: "সব স্কোর",
-    trust50: "৫০+ বিশ্বাসযোগ্যতা",
-    trust75: "৭৫+ উচ্চ বিশ্বাসযোগ্যতা",
-    trust85: "৮৫+ যাচাইকৃত",
-    trustFilterLabel: "বিশ্বাসযোগ্যতা",
+    corrAll: "সব স্কোর",
+    corr50: "৫০+ একাধিক সূত্র",
+    corr70: "৭০+ বহু-সূত্র সমর্থিত",
+    corr85: "৮৫+ ব্যাপকভাবে নিশ্চিত",
+    corrFilterLabel: "সহ-প্রতিবেদন",
     divisionLabel: "বিভাগ",
     districtLabel: "জেলা",
     precisionLabel: "অবস্থান নির্ভুলতা",
@@ -445,16 +453,16 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     viewOnMap: "মানচিত্রে দেখুন",
     viewNationalOnMap: "জাতীয় মানচিত্র",
     loadNextPage: "আরও সংবাদ দেখুন",
-    trustScoreLabel: "বিশ্বাসযোগ্যতা স্কোর",
-    trustVerified: "সর্বোচ্চ যাচাইকৃত",
-    trustHigh: "উচ্চ বিশ্বাসযোগ্যতা",
-    trustModerate: "মাঝারি বিশ্বাসযোগ্যতা",
-    trustLow: "সীমিত সূত্র / যাচাইসাপেক্ষ",
+    corroborationLabel: "সহ-প্রতিবেদন সূচক",
+    corrBroadlyConfirmed: "ব্যাপকভাবে নিশ্চিত",
+    corrCorroborated: "বহু-সূত্র সমর্থিত",
+    corrMultiSource: "একাধিক সূত্র",
+    corrSingleSource: "একক সূত্র",
     originalSources: "মৌলিক প্রতিবেদন",
     syndicatedDuplicates: "সিন্ডিকেটেড / কপি",
-    tier1Short: "স্তর ১",
-    tier2Short: "স্তর ২",
-    tier3Short: "স্তর ৩",
+    scopeIntlShort: "আন্তর্জাতিক",
+    scopeNationalShort: "জাতীয়",
+    scopeLocalShort: "স্থানীয়",
     attributedSummaryTitle: "সূত্র-উদ্ধৃত সারসংক্ষেপ",
     attributedSummaryHint: "যেকোনো [সংবাদমাধ্যম] ট্যাগে ক্লিক করে তার সমর্থিত দাবি ও মূল উদ্ধৃতি দেখুন।",
     claimsTitle: "দাবি-ভিত্তিক প্রমাণ ও উদ্ধৃতি",
@@ -474,7 +482,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     showSnapshot: "এই সংস্করণের বিস্তারিত দেখুন",
     hideSnapshot: "বিস্তারিত লুকান",
     wireAuditTitle: "ওয়্যার-কপি ও মূল প্রতিবেদন নিরীক্ষা",
-    wireAuditSubtitle: "যেসব কপি-পেস্ট বা সিন্ডিকেটেড প্রতিবেদন বিশ্বাসযোগ্যতা গণনা থেকে আলাদা রাখা হয়েছে।",
+    wireAuditSubtitle: "যেসব কপি-পেস্ট বা সিন্ডিকেটেড প্রতিবেদন সহ-প্রতিবেদন সূচক গণনা থেকে আলাদা রাখা হয়েছে।",
     originalReportingTab: "মৌলিক প্রতিবেদন",
     wireDuplicatesTab: "ওয়্যার / সিন্ডিকেটেড কপি",
     noOriginalArticles: "কোনো মৌলিক প্রতিবেদন পাওয়া যায়নি।",
@@ -491,15 +499,15 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     openLiveMap: "লাইভ মানচিত্র খুলুন",
     navBriefing: "ব্রিফিং",
     navNational: "জাতীয়",
-    navBlindspot: "ব্লাইন্ডস্পট",
+    navBlindspot: "স্থানীয় ব্লাইন্ডস্পট",
     navLocal: "স্থানীয়",
     navTravelAlerts: "যাতায়াত সতর্কতা",
     trendingTopics: "ট্রেন্ডিং বিষয়",
     intelligence: "বিডি সংস্করণ",
     dailyBriefing: "দৈনিক ব্রিফিং",
     topNewsStories: "শীর্ষ সংবাদ",
-    blindspotTitle: "ব্লাইন্ডস্পট",
-    blindspotExplainer: "সীমিত সূত্র বা প্রধান জাতীয় মাধ্যমে উপেক্ষিত জরুরি প্রতিবেদন।",
+    blindspotTitle: "স্থানীয় ব্লাইন্ডস্পট",
+    blindspotExplainer: "জেলা পর্যায়ের সংবাদমাধ্যমে প্রকাশিত কিন্তু এখনো জাতীয় মাধ্যমে আসেনি।",
     viewBlindspotFeed: "ব্লাইন্ডস্পট ফিড দেখুন",
     dailyLocalNewsTitle: "দৈনিক স্থানীয় সংবাদ",
     dailyLocalNewsBody: "আপনার জেলার যাচাইকৃত ঘটনা ও সতর্কতা সরাসরি জানুন।",
@@ -511,18 +519,18 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     newsSuffix: "সংবাদ",
     blindspotsSuffix: "ব্লাইন্ডস্পট",
     mapWatchTitle: "লাইভ মানচিত্র ও যাচাইকরণ পর্যবেক্ষণ",
-    mapWatchBody: "ঘটনার সময়ভিত্তিক অবস্থান, ট্রাভেল অ্যালার্ট ও উৎস স্তর সরাসরি ইন্টারেক্টিভ মানচিত্রে দেখুন।",
+    mapWatchBody: "ঘটনার সময়ভিত্তিক অবস্থান, ট্রাভেল অ্যালার্ট ও উৎস পরিসর সরাসরি ইন্টারেক্টিভ মানচিত্রে দেখুন।",
     latestNewsStories: "সর্বশেষ সংবাদ বিশ্লেষণ",
     loadMoreStories: "আরও সংবাদ লোড করুন",
     exploreTopicsDivisions: "বিষয় ও বিভাগসমূহ",
     sourcesWord: "টি সূত্র",
-    trustWord: "আস্থা",
+    corroborationWord: "সহ-প্রতিবেদন",
     storiesWord: "টি ঘটনা",
     minRead: "৩ মিনিট পাঠ",
     andMore: "এবং আরও।",
-    blindspotTag: "ব্লাইন্ডস্পট",
+    blindspotTag: "স্থানীয় ব্লাইন্ডস্পট",
     localFeedHeading: "স্থানীয় ও জেলা পর্যায়ের সংবাদ",
-    blindspotFeedHeading: "ব্লাইন্ডস্পট ফিড — সীমিত ও আঞ্চলিক সূত্র",
+    blindspotFeedHeading: "স্থানীয় ব্লাইন্ডস্পট — জেলা পর্যায়ের একান্ত প্রতিবেদন",
     filteredFeedHeading: "সংবাদ বিশ্লেষণ ফিড",
     wireShort: "ওয়্যার",
     keyTakeawaysTitle: "মূল সারসংক্ষেপ ও তথ্যবিন্দু",
@@ -536,9 +544,9 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     filterAll: "সব",
     filterOriginal: "মৌলিক",
     filterWire: "ওয়্যার কপি",
-    allTiers: "সব স্তর",
+    allScopes: "সব পরিসর",
     allLanguages: "সব ভাষা",
-    sortByTier: "স্তর অনুযায়ী",
+    sortByScope: "পরিসর অনুযায়ী",
     sortChronological: "সময় অনুযায়ী",
     showMoreArticles: "আরও প্রতিবেদন দেখুন",
     noMatchingArticles: "বর্তমান ফিল্টার অনুযায়ী কোনো প্রতিবেদন পাওয়া যায়নি।",
@@ -550,8 +558,10 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     factSheetTitle: "ঘটনার সংক্ষিপ্ত তথ্যপত্র",
     coverageSpanLabel: "প্রতিবেদন প্রকাশের ব্যাপ্তি",
     languagesLabel: "ভাষাভিত্তিক কভারেজ",
-    credibilityTitle: "বিশ্বাসযোগ্যতা ও সূত্রের ভারসাম্য",
-    blindspotWarning: "সীমিত সূত্র বা প্রধান জাতীয় মাধ্যমের অনুপস্থিতি — অতিরিক্ত যাচাইসাপেক্ষ।",
+    credibilityTitle: "সহ-প্রতিবেদন ও সূত্রের ব্যাপ্তি",
+    blindspotWarning: "এখনো জাতীয় বা আন্তর্জাতিক মাধ্যমে আসেনি — শুধুমাত্র জেলা পর্যায়ের প্রতিবেদন।",
+    blindspotEmptyTitle: "এই মুহূর্তে কোনো স্থানীয়-একান্ত ব্লাইন্ডস্পট নেই",
+    blindspotEmptyBody: "সাম্প্রতিক জেলা পর্যায়ের সব ঘটনা জাতীয় বা আন্তর্জাতিক সংবাদমাধ্যমেও প্রতিফলিত হয়েছে।",
     copyCitationLabel: "তথ্যসূত্র কপি",
     copiedLabel: "কপি হয়েছে",
     citeMarkdown: "Markdown লিংক",
@@ -559,7 +569,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     citeBibtex: "BibTeX এন্ট্রি",
     citeBrief: "সংক্ষিপ্ত নোট",
     verifiedBriefingTitle: "শীর্ষ যাচাইকৃত সংবাদ",
-    seeAllVerified: "সব ৭৫+ দেখুন",
+    seeAllVerified: "সব ৭০+ দেখুন",
     activeAlertsTitle: "সক্রিয় যাতায়াত ও নাগরিক সতর্কতা",
     viewAllAlerts: "সব সতর্কতা দেখুন",
     verifiedStoriesStat: "যাচাইকৃত",
@@ -568,9 +578,9 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     streamTabAll: "সর্বশেষ সব",
     streamTabVerified: "বহু-সূত্র যাচাইকৃত",
     streamTabLocal: "স্থানীয়",
-    streamTabBlindspot: "ব্লাইন্ডস্পট",
+    streamTabBlindspot: "স্থানীয় ব্লাইন্ডস্পট",
     sortNewest: "নতুন আগে",
-    sortHighestTrust: "সর্বোচ্চ আস্থা",
+    sortHighestCorroboration: "সর্বোচ্চ সহ-প্রতিবেদন",
     sortMostSources: "সর্বাধিক সূত্র",
     toggleFiltersLabel: "উন্নত ফিল্টার",
     noStreamMatches: "এই ফিল্টারে সাম্প্রতিক কোনো ঘটনা নেই।",
@@ -667,7 +677,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
-    brandSubtitle: "Multi-Tier Source Provenance, Trust Scoring & Event Traceback",
+    brandSubtitle: "Outlet Scope Provenance, Corroboration Index & Event Traceback",
     editionBadge: "Bangladesh • BST (Asia/Dhaka)",
     backToFeed: "Back to Intelligence Feed",
     searchPlaceholder: "Search stories, districts, outlets...",
@@ -677,11 +687,11 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     allDistricts: "All Districts (64)",
     allPrecisions: "All Precisions",
     allCategories: "All Categories",
-    trustAll: "All Trust Scores",
-    trust50: "Trust >= 50",
-    trust75: "Trust >= 75",
-    trust85: "Trust >= 85",
-    trustFilterLabel: "Trust Score",
+    corrAll: "All Scores",
+    corr50: "50+ Multi-Source",
+    corr70: "70+ Corroborated",
+    corr85: "85+ Broadly Confirmed",
+    corrFilterLabel: "Corroboration",
     divisionLabel: "Division",
     districtLabel: "District",
     precisionLabel: "Location Precision",
@@ -694,27 +704,27 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     noResultsTitle: "No news clusters found",
     noResultsBody: "No clustered incidents match your active filters or search query.",
     apiOfflineTitle: "News Intelligence API is currently offline",
-    apiOfflineBody: "Start the FastAPI backend (localhost:8000) to stream live news clusters, trust breakdowns, and event tracebacks.",
+    apiOfflineBody: "Start the FastAPI backend (localhost:8000) to stream live news clusters, corroboration breakdowns, and event tracebacks.",
     notFoundTitle: "Cluster not found",
     notFoundBody: "The requested story cluster does not exist or has been merged into another event.",
     fullStoryCta: "Full Story & Traceback",
     viewOnMap: "View on Map",
     viewNationalOnMap: "National Map Overlay",
     loadNextPage: "Load More Stories",
-    trustScoreLabel: "Trust Score",
-    trustVerified: "Verified Multi-Source",
-    trustHigh: "High Credibility",
-    trustModerate: "Moderate Coverage",
-    trustLow: "Limited / Uncorroborated",
+    corroborationLabel: "Corroboration Index",
+    corrBroadlyConfirmed: "Broadly Confirmed",
+    corrCorroborated: "Corroborated",
+    corrMultiSource: "Multi-Source",
+    corrSingleSource: "Single Source",
     originalSources: "Original Reports",
     syndicatedDuplicates: "Wire / Syndicated",
-    tier1Short: "Tier 1",
-    tier2Short: "Tier 2",
-    tier3Short: "Tier 3",
+    scopeIntlShort: "Intl",
+    scopeNationalShort: "National",
+    scopeLocalShort: "Local",
     attributedSummaryTitle: "Attributed Intelligence Summary",
     attributedSummaryHint: "Click any [Outlet] citation chip to inspect supported claims and verbatim quotes.",
     claimsTitle: "Claim-Level Verbatim Evidence",
-    claimsHint: "Select any claim to audit verbatim quotes, outlet tier, and original source links.",
+    claimsHint: "Select any claim to audit verbatim quotes, outlet scope, and original source links.",
     selectClaimPrompt: "Select a claim above or beside to inspect its verbatim source evidence.",
     verbatimQuoteLabel: "Verbatim Quote from Source",
     openOriginalArticle: "Open original article",
@@ -730,7 +740,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     showSnapshot: "Inspect snapshot",
     hideSnapshot: "Hide snapshot",
     wireAuditTitle: "Wire-Duplicate & Source Audit",
-    wireAuditSubtitle: "Separates independent original reporting from collapsed wire copies excluded from Trust Score weighting.",
+    wireAuditSubtitle: "Separates independent original reporting from collapsed wire copies excluded from Corroboration Index weighting.",
     originalReportingTab: "Original Reporting",
     wireDuplicatesTab: "Wire / Syndicated Duplicates",
     noOriginalArticles: "No original articles recorded.",
@@ -747,15 +757,15 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     openLiveMap: "Open Live Map",
     navBriefing: "Briefing",
     navNational: "National",
-    navBlindspot: "Blindspot",
+    navBlindspot: "Local Blindspot",
     navLocal: "Local",
     navTravelAlerts: "Travel Alerts",
     trendingTopics: "Trending Topics",
     intelligence: "Intelligence",
     dailyBriefing: "Daily Briefing",
     topNewsStories: "Top News Stories",
-    blindspotTitle: "BLINDSPOT",
-    blindspotExplainer: "Stories with low Tier-1 verification or isolated regional coverage.",
+    blindspotTitle: "Local-Only Blindspot",
+    blindspotExplainer: "Reported by district press, not yet picked up nationally.",
     viewBlindspotFeed: "View Blindspot Feed",
     dailyLocalNewsTitle: "Daily Local News",
     dailyLocalNewsBody: "Discover verified stories happening right in your district.",
@@ -767,18 +777,18 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     newsSuffix: "News",
     blindspotsSuffix: "Blindspots",
     mapWatchTitle: "Live Map & Verification Watch",
-    mapWatchBody: "Inspect time-sliced incident pins, travel alerts, and source provenance directly on the interactive Bangladesh map.",
+    mapWatchBody: "Inspect time-sliced incident pins, travel alerts, and coverage scope directly on the interactive Bangladesh map.",
     latestNewsStories: "Latest News Stories",
     loadMoreStories: "Load More Stories",
     exploreTopicsDivisions: "Explore Topics & Divisions",
     sourcesWord: "sources",
-    trustWord: "Trust",
+    corroborationWord: "Corroboration",
     storiesWord: "stories",
     minRead: "3m read",
     andMore: "and more.",
-    blindspotTag: "Blindspot",
+    blindspotTag: "Local-Only",
     localFeedHeading: "Local & District Intelligence",
-    blindspotFeedHeading: "Blindspot Feed — Low-Tier & Isolated Coverage",
+    blindspotFeedHeading: "Local-Only Blindspot — District Press Exclusive",
     filteredFeedHeading: "News Intelligence Feed",
     wireShort: "wire",
     keyTakeawaysTitle: "Key Takeaways",
@@ -792,9 +802,9 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     filterAll: "All",
     filterOriginal: "Original",
     filterWire: "Wire Copy",
-    allTiers: "All Tiers",
+    allScopes: "All Scopes",
     allLanguages: "All Languages",
-    sortByTier: "By Tier",
+    sortByScope: "By Scope",
     sortChronological: "Chronological",
     showMoreArticles: "Show more articles",
     noMatchingArticles: "No articles match the active filters.",
@@ -806,8 +816,10 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     factSheetTitle: "Event Fact Sheet",
     coverageSpanLabel: "Coverage Span",
     languagesLabel: "Languages",
-    credibilityTitle: "Credibility & Source Balance",
-    blindspotWarning: "Blindspot signal: limited corroboration or missing Tier-1 national coverage.",
+    credibilityTitle: "Corroboration & Coverage Scope",
+    blindspotWarning: "Reported by district newsrooms; not yet picked up by national or international outlets.",
+    blindspotEmptyTitle: "No local-only blindspot stories right now",
+    blindspotEmptyBody: "All recent district-reported incidents have also been covered by national or international outlets.",
     copyCitationLabel: "Copy Citation",
     copiedLabel: "Copied",
     citeMarkdown: "Markdown Link",
@@ -815,7 +827,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     citeBibtex: "BibTeX Entry",
     citeBrief: "Plain Brief",
     verifiedBriefingTitle: "Top Corroborated Stories",
-    seeAllVerified: "See all 75+",
+    seeAllVerified: "See all 70+",
     activeAlertsTitle: "Active Travel & Civic Alerts",
     viewAllAlerts: "View all alerts",
     verifiedStoriesStat: "Verified",
@@ -824,9 +836,9 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     streamTabAll: "All Latest",
     streamTabVerified: "Multi-Source",
     streamTabLocal: "Local",
-    streamTabBlindspot: "Blindspots",
+    streamTabBlindspot: "Local-Only",
     sortNewest: "Newest",
-    sortHighestTrust: "Highest Trust",
+    sortHighestCorroboration: "Highest Corroboration",
     sortMostSources: "Most Sources",
     toggleFiltersLabel: "Filters",
     noStreamMatches: "No recent stories match this view.",

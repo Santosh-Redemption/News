@@ -113,7 +113,7 @@ export default async function AlertsPage({
         <header className="broadsheet-section-rule space-y-2">
           <div className="flex items-center gap-2.5">
             <ShieldAlert
-              className="h-5 w-5 shrink-0 text-[var(--tier-3)]"
+              className="h-5 w-5 shrink-0 text-[var(--alert-hazard)]"
               aria-hidden="true"
             />
             <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[var(--ink-primary)]">
@@ -128,7 +128,7 @@ export default async function AlertsPage({
         {!result.ok ? (
           <div
             role="alert"
-            className="rounded-[var(--radius-sm)] border border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] p-6 text-[var(--tier-3-ink)]"
+            className="rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] p-6 text-[var(--alert-hazard-ink)]"
           >
             <div className="flex items-start gap-3">
               <ServerOff className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
@@ -161,10 +161,10 @@ export default async function AlertsPage({
               </div>
 
               <div className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-4 py-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--tier-3-ink)]">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--alert-hazard-ink)]">
                   {dict.highPriorityStatLabel}
                 </div>
-                <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[var(--tier-3-ink)]">
+                <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[var(--alert-hazard-ink)]">
                   {fmtNum(
                     result.data.items.filter((a) => a.is_high_priority).length,
                   )}

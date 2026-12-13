@@ -4,13 +4,14 @@ import { useRef, useState, type KeyboardEvent } from "react";
 import Link from "next/link";
 import { ArrowRight, ExternalLink, GitBranch, Quote, X } from "lucide-react";
 import { cleanDisplayText } from "@/lib/editorialText";
-import { getDictionary, PRECISION_LABELS, TIER_LABELS } from "@/lib/i18n";
+import { getDictionary, PRECISION_LABELS, SCOPE_LABELS } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
+import { scopeBadgeToneClass } from "@/lib/scopeUi";
 import { AttributedSummary } from "./AttributedSummary";
 import { ClaimEvidenceDrawer } from "./ClaimEvidenceDrawer";
+import { CorroborationBadge } from "./CorroborationBadge";
 import { CoverageComparator } from "./CoverageComparator";
-import { TrustScoreBadge } from "./TrustScoreBadge";
-import type { ArticleSource, LanguageCode, OutletTier } from "@/types/contract";
+import type { ArticleSource, LanguageCode } from "@/types/contract";
 import type {
   RelatedClusterSummary,
   TraceArticleItem,
@@ -28,16 +29,6 @@ interface StoryDossierWorkbenchProps {
 }
 
 type WorkbenchTab = "coverage" | "evidence" | "thread";
-
-function tierBadgeClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] border-[var(--tier-1)]/35";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)] border-[var(--tier-2)]/35";
-  }
-  return "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)] border-[var(--tier-3)]/35";
-}
 
 export function StoryDossierWorkbench({
   summary,
@@ -169,9 +160,9 @@ export function StoryDossierWorkbench({
                 </span>
                 {activeSource && (
                   <span
-                    className={`inline-flex items-center rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold ${tierBadgeClass(activeSource.tier)}`}
+                    className={`inline-flex items-center rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold ${scopeBadgeToneClass(activeSource.outlet_scope)}`}
                   >
-                    {TIER_LABELS[activeSource.tier][locale]}
+                    {SCOPE_LABELS[activeSource.outlet_scope][locale]}
                   </span>
                 )}
               </div>
@@ -366,8 +357,8 @@ export function StoryDossierWorkbench({
                             <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-bold uppercase tracking-wider text-[var(--ink-primary)]">
                               {badge}
                             </span>
-                            <TrustScoreBadge
-                              score={item.trust_score}
+                            <CorroborationBadge
+                              score={item.corroboration_index}
                               locale={locale}
                               size="sm"
                               showLabel={false}

@@ -7,8 +7,8 @@ import {
   formatDhakaDateTime,
   formatRelativeDhakaTime,
 } from "@/lib/mapLink";
-import { SourceTierBar } from "./SourceTierBar";
-import { TrustScoreBadge } from "./TrustScoreBadge";
+import { CorroborationBadge } from "./CorroborationBadge";
+import { CoverageScopeBar } from "./CoverageScopeBar";
 import type { LanguageCode, NewsPinDetail } from "@/types/contract";
 
 interface StoryRowProps {
@@ -51,9 +51,9 @@ export function StoryRow({
   const mapHref = buildMapDeepLink(item);
   const sourceCount =
     item.sources.length ||
-    item.source_tier_breakdown.tier1_count +
-      item.source_tier_breakdown.tier2_count +
-      item.source_tier_breakdown.tier3_count;
+    item.coverage_breakdown.international_count +
+      item.coverage_breakdown.national_count +
+      item.coverage_breakdown.local_count;
 
   const leadOutlet = item.sources[0]
     ? locale === "bn"
@@ -136,7 +136,7 @@ export function StoryRow({
               </span>
             )}
             {item.is_travel_alert && (
-              <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--tier-3-ink)]">
+              <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--alert-hazard)]/35 bg-[var(--alert-hazard-tint)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--alert-hazard-ink)]">
                 <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
                 <span>{dict.travelAlertBadge}</span>
               </span>
@@ -144,11 +144,11 @@ export function StoryRow({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-            <SourceTierBar
-              breakdown={item.source_tier_breakdown}
+            <CoverageScopeBar
+              breakdown={item.coverage_breakdown}
               locale={locale}
               variant="mini"
-              trustScore={item.trust_score}
+              corroborationIndex={item.corroboration_index}
               sourceCount={sourceCount}
             />
 
@@ -161,7 +161,7 @@ export function StoryRow({
               className="inline-flex min-h-[34px] items-center gap-1 rounded-[var(--radius-xs)] border border-transparent px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--ink-secondary)] hover:border-[var(--border-rule)] hover:bg-[var(--bg-surface)] hover:text-[var(--brand-forest)] transition-colors"
             >
               <MapPin
-                className="h-3 w-3 text-[var(--tier-3)] shrink-0"
+                className="h-3 w-3 text-[var(--scope-local)] shrink-0"
                 aria-hidden="true"
               />
               {!compact && (
@@ -173,8 +173,8 @@ export function StoryRow({
 
         {!compact && (
           <div className="hidden sm:flex shrink-0 flex-col items-end gap-1.5 pt-0.5">
-            <TrustScoreBadge
-              score={item.trust_score}
+            <CorroborationBadge
+              score={item.corroboration_index}
               locale={locale}
               size="sm"
               showLabel={false}

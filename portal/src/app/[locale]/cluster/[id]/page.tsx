@@ -12,11 +12,11 @@ import {
   ServerOff,
 } from "lucide-react";
 import { CopyCitationMenu } from "@/components/CopyCitationMenu";
+import { CorroborationBadge } from "@/components/CorroborationBadge";
+import { CoverageScopeBar } from "@/components/CoverageScopeBar";
 import { EventEvolutionTimeline } from "@/components/EventEvolutionTimeline";
 import { PortalShell } from "@/components/PortalShell";
-import { SourceTierBar } from "@/components/SourceTierBar";
 import { StoryDossierWorkbench } from "@/components/StoryDossierWorkbench";
-import { TrustScoreBadge } from "@/components/TrustScoreBadge";
 import { ViewOnMapButton } from "@/components/ViewOnMapButton";
 import { fetchClusterTrace } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
@@ -90,7 +90,7 @@ export default async function ClusterDetailPage({
             ) : (
               <div
                 role="alert"
-                className="rounded-[var(--radius-sm)] border border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] p-6 text-[var(--tier-3-ink)]"
+                className="rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] p-6 text-[var(--alert-hazard-ink)]"
               >
                 <div className="flex items-start gap-3">
                   <ServerOff className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
@@ -154,9 +154,9 @@ export default async function ClusterDetailPage({
             );
 
             const isBlindspot =
-              cluster.trust_score < 65 ||
-              cluster.source_tier_breakdown.tier1_count === 0 ||
-              cluster.source_tier_breakdown.unique_original_count <= 1;
+              cluster.coverage_breakdown.local_count > 0 &&
+              cluster.coverage_breakdown.national_count === 0 &&
+              cluster.coverage_breakdown.international_count === 0;
 
             const sortedArticleTimes = [...all_articles]
               .map((a) => ({
@@ -210,8 +210,8 @@ export default async function ClusterDetailPage({
                     aria-label={dict.partOfDevelopingEventLabel}
                     className={`rounded-none border border-[var(--border-rule)] border-t-2 ${
                       developing_event.sensitivity_tier === "crisis"
-                        ? "border-t-[var(--tier-3)]"
-                        : "border-t-[var(--tier-1)]"
+                        ? "border-t-[var(--alert-hazard)]"
+                        : "border-t-[var(--scope-national)]"
                     } bg-[var(--bg-surface)] px-4 py-3.5 sm:px-5 flex flex-wrap items-center justify-between gap-3`}
                   >
                     <div className="space-y-1 min-w-0">
@@ -231,8 +231,8 @@ export default async function ClusterDetailPage({
                         <span
                           className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-0.5 font-bold ${
                             developing_event.sensitivity_tier === "crisis"
-                              ? "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
-                              : "border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]"
+                              ? "border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] text-[var(--alert-hazard-ink)]"
+                              : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]"
                           }`}
                         >
                           <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -289,7 +289,7 @@ export default async function ClusterDetailPage({
                           {formatDhakaDateTime(cluster.event_time, locale)}
                         </span>
                         {cluster.is_travel_alert && (
-                          <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] px-2 py-0.5 text-[11px] font-bold text-[var(--tier-3-ink)]">
+                          <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] px-2 py-0.5 text-[11px] font-bold text-[var(--alert-hazard-ink)]">
                             <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                             <span>{dict.travelAlertBadge}</span>
                           </span>
@@ -324,15 +324,15 @@ export default async function ClusterDetailPage({
                         <h2 className="font-editorial text-base font-bold text-[var(--ink-primary)]">
                           {dict.credibilityTitle}
                         </h2>
-                        <TrustScoreBadge
-                          score={cluster.trust_score}
+                        <CorroborationBadge
+                          score={cluster.corroboration_index}
                           locale={locale}
                           size="md"
                         />
                       </div>
 
                       {isBlindspot && (
-                        <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] p-3 text-xs leading-relaxed text-[var(--tier-3-ink)]">
+                        <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--scope-local)]/35 bg-[var(--scope-local-tint)] p-3 text-xs leading-relaxed text-[var(--scope-local-ink)]">
                           <EyeOff className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           <span className="font-medium">
                             {dict.blindspotWarning}
@@ -340,8 +340,8 @@ export default async function ClusterDetailPage({
                         </div>
                       )}
 
-                      <SourceTierBar
-                        breakdown={cluster.source_tier_breakdown}
+                      <CoverageScopeBar
+                        breakdown={cluster.coverage_breakdown}
                         locale={locale}
                         variant="detailed"
                         compact
@@ -365,7 +365,7 @@ export default async function ClusterDetailPage({
                       <dl className="divide-y divide-[var(--border-subtle)] text-xs">
                         <div className="py-2.5 first:pt-0 space-y-0.5">
                           <dt className="flex items-center gap-1.5 font-bold text-[var(--ink-secondary)]">
-                            <MapPin className="h-3.5 w-3.5 text-[var(--tier-3)]" aria-hidden="true" />
+                            <MapPin className="h-3.5 w-3.5 text-[var(--scope-local)]" aria-hidden="true" />
                             <span>{dict.locationLabel}</span>
                           </dt>
                           <dd className="text-[var(--ink-primary)] font-medium pl-5">
@@ -383,7 +383,7 @@ export default async function ClusterDetailPage({
 
                         <div className="py-2.5 space-y-0.5">
                           <dt className="flex items-center gap-1.5 font-bold text-[var(--ink-secondary)]">
-                            <Clock className="h-3.5 w-3.5 text-[var(--tier-1)]" aria-hidden="true" />
+                            <Clock className="h-3.5 w-3.5 text-[var(--scope-national)]" aria-hidden="true" />
                             <span>{dict.eventTimeLabel}</span>
                           </dt>
                           <dd className="pl-5 font-mono text-[11.5px] tabular-nums text-[var(--ink-primary)]">

@@ -1,5 +1,5 @@
 /**
- * Aparajeyo: News <-> Map Integration Contract Types (v2.4)
+ * Aparajeyo: News <-> Map Integration Contract Types (v2.6)
  *
  * Zero-dependency TypeScript types shared across Product A (News API)
  * and Product B (Interactive Map). All JSON payloads use snake_case.
@@ -20,7 +20,8 @@ export type LocalizedPrecision = "Exact" | "Upazila" | "District-wide";
 export type LocationPrecision = LocalizedPrecision | "National";
 
 export type EventTimeConfidence = "high" | "medium" | "fallback";
-export type OutletTier = 1 | 2 | 3;
+export type OutletScope = "international" | "national" | "local";
+export type AlertPriorityTier = 1 | 2 | 3;
 export type LanguageCode = "bn" | "en";
 
 /** GeoJSON Point coordinates in [longitude, latitude] (SRID 4326). */
@@ -40,8 +41,8 @@ export interface NewsPinProperties {
   /** 10-char HDX COD-AB ADM3_PCODE (e.g. "BD30930047") when resolved to Upazila/Exact, else null. */
   upazila_id: string | null;
   location_precision: LocalizedPrecision;
-  /** Deterministic tier-weighted credibility score (0-100). */
-  trust_score: number;
+  /** Equal-weight, breadth-aware Corroboration Index (0-100). */
+  corroboration_index: number;
   category: NewsCategory;
   is_travel_alert: boolean;
   /** ISO 8601 timestamp in Asia/Dhaka (+06:00). */
@@ -84,10 +85,10 @@ export interface NewsDaySliceFeatureCollection {
 /* 2. GET /api/v1/pins/news/:id                                               */
 /* -------------------------------------------------------------------------- */
 
-export interface SourceTierBreakdown {
-  tier1_count: number;
-  tier2_count: number;
-  tier3_count: number;
+export interface CoverageBreakdown {
+  international_count: number;
+  national_count: number;
+  local_count: number;
   unique_original_count: number;
   syndicated_duplicate_count: number;
 }
@@ -103,7 +104,7 @@ export interface ArticleSource {
   outlet_id: string;
   outlet_name_en: string;
   outlet_name_bn: string;
-  tier: OutletTier;
+  outlet_scope: OutletScope;
   language: LanguageCode;
   is_wire_duplicate: boolean;
   title: string;
@@ -142,8 +143,8 @@ export interface NewsPinDetail {
   headline_bn: string;
   summary_en: string;
   summary_bn: string;
-  trust_score: number;
-  source_tier_breakdown: SourceTierBreakdown;
+  corroboration_index: number;
+  coverage_breakdown: CoverageBreakdown;
   fact_attributions: FactAttribution[];
   sources: ArticleSource[];
   /** Canonical link to this cluster on Product A's Standalone News Portal. */
@@ -151,8 +152,24 @@ export interface NewsPinDetail {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. GET /api/v1/news/clusters?precision=National&date=YYYY-MM-DD            */
+/* 3. GET /api/v1/news/clusters (National Banner, Archive & Local-Only Feed)  */
 /* -------------------------------------------------------------------------- */
+
+export interface NewsClusterListQueryParams {
+  precision?: LocationPrecision;
+  /** YYYY-MM-DD (Asia/Dhaka). */
+  date?: string;
+  division_id?: string;
+  district_id?: string;
+  category?: NewsCategory;
+  /** Minimum Corroboration Index (0-100). */
+  min_corroboration?: number;
+  /** When true, returns only clusters covered exclusively by local/district outlets. */
+  local_only?: boolean;
+  q?: string;
+  limit?: number;
+  cursor?: string;
+}
 
 export interface NewsClusterListResponse {
   date: string;
@@ -193,6 +210,7 @@ export interface ApiErrorResponse {
       | "INVALID_PARAMETER"
       | "CLUSTER_NOT_FOUND"
       | "ALERT_NOT_FOUND"
+      | "EVENT_NOT_FOUND"
       | "RATE_LIMITED"
       | "INTERNAL_ERROR"
       | string;
@@ -297,7 +315,7 @@ export interface AlertPinProperties {
   urgency: AlertUrgency;
   certainty: AlertCertainty;
   is_high_priority: boolean;
-  priority_tier: OutletTier;
+  priority_tier: AlertPriorityTier;
   district_id: string | null;
   affected_district_ids: string[];
   location_precision: AlertLocationPrecision;
@@ -342,7 +360,7 @@ export interface AlertDetail {
   agency_en: string;
   agency_bn: string;
   domain: string;
-  priority_tier: OutletTier;
+  priority_tier: AlertPriorityTier;
   alert_category: AlertCategory;
   severity: AlertSeverity;
   urgency: AlertUrgency;
@@ -410,7 +428,10 @@ export type AlertSseEvent =
   | { event: "alert_upserted"; data: AlertUpsertedPayload }
   | { event: "alert_expired"; data: AlertExpiredPayload };
 
-export type PlatformSseEvent = NewsSseEvent | AlertSseEvent;
+export type PlatformSseEvent =
+  | NewsSseEvent
+  | AlertSseEvent
+  | DevelopingEventSseEvent;
 
 /* -------------------------------------------------------------------------- */
 /* 8. Cluster Search (v2.4 — Additive)                                        */
@@ -449,8 +470,8 @@ export interface NewsSearchQueryParams {
   to?: string;
   /** Comma-separated LocationPrecision values. Default: all four. */
   precision?: string;
-  /** Minimum deterministic Trust Score (0-100). */
-  min_trust_score?: number;
+  /** Minimum Corroboration Index (0-100). */
+  min_corroboration?: number;
   /** When true, returns only travel-alert clusters (roadblocks, bridge/ferry/rail disruptions). */
   travel_alerts_only?: boolean;
   /** When true, includes fact_attributions on each item. Default: false. */
@@ -479,7 +500,7 @@ export interface NewsSearchEcho {
   /** Resolved YYYY-MM-DD (Asia/Dhaka). */
   to: string;
   precision: LocationPrecision[];
-  min_trust_score: number | null;
+  min_corroboration: number | null;
   travel_alerts_only: boolean;
   include_claims: boolean;
   sort: NewsSearchSort;
@@ -557,6 +578,7 @@ export interface DevelopingEventStepPreview {
   cluster_id: string;
   step_no: number;
   day_number: number;
+  /** YYYY-MM-DD in Asia/Dhaka (+06:00). */
   bst_date: string;
   headline_en: string;
   headline_bn: string;
@@ -564,7 +586,7 @@ export interface DevelopingEventStepPreview {
   district_name_en: string | null;
   district_name_bn: string | null;
   original_sources_count: number;
-  trust_score: number;
+  corroboration_index: number;
 }
 
 export interface DevelopingEventSummary {
@@ -585,20 +607,25 @@ export interface DevelopingEventSummary {
   cluster_count: number;
   distinct_bst_days: number;
   unique_original_sources_count: number;
-  source_tier_breakdown: SourceTierBreakdown;
-  max_trust_score: number;
+  coverage_breakdown: CoverageBreakdown;
+  max_corroboration_index: number;
   spotlight_score: number;
+  /** ISO 8601 timestamp in Asia/Dhaka (+06:00). */
   started_at: string;
   started_at_epoch: number;
+  /** ISO 8601 timestamp in Asia/Dhaka (+06:00). */
   last_development_at: string;
   last_development_at_epoch: number;
+  /** Up to 3 ordered milestone/latest steps. */
   recent_steps: DevelopingEventStepPreview[];
+  /** Deduplicated top original sources referenced by [Outlet] tags in situation_summary_*. */
   sources: ArticleSource[];
   portal_url: string;
 }
 
 export interface DevelopingEventListResponse {
   timezone: "Asia/Dhaka";
+  /** ISO 8601 timestamp in Asia/Dhaka (+06:00). */
   generated_at: string;
   spotlight_event: DevelopingEventSummary | null;
   other_active_events: DevelopingEventSummary[];
@@ -608,6 +635,7 @@ export interface DevelopingEventListResponse {
 export interface DevelopingEventDevelopmentItem {
   step_no: number;
   day_number: number;
+  /** YYYY-MM-DD in Asia/Dhaka (+06:00). */
   bst_date: string;
   cluster: NewsPinDetail;
 }
@@ -617,7 +645,21 @@ export interface DevelopingEventDetail extends DevelopingEventSummary {
   developments: DevelopingEventDevelopmentItem[];
 }
 
+export interface RelatedDevelopingEventSummary {
+  id: string;
+  status: DevelopingEventStatus;
+  sensitivity_tier: DevelopingEventTier;
+  title_en: string;
+  title_bn: string;
+  cluster_count: number;
+  distinct_bst_days: number;
+}
+
 export interface DevelopingEventRetiredPayload {
   id: string;
   status: "resolved" | "archived";
 }
+
+export type DevelopingEventSseEvent =
+  | { event: "developing_event_upserted"; data: DevelopingEventSummary }
+  | { event: "developing_event_retired"; data: DevelopingEventRetiredPayload };

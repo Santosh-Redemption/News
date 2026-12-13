@@ -1,11 +1,12 @@
 import Link from "next/link";
-import { getDictionary } from "@/lib/i18n";
-import { SourceTierBar } from "./SourceTierBar";
+import { getDictionary, SCOPE_SHORT_LABELS } from "@/lib/i18n";
+import { scopeBadgeToneClass } from "@/lib/scopeUi";
+import { CoverageScopeBar } from "./CoverageScopeBar";
 import type {
+  CoverageBreakdown,
   LanguageCode,
   NewsPinDetail,
-  OutletTier,
-  SourceTierBreakdown,
+  OutletScope,
 } from "@/types/contract";
 
 interface MediaCoveragePulseProps {
@@ -13,45 +14,41 @@ interface MediaCoveragePulseProps {
   locale: LanguageCode;
 }
 
-function tierStampClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] border-[var(--tier-1)]/35";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)] border-[var(--tier-2)]/35";
-  }
-  return "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)] border-[var(--tier-3)]/35";
-}
-
 export function MediaCoveragePulse({ items, locale }: MediaCoveragePulseProps) {
   const dict = getDictionary(locale);
   const fmtNum = (n: number) =>
     locale === "bn" ? new Intl.NumberFormat("bn-BD").format(n) : String(n);
 
-  const breakdown: SourceTierBreakdown = {
-    tier1_count: 0,
-    tier2_count: 0,
-    tier3_count: 0,
+  const breakdown: CoverageBreakdown = {
+    international_count: 0,
+    national_count: 0,
+    local_count: 0,
     unique_original_count: 0,
     syndicated_duplicate_count: 0,
   };
 
   const outletCounts = new Map<
     string,
-    { id: string; name: string; tier: OutletTier; count: number }
+    { id: string; name: string; scope: OutletScope; count: number }
   >();
 
   for (const it of items) {
-    breakdown.tier1_count += Math.max(0, it.source_tier_breakdown.tier1_count);
-    breakdown.tier2_count += Math.max(0, it.source_tier_breakdown.tier2_count);
-    breakdown.tier3_count += Math.max(0, it.source_tier_breakdown.tier3_count);
+    breakdown.international_count += Math.max(
+      0,
+      it.coverage_breakdown.international_count,
+    );
+    breakdown.national_count += Math.max(
+      0,
+      it.coverage_breakdown.national_count,
+    );
+    breakdown.local_count += Math.max(0, it.coverage_breakdown.local_count);
     breakdown.unique_original_count += Math.max(
       0,
-      it.source_tier_breakdown.unique_original_count,
+      it.coverage_breakdown.unique_original_count,
     );
     breakdown.syndicated_duplicate_count += Math.max(
       0,
-      it.source_tier_breakdown.syndicated_duplicate_count,
+      it.coverage_breakdown.syndicated_duplicate_count,
     );
 
     const seenInCluster = new Set<string>();
@@ -66,7 +63,7 @@ export function MediaCoveragePulse({ items, locale }: MediaCoveragePulseProps) {
         outletCounts.set(src.outlet_id, {
           id: src.outlet_id,
           name,
-          tier: src.tier,
+          scope: src.outlet_scope,
           count: 1,
         });
       }
@@ -74,7 +71,7 @@ export function MediaCoveragePulse({ items, locale }: MediaCoveragePulseProps) {
   }
 
   const topOutlets = [...outletCounts.values()]
-    .sort((a, b) => b.count - a.count || a.tier - b.tier)
+    .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id))
     .slice(0, 5);
 
   return (
@@ -83,7 +80,7 @@ export function MediaCoveragePulse({ items, locale }: MediaCoveragePulseProps) {
         {dict.mediaPulseTitle}
       </h2>
 
-      <SourceTierBar
+      <CoverageScopeBar
         breakdown={breakdown}
         locale={locale}
         variant="detailed"
@@ -107,9 +104,9 @@ export function MediaCoveragePulse({ items, locale }: MediaCoveragePulseProps) {
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     <span
-                      className={`rounded-[var(--radius-xs)] border px-1.5 py-0.5 font-mono text-[10px] font-bold ${tierStampClass(outlet.tier)}`}
+                      className={`rounded-[var(--radius-xs)] border px-1.5 py-0.5 font-mono text-[10px] font-bold ${scopeBadgeToneClass(outlet.scope)}`}
                     >
-                      T{outlet.tier}
+                      {SCOPE_SHORT_LABELS[outlet.scope][locale]}
                     </span>
                     <span className="font-mono text-[11px] font-semibold text-[var(--ink-secondary)] tabular-nums">
                       {fmtNum(outlet.count)}

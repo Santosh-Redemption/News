@@ -6,9 +6,10 @@ import {
   detectTextScript,
   isNearDuplicateText,
 } from "@/lib/editorialText";
-import { getDictionary, TIER_LABELS } from "@/lib/i18n";
+import { getDictionary, SCOPE_LABELS } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
-import type { LanguageCode, OutletTier } from "@/types/contract";
+import { scopeBadgeToneClass } from "@/lib/scopeUi";
+import type { LanguageCode } from "@/types/contract";
 import type { TraceFactAttribution } from "@/types/trace";
 
 interface ClaimEvidenceDrawerProps {
@@ -19,16 +20,6 @@ interface ClaimEvidenceDrawerProps {
   filterOutletId?: string | null;
   onClearOutletFilter?: () => void;
   hideSectionHeader?: boolean;
-}
-
-function tierBadgeClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] border-[var(--tier-1)]/35";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)] border-[var(--tier-2)]/35";
-  }
-  return "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)] border-[var(--tier-3)]/35";
 }
 
 export function ClaimEvidenceDrawer({
@@ -95,7 +86,7 @@ export function ClaimEvidenceDrawer({
             <button
               type="button"
               onClick={onClearOutletFilter}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--tier-1)]/40 bg-[var(--tier-1-tint)] px-3 py-1 text-xs font-bold text-[var(--tier-1-ink)] hover:border-[var(--brand-forest)] cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] px-3 py-1 text-xs font-bold text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)] cursor-pointer"
             >
               <span>
                 {dict.filteredByOutlet} {filterOutletId}
@@ -229,9 +220,9 @@ export function ClaimEvidenceDrawer({
                                 {outletName}
                               </span>
                               <span
-                                className={`inline-flex items-center rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold ${tierBadgeClass(ev.tier)}`}
+                                className={`inline-flex items-center rounded-[var(--radius-xs)] border px-2 py-0.5 text-[11px] font-semibold ${scopeBadgeToneClass(ev.outlet_scope)}`}
                               >
-                                {TIER_LABELS[ev.tier][locale]}
+                                {SCOPE_LABELS[ev.outlet_scope][locale]}
                               </span>
                             </div>
                             <span className="font-mono text-[11px] text-[var(--ink-secondary)] tabular-nums">

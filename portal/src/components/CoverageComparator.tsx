@@ -2,9 +2,10 @@
 
 import { useMemo, useState } from "react";
 import { ArrowUpDown, Copy, ExternalLink, FileCheck2, Search } from "lucide-react";
-import { getDictionary, TIER_LABELS } from "@/lib/i18n";
+import { getDictionary, SCOPE_LABELS } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
-import type { LanguageCode, OutletTier } from "@/types/contract";
+import { SCOPE_SORT_ORDER, scopeBadgeToneClass } from "@/lib/scopeUi";
+import type { LanguageCode, OutletScope } from "@/types/contract";
 import type { TraceArticleItem } from "@/types/trace";
 
 interface CoverageComparatorProps {
@@ -13,21 +14,11 @@ interface CoverageComparatorProps {
 }
 
 type StatusFilter = "all" | "original" | "wire";
-type TierFilter = "all" | OutletTier;
+type ScopeFilter = "all" | OutletScope;
 type LangFilter = "all" | "bn" | "en";
-type SortMode = "tier" | "chronological";
+type SortMode = "chronological" | "scope";
 
 const PAGE_STEP = 12;
-
-function tierBadgeClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] border-[var(--tier-1)]/35";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)] border-[var(--tier-2)]/35";
-  }
-  return "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)] border-[var(--tier-3)]/35";
-}
 
 export function CoverageComparator({
   articles,
@@ -35,10 +26,10 @@ export function CoverageComparator({
 }: CoverageComparatorProps) {
   const dict = getDictionary(locale);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [tierFilter, setTierFilter] = useState<TierFilter>("all");
+  const [scopeFilter, setScopeFilter] = useState<ScopeFilter>("all");
   const [langFilter, setLangFilter] = useState<LangFilter>("all");
   const [query, setQuery] = useState("");
-  const [sortMode, setSortMode] = useState<SortMode>("tier");
+  const [sortMode, setSortMode] = useState<SortMode>("chronological");
   const [visibleLimit, setVisibleLimit] = useState(PAGE_STEP);
 
   const articleById = useMemo(
@@ -49,21 +40,30 @@ export function CoverageComparator({
   const counts = useMemo(() => {
     let original = 0;
     let wire = 0;
-    let t1 = 0;
-    let t2 = 0;
-    let t3 = 0;
+    let international = 0;
+    let national = 0;
+    let local = 0;
     let bn = 0;
     let en = 0;
     for (const a of articles) {
       if (a.is_wire_duplicate) wire += 1;
       else original += 1;
-      if (a.tier === 1) t1 += 1;
-      else if (a.tier === 2) t2 += 1;
-      else t3 += 1;
+      if (a.outlet_scope === "international") international += 1;
+      else if (a.outlet_scope === "national") national += 1;
+      else local += 1;
       if (a.language === "bn") bn += 1;
       else en += 1;
     }
-    return { total: articles.length, original, wire, t1, t2, t3, bn, en };
+    return {
+      total: articles.length,
+      original,
+      wire,
+      international,
+      national,
+      local,
+      bn,
+      en,
+    };
   }, [articles]);
 
   const filtered = useMemo(() => {
@@ -71,7 +71,7 @@ export function CoverageComparator({
     const list = articles.filter((art) => {
       if (statusFilter === "original" && art.is_wire_duplicate) return false;
       if (statusFilter === "wire" && !art.is_wire_duplicate) return false;
-      if (tierFilter !== "all" && art.tier !== tierFilter) return false;
+      if (scopeFilter !== "all" && art.outlet_scope !== scopeFilter) return false;
       if (langFilter !== "all" && art.language !== langFilter) return false;
       if (q) {
         const hay = `${art.title} ${art.outlet_name_en} ${art.outlet_name_bn}`.toLowerCase();
@@ -81,18 +81,20 @@ export function CoverageComparator({
     });
 
     return [...list].sort((a, b) => {
-      if (sortMode === "tier") {
+      if (sortMode === "scope") {
         if (a.is_wire_duplicate !== b.is_wire_duplicate) {
           return a.is_wire_duplicate ? 1 : -1;
         }
-        if (a.tier !== b.tier) return a.tier - b.tier;
+        const diff =
+          SCOPE_SORT_ORDER[a.outlet_scope] - SCOPE_SORT_ORDER[b.outlet_scope];
+        if (diff !== 0) return diff;
       }
       return (
-        new Date(b.published_time).getTime() -
-        new Date(a.published_time).getTime()
+        new Date(a.published_time).getTime() -
+        new Date(b.published_time).getTime()
       );
     });
-  }, [articles, statusFilter, tierFilter, langFilter, query, sortMode]);
+  }, [articles, statusFilter, scopeFilter, langFilter, query, sortMode]);
 
   const displayed = filtered.slice(0, visibleLimit);
   const remaining = Math.max(0, filtered.length - displayed.length);
@@ -130,13 +132,13 @@ export function CoverageComparator({
           <button
             type="button"
             onClick={() =>
-              setSortMode((m) => (m === "tier" ? "chronological" : "tier"))
+              setSortMode((m) => (m === "chronological" ? "scope" : "chronological"))
             }
             className="inline-flex items-center gap-1.5 self-start sm:self-auto rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] cursor-pointer"
           >
             <ArrowUpDown className="h-3.5 w-3.5 text-[var(--ink-secondary)]" aria-hidden="true" />
             <span>
-              {sortMode === "tier" ? dict.sortByTier : dict.sortChronological}
+              {sortMode === "scope" ? dict.sortByScope : dict.sortChronological}
             </span>
           </button>
         </div>
@@ -183,56 +185,56 @@ export function CoverageComparator({
 
           <span className="text-[var(--border-rule)] hidden sm:inline" aria-hidden="true">|</span>
 
-          {/* Tier Filter */}
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={locale === "bn" ? "সূত্রের স্তর" : "Source tier"}>
+          {/* Scope Filter */}
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={locale === "bn" ? "সূত্রের পরিসর" : "Outlet scope"}>
             <button
               type="button"
-              aria-pressed={tierFilter === "all"}
+              aria-pressed={scopeFilter === "all"}
               onClick={() => {
-                setTierFilter("all");
+                setScopeFilter("all");
                 setVisibleLimit(PAGE_STEP);
               }}
-              className={pillClass(tierFilter === "all")}
+              className={pillClass(scopeFilter === "all")}
             >
-              {dict.allTiers}
+              {dict.allScopes}
             </button>
-            {counts.t1 > 0 && (
+            {counts.international > 0 && (
               <button
                 type="button"
-                aria-pressed={tierFilter === 1}
+                aria-pressed={scopeFilter === "international"}
                 onClick={() => {
-                  setTierFilter(1);
+                  setScopeFilter("international");
                   setVisibleLimit(PAGE_STEP);
                 }}
-                className={pillClass(tierFilter === 1)}
+                className={pillClass(scopeFilter === "international")}
               >
-                T1 ({counts.t1})
+                {SCOPE_LABELS.international[locale]} ({counts.international})
               </button>
             )}
-            {counts.t2 > 0 && (
+            {counts.national > 0 && (
               <button
                 type="button"
-                aria-pressed={tierFilter === 2}
+                aria-pressed={scopeFilter === "national"}
                 onClick={() => {
-                  setTierFilter(2);
+                  setScopeFilter("national");
                   setVisibleLimit(PAGE_STEP);
                 }}
-                className={pillClass(tierFilter === 2)}
+                className={pillClass(scopeFilter === "national")}
               >
-                T2 ({counts.t2})
+                {SCOPE_LABELS.national[locale]} ({counts.national})
               </button>
             )}
-            {counts.t3 > 0 && (
+            {counts.local > 0 && (
               <button
                 type="button"
-                aria-pressed={tierFilter === 3}
+                aria-pressed={scopeFilter === "local"}
                 onClick={() => {
-                  setTierFilter(3);
+                  setScopeFilter("local");
                   setVisibleLimit(PAGE_STEP);
                 }}
-                className={pillClass(tierFilter === 3)}
+                className={pillClass(scopeFilter === "local")}
               >
-                T3 ({counts.t3})
+                {SCOPE_LABELS.local[locale]} ({counts.local})
               </button>
             )}
           </div>
@@ -328,15 +330,15 @@ export function CoverageComparator({
                       {outletName}
                     </span>
                     <span
-                      className={`inline-flex items-center rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-[10.5px] font-semibold ${tierBadgeClass(art.tier)}`}
+                      className={`inline-flex items-center rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-[10.5px] font-semibold ${scopeBadgeToneClass(art.outlet_scope)}`}
                     >
-                      {TIER_LABELS[art.tier][locale]}
+                      {SCOPE_LABELS[art.outlet_scope][locale]}
                     </span>
                     <span className="rounded-[var(--radius-xs)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold uppercase text-[var(--ink-secondary)]">
                       {art.language}
                     </span>
                     {art.is_wire_duplicate ? (
-                      <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--tier-3-ink)]">
+                      <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--corr-single)]/35 bg-[var(--corr-single-tint)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--corr-single-ink)]">
                         <Copy className="h-3 w-3" aria-hidden="true" />
                         <span>{dict.duplicateOfLabel}</span>
                         <span className="font-mono">{parentLabel}</span>

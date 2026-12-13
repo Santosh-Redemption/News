@@ -39,12 +39,12 @@ interface AlertsLedgerClientProps {
 
 function severityTone(severity: AlertSeverity): string {
   if (severity === "extreme" || severity === "severe") {
-    return "border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]";
+    return "border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] text-[var(--alert-hazard-ink)]";
   }
   if (severity === "moderate") {
-    return "border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]";
+    return "border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]";
   }
-  return "border-[var(--tier-2)]/35 bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)]";
+  return "border-[var(--corr-single)]/35 bg-[var(--corr-single-tint)] text-[var(--corr-single-ink)]";
 }
 
 export function AlertsLedgerClient({
@@ -179,8 +179,8 @@ export function AlertsLedgerClient({
               onClick={() => setHighPriorityOnly((prev) => !prev)}
               className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-sm)] border px-3 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
                 highPriorityOnly
-                  ? "border-[var(--tier-3)] bg-[var(--tier-3)] text-white"
-                  : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--tier-3)] hover:text-[var(--tier-3-ink)]"
+                  ? "border-[var(--alert-hazard)] bg-[var(--alert-hazard)] text-white"
+                  : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--alert-hazard)] hover:text-[var(--alert-hazard-ink)]"
               }`}
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -270,7 +270,7 @@ export function AlertsLedgerClient({
                   : [];
 
             const containerClass = alert.is_high_priority
-              ? "rounded-none border border-[var(--border-rule)] border-t-2 border-t-[var(--tier-3)]"
+              ? "rounded-none border border-[var(--border-rule)] border-t-2 border-t-[var(--alert-hazard)]"
               : "rounded-[var(--radius-sm)] border border-[var(--border-rule)]";
 
             return (
@@ -291,7 +291,7 @@ export function AlertsLedgerClient({
                       {severityLabel}
                     </span>
                     {alert.is_high_priority && (
-                      <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] bg-[var(--tier-3)] px-2 py-0.5 text-white">
+                      <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] bg-[var(--alert-hazard)] px-2 py-0.5 text-white">
                         <ShieldAlert className="h-3 w-3" aria-hidden="true" />
                         <span>{dict.highPriorityBadge}</span>
                       </span>
@@ -319,7 +319,7 @@ export function AlertsLedgerClient({
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="inline-flex items-center gap-1 font-semibold text-[var(--ink-secondary)] mr-1">
                     <MapPin
-                      className="h-3.5 w-3.5 text-[var(--tier-3)]"
+                      className="h-3.5 w-3.5 text-[var(--alert-hazard)]"
                       aria-hidden="true"
                     />
                     <span>{dict.affectedDistrictsLabel}:</span>
@@ -436,8 +436,8 @@ export function AlertsLedgerClient({
                         </p>
                       )}
                       {instruction && (
-                        <div className="rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)]/60 p-3.5 space-y-1">
-                          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--tier-3-ink)]">
+                        <div className="rounded-[var(--radius-xs)] border border-[var(--alert-hazard)]/35 bg-[var(--alert-hazard-tint)]/60 p-3.5 space-y-1">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--alert-hazard-ink)]">
                             {dict.safetyInstructionsLabel}
                           </div>
                           <p className="max-w-[68ch] text-sm leading-[1.7] text-[var(--ink-primary)]">

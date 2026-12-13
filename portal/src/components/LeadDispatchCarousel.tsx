@@ -19,16 +19,18 @@ import {
   Play,
 } from "lucide-react";
 import { cleanDisplayText } from "@/lib/editorialText";
-import { CATEGORY_LABELS, getDictionary, PRECISION_LABELS } from "@/lib/i18n";
+import {
+  CATEGORY_LABELS,
+  getDictionary,
+  PRECISION_LABELS,
+  SCOPE_SHORT_LABELS,
+} from "@/lib/i18n";
 import { formatDhakaDateTime, formatRelativeDhakaTime } from "@/lib/mapLink";
-import { SourceTierBar } from "./SourceTierBar";
-import { TrustScoreBadge } from "./TrustScoreBadge";
+import { scopeChipSolidClass } from "@/lib/scopeUi";
+import { CorroborationBadge } from "./CorroborationBadge";
+import { CoverageScopeBar } from "./CoverageScopeBar";
 import { ViewOnMapButton } from "./ViewOnMapButton";
-import type {
-  LanguageCode,
-  NewsPinDetail,
-  OutletTier,
-} from "@/types/contract";
+import type { LanguageCode, NewsPinDetail } from "@/types/contract";
 
 interface LeadDispatchCarouselProps {
   items: NewsPinDetail[];
@@ -38,16 +40,6 @@ interface LeadDispatchCarouselProps {
 
 const AUTO_SHUFFLE_MS = 5000;
 const SWIPE_THRESHOLD_PX = 40;
-
-function tierChipClass(tier: OutletTier): string {
-  if (tier === 1) {
-    return "bg-[var(--tier-1)] text-white";
-  }
-  if (tier === 2) {
-    return "bg-[var(--tier-2)] text-white";
-  }
-  return "bg-[var(--tier-3)] text-white";
-}
 
 function getLocationLabel(
   item: NewsPinDetail,
@@ -249,9 +241,9 @@ export function LeadDispatchCarousel({
                               : src.outlet_name_en}
                           </span>
                           <span
-                            className={`rounded-[1px] px-1 font-mono text-[9.5px] font-bold ${tierChipClass(src.tier)}`}
+                            className={`rounded-[1px] px-1 font-mono text-[9.5px] font-bold ${scopeChipSolidClass(src.outlet_scope)}`}
                           >
-                            T{src.tier}
+                            {SCOPE_SHORT_LABELS[src.outlet_scope][locale]}
                           </span>
                         </span>
                       ))}
@@ -263,8 +255,8 @@ export function LeadDispatchCarousel({
                     </div>
                   )}
 
-                  <SourceTierBar
-                    breakdown={item.source_tier_breakdown}
+                  <CoverageScopeBar
+                    breakdown={item.coverage_breakdown}
                     locale={locale}
                     variant="hero"
                   />
@@ -278,14 +270,14 @@ export function LeadDispatchCarousel({
                     <span className="font-medium text-[var(--ink-primary)]">
                       {location}
                     </span>
-                    <TrustScoreBadge
-                      score={item.trust_score}
+                    <CorroborationBadge
+                      score={item.corroboration_index}
                       locale={locale}
                       size="sm"
                       showLabel={false}
                     />
                     {item.is_travel_alert && (
-                      <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-3)]/35 bg-[var(--tier-3-tint)] px-2 py-0.5 font-bold text-[var(--tier-3-ink)]">
+                      <span className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--alert-hazard)]/35 bg-[var(--alert-hazard-tint)] px-2 py-0.5 font-bold text-[var(--alert-hazard-ink)]">
                         <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                         <span>{dict.travelAlertBadge}</span>
                       </span>

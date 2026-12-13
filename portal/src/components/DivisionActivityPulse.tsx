@@ -49,7 +49,7 @@ export function DivisionActivityPulse({
                   </span>
                 </div>
                 <div
-                  className="h-1.5 w-full overflow-hidden rounded-[var(--radius-xs)] bg-[var(--tier-track)]"
+                  className="h-1.5 w-full overflow-hidden rounded-[var(--radius-xs)] bg-[var(--scope-track)]"
                   aria-hidden="true"
                 >
                   <div

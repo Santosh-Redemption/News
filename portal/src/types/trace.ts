@@ -1,11 +1,12 @@
 import type {
+  CoverageBreakdown,
   DevelopingEventStatus,
   DevelopingEventTier,
   FactAttribution,
   LocationPrecision,
   NewsCategory,
   NewsPinDetail,
-  SourceTierBreakdown,
+  OutletScope,
 } from "./contract";
 
 export interface TraceEvidenceQuote {
@@ -13,7 +14,7 @@ export interface TraceEvidenceQuote {
   outlet_id: string;
   outlet_name_en: string;
   outlet_name_bn: string;
-  tier: 1 | 2 | 3;
+  outlet_scope: OutletScope;
   verbatim_quote: string;
   article_url: string;
   published_time: string;
@@ -36,8 +37,8 @@ export interface ClusterRevisionItem {
   headline_bn: string;
   summary_en: string;
   summary_bn: string;
-  trust_score: number;
-  source_tier_breakdown: SourceTierBreakdown;
+  corroboration_index: number;
+  coverage_breakdown: CoverageBreakdown;
   fact_attributions: FactAttribution[];
 }
 
@@ -46,7 +47,7 @@ export interface TraceArticleItem {
   outlet_id: string;
   outlet_name_en: string;
   outlet_name_bn: string;
-  tier: 1 | 2 | 3;
+  outlet_scope: OutletScope;
   language: "bn" | "en";
   title: string;
   url: string;
@@ -60,7 +61,7 @@ export interface RelatedClusterSummary {
   headline_en: string;
   headline_bn: string;
   event_time: string;
-  trust_score: number;
+  corroboration_index: number;
   location_precision: LocationPrecision;
   district_name_en: string | null;
   district_name_bn: string | null;
@@ -96,7 +97,8 @@ export interface ClusterSearchFilters {
   upazila_id?: string;
   category?: NewsCategory;
   content_type?: ContentType;
-  min_trust_score?: number;
+  min_corroboration?: number;
+  local_only?: boolean;
   travel_alerts_only?: boolean;
   q?: string;
   limit?: number;

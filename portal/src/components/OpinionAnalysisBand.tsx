@@ -18,15 +18,15 @@ interface OpinionAnalysisBandProps {
 
 function contentTypeTone(ct: Exclude<ContentType, "news">): string {
   if (ct === "analysis") {
-    return "bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)] border-[var(--tier-1)]/35";
+    return "bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)] border-[var(--scope-national)]/35";
   }
   if (ct === "editorial") {
     return "bg-[var(--brand-forest-tint)] text-[var(--brand-forest)] border-[var(--brand-forest)]/30";
   }
   if (ct === "opinion") {
-    return "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)] border-[var(--tier-3)]/35";
+    return "bg-[var(--scope-local-tint)] text-[var(--scope-local-ink)] border-[var(--scope-local)]/35";
   }
-  return "bg-[var(--tier-2-tint)] text-[var(--tier-2-ink)] border-[var(--tier-2)]/35";
+  return "bg-[var(--corr-single-tint)] text-[var(--corr-single-ink)] border-[var(--corr-single)]/35";
 }
 
 export function OpinionAnalysisBand({

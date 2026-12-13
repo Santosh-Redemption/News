@@ -29,10 +29,13 @@ function buildClustersQueryString(filters: ClusterSearchFilters): string {
   if (filters.category) params.set("category", filters.category);
   if (filters.content_type) params.set("content_type", filters.content_type);
   if (
-    typeof filters.min_trust_score === "number" &&
-    !Number.isNaN(filters.min_trust_score)
+    typeof filters.min_corroboration === "number" &&
+    !Number.isNaN(filters.min_corroboration)
   ) {
-    params.set("min_trust_score", String(filters.min_trust_score));
+    params.set("min_corroboration", String(filters.min_corroboration));
+  }
+  if (filters.local_only === true) {
+    params.set("local_only", "true");
   }
   if (filters.travel_alerts_only === true) {
     params.set("travel_alerts_only", "true");

@@ -41,7 +41,7 @@ export function ViewOnMapButton({
         className={`h-3.5 w-3.5 shrink-0 ${
           variant === "primary"
             ? "text-[var(--rail-ink-secondary)]"
-            : "text-[var(--tier-3)]"
+            : "text-[var(--scope-local)]"
         }`}
         aria-hidden="true"
       />

@@ -31,7 +31,7 @@ import {
   RegionalDivisionDesk,
   type RegionalDivisionBucket,
 } from "@/components/RegionalDivisionDesk";
-import { SourceTierBar } from "@/components/SourceTierBar";
+import { CoverageScopeBar } from "@/components/CoverageScopeBar";
 import { StoryRow } from "@/components/StoryRow";
 import { fetchAlerts, fetchClusters, fetchDevelopingEvents } from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
@@ -125,9 +125,9 @@ function buildNextCursorHref(
 function getSourceCount(item: NewsPinDetail): number {
   return (
     item.sources.length ||
-    item.source_tier_breakdown.tier1_count +
-      item.source_tier_breakdown.tier2_count +
-      item.source_tier_breakdown.tier3_count
+    item.coverage_breakdown.international_count +
+      item.coverage_breakdown.national_count +
+      item.coverage_breakdown.local_count
   );
 }
 
@@ -153,34 +153,27 @@ function getLocationLabel(
   return parts.join(", ");
 }
 
-function isBlindspotCandidate(item: NewsPinDetail): boolean {
+function isLocalOnlyBlindspot(item: NewsPinDetail): boolean {
   return (
-    item.trust_score < 65 ||
-    item.source_tier_breakdown.tier1_count === 0 ||
-    item.source_tier_breakdown.unique_original_count <= 1
+    item.coverage_breakdown.local_count > 0 &&
+    item.coverage_breakdown.national_count === 0 &&
+    item.coverage_breakdown.international_count === 0
   );
 }
 
 function sortBlindspotFirst(items: NewsPinDetail[]): NewsPinDetail[] {
   return [...items].sort((a, b) => {
-    const aBlind = isBlindspotCandidate(a) ? 0 : 1;
-    const bBlind = isBlindspotCandidate(b) ? 0 : 1;
-    if (aBlind !== bBlind) return aBlind - bBlind;
-    if (
-      a.source_tier_breakdown.tier1_count !== b.source_tier_breakdown.tier1_count
-    ) {
-      return (
-        a.source_tier_breakdown.tier1_count - b.source_tier_breakdown.tier1_count
-      );
+    if (b.corroboration_index !== a.corroboration_index) {
+      return b.corroboration_index - a.corroboration_index;
     }
-    return a.trust_score - b.trust_score;
+    return b.event_time_epoch - a.event_time_epoch;
   });
 }
 
 function scoreLeadDispatch(item: NewsPinDetail): number {
   return (
     getSourceCount(item) * 15 +
-    item.trust_score +
+    item.corroboration_index +
     (item.location_precision !== "National" ? 10 : 0)
   );
 }
@@ -195,7 +188,7 @@ function BlindspotDoubleCircleIcon() {
       aria-hidden="true"
       className="shrink-0"
     >
-      <circle cx="8" cy="8" r="5.5" stroke="#b93224" strokeWidth="2.2" />
+      <circle cx="8" cy="8" r="5.5" stroke="#9a6523" strokeWidth="2.2" />
       <circle cx="16" cy="8" r="5.5" stroke="#165b9e" strokeWidth="2.2" />
     </svg>
   );
@@ -223,7 +216,7 @@ function ExploreTopicsRail({ locale }: { locale: LanguageCode }) {
                 className="flex items-center justify-between gap-3 py-2.5 group"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] font-mono text-[10px] font-semibold tracking-wider text-[var(--tier-1-ink)] group-hover:border-[var(--brand-forest)]">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] font-mono text-[10px] font-semibold tracking-wider text-[var(--scope-national-ink)] group-hover:border-[var(--brand-forest)]">
                     {abbr}
                   </span>
                   <span className="truncate text-sm font-medium text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline">
@@ -247,7 +240,7 @@ function ExploreTopicsRail({ locale }: { locale: LanguageCode }) {
                 className="flex items-center justify-between gap-3 py-2.5 group"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--tier-3)] group-hover:border-[var(--brand-forest)]">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] text-[var(--scope-local)] group-hover:border-[var(--brand-forest)]">
                     <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
                   </span>
                   <span className="truncate text-sm font-medium text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline">
@@ -293,11 +286,11 @@ export default async function LocaleFeedPage({
     ? (rawContentType as ContentType)
     : undefined;
 
-  const rawMinTrust = firstParam(rawQuery.min_trust_score);
-  const parsedMinTrust = rawMinTrust ? Number(rawMinTrust) : undefined;
-  const minTrustScore =
-    parsedMinTrust !== undefined && Number.isFinite(parsedMinTrust)
-      ? parsedMinTrust
+  const rawMinCorr = firstParam(rawQuery.min_corroboration);
+  const parsedMinCorr = rawMinCorr ? Number(rawMinCorr) : undefined;
+  const minCorroboration =
+    parsedMinCorr !== undefined && Number.isFinite(parsedMinCorr)
+      ? parsedMinCorr
       : undefined;
 
   const rawView = firstParam(rawQuery.view);
@@ -312,7 +305,8 @@ export default async function LocaleFeedPage({
     upazila_id: firstParam(rawQuery.upazila_id),
     category,
     content_type: contentType,
-    min_trust_score: minTrustScore,
+    min_corroboration: minCorroboration,
+    local_only: activeView === "blindspot" ? true : undefined,
     travel_alerts_only: firstParam(rawQuery.travel_alerts_only) === "true",
     q: firstParam(rawQuery.q),
     cursor: firstParam(rawQuery.cursor),
@@ -328,7 +322,7 @@ export default async function LocaleFeedPage({
     !filters.upazila_id &&
     !filters.category &&
     !filters.content_type &&
-    filters.min_trust_score === undefined &&
+    filters.min_corroboration === undefined &&
     !filters.travel_alerts_only &&
     !filters.q &&
     !filters.cursor;
@@ -338,6 +332,7 @@ export default async function LocaleFeedPage({
   const [
     result,
     verifiedResult,
+    blindspotResult,
     travelResult,
     analysisResult,
     editorialResult,
@@ -350,10 +345,11 @@ export default async function LocaleFeedPage({
     ? await Promise.all([
         fetchClusters({ ...filters, content_type: "news", limit: 50 }),
         fetchClusters({
-          min_trust_score: 75,
+          min_corroboration: 70,
           content_type: "news",
           limit: 15,
         }),
+        fetchClusters({ local_only: true, limit: 4 }),
         fetchClusters({ travel_alerts_only: true, limit: 5 }),
         fetchClusters({ content_type: "analysis", limit: 3 }),
         fetchClusters({ content_type: "editorial", limit: 3 }),
@@ -371,6 +367,7 @@ export default async function LocaleFeedPage({
       ])
     : [
         await fetchClusters(filters),
+        null,
         null,
         null,
         null,
@@ -405,7 +402,7 @@ export default async function LocaleFeedPage({
           )}
           <div
             role="alert"
-            className="rounded-[var(--radius-sm)] border border-[var(--tier-3)]/40 bg-[var(--tier-3-tint)] p-6 text-[var(--tier-3-ink)]"
+            className="rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] p-6 text-[var(--alert-hazard-ink)]"
           >
             <div className="flex items-start gap-3">
               <ServerOff className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
@@ -443,10 +440,14 @@ export default async function LocaleFeedPage({
           )}
           <div className="rounded-[var(--radius-sm)] border border-dashed border-[var(--border-rule)] bg-[var(--bg-surface)] p-12 text-center space-y-3">
             <h1 className="font-editorial text-xl font-bold text-[var(--ink-primary)]">
-              {dict.noResultsTitle}
+              {activeView === "blindspot"
+                ? dict.blindspotEmptyTitle
+                : dict.noResultsTitle}
             </h1>
             <p className="text-sm text-[var(--ink-secondary)] max-w-md mx-auto">
-              {dict.noResultsBody}
+              {activeView === "blindspot"
+                ? dict.blindspotEmptyBody
+                : dict.noResultsBody}
             </p>
             {!isDefaultBriefing && (
               <div className="pt-2">
@@ -470,11 +471,9 @@ export default async function LocaleFeedPage({
   if (!isDefaultBriefing) {
     let displayItems = result.data.items;
     if (activeView === "blindspot") {
-      const strict = displayItems.filter(isBlindspotCandidate);
-      displayItems =
-        strict.length > 0
-          ? sortBlindspotFirst(strict)
-          : sortBlindspotFirst(displayItems);
+      displayItems = sortBlindspotFirst(
+        displayItems.filter(isLocalOnlyBlindspot),
+      );
     } else if (activeView === "local") {
       const localized = displayItems.filter(
         (item) => item.location_precision !== "National",
@@ -563,7 +562,7 @@ export default async function LocaleFeedPage({
                     "division_id",
                     "district_id",
                   ])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] px-2.5 py-0.5 font-medium text-[var(--tier-1-ink)] hover:border-[var(--tier-1)]"
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] px-2.5 py-0.5 font-medium text-[var(--scope-national-ink)] hover:border-[var(--scope-national)]"
                 >
                   <span>
                     {locale === "bn"
@@ -576,7 +575,7 @@ export default async function LocaleFeedPage({
               {selectedDistrict && (
                 <Link
                   href={buildWithoutParamHref(locale, rawQuery, ["district_id"])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--tier-1)]/35 bg-[var(--tier-1-tint)] px-2.5 py-0.5 font-medium text-[var(--tier-1-ink)] hover:border-[var(--tier-1)]"
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] px-2.5 py-0.5 font-medium text-[var(--scope-national-ink)] hover:border-[var(--scope-national)]"
                 >
                   <span>
                     {locale === "bn"
@@ -685,7 +684,7 @@ export default async function LocaleFeedPage({
   // 2) Top Corroborated Stories (4 rows underneath Lead Dispatch, strictly unused)
   const corroboratedPool = [
     ...verifiedPool,
-    ...[...items].sort((a, b) => b.trust_score - a.trust_score),
+    ...[...items].sort((a, b) => b.corroboration_index - a.corroboration_index),
   ].filter((i) => !usedIds.has(i.id));
   const corroboratedRows: NewsPinDetail[] = [];
   for (const cand of corroboratedPool) {
@@ -696,19 +695,15 @@ export default async function LocaleFeedPage({
     }
   }
 
-  // 3) Blindspot Watch (2 strictly unused blindspot items)
-  const blindspotCandidates = sortBlindspotFirst(
-    items.filter(
-      (i) =>
-        !usedIds.has(i.id) && !travelAlerts.some((ta) => ta.id === i.id),
-    ),
-  );
-  const blindspotFallback = sortBlindspotFirst(
-    items.filter((i) => !usedIds.has(i.id)),
-  );
-  const blindspotSource =
-    blindspotCandidates.length >= 2 ? blindspotCandidates : blindspotFallback;
-  const blindspotCards = blindspotSource.slice(0, 2);
+  // 3) Local-Only Blindspot Watch (up to 2 genuine local-only items; hides card when 0 exist)
+  const blindspotPool = blindspotResult?.ok
+    ? sortBlindspotFirst(
+        blindspotResult.data.items.filter(
+          (i) => isLocalOnlyBlindspot(i) && !usedIds.has(i.id),
+        ),
+      )
+    : [];
+  const blindspotCards = blindspotPool.slice(0, 2);
   for (const bc of blindspotCards) {
     usedIds.add(bc.id);
   }
@@ -902,7 +897,7 @@ export default async function LocaleFeedPage({
                     {dict.verifiedBriefingTitle}
                   </h2>
                   <Link
-                    href={`/${locale}?min_trust_score=75`}
+                    href={`/${locale}?min_corroboration=70`}
                     className="text-xs font-bold text-[var(--brand-forest-accent)] hover:text-[var(--brand-forest)] hover:underline"
                   >
                     {dict.seeAllVerified} →
@@ -937,7 +932,7 @@ export default async function LocaleFeedPage({
                 <div className="broadsheet-section-rule flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <AlertTriangle
-                      className="h-4 w-4 text-[var(--tier-3)] shrink-0"
+                      className="h-4 w-4 text-[var(--alert-hazard)] shrink-0"
                       aria-hidden="true"
                     />
                     <h2 className="font-editorial text-lg font-bold text-[var(--ink-primary)]">
@@ -962,11 +957,11 @@ export default async function LocaleFeedPage({
                         href={`/${locale}/cluster/${alert.id}`}
                         className="block py-3 space-y-1.5 group"
                       >
-                        <h3 className="font-editorial text-[14.5px] font-bold leading-snug text-[var(--ink-primary)] group-hover:text-[var(--tier-3-ink)] group-hover:underline">
+                        <h3 className="font-editorial text-[14.5px] font-bold leading-snug text-[var(--ink-primary)] group-hover:text-[var(--alert-hazard-ink)] group-hover:underline">
                           {alertHeadline}
                         </h3>
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
-                          <span className="font-semibold text-[var(--tier-3-ink)]">
+                          <span className="font-semibold text-[var(--alert-hazard-ink)]">
                             {alertLoc}
                           </span>
                           <time
@@ -988,7 +983,7 @@ export default async function LocaleFeedPage({
 
                 <Link
                   href={`/${locale}?travel_alerts_only=true`}
-                  className="inline-flex items-center gap-1 text-xs font-bold text-[var(--tier-3-ink)] hover:underline"
+                  className="inline-flex items-center gap-1 text-xs font-bold text-[var(--alert-hazard-ink)] hover:underline"
                 >
                   <span>{dict.viewAllAlerts}</span>
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -996,74 +991,76 @@ export default async function LocaleFeedPage({
               </section>
             )}
 
-            <section className="space-y-3.5">
-              <div className="broadsheet-section-rule space-y-1">
-                <div className="flex items-center gap-2">
-                  <BlindspotDoubleCircleIcon />
-                  <h2 className="font-editorial text-lg font-bold text-[var(--ink-primary)]">
-                    {dict.blindspotTitle}
-                  </h2>
+            {blindspotCards.length > 0 && (
+              <section className="space-y-3.5">
+                <div className="broadsheet-section-rule space-y-1">
+                  <div className="flex items-center gap-2">
+                    <BlindspotDoubleCircleIcon />
+                    <h2 className="font-editorial text-lg font-bold text-[var(--ink-primary)]">
+                      {dict.blindspotTitle}
+                    </h2>
+                  </div>
+                  <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
+                    {dict.blindspotExplainer}
+                  </p>
                 </div>
-                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-                  {dict.blindspotExplainer}
-                </p>
-              </div>
 
-              <div className="space-y-3">
-                {blindspotCards.map((card, idx) => {
-                  const isVermilion = idx === 0;
-                  const borderClass = isVermilion
-                    ? "border-2 border-[var(--tier-3)]"
-                    : "border-2 border-[var(--tier-1)]";
-                  const cardHeadline = cleanDisplayText(
-                    locale === "bn" ? card.headline_bn : card.headline_en,
-                  );
-                  const sourcesNum = getSourceCount(card);
+                <div className="space-y-3">
+                  {blindspotCards.map((card, idx) => {
+                    const isPrimaryLocal = idx === 0;
+                    const borderClass = isPrimaryLocal
+                      ? "border-2 border-[var(--scope-local)]"
+                      : "border-2 border-[var(--scope-national)]";
+                    const cardHeadline = cleanDisplayText(
+                      locale === "bn" ? card.headline_bn : card.headline_en,
+                    );
+                    const sourcesNum = getSourceCount(card);
 
-                  return (
-                    <Link
-                      key={`blindspot-${card.id}-${idx}`}
-                      href={`/${locale}/cluster/${card.id}`}
-                      className={`block rounded-[var(--radius-sm)] bg-[var(--bg-surface)] p-4 hover:bg-[var(--bg-surface-hover)] transition-colors space-y-2.5 group ${borderClass}`}
-                    >
-                      <h3 className="font-editorial text-[15px] font-bold leading-snug text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline line-clamp-3">
-                        {cardHeadline}
-                      </h3>
+                    return (
+                      <Link
+                        key={`blindspot-${card.id}-${idx}`}
+                        href={`/${locale}/cluster/${card.id}`}
+                        className={`block rounded-[var(--radius-sm)] bg-[var(--bg-surface)] p-4 hover:bg-[var(--bg-surface-hover)] transition-colors space-y-2.5 group ${borderClass}`}
+                      >
+                        <h3 className="font-editorial text-[15px] font-bold leading-snug text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline line-clamp-3">
+                          {cardHeadline}
+                        </h3>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`rounded-[var(--radius-xs)] px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wider ${
-                            isVermilion
-                              ? "bg-[var(--tier-3-tint)] text-[var(--tier-3-ink)]"
-                              : "bg-[var(--tier-1-tint)] text-[var(--tier-1-ink)]"
-                          }`}
-                        >
-                          {dict.blindspotTag}
-                        </span>
-                        <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--ink-primary)] tabular-nums">
-                          {fmtNum(sourcesNum)} {dict.sourcesWord}
-                        </span>
-                      </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`rounded-[var(--radius-xs)] px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wider ${
+                              isPrimaryLocal
+                                ? "bg-[var(--scope-local-tint)] text-[var(--scope-local-ink)]"
+                                : "bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]"
+                            }`}
+                          >
+                            {dict.blindspotTag}
+                          </span>
+                          <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--ink-primary)] tabular-nums">
+                            {fmtNum(sourcesNum)} {dict.sourcesWord}
+                          </span>
+                        </div>
 
-                      <SourceTierBar
-                        breakdown={card.source_tier_breakdown}
-                        locale={locale}
-                        variant="mini"
-                        trustScore={card.trust_score}
-                        sourceCount={sourcesNum}
-                      />
-                    </Link>
-                  );
-                })}
-              </div>
+                        <CoverageScopeBar
+                          breakdown={card.coverage_breakdown}
+                          locale={locale}
+                          variant="mini"
+                          corroborationIndex={card.corroboration_index}
+                          sourceCount={sourcesNum}
+                        />
+                      </Link>
+                    );
+                  })}
+                </div>
 
-              <Link
-                href={`/${locale}?view=blindspot`}
-                className="flex w-full items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-4 py-2 text-xs font-bold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest)] hover:text-[var(--rail-ink-primary)] transition-colors"
-              >
-                {dict.viewBlindspotFeed}
-              </Link>
-            </section>
+                <Link
+                  href={`/${locale}?view=blindspot`}
+                  className="flex w-full items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-4 py-2 text-xs font-bold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest)] hover:text-[var(--rail-ink-primary)] transition-colors"
+                >
+                  {dict.viewBlindspotFeed}
+                </Link>
+              </section>
+            )}
 
             <LocalNewsWidget locale={locale} />
           </aside>
@@ -1259,11 +1256,11 @@ export default async function LocaleFeedPage({
                       <p className="text-xs leading-relaxed text-[var(--ink-secondary)] line-clamp-2">
                         {leadDesc}
                       </p>
-                      <SourceTierBar
-                        breakdown={desk.lead.source_tier_breakdown}
+                      <CoverageScopeBar
+                        breakdown={desk.lead.coverage_breakdown}
                         locale={locale}
                         variant="mini"
-                        trustScore={desk.lead.trust_score}
+                        corroborationIndex={desk.lead.corroboration_index}
                         sourceCount={leadSrcCount}
                       />
                     </div>
