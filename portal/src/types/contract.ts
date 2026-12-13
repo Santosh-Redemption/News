@@ -440,7 +440,7 @@ export type PlatformSseEvent =
 export type NewsSearchSort = "relevance" | "recent";
 
 export type NewsSearchRetrievalMode =
-  /** Default Railway deployment: pre-filtered ParadeDB BM25 + pg_trgm + Gazetteer/Outlet RRF. */
+  /** Default Azure deployment: pre-filtered ParadeDB BM25 + pg_trgm + Gazetteer/Outlet RRF. */
   | "lexical_hybrid"
   /** SQL RRF plus external BAAI/bge-m3 embedding sidecar (title + body centroids). */
   | "dense_hybrid"

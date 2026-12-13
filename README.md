@@ -66,15 +66,21 @@ flowchart LR
 ```text
 News/
 ├── .github/workflows/publish-api-image.yml   # Builds & pushes lean GHCR API image (ghcr.io/santosh-redemption/news-api)
-├── docker-compose.yml                      # paradedb/paradedb:0.21.5-pg17 (5433:5432)
+├── docker-compose.yml                      # Local paradedb/paradedb:0.21.5-pg17 (5433:5432)
+├── deploy/
+│   └── azure/
+│       ├── bootstrap-vm.sh                 # Swap + Docker setup for vm-db / vm-api
+│       ├── db/                             # ARM64 ParadeDB PG17 + TLS Compose stack (vm-db)
+│       └── api/                            # x64 FastAPI + Caddy HTTPS Compose stack (vm-api)
 ├── .env.example                            # Local environment template
-├── .env.railway.example                    # Local ML worker -> Railway ParadeDB TCP Proxy template
+├── .env.azure.example                      # Local ML worker -> Azure ParadeDB (vm-db) template
+├── .env.railway.example                    # Legacy Railway TCP Proxy worker template
 ├── backend/
 │   ├── .python-version                     # 3.12
 │   ├── pyproject.toml                      # uv project (CPU-only PyTorch index, ruff, pytest)
 │   ├── requirements-api.txt                # Lean API-only + Alembic deps (zero ML packages)
-│   ├── Dockerfile.api                      # python:3.12-slim Railway FastAPI + SSE container (--workers 1)
-│   ├── railway.toml                        # Railway Dockerfile + /health config
+│   ├── Dockerfile.api                      # python:3.12-slim lean FastAPI + SSE container (--workers 1)
+│   ├── railway.toml                        # Legacy Railway Dockerfile + /health config
 │   ├── alembic.ini
 │   ├── alembic/versions/
 │   │   ├── 0001_initial_schema.py          # Initial 10 tables, PostGIS/pgvector/BM25/trgm indexes
@@ -243,7 +249,7 @@ To avoid single-provider Google AI Studio `503` / `429` stalls, you can run [Fre
    - **`bangla`** (general multilingual fallback): curated multilingual JSON models prioritized across Google (`gemini-3.5/3.1-flash-lite`, `gemini-3.5/3.6-flash`, `gemma-4-31b/26b-it`), Groq (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`), Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`), SEA-LION (`Qwen-SEA-LION-v4-32B-IT`, `Nemotron-SEA-LION-v4.8-120B-A12B`, `Gemma-SEA-LION-v4-27B-IT`), Requesty (`gemma-4-31b-it`, `nemotron-3-ultra-550b`), Cloudflare (`qwen3.8-27b`, `gpt-oss-120b`, `llama-3.3-70b-fp8-fast`), Cohere (`command-a`, `command-a-plus`, `command-r-plus`), and OVH (`Qwen3.5-397B`, `Qwen3.6-27B`).
    - **`bangla-high-tpm`** *(recommended for high-TPM batched summarization & alerts)*: dedicated high-TPM / large-output multilingual pool excluding 16K-TPM Gemma 4 and low-TPM Groq free tiers — e.g. Google (`gemini-3.5/3.1-flash-lite`, `gemini-3.5/3.6-flash`), Cerebras (`qwen-3.8-27b`, `gpt-oss-120b`), SEA-LION (`Qwen-SEA-LION-v4-32B-IT`, `Nemotron-SEA-LION-v4.8-120B-A12B`), Cloudflare (`qwen3.8-27b`, `gpt-oss-120b`, `llama-3.3-70b-fp8-fast`), Cohere (`command-a`, `command-a-plus`), OVH (`Qwen3.5-397B`, `Qwen3.6-27B`), and Requesty high-TPM models (`nemotron-3-ultra-550b`). On `LLM_PROFILE=proxy`, the worker packs up to 6 clusters / 24K chars per request with `concurrency=4` and automatic bisect fallback.
    - **`fast-json`** (low-latency bilingual pair verification): curated sub-second JSON models prioritized across Groq (`gpt-oss-20b`, `qwen3.8-27b`, `gpt-oss-120b`), Cerebras (`gpt-oss-120b`, `qwen-3.8-27b`), Cloudflare (`llama-3.3-70b-fp8-fast`, `gpt-oss-20b`, `qwen3.8-27b`, `gpt-oss-120b`), Cohere (`command-a`), Google (`gemini-3.5/3.1-flash-lite`), and SEA-LION (`Qwen-SEA-LION-v4-32B-IT`, `Nemotron-SEA-LION-v4.8-120B-A12B`).
-4. Configure `.env` (or `.env.railway`) for proxy routing:
+4. Configure `.env` (or `.env.azure`) for proxy routing:
    ```env
    LLM_PROFILE=proxy
    LLM_API_BASE=http://127.0.0.1:3010/v1
