@@ -346,7 +346,12 @@ async def test_alerts_list_and_detail_endpoints_and_errors(
     parsed_list = AlertListResponse.model_validate(resp_list.json())
     assert parsed_list.timezone == "Asia/Dhaka"
 
-    by_id = {item.id: item for item in parsed_list.items}
+    # Fetch with limit=200 so low_priority alert is not truncated behind >50 live high-priority alerts
+    resp_all = await client.get("/api/v1/alerts", params={"limit": 200})
+    assert resp_all.status_code == 200
+    parsed_all = AlertListResponse.model_validate(resp_all.json())
+
+    by_id = {item.id: item for item in parsed_all.items}
     assert {high_id, low_id, national_id}.issubset(by_id.keys())
     assert by_id[national_id].location_precision == "National"
     assert by_id[national_id].coordinates is None
@@ -356,7 +361,9 @@ async def test_alerts_list_and_detail_endpoints_and_errors(
     assert by_id[high_id].updated_at.endswith("+06:00")
 
     # high_priority_only=true excludes low_id
-    resp_high = await client.get("/api/v1/alerts", params={"high_priority_only": "true"})
+    resp_high = await client.get(
+        "/api/v1/alerts", params={"high_priority_only": "true", "limit": 200}
+    )
     assert resp_high.status_code == 200
     high_ids = {item["id"] for item in resp_high.json()["items"]}
     assert {high_id, national_id}.issubset(high_ids)

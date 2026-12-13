@@ -89,12 +89,12 @@ def _compute_spotlight_score(
     status_val: str,
     sensitivity_tier: str,
     unique_original_sources_count: int,
-    tier1_count: int,
+    scopes_present: int,
     distinct_bst_days: int,
-    max_trust_score: float,
+    max_corroboration_index: float,
     quiet_hours: float,
 ) -> float:
-    """Pure-Python deterministic spotlight ranking score matching Spec §5.2.C."""
+    """Pure-Python deterministic spotlight ranking score without outlet prestige bias."""
     if status_val not in ("developing", "monitoring"):
         return 0.0
     base_weights = {
@@ -105,13 +105,13 @@ def _compute_spotlight_score(
     }
     base = base_weights.get((status_val, sensitivity_tier), 0.0)
     corroboration = (
-        min(unique_original_sources_count, 40) * 3.0
-        + min(tier1_count, 15) * 8.0
-        + min(distinct_bst_days, 10) * 12.0
-        + float(max_trust_score) * 0.5
+        min(max(0, unique_original_sources_count), 40) * 3.5
+        + min(max(0, scopes_present), 3) * 20.0
+        + min(max(0, distinct_bst_days), 10) * 12.0
+        + float(max_corroboration_index) * 0.5
     )
     decay = max(0.0, quiet_hours - 12.0) * 1.5
-    return round(base + corroboration - decay, 2)
+    return round(max(0.0, base + corroboration - decay), 2)
 
 
 async def _recompute_event_aggregates_sql(
@@ -135,14 +135,14 @@ async def _recompute_event_aggregates_sql(
         event.cluster_count = 0
         event.distinct_bst_days = 0
         event.unique_original_sources_count = 0
-        event.source_tier_breakdown = {
-            "tier1_count": 0,
-            "tier2_count": 0,
-            "tier3_count": 0,
+        event.coverage_breakdown = {
+            "international_count": 0,
+            "national_count": 0,
+            "local_count": 0,
             "unique_original_count": 0,
             "syndicated_duplicate_count": 0,
         }
-        event.max_trust_score = Decimal("0.00")
+        event.max_corroboration_index = Decimal("0.00")
         event.spotlight_score = Decimal("0.00")
         event.root_cluster_id = None
         event.latest_cluster_id = None
@@ -156,8 +156,8 @@ async def _recompute_event_aggregates_sql(
     event.started_at = clusters[0].event_time
     event.last_development_at = clusters[-1].event_time
     event.distinct_bst_days = len({c.event_time.astimezone(BST).date() for c in clusters})
-    event.max_trust_score = max(
-        (Decimal(str(c.trust_score)) for c in clusters), default=Decimal("0.00")
+    event.max_corroboration_index = max(
+        (Decimal(str(c.corroboration_index)) for c in clusters), default=Decimal("0.00")
     )
 
     category_counts = Counter(c.category for c in clusters)
@@ -181,28 +181,29 @@ async def _recompute_event_aggregates_sql(
 
     cluster_ids = [c.id for c in clusters]
     art_res = await session.execute(
-        select(NewsArticle.outlet_id, Outlet.tier, NewsArticle.is_wire_duplicate)
+        select(NewsArticle.outlet_id, Outlet.scope, NewsArticle.is_wire_duplicate)
         .join(Outlet, NewsArticle.outlet_id == Outlet.id)
         .where(NewsArticle.cluster_id.in_(cluster_ids))
     )
-    original_outlets: dict[str, int] = {}
+    original_outlets: dict[str, str] = {}
     syndicated_dups = 0
-    for outlet_id, tier, is_dup in art_res.all():
+    for outlet_id, scope, is_dup in art_res.all():
         if is_dup:
             syndicated_dups += 1
         elif outlet_id not in original_outlets:
-            original_outlets[outlet_id] = int(tier)
+            original_outlets[outlet_id] = str(scope)
 
-    t1 = sum(1 for t in original_outlets.values() if t == 1)
-    t2 = sum(1 for t in original_outlets.values() if t == 2)
-    t3 = sum(1 for t in original_outlets.values() if t == 3)
+    intl = sum(1 for sc in original_outlets.values() if sc == "international")
+    nat = sum(1 for sc in original_outlets.values() if sc == "national")
+    loc = sum(1 for sc in original_outlets.values() if sc == "local")
     unique_orig = len(original_outlets)
+    scopes_present = int(intl > 0) + int(nat > 0) + int(loc > 0)
 
     event.unique_original_sources_count = unique_orig
-    event.source_tier_breakdown = {
-        "tier1_count": t1,
-        "tier2_count": t2,
-        "tier3_count": t3,
+    event.coverage_breakdown = {
+        "international_count": intl,
+        "national_count": nat,
+        "local_count": loc,
         "unique_original_count": unique_orig,
         "syndicated_duplicate_count": syndicated_dups,
     }
@@ -225,9 +226,9 @@ async def _recompute_event_aggregates_sql(
         status_val=event.status,
         sensitivity_tier=event.sensitivity_tier,
         unique_original_sources_count=unique_orig,
-        tier1_count=t1,
+        scopes_present=scopes_present,
         distinct_bst_days=event.distinct_bst_days,
-        max_trust_score=float(event.max_trust_score),
+        max_corroboration_index=float(event.max_corroboration_index),
         quiet_hours=quiet_hours,
     )
     event.spotlight_score = Decimal(f"{score:.2f}")

@@ -33,7 +33,8 @@ class SearchPreFilter:
     upazila_id: str | None = None
     categories: tuple[str, ...] = ()
     precisions: tuple[str, ...] = ()
-    min_trust_score: Decimal | None = None
+    min_corroboration: Decimal | None = None
+    local_only: bool = False
     travel_alerts_only: bool = False
     exclude_national: bool = False
 
@@ -84,9 +85,15 @@ def _build_cluster_where(
         params["f_precisions"] = list(filters.precisions)
     if filters.exclude_national:
         clauses.append(f"{alias}.location_precision != 'National'")
-    if filters.min_trust_score is not None:
-        clauses.append(f"{alias}.trust_score >= :f_min_trust")
-        params["f_min_trust"] = filters.min_trust_score
+    if filters.min_corroboration is not None:
+        clauses.append(f"{alias}.corroboration_index >= :f_min_corr")
+        params["f_min_corr"] = filters.min_corroboration
+    if filters.local_only:
+        clauses.append(
+            f"COALESCE(({alias}.coverage_breakdown->>'local_count')::int, 0) > 0 "
+            f"AND COALESCE(({alias}.coverage_breakdown->>'national_count')::int, 0) = 0 "
+            f"AND COALESCE(({alias}.coverage_breakdown->>'international_count')::int, 0) = 0"
+        )
     if filters.travel_alerts_only:
         clauses.append(f"{alias}.is_travel_alert IS TRUE")
 

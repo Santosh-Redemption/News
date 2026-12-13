@@ -18,9 +18,9 @@ from app.config import settings
 from app.db.models import District, NewsArticle, NewsCluster, Outlet, Upazila
 from app.schemas.map_contract import (
     ArticleSource,
+    CoverageBreakdown,
     FactAttribution,
     NewsPinDetail,
-    SourceTierBreakdown,
 )
 
 BST = ZoneInfo("Asia/Dhaka")
@@ -193,7 +193,7 @@ async def hydrate_pin_details(
             NewsArticle.cluster_id.in_(cluster_ids),
             NewsArticle.is_wire_duplicate.is_(False),
         )
-        .order_by(Outlet.tier.asc(), NewsArticle.published_time.asc(), NewsArticle.id.asc())
+        .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
     )
     art_res = await session.execute(art_stmt)
     sources_by_cluster: dict[UUID, list[ArticleSource]] = {cid: [] for cid in cluster_ids}
@@ -205,7 +205,7 @@ async def hydrate_pin_details(
                 outlet_id=outlet.id,
                 outlet_name_en=outlet.name_en,
                 outlet_name_bn=outlet.name_bn,
-                tier=outlet.tier,  # type: ignore[arg-type]
+                outlet_scope=outlet.scope,  # type: ignore[arg-type]
                 language=article.language,  # type: ignore[arg-type]
                 is_wire_duplicate=article.is_wire_duplicate,
                 title=article.title,
@@ -248,8 +248,8 @@ async def hydrate_pin_details(
                 headline_bn=cluster.headline_bn,
                 summary_en=cluster.summary_en,
                 summary_bn=cluster.summary_bn,
-                trust_score=float(cluster.trust_score),
-                source_tier_breakdown=SourceTierBreakdown(**cluster.source_tier_breakdown),
+                corroboration_index=float(cluster.corroboration_index),
+                coverage_breakdown=CoverageBreakdown(**cluster.coverage_breakdown),
                 fact_attributions=strip_fact_attributions(cluster.fact_attributions),
                 sources=sources_by_cluster.get(cluster.id, []),
                 portal_url=build_portal_url(cluster.id),

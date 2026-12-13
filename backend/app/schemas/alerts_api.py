@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from app.schemas.map_contract import GeoJsonPoint, LngLat, OutletTier
+from app.schemas.map_contract import AlertPriorityTier, GeoJsonPoint, LngLat
 
 AlertCategory = Literal[
     "weather_cyclone",
@@ -42,7 +42,7 @@ class AlertPinProperties(BaseModel):
     urgency: AlertUrgency
     certainty: AlertCertainty
     is_high_priority: bool
-    priority_tier: OutletTier
+    priority_tier: AlertPriorityTier
     district_id: str | None = None
     affected_district_ids: list[str]
     location_precision: AlertLocationPrecision
@@ -99,7 +99,7 @@ class AlertDetail(BaseModel):
     agency_en: str
     agency_bn: str
     domain: str
-    priority_tier: OutletTier
+    priority_tier: AlertPriorityTier
     alert_category: AlertCategory
     severity: AlertSeverity
     urgency: AlertUrgency

@@ -134,7 +134,7 @@ async def get_pins_day_slice(
                     district_id=cluster.district_id,
                     upazila_id=cluster.upazila_id,
                     location_precision=cluster.location_precision,  # type: ignore[arg-type]
-                    trust_score=float(cluster.trust_score),
+                    corroboration_index=float(cluster.corroboration_index),
                     category=cluster.category,  # type: ignore[arg-type]
                     is_travel_alert=cluster.is_travel_alert,
                     event_time=to_bst_iso(cluster.event_time),

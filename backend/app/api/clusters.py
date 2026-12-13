@@ -9,7 +9,7 @@ from typing import Any, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Integer, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import (
@@ -35,10 +35,10 @@ from app.db.models import (
 from app.db.repositories import list_cluster_revisions, resolve_merged_cluster_id
 from app.db.session import get_db
 from app.schemas.map_contract import (
+    CoverageBreakdown,
     LocationPrecision,
     NewsCategory,
     NewsClusterListResponse,
-    SourceTierBreakdown,
 )
 from app.schemas.portal_api import (
     ClusterRevisionItem,
@@ -104,7 +104,8 @@ async def list_news_clusters(
     upazila_id: str | None = Query(default=None),
     category: str | None = Query(default=None),
     content_type: str | None = Query(default=None),
-    min_trust_score: float | None = Query(default=None, ge=0.0, le=100.0),
+    min_corroboration: float | None = Query(default=None, ge=0.0, le=100.0),
+    local_only: bool = Query(default=False),
     travel_alerts_only: bool = Query(default=False),
     q: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=50),
@@ -166,8 +167,32 @@ async def list_news_clusters(
     elif precision == "National":
         # Contract v2.1 §2: Map National News Banner emits factual news events only.
         conditions.append(NewsCluster.content_type == "news")
-    if min_trust_score is not None:
-        conditions.append(NewsCluster.trust_score >= Decimal(str(min_trust_score)))
+    if min_corroboration is not None:
+        conditions.append(
+            NewsCluster.corroboration_index >= Decimal(str(min_corroboration))
+        )
+    if local_only:
+        conditions.append(
+            func.coalesce(
+                cast(NewsCluster.coverage_breakdown["local_count"].astext, Integer), 0
+            )
+            > 0
+        )
+        conditions.append(
+            func.coalesce(
+                cast(NewsCluster.coverage_breakdown["national_count"].astext, Integer), 0
+            )
+            == 0
+        )
+        conditions.append(
+            func.coalesce(
+                cast(
+                    NewsCluster.coverage_breakdown["international_count"].astext, Integer
+                ),
+                0,
+            )
+            == 0
+        )
     if travel_alerts_only:
         conditions.append(NewsCluster.is_travel_alert.is_(True))
 
@@ -197,7 +222,12 @@ async def list_news_clusters(
             upazila_id=upazila_id.strip() if upazila_id and upazila_id.strip() else None,
             categories=(category,) if category is not None else (),
             precisions=(precision,) if precision is not None else (),
-            min_trust_score=Decimal(str(min_trust_score)) if min_trust_score is not None else None,
+            min_corroboration=(
+                Decimal(str(min_corroboration))
+                if min_corroboration is not None
+                else None
+            ),
+            local_only=bool(local_only),
             travel_alerts_only=bool(travel_alerts_only),
             exclude_national=False,
         )
@@ -263,8 +293,8 @@ async def list_news_clusters(
         )
         total_count = int((await session.execute(count_stmt)).scalar_one())
 
-        sort_asc = precision == "National" and parsed_date is not None
-        cursor_mode = "asc" if sort_asc else "desc"
+        sort_asc = precision == "National" and parsed_date is not None and not local_only
+        cursor_mode = "local_corr" if local_only else ("asc" if sort_asc else "desc")
 
         stmt = cluster_detail_select().where(*conditions)
         if cursor is not None:
@@ -272,13 +302,33 @@ async def list_news_clusters(
             try:
                 cur_ts = datetime.fromisoformat(str(cur["ts"]))
                 cur_uuid = UUID(str(cur["id"]))
+                cur_corr = (
+                    Decimal(str(cur["corr"])) if cursor_mode == "local_corr" else None
+                )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ApiException(
                     status_code=400,
                     code="INVALID_CURSOR",
                     message="Invalid pagination cursor.",
                 ) from exc
-            if sort_asc:
+            if cursor_mode == "local_corr":
+                assert cur_corr is not None
+                stmt = stmt.where(
+                    or_(
+                        NewsCluster.corroboration_index < cur_corr,
+                        and_(
+                            NewsCluster.corroboration_index == cur_corr,
+                            or_(
+                                NewsCluster.event_time < cur_ts,
+                                and_(
+                                    NewsCluster.event_time == cur_ts,
+                                    NewsCluster.id < cur_uuid,
+                                ),
+                            ),
+                        ),
+                    )
+                )
+            elif sort_asc:
                 stmt = stmt.where(
                     or_(
                         NewsCluster.event_time > cur_ts,
@@ -293,7 +343,13 @@ async def list_news_clusters(
                     )
                 )
 
-        if sort_asc:
+        if cursor_mode == "local_corr":
+            stmt = stmt.order_by(
+                NewsCluster.corroboration_index.desc(),
+                NewsCluster.event_time.desc(),
+                NewsCluster.id.desc(),
+            )
+        elif sort_asc:
             stmt = stmt.order_by(NewsCluster.event_time.asc(), NewsCluster.id.asc())
         else:
             stmt = stmt.order_by(NewsCluster.event_time.desc(), NewsCluster.id.desc())
@@ -305,6 +361,11 @@ async def list_news_clusters(
             _encode_cursor(
                 {
                     "mode": cursor_mode,
+                    **(
+                        {"corr": str(page_rows[-1][0].corroboration_index)}
+                        if cursor_mode == "local_corr"
+                        else {}
+                    ),
                     "ts": page_rows[-1][0].event_time.isoformat(),
                     "id": str(page_rows[-1][0].id),
                 }
@@ -332,7 +393,7 @@ def _to_related_summary(
         headline_en=cluster.headline_en,
         headline_bn=cluster.headline_bn,
         event_time=to_bst_iso(cluster.event_time),
-        trust_score=float(cluster.trust_score),
+        corroboration_index=float(cluster.corroboration_index),
         location_precision=cluster.location_precision,  # type: ignore[arg-type]
         district_name_en=dist_en,
         district_name_bn=dist_bn,
@@ -382,7 +443,7 @@ async def get_cluster_trace(
                 outlet_id=ev["outlet_id"],
                 outlet_name_en=ev["outlet_name_en"],
                 outlet_name_bn=ev["outlet_name_bn"],
-                tier=ev["tier"],
+                outlet_scope=ev.get("outlet_scope") or "local",
                 verbatim_quote=ev["verbatim_quote"],
                 article_url=ev["article_url"],
                 published_time=_format_evidence_time(str(ev["published_time"])),
@@ -410,8 +471,8 @@ async def get_cluster_trace(
             headline_bn=rev.headline_bn,
             summary_en=rev.summary_en,
             summary_bn=rev.summary_bn,
-            trust_score=float(rev.trust_score),
-            source_tier_breakdown=SourceTierBreakdown(**rev.source_tier_breakdown),
+            corroboration_index=float(rev.corroboration_index),
+            coverage_breakdown=CoverageBreakdown(**rev.coverage_breakdown),
             fact_attributions=[
                 {
                     "claim_en": fa["claim_en"],
@@ -436,7 +497,7 @@ async def get_cluster_trace(
             outlet_id=outlet.id,
             outlet_name_en=outlet.name_en,
             outlet_name_bn=outlet.name_bn,
-            tier=outlet.tier,  # type: ignore[arg-type]
+            outlet_scope=outlet.scope,  # type: ignore[arg-type]
             language=art.language,  # type: ignore[arg-type]
             title=art.title,
             url=art.url,

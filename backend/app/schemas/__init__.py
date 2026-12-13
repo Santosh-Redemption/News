@@ -1,10 +1,12 @@
 """Pydantic v2 schemas for Map Contract and News Portal APIs."""
 
 from app.schemas.map_contract import (
+    AlertPriorityTier,
     ApiErrorDetail,
     ApiErrorResponse,
     ArticleSource,
     ClusterRemovedPayload,
+    CoverageBreakdown,
     EventTimeConfidence,
     FactAttribution,
     GeoJsonPoint,
@@ -24,8 +26,7 @@ from app.schemas.map_contract import (
     NewsSearchResponse,
     NewsSearchRetrievalMode,
     NewsSearchSort,
-    OutletTier,
-    SourceTierBreakdown,
+    OutletScope,
 )
 from app.schemas.portal_api import (
     ClusterRevisionItem,
@@ -38,6 +39,7 @@ from app.schemas.portal_api import (
 )
 
 __all__ = [
+    "AlertPriorityTier",
     "ApiErrorDetail",
     "ApiErrorResponse",
     "ArticleSource",
@@ -45,6 +47,7 @@ __all__ = [
     "ClusterRevisionItem",
     "ClusterSearchFilters",
     "ClusterTraceResponse",
+    "CoverageBreakdown",
     "EventTimeConfidence",
     "FactAttribution",
     "GeoJsonPoint",
@@ -64,9 +67,8 @@ __all__ = [
     "NewsSearchResponse",
     "NewsSearchRetrievalMode",
     "NewsSearchSort",
-    "OutletTier",
+    "OutletScope",
     "RelatedClusterSummary",
-    "SourceTierBreakdown",
     "TraceArticleItem",
     "TraceEvidenceQuote",
     "TraceFactAttribution",

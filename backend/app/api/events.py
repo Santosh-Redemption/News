@@ -28,12 +28,12 @@ from app.db.repositories import (
 from app.db.session import get_db
 from app.schemas.map_contract import (
     ArticleSource,
+    CoverageBreakdown,
     DevelopingEventDetail,
     DevelopingEventDevelopmentItem,
     DevelopingEventListResponse,
     DevelopingEventStepPreview,
     DevelopingEventSummary,
-    SourceTierBreakdown,
 )
 
 router = APIRouter(prefix="/api/v1/news/events", tags=["events"])
@@ -47,25 +47,25 @@ def build_event_portal_url(event_id: UUID | str) -> str:
     return f"{base}/events/{event_id}"
 
 
-def _safe_tier_breakdown(raw: dict[str, Any] | None) -> SourceTierBreakdown:
+def _safe_coverage_breakdown(raw: dict[str, Any] | None) -> CoverageBreakdown:
     data = raw or {}
-    return SourceTierBreakdown(
-        tier1_count=int(data.get("tier1_count", 0)),
-        tier2_count=int(data.get("tier2_count", 0)),
-        tier3_count=int(data.get("tier3_count", 0)),
+    return CoverageBreakdown(
+        international_count=int(data.get("international_count", 0)),
+        national_count=int(data.get("national_count", 0)),
+        local_count=int(data.get("local_count", 0)),
         unique_original_count=int(data.get("unique_original_count", 0)),
         syndicated_duplicate_count=int(data.get("syndicated_duplicate_count", 0)),
     )
 
 
 def _select_recent_step_indices(count: int, clusters: list[NewsCluster]) -> list[int]:
-    """Select up to 3 chronological milestone indices (root, highest-trust middle, latest)."""
+    """Select up to 3 chronological milestone indices (root, highest-corroboration middle, latest)."""
     if count <= 3:
         return list(range(count))
     middle_indices = range(1, count - 1)
     best_mid = max(
         middle_indices,
-        key=lambda idx: (float(clusters[idx].trust_score), idx),
+        key=lambda idx: (float(clusters[idx].corroboration_index), idx),
     )
     return [0, best_mid, count - 1]
 
@@ -156,7 +156,6 @@ async def build_developing_event_summaries(
                 NewsArticle.is_wire_duplicate.is_(False),
             )
             .order_by(
-                Outlet.tier.asc(),
                 NewsArticle.published_time.asc(),
                 NewsArticle.id.asc(),
             )
@@ -172,7 +171,7 @@ async def build_developing_event_summaries(
                     outlet_id=outlet.id,
                     outlet_name_en=outlet.name_en,
                     outlet_name_bn=outlet.name_bn,
-                    tier=outlet.tier,  # type: ignore[arg-type]
+                    outlet_scope=outlet.scope,  # type: ignore[arg-type]
                     language=article.language,  # type: ignore[arg-type]
                     is_wire_duplicate=article.is_wire_duplicate,
                     title=article.title,
@@ -194,7 +193,7 @@ async def build_developing_event_summaries(
             dist_pair = (
                 districts_by_id.get(cl.district_id) if cl.district_id is not None else None
             )
-            cl_tb = cl.source_tier_breakdown or {}
+            cl_cb = cl.coverage_breakdown or {}
             recent_steps.append(
                 DevelopingEventStepPreview(
                     cluster_id=str(cl.id),
@@ -206,8 +205,8 @@ async def build_developing_event_summaries(
                     location_precision=cl.location_precision,  # type: ignore[arg-type]
                     district_name_en=dist_pair[0] if dist_pair else None,
                     district_name_bn=dist_pair[1] if dist_pair else None,
-                    original_sources_count=int(cl_tb.get("unique_original_count", 0)),
-                    trust_score=float(cl.trust_score),
+                    original_sources_count=int(cl_cb.get("unique_original_count", 0)),
+                    corroboration_index=float(cl.corroboration_index),
                 )
             )
 
@@ -235,8 +234,8 @@ async def build_developing_event_summaries(
                 cluster_count=int(ev.cluster_count),
                 distinct_bst_days=int(ev.distinct_bst_days),
                 unique_original_sources_count=int(ev.unique_original_sources_count),
-                source_tier_breakdown=_safe_tier_breakdown(ev.source_tier_breakdown),
-                max_trust_score=float(ev.max_trust_score),
+                coverage_breakdown=_safe_coverage_breakdown(ev.coverage_breakdown),
+                max_corroboration_index=float(ev.max_corroboration_index),
                 spotlight_score=float(ev.spotlight_score),
                 started_at=to_bst_iso(ev.started_at),
                 started_at_epoch=to_epoch(ev.started_at),

@@ -3,6 +3,7 @@
 from pydantic import BaseModel, ConfigDict
 
 from app.schemas.map_contract import (
+    CoverageBreakdown,
     DevelopingEventStatus,
     DevelopingEventTier,
     FactAttribution,
@@ -10,8 +11,7 @@ from app.schemas.map_contract import (
     LocationPrecision,
     NewsCategory,
     NewsPinDetail,
-    OutletTier,
-    SourceTierBreakdown,
+    OutletScope,
 )
 
 
@@ -24,7 +24,7 @@ class TraceEvidenceQuote(BaseModel):
     outlet_id: str
     outlet_name_en: str
     outlet_name_bn: str
-    tier: OutletTier
+    outlet_scope: OutletScope
     verbatim_quote: str
     article_url: str
     published_time: str
@@ -55,8 +55,8 @@ class ClusterRevisionItem(BaseModel):
     headline_bn: str
     summary_en: str
     summary_bn: str
-    trust_score: float
-    source_tier_breakdown: SourceTierBreakdown
+    corroboration_index: float
+    coverage_breakdown: CoverageBreakdown
     fact_attributions: list[FactAttribution]
 
 
@@ -69,7 +69,7 @@ class TraceArticleItem(BaseModel):
     outlet_id: str
     outlet_name_en: str
     outlet_name_bn: str
-    tier: OutletTier
+    outlet_scope: OutletScope
     language: LanguageCode
     title: str
     url: str
@@ -87,7 +87,7 @@ class RelatedClusterSummary(BaseModel):
     headline_en: str
     headline_bn: str
     event_time: str
-    trust_score: float
+    corroboration_index: float
     location_precision: LocationPrecision
     district_name_en: str | None = None
     district_name_bn: str | None = None
@@ -130,7 +130,8 @@ class ClusterSearchFilters(BaseModel):
     district_id: str | None = None
     upazila_id: str | None = None
     category: NewsCategory | None = None
-    min_trust_score: float | None = None
+    min_corroboration: float | None = None
+    local_only: bool = False
     travel_alerts_only: bool = False
     q: str | None = None
     limit: int = 20

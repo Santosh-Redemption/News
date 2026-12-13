@@ -46,7 +46,7 @@ async def sample_developing_event(seeded_db: None):
                 await session.execute(
                     text(
                         "SELECT id FROM outlets WHERE is_active IS TRUE "
-                        "ORDER BY tier ASC, id ASC LIMIT 1"
+                        "ORDER BY scope ASC, id ASC LIMIT 1"
                     )
                 )
             ).scalar_one()
@@ -73,14 +73,14 @@ async def sample_developing_event(seeded_db: None):
                 cluster_count=2,
                 distinct_bst_days=2,
                 unique_original_sources_count=1,
-                source_tier_breakdown={
-                    "tier1_count": 1,
-                    "tier2_count": 0,
-                    "tier3_count": 0,
+                coverage_breakdown={
+                    "international_count": 0,
+                    "national_count": 1,
+                    "local_count": 0,
                     "unique_original_count": 1,
                     "syndicated_duplicate_count": 0,
                 },
-                max_trust_score=Decimal("88.00"),
+                max_corroboration_index=Decimal("88.00"),
                 spotlight_score=Decimal("1100.00"),
                 started_at=day1,
                 last_development_at=day2,
@@ -106,11 +106,11 @@ async def sample_developing_event(seeded_db: None):
                 headline_bn="রুমায় হামলার ঘটনা",
                 summary_en="Attack occurred in Ruma [Prothom Alo].",
                 summary_bn="রুমায় হামলা হয়েছে [প্রথম আলো]।",
-                trust_score=Decimal("84.00"),
-                source_tier_breakdown={
-                    "tier1_count": 1,
-                    "tier2_count": 0,
-                    "tier3_count": 0,
+                corroboration_index=Decimal("84.00"),
+                coverage_breakdown={
+                    "international_count": 0,
+                    "national_count": 1,
+                    "local_count": 0,
                     "unique_original_count": 1,
                     "syndicated_duplicate_count": 0,
                 },
@@ -131,11 +131,11 @@ async def sample_developing_event(seeded_db: None):
                 headline_bn="ঢাকায় আইএসপিআর ব্রিফিং",
                 summary_en="ISPR confirmed ongoing operation [Prothom Alo].",
                 summary_bn="আইএসপিআর চলমান অভিযানের কথা জানিয়েছে [প্রথম আলো]।",
-                trust_score=Decimal("88.00"),
-                source_tier_breakdown={
-                    "tier1_count": 1,
-                    "tier2_count": 0,
-                    "tier3_count": 0,
+                corroboration_index=Decimal("88.00"),
+                coverage_breakdown={
+                    "international_count": 0,
+                    "national_count": 1,
+                    "local_count": 0,
                     "unique_original_count": 1,
                     "syndicated_duplicate_count": 0,
                 },
@@ -331,11 +331,11 @@ async def test_admin_events_auth_fail_closed_and_overrides(
                     headline_bn="ম্যানুয়াল ঘটনা ক্লাস্টার",
                     summary_en="Manual summary.",
                     summary_bn="ম্যানুয়াল সারাংশ।",
-                    trust_score=Decimal("80.00"),
-                    source_tier_breakdown={
-                        "tier1_count": 1,
-                        "tier2_count": 0,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("80.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 1,
+                        "local_count": 0,
                         "unique_original_count": 1,
                         "syndicated_duplicate_count": 0,
                     },

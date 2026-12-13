@@ -112,7 +112,6 @@ async def test_alert_repository_upsert_query_and_expiry() -> None:
                     domain="local.example.com",
                     feed_url="https://local.example.com/feed",
                     feed_type="rss",
-                    tier=3,
                     language="bn",
                 )
                 session.add(outlet)
@@ -130,7 +129,6 @@ async def test_alert_repository_upsert_query_and_expiry() -> None:
                             domain="bad.example.com",
                             feed_url="https://bad.example.com/feed",
                             feed_type="rss",
-                            tier=3,
                             language="bn",
                             scope="regional",
                         )

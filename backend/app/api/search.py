@@ -162,7 +162,7 @@ async def search_news_clusters(
     from_raw: str | None = Query(default=None, alias="from"),
     to_raw: str | None = Query(default=None, alias="to"),
     precision: str | None = Query(default=None),
-    min_trust_score: str | None = Query(default=None),
+    min_corroboration: str | None = Query(default=None),
     travel_alerts_only: str | None = Query(default=None),
     include_claims: str | None = Query(default=None),
     sort: str | None = Query(default=None),
@@ -285,30 +285,34 @@ async def search_news_clusters(
                 "limit", "out_of_range", "Parameter 'limit' must be between 1 and 10."
             )
 
-    min_trust_val: float | None = None
-    if min_trust_score is not None:
-        trust_clean = min_trust_score.strip()
-        if not trust_clean:
+    min_corr_val: float | None = None
+    if min_corroboration is not None:
+        corr_clean = min_corroboration.strip()
+        if not corr_clean:
             raise _invalid_param(
-                "min_trust_score", "blank", "Parameter 'min_trust_score' cannot be blank."
+                "min_corroboration", "blank", "Parameter 'min_corroboration' cannot be blank."
             )
         try:
-            parsed_trust = float(trust_clean)
+            parsed_corr = float(corr_clean)
         except ValueError as exc:
             raise _invalid_param(
-                "min_trust_score", "invalid_format", f"Invalid min_trust_score '{min_trust_score}'."
+                "min_corroboration",
+                "invalid_format",
+                f"Invalid min_corroboration '{min_corroboration}'.",
             ) from exc
-        if not math.isfinite(parsed_trust):
+        if not math.isfinite(parsed_corr):
             raise _invalid_param(
-                "min_trust_score", "invalid_format", f"Invalid min_trust_score '{min_trust_score}'."
+                "min_corroboration",
+                "invalid_format",
+                f"Invalid min_corroboration '{min_corroboration}'.",
             )
-        if parsed_trust < 0.0 or parsed_trust > 100.0:
+        if parsed_corr < 0.0 or parsed_corr > 100.0:
             raise _invalid_param(
-                "min_trust_score",
+                "min_corroboration",
                 "out_of_range",
-                "Parameter 'min_trust_score' must be between 0 and 100.",
+                "Parameter 'min_corroboration' must be between 0 and 100.",
             )
-        min_trust_val = parsed_trust
+        min_corr_val = parsed_corr
 
     inc_mentioned = _parse_bool_param(
         include_mentioned_districts, field="include_mentioned_districts", default=True
@@ -410,7 +414,7 @@ async def search_news_clusters(
         from_date.isoformat(),
         to_date.isoformat(),
         tuple(precisions),
-        min_trust_val,
+        min_corr_val,
         travel_only,
         inc_claims,
         effective_sort,
@@ -443,7 +447,7 @@ async def search_news_clusters(
         upazila_id=upz_id,
         categories=tuple(categories),
         precisions=tuple(precisions),
-        min_trust_score=Decimal(str(min_trust_val)) if min_trust_val is not None else None,
+        min_corroboration=Decimal(str(min_corr_val)) if min_corr_val is not None else None,
         travel_alerts_only=travel_only,
         exclude_national=has_geo_filter,
     )
@@ -520,7 +524,7 @@ async def search_news_clusters(
         from_date=from_date.isoformat(),
         to=to_date.isoformat(),
         precision=precisions,
-        min_trust_score=min_trust_val,
+        min_corroboration=min_corr_val,
         travel_alerts_only=travel_only,
         include_claims=inc_claims,
         sort=effective_sort,

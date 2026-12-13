@@ -629,9 +629,11 @@ async def test_db_quota_bridge_gracefully_handles_missing_session_or_table_error
 
 def _make_two_outlet_articles() -> list[tuple[Any, Any]]:
     now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
-    outlet_a = SimpleNamespace(id="outlet-a", name_en="Prothom Alo", name_bn="প্রথম আলো", tier=1)
+    outlet_a = SimpleNamespace(
+        id="outlet-a", name_en="Prothom Alo", name_bn="প্রথম আলো", scope="national"
+    )
     outlet_b = SimpleNamespace(
-        id="outlet-b", name_en="The Daily Star", name_bn="ডেইলি স্টার", tier=1
+        id="outlet-b", name_en="The Daily Star", name_bn="ডেইলি স্টার", scope="national"
     )
     art_a = SimpleNamespace(
         id=uuid4(),
@@ -796,8 +798,8 @@ async def test_apply_cluster_summary_require_llm_skips_mutation_on_fallback(
         headline_bn="মূল শিরোনাম",
         summary_en="Original summary",
         summary_bn="মূল সারসংক্ষেপ",
-        source_tier_breakdown={},
-        trust_score=0,
+        coverage_breakdown={},
+        corroboration_index=0,
         fact_attributions=[],
         current_revision_no=0,
         event_time=datetime(2026, 12, 9, 12, 0, tzinfo=UTC),

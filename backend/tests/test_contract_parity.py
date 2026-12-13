@@ -192,13 +192,13 @@ async def test_portal_cluster_filters_pagination_and_hybrid_search(
         i["id"] for i in page2["items"]
     )
 
-    # Filter by division + min_trust_score (resilient with or without live clusters)
+    # Filter by division + min_corroboration (resilient with or without live clusters)
     div_items: list[dict] = []
     div_cursor: str | None = None
     for _ in range(10):
         div_params: dict[str, object] = {
             "division_id": "BD30",
-            "min_trust_score": 90,
+            "min_corroboration": 80,
             "limit": 50,
         }
         if div_cursor is not None:
@@ -210,7 +210,7 @@ async def test_portal_cluster_filters_pagination_and_hybrid_search(
         div_cursor = div_page["next_cursor"]
         if div_cursor is None:
             break
-    assert all(i["trust_score"] >= 90 for i in div_items)
+    assert all(i["corroboration_index"] >= 80 for i in div_items)
     assert "c1a7e8f0-4b2d-4c9a-9f1e-000000000001" in [i["id"] for i in div_items]
 
     # Hybrid search: English BM25, Bangla BM25, trigram typo, and outlet/gazetteer
@@ -236,6 +236,125 @@ async def test_portal_cluster_filters_pagination_and_hybrid_search(
         q_date_items = resp_q_date.json()["items"]
         assert q_date_items
         assert q_date_items[0]["id"] == "c1a7e8f0-4b2d-4c9a-9f1e-000000000001"
+
+
+async def test_local_only_cluster_filter_excludes_mixed_and_empty(
+    client: httpx.AsyncClient,
+) -> None:
+    """GET /api/v1/news/clusters?local_only=true returns strict local-only clusters only."""
+    import uuid
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from sqlalchemy import delete
+    from app.db.models import NewsCluster
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    local_only_id = uuid.uuid4()
+    mixed_id = uuid.uuid4()
+    empty_id = uuid.uuid4()
+    created_ids = [local_only_id, mixed_id, empty_id]
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    NewsCluster(
+                        id=local_only_id,
+                        district_id="BD6091",
+                        location_precision="District-wide",
+                        geom="SRID=4326;POINT(91.8687 24.8949)",
+                        category="civic",
+                        content_type="news",
+                        is_travel_alert=False,
+                        event_time=now,
+                        event_time_confidence="high",
+                        published_time=now,
+                        headline_en="Sylhet local drainage cleanup drive",
+                        headline_bn="সিলেটে স্থানীয় ড্রেন পরিষ্কার অভিযান",
+                        summary_en="Two local papers covered the municipal drive.",
+                        summary_bn="দুটি স্থানীয় পত্রিকা খবর প্রকাশ করেছে।",
+                        corroboration_index=Decimal("51.30"),
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 0,
+                            "local_count": 2,
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                    ),
+                    NewsCluster(
+                        id=mixed_id,
+                        district_id="BD6091",
+                        location_precision="District-wide",
+                        geom="SRID=4326;POINT(91.8687 24.8949)",
+                        category="civic",
+                        content_type="news",
+                        is_travel_alert=False,
+                        event_time=now,
+                        event_time_confidence="high",
+                        published_time=now,
+                        headline_en="Mixed national and local Sylhet report",
+                        headline_bn="জাতীয় ও স্থানীয় মিলিত প্রতিবেদন",
+                        summary_en="Both local and national outlets reported.",
+                        summary_bn="উভয় মাধ্যম খবর দিয়েছে।",
+                        corroboration_index=Decimal("57.30"),
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 1,
+                            "local_count": 1,
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                    ),
+                    NewsCluster(
+                        id=empty_id,
+                        district_id="BD6091",
+                        location_precision="District-wide",
+                        geom="SRID=4326;POINT(91.8687 24.8949)",
+                        category="civic",
+                        content_type="news",
+                        is_travel_alert=False,
+                        event_time=now,
+                        event_time_confidence="high",
+                        published_time=now,
+                        headline_en="Empty breakdown cluster",
+                        headline_bn="খালি ব্রেকডাউন ক্লাস্টার",
+                        summary_en="No breakdown counts yet.",
+                        summary_bn="কোনো গণনা নেই।",
+                        corroboration_index=Decimal("0.00"),
+                        coverage_breakdown={},
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                    ),
+                ]
+            )
+
+    try:
+        resp = await client.get(
+            "/api/v1/news/clusters",
+            params={"local_only": "true", "district_id": "BD6091", "limit": 50},
+        )
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        returned_ids = {item["id"] for item in items}
+        assert str(local_only_id) in returned_ids
+        assert str(mixed_id) not in returned_ids
+        assert str(empty_id) not in returned_ids
+        for item in items:
+            cb = item["coverage_breakdown"]
+            assert cb["local_count"] > 0
+            assert cb["national_count"] == 0
+            assert cb["international_count"] == 0
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(created_ids))
+                )
 
 
 async def test_cluster_trace_endpoint(client: httpx.AsyncClient) -> None:

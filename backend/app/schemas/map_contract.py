@@ -20,7 +20,8 @@ LocalizedPrecision = Literal["Exact", "Upazila", "District-wide"]
 LocationPrecision = Literal["Exact", "Upazila", "District-wide", "National"]
 
 EventTimeConfidence = Literal["high", "medium", "fallback"]
-OutletTier = Literal[1, 2, 3]
+OutletScope = Literal["international", "national", "local"]
+AlertPriorityTier = Literal[1, 2, 3]
 LanguageCode = Literal["bn", "en"]
 NewsSearchSort = Literal["relevance", "recent"]
 NewsSearchRetrievalMode = Literal["lexical_hybrid", "dense_hybrid", "lexical_fallback"]
@@ -54,7 +55,7 @@ class NewsPinProperties(BaseModel):
     district_id: str
     upazila_id: str | None = None
     location_precision: LocalizedPrecision
-    trust_score: float
+    corroboration_index: float
     category: NewsCategory
     is_travel_alert: bool
     event_time: str
@@ -106,14 +107,14 @@ class NewsDaySliceFeatureCollection(BaseModel):
     features: list[NewsPinFeature]
 
 
-class SourceTierBreakdown(BaseModel):
-    """Source tier counts and wire-duplicate summary for a cluster."""
+class CoverageBreakdown(BaseModel):
+    """Source scope counts and wire-duplicate summary for a cluster."""
 
     model_config = ConfigDict(extra="forbid")
 
-    tier1_count: int
-    tier2_count: int
-    tier3_count: int
+    international_count: int
+    national_count: int
+    local_count: int
     unique_original_count: int
     syndicated_duplicate_count: int
 
@@ -136,7 +137,7 @@ class ArticleSource(BaseModel):
     outlet_id: str
     outlet_name_en: str
     outlet_name_bn: str
-    tier: OutletTier
+    outlet_scope: OutletScope
     language: LanguageCode
     is_wire_duplicate: bool
     title: str
@@ -174,8 +175,8 @@ class NewsPinDetail(BaseModel):
     headline_bn: str
     summary_en: str
     summary_bn: str
-    trust_score: float
-    source_tier_breakdown: SourceTierBreakdown
+    corroboration_index: float
+    coverage_breakdown: CoverageBreakdown
     fact_attributions: list[FactAttribution]
     sources: list[ArticleSource]
     portal_url: str
@@ -237,7 +238,7 @@ class NewsSearchEcho(BaseModel):
     from_date: str = Field(alias="from")
     to: str
     precision: list[LocationPrecision]
-    min_trust_score: float | None = None
+    min_corroboration: float | None = None
     travel_alerts_only: bool = False
     include_claims: bool = False
     sort: NewsSearchSort = "relevance"
@@ -274,8 +275,8 @@ class NewsSearchItem(BaseModel):
     headline_bn: str
     summary_en: str
     summary_bn: str
-    trust_score: float
-    source_tier_breakdown: SourceTierBreakdown
+    corroboration_index: float
+    coverage_breakdown: CoverageBreakdown
     fact_attributions: list[FactAttribution] | None = None
     sources: list[ArticleSource]
     portal_url: str
@@ -310,11 +311,11 @@ class DevelopingEventStepPreview(BaseModel):
     district_name_en: str | None = None
     district_name_bn: str | None = None
     original_sources_count: int
-    trust_score: float
+    corroboration_index: float
 
 
 class DevelopingEventSummary(BaseModel):
-    """Summary dossier for an active or archived Developing Event (v2.5)."""
+    """Summary dossier for an active or archived Developing Event (v2.6)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -335,8 +336,8 @@ class DevelopingEventSummary(BaseModel):
     cluster_count: int
     distinct_bst_days: int
     unique_original_sources_count: int
-    source_tier_breakdown: SourceTierBreakdown
-    max_trust_score: float
+    coverage_breakdown: CoverageBreakdown
+    max_corroboration_index: float
     spotlight_score: float
     started_at: str
     started_at_epoch: int
