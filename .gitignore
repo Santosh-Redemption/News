@@ -3,7 +3,12 @@
 .env.local
 .env.*.local
 .env.railway
+.env.azure
+*.local.md
+*.dump
+deploy/azure/db/certs/
 !.env.example
+!.env.azure.example
 !.env.railway.example
 
 # Python / uv / pytest / ruff
