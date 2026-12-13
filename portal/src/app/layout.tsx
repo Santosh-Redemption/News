@@ -47,7 +47,7 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "Aparajeyo News Intelligence | অপরাজেয় সংবাদ বিশ্লেষণ",
   description:
-    "Bilingual Bangladesh news intelligence engine with multi-tier trust scoring, claim-level verbatim provenance, and interactive event traceback.",
+    "Bilingual Bangladesh news intelligence engine with equal-weight Corroboration Index, factual outlet scope provenance, and interactive event traceback.",
 };
 
 export default function RootLayout({
