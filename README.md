@@ -284,22 +284,22 @@ Open **`http://localhost:3001/en`** (or **`http://localhost:3001/bn`**) for the 
 
 ---
 
-## Production Deployment (Railway + Vercel + Local Worker)
+## Production Deployment (Azure + Vercel + Local Worker)
 
-The live deployment uses a hybrid topology so heavy ML inference (`BAAI/bge-m3`, `GLiNER`) runs on local hardware while serving stays fast and lightweight in the cloud:
+The live deployment uses a hybrid topology so heavy ML inference (`BAAI/bge-m3`, `GLiNER`) runs on local hardware while serving stays fast and lightweight in Azure `eastasia`:
 
 | Component | Host | Details |
 | :--- | :--- | :--- |
-| **ParadeDB PG 17** | Railway (`paradedb`) | `paradedb/paradedb:0.21.5-pg17` with persistent volume (`PGDATA=/var/lib/postgresql/data/pgdata`), private network (`paradedb.railway.internal:5432`), and TCP Proxy for local worker writes |
-| **FastAPI + SSE API** | Railway (`news-api`) | `https://news-api-production-217c6d84.up.railway.app` — lean [`backend/Dockerfile.api`](./backend/Dockerfile.api) (`--workers 1`, `PORT=8000`) built via [`.github/workflows/publish-api-image.yml`](./.github/workflows/publish-api-image.yml) (`ghcr.io/santosh-redemption/news-api:latest`) |
-| **News Portal** | Vercel (`aparajeyo-news-portal`) | `https://aparajeyo-news-portal.vercel.app` — `portal/` root directory wired via `NEXT_PUBLIC_NEWS_API_URL` and `NEXT_PUBLIC_MAP_BASE_URL=https://aparajeyobangla.live` |
+| **ParadeDB PG 17** | Azure VM `vm-db` (`Standard_B2pts_v2` ARM64, 1 GiB RAM + 1 GiB swap, 64 GiB P6 SSD) | [`deploy/azure/db/docker-compose.yml`](./deploy/azure/db/docker-compose.yml) — `paradedb/paradedb:0.21.5-pg17` with persistent `pgdata` volume, TLS (`ssl=on`, `hostssl ... scram-sha-256`) over private VNet (`10.10.1.4:5432`) and external TCP `5432` for local worker writes |
+| **FastAPI + SSE API** | Azure VM `vm-api` (`Standard_B2ats_v2` x64, 1 GiB RAM + 1 GiB swap, 64 GiB P6 SSD) | `https://api.aparajeyobangla.live` — [`deploy/azure/api/docker-compose.yml`](./deploy/azure/api/docker-compose.yml) running [`backend/Dockerfile.api`](./backend/Dockerfile.api) (`ghcr.io/santosh-redemption/news-api:latest`, `--workers 1`, `PORT=8000`) behind `caddy:2-alpine` auto-HTTPS with unbuffered SSE (`flush_interval -1`) |
+| **News Portal** | Vercel (`aparajeyo-news-portal`) | `https://aparajeyo-news-portal.vercel.app` — `portal/` root directory wired via `NEXT_PUBLIC_NEWS_API_URL=https://api.aparajeyobangla.live` and `NEXT_PUBLIC_MAP_BASE_URL=https://aparajeyobangla.live` |
 | **Interactive Map** | Vercel (`aparajeyo-bangla`) | `https://aparajeyobangla.live` — Contract v2.3 live News & Official Alerts overlays, SSE streams, and bidirectional deep links |
 
-To run the local ingestion/ML worker directly against Railway ParadeDB (create `.env.railway` from [`.env.railway.example`](./.env.railway.example); `.env.railway` is gitignored):
+To run the local ingestion/ML worker directly against Azure ParadeDB (create `.env.azure` from [`.env.azure.example`](./.env.azure.example); `.env.azure` is gitignored):
 
 ```bash
 cd backend
-set -a && source ../.env.railway && set +a
+set -a && source ../.env.azure && set +a
 uv run python -m app.worker
 ```
 
