@@ -20,6 +20,7 @@ from app.api.admin_events import router as admin_events_router
 from app.api.alerts import router as alerts_router
 from app.api.clusters import router as clusters_router
 from app.api.events import router as events_router
+from app.api.filters_meta import router as filters_meta_router
 from app.api.pins import router as pins_router
 from app.api.search import router as search_router
 from app.api.stream import router as stream_router
@@ -122,6 +123,9 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
                         search_cache = getattr(app.state, "search_cache", None)
                         if search_cache is not None:
                             search_cache.clear()
+                        facets_cache = getattr(app.state, "facets_cache", None)
+                        if facets_cache is not None:
+                            facets_cache.clear()
                     app.state.sse_hub.publish(
                         SseOutboxEvent(
                             seq=seq,
@@ -149,6 +153,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.day_slice_cache = TTLCache(maxsize=256, ttl=60)
     app.state.alerts_overlay_cache = TTLCache(maxsize=128, ttl=60)
     app.state.search_cache = TTLCache(maxsize=256, ttl=60)
+    app.state.facets_cache = TTLCache(maxsize=256, ttl=30)
     app.state.developing_events_cache = TTLCache(maxsize=64, ttl=30)
     app.state.sse_hub = SseHub()
     listener_task = asyncio.create_task(_outbox_listener_loop(app))
@@ -237,5 +242,6 @@ app.include_router(alerts_router)
 app.include_router(events_router)
 app.include_router(admin_events_router)
 app.include_router(clusters_router)
+app.include_router(filters_meta_router)
 app.include_router(search_router)
 app.include_router(stream_router)

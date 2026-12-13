@@ -25,6 +25,7 @@ class SearchPreFilter:
     """Pre-filters pushed inside every RRF retriever prior to LIMIT K."""
 
     content_type: str | None = "news"
+    content_types: tuple[str, ...] = ()
     start_dt: datetime | None = None
     end_dt: datetime | None = None
     division_id: str | None = None
@@ -34,8 +35,13 @@ class SearchPreFilter:
     categories: tuple[str, ...] = ()
     precisions: tuple[str, ...] = ()
     min_corroboration: Decimal | None = None
+    min_sources: int | None = None
+    coverage_scope: str | None = None
     local_only: bool = False
     travel_alerts_only: bool = False
+    developing_only: bool = False
+    language: str | None = None
+    outlet_ids: tuple[str, ...] = ()
     exclude_national: bool = False
 
 
@@ -51,7 +57,10 @@ def _build_cluster_where(
     clauses: list[str] = []
     params: dict[str, Any] = {}
 
-    if filters.content_type is not None:
+    if filters.content_types:
+        clauses.append(f"{alias}.content_type = ANY(:f_content_types)")
+        params["f_content_types"] = list(filters.content_types)
+    elif filters.content_type is not None:
         clauses.append(f"{alias}.content_type = :f_content_type")
         params["f_content_type"] = filters.content_type
     if filters.start_dt is not None:
@@ -61,9 +70,16 @@ def _build_cluster_where(
         clauses.append(f"{alias}.event_time < :f_end_dt")
         params["f_end_dt"] = filters.end_dt
     if filters.division_id is not None:
-        clauses.append(
-            f"{alias}.district_id IN (SELECT id FROM districts WHERE division_id = :f_division_id)"
-        )
+        div_subq = "SELECT id FROM districts WHERE division_id = :f_division_id"
+        if filters.include_mentioned_districts:
+            clauses.append(
+                f"({alias}.district_id IN ({div_subq}) "
+                f"OR EXISTS (SELECT 1 FROM districts d_m "
+                f"WHERE d_m.division_id = :f_division_id "
+                f"AND d_m.id = ANY({alias}.mentioned_district_ids)))"
+            )
+        else:
+            clauses.append(f"{alias}.district_id IN ({div_subq})")
         params["f_division_id"] = filters.division_id
     if filters.district_id is not None:
         if filters.include_mentioned_districts:
@@ -88,14 +104,52 @@ def _build_cluster_where(
     if filters.min_corroboration is not None:
         clauses.append(f"{alias}.corroboration_index >= :f_min_corr")
         params["f_min_corr"] = filters.min_corroboration
+    if filters.min_sources is not None:
+        src_json_expr = f"({alias}.coverage_breakdown->>'unique_original_count')::int"
+        clauses.append(f"COALESCE({src_json_expr}, 0) >= :f_min_sources")
+        params["f_min_sources"] = filters.min_sources
+
+    local_only_sql = (
+        f"COALESCE(({alias}.coverage_breakdown->>'local_count')::int, 0) > 0 "
+        f"AND COALESCE(({alias}.coverage_breakdown->>'national_count')::int, 0) = 0 "
+        f"AND COALESCE(({alias}.coverage_breakdown->>'international_count')::int, 0) = 0"
+    )
     if filters.local_only:
-        clauses.append(
-            f"COALESCE(({alias}.coverage_breakdown->>'local_count')::int, 0) > 0 "
-            f"AND COALESCE(({alias}.coverage_breakdown->>'national_count')::int, 0) = 0 "
-            f"AND COALESCE(({alias}.coverage_breakdown->>'international_count')::int, 0) = 0"
-        )
+        clauses.append(local_only_sql)
+    if filters.coverage_scope is not None:
+        if filters.coverage_scope == "international":
+            clauses.append(
+                f"COALESCE(({alias}.coverage_breakdown->>'international_count')::int, 0) > 0"
+            )
+        elif filters.coverage_scope == "national":
+            clauses.append(
+                f"COALESCE(({alias}.coverage_breakdown->>'national_count')::int, 0) > 0"
+            )
+        elif filters.coverage_scope == "local":
+            clauses.append(
+                f"COALESCE(({alias}.coverage_breakdown->>'local_count')::int, 0) > 0"
+            )
+        elif filters.coverage_scope == "local_only" and not filters.local_only:
+            clauses.append(local_only_sql)
+
     if filters.travel_alerts_only:
         clauses.append(f"{alias}.is_travel_alert IS TRUE")
+    if filters.developing_only:
+        clauses.append(f"{alias}.developing_event_id IS NOT NULL")
+    if filters.language is not None:
+        if filters.language == "bilingual":
+            clauses.append(f"{alias}.cluster_languages @> ARRAY['bn','en']::text[]")
+        else:
+            clauses.append(f":f_language = ANY({alias}.cluster_languages)")
+            params["f_language"] = filters.language
+    if filters.outlet_ids:
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM news_articles na_f "
+            f"WHERE na_f.cluster_id = {alias}.id "
+            f"AND na_f.is_wire_duplicate IS FALSE "
+            f"AND na_f.outlet_id = ANY(:f_outlet_ids))"
+        )
+        params["f_outlet_ids"] = list(filters.outlet_ids)
 
     return " AND ".join(clauses), params
 

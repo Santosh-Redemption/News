@@ -3,25 +3,30 @@
 import base64
 import binascii
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
-from typing import Any, get_args
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import Integer, and_, cast, func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import (
-    BST,
     ApiException,
     build_etag_json_response,
     cluster_detail_select,
     hydrate_pin_details,
-    parse_bst_date,
     parse_uuid,
     to_bst_iso,
     today_bst,
+)
+from app.api.filter_query import (
+    build_sqlalchemy_conditions,
+    coverage_count_expr,
+    parse_cluster_filters,
+    resolve_date_bounds,
+    to_search_pre_filter,
 )
 from app.api.search_engine import SearchPreFilter, compute_rrf_scores
 from app.db.models import (
@@ -36,8 +41,6 @@ from app.db.repositories import list_cluster_revisions, resolve_merged_cluster_i
 from app.db.session import get_db
 from app.schemas.map_contract import (
     CoverageBreakdown,
-    LocationPrecision,
-    NewsCategory,
     NewsClusterListResponse,
 )
 from app.schemas.portal_api import (
@@ -51,10 +54,6 @@ from app.schemas.portal_api import (
 )
 
 router = APIRouter(prefix="/api/v1/news/clusters", tags=["clusters"])
-
-_VALID_PRECISIONS = set(get_args(LocationPrecision))
-_VALID_CATEGORIES = set(get_args(NewsCategory))
-_VALID_CONTENT_TYPES = {"news", "opinion", "editorial", "feature", "analysis"}
 
 
 def _encode_cursor(payload: dict[str, Any]) -> str:
@@ -94,165 +93,26 @@ async def _compute_rrf_scores(
     )
 
 
-@router.get("")
-async def list_news_clusters(
-    request: Request,
-    precision: str | None = Query(default=None),
-    date: str | None = Query(default=None),
-    division_id: str | None = Query(default=None),
-    district_id: str | None = Query(default=None),
-    upazila_id: str | None = Query(default=None),
-    category: str | None = Query(default=None),
-    content_type: str | None = Query(default=None),
-    min_corroboration: float | None = Query(default=None, ge=0.0, le=100.0),
-    local_only: bool = Query(default=False),
-    travel_alerts_only: bool = Query(default=False),
-    q: str | None = Query(default=None),
-    limit: int = Query(default=20, ge=1, le=50),
-    cursor: str | None = Query(default=None),
-    session: AsyncSession = Depends(get_db),
-) -> Response:
-    """List National or filtered Portal clusters with keyset pagination and hybrid RRF search."""
-    if precision is not None and precision not in _VALID_PRECISIONS:
-        raise ApiException(
-            status_code=400,
-            code="INVALID_PARAMETER",
-            message=f"Invalid precision '{precision}'.",
-        )
-    if category is not None and category not in _VALID_CATEGORIES:
-        raise ApiException(
-            status_code=400,
-            code="INVALID_PARAMETER",
-            message=f"Invalid category '{category}'.",
-        )
-    if content_type is not None and content_type not in _VALID_CONTENT_TYPES:
-        raise ApiException(
-            status_code=400,
-            code="INVALID_PARAMETER",
-            message=f"Invalid content_type '{content_type}'.",
-        )
+def _cluster_sources_count(cluster: NewsCluster) -> int:
+    breakdown = cluster.coverage_breakdown or {}
+    return int(breakdown.get("unique_original_count") or 0)
 
-    parsed_date = parse_bst_date(date, default_today=False)
-    today = today_bst()
-    if precision == "National" and parsed_date is None:
-        filter_date = today
-        response_date = today.isoformat()
-    elif parsed_date is not None:
-        filter_date = parsed_date
-        response_date = parsed_date.isoformat()
-    else:
-        filter_date = None
-        response_date = today.isoformat()
 
-    conditions: list[Any] = []
-    if precision is not None:
-        conditions.append(NewsCluster.location_precision == precision)
-    if filter_date is not None:
-        day_start = datetime(
-            filter_date.year, filter_date.month, filter_date.day, 0, 0, 0, tzinfo=BST
-        )
-        day_end = day_start + timedelta(days=1)
-        conditions.append(NewsCluster.event_time >= day_start)
-        conditions.append(NewsCluster.event_time < day_end)
-    if division_id is not None and division_id.strip():
-        conditions.append(District.division_id == division_id.strip())
-    if district_id is not None and district_id.strip():
-        conditions.append(NewsCluster.district_id == district_id.strip())
-    if upazila_id is not None and upazila_id.strip():
-        conditions.append(NewsCluster.upazila_id == upazila_id.strip())
-    if category is not None:
-        conditions.append(NewsCluster.category == category)
-    if content_type is not None:
-        conditions.append(NewsCluster.content_type == content_type)
-    elif precision == "National":
-        # Contract v2.1 §2: Map National News Banner emits factual news events only.
-        conditions.append(NewsCluster.content_type == "news")
-    if min_corroboration is not None:
-        conditions.append(
-            NewsCluster.corroboration_index >= Decimal(str(min_corroboration))
-        )
-    if local_only:
-        conditions.append(
-            func.coalesce(
-                cast(NewsCluster.coverage_breakdown["local_count"].astext, Integer), 0
-            )
-            > 0
-        )
-        conditions.append(
-            func.coalesce(
-                cast(NewsCluster.coverage_breakdown["national_count"].astext, Integer), 0
-            )
-            == 0
-        )
-        conditions.append(
-            func.coalesce(
-                cast(
-                    NewsCluster.coverage_breakdown["international_count"].astext, Integer
-                ),
-                0,
-            )
-            == 0
-        )
-    if travel_alerts_only:
-        conditions.append(NewsCluster.is_travel_alert.is_(True))
-
-    query_text = q.strip() if q and q.strip() else None
-
-    if query_text is not None:
-        day_start_dt = (
-            datetime(
-                filter_date.year, filter_date.month, filter_date.day, 0, 0, 0, tzinfo=BST
-            )
-            if filter_date is not None
-            else None
-        )
-        day_end_dt = (day_start_dt + timedelta(days=1)) if day_start_dt is not None else None
-        effective_content_type = (
-            content_type
-            if content_type is not None
-            else ("news" if precision == "National" else None)
-        )
-        pre_filter = SearchPreFilter(
-            content_type=effective_content_type,
-            start_dt=day_start_dt,
-            end_dt=day_end_dt,
-            division_id=division_id.strip() if division_id and division_id.strip() else None,
-            district_id=district_id.strip() if district_id and district_id.strip() else None,
-            include_mentioned_districts=False,
-            upazila_id=upazila_id.strip() if upazila_id and upazila_id.strip() else None,
-            categories=(category,) if category is not None else (),
-            precisions=(precision,) if precision is not None else (),
-            min_corroboration=(
-                Decimal(str(min_corroboration))
-                if min_corroboration is not None
-                else None
-            ),
-            local_only=bool(local_only),
-            travel_alerts_only=bool(travel_alerts_only),
-            exclude_national=False,
-        )
-        rrf_scores = await _compute_rrf_scores(session, query_text, filters=pre_filter)
-        if not rrf_scores:
-            payload = NewsClusterListResponse(
-                date=response_date,
-                timezone="Asia/Dhaka",
-                total_count=0,
-                next_cursor=None,
-                items=[],
-            )
-            return build_etag_json_response(payload, request)
-
-        conditions.append(NewsCluster.id.in_(list(rrf_scores.keys())))
-        stmt = cluster_detail_select().where(*conditions)
-        matched_rows = list((await session.execute(stmt)).all())
-
+def _paginate_rrf_rows(
+    matched_rows: list[Any],
+    rrf_scores: dict[UUID, float],
+    *,
+    sort_mode: str,
+    cursor: str | None,
+    limit: int,
+) -> tuple[list[Any], int, str | None]:
+    """Sort RRF-matched cluster rows in the requested mode and apply keyset pagination."""
+    if sort_mode == "relevance":
         scored_rows = [
-            (round(rrf_scores[row[0].id], 12), row)
-            for row in matched_rows
+            (round(rrf_scores[row[0].id], 12), row) for row in matched_rows
         ]
         scored_rows.sort(key=lambda item: (-item[0], str(item[1][0].id)))
         total_count = len(scored_rows)
-
         if cursor is not None:
             cur = _decode_cursor(cursor, "rrf")
             try:
@@ -269,7 +129,6 @@ async def list_news_clusters(
                 for sc, r in scored_rows
                 if (sc < cur_score) or (sc == cur_score and str(r[0].id) > cur_id)
             ]
-
         has_more = len(scored_rows) > limit
         page_scored = scored_rows[:limit]
         next_cursor = (
@@ -283,96 +142,333 @@ async def list_news_clusters(
             if has_more and page_scored
             else None
         )
-        items = await hydrate_pin_details(session, [r for _, r in page_scored])
-    else:
-        count_stmt = (
-            select(func.count(NewsCluster.id))
-            .select_from(NewsCluster)
-            .outerjoin(District, NewsCluster.district_id == District.id)
-            .where(*conditions)
+        return [r for _, r in page_scored], total_count, next_cursor
+
+    cursor_mode = f"rrf_{sort_mode}"
+    if sort_mode == "oldest":
+        ordered = sorted(matched_rows, key=lambda r: (r[0].event_time, r[0].id))
+    elif sort_mode == "newest":
+        ordered = sorted(
+            matched_rows, key=lambda r: (r[0].event_time, r[0].id), reverse=True
         )
-        total_count = int((await session.execute(count_stmt)).scalar_one())
+    elif sort_mode == "corroboration":
+        ordered = sorted(
+            matched_rows,
+            key=lambda r: (r[0].corroboration_index, r[0].event_time, r[0].id),
+            reverse=True,
+        )
+    else:  # "sources"
+        ordered = sorted(
+            matched_rows,
+            key=lambda r: (
+                _cluster_sources_count(r[0]),
+                r[0].corroboration_index,
+                r[0].event_time,
+                r[0].id,
+            ),
+            reverse=True,
+        )
 
-        sort_asc = precision == "National" and parsed_date is not None and not local_only
-        cursor_mode = "local_corr" if local_only else ("asc" if sort_asc else "desc")
+    total_count = len(ordered)
+    if cursor is not None:
+        cur = _decode_cursor(cursor, cursor_mode)
+        try:
+            cur_ts = datetime.fromisoformat(str(cur["ts"]))
+            cur_uuid = UUID(str(cur["id"]))
+            cur_corr = (
+                Decimal(str(cur["corr"]))
+                if sort_mode in ("corroboration", "sources")
+                else None
+            )
+            cur_sources = int(cur["sources"]) if sort_mode == "sources" else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ApiException(
+                status_code=400,
+                code="INVALID_CURSOR",
+                message="Invalid pagination cursor.",
+            ) from exc
 
-        stmt = cluster_detail_select().where(*conditions)
-        if cursor is not None:
-            cur = _decode_cursor(cursor, cursor_mode)
-            try:
-                cur_ts = datetime.fromisoformat(str(cur["ts"]))
-                cur_uuid = UUID(str(cur["id"]))
-                cur_corr = (
-                    Decimal(str(cur["corr"])) if cursor_mode == "local_corr" else None
+        if sort_mode == "oldest":
+            ordered = [
+                r for r in ordered if (r[0].event_time, r[0].id) > (cur_ts, cur_uuid)
+            ]
+        elif sort_mode == "newest":
+            ordered = [
+                r for r in ordered if (r[0].event_time, r[0].id) < (cur_ts, cur_uuid)
+            ]
+        elif sort_mode == "corroboration":
+            assert cur_corr is not None
+            ordered = [
+                r
+                for r in ordered
+                if (r[0].corroboration_index, r[0].event_time, r[0].id)
+                < (cur_corr, cur_ts, cur_uuid)
+            ]
+        else:
+            assert cur_sources is not None and cur_corr is not None
+            ordered = [
+                r
+                for r in ordered
+                if (
+                    _cluster_sources_count(r[0]),
+                    r[0].corroboration_index,
+                    r[0].event_time,
+                    r[0].id,
                 )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ApiException(
-                    status_code=400,
-                    code="INVALID_CURSOR",
-                    message="Invalid pagination cursor.",
-                ) from exc
-            if cursor_mode == "local_corr":
-                assert cur_corr is not None
-                stmt = stmt.where(
-                    or_(
-                        NewsCluster.corroboration_index < cur_corr,
-                        and_(
-                            NewsCluster.corroboration_index == cur_corr,
-                            or_(
-                                NewsCluster.event_time < cur_ts,
-                                and_(
-                                    NewsCluster.event_time == cur_ts,
-                                    NewsCluster.id < cur_uuid,
+                < (cur_sources, cur_corr, cur_ts, cur_uuid)
+            ]
+
+    has_more = len(ordered) > limit
+    page_rows = ordered[:limit]
+    if has_more and page_rows:
+        last_cluster: NewsCluster = page_rows[-1][0]
+        payload: dict[str, Any] = {
+            "mode": cursor_mode,
+            "ts": last_cluster.event_time.isoformat(),
+            "id": str(last_cluster.id),
+        }
+        if sort_mode in ("corroboration", "sources"):
+            payload["corr"] = str(last_cluster.corroboration_index)
+        if sort_mode == "sources":
+            payload["sources"] = _cluster_sources_count(last_cluster)
+        next_cursor: str | None = _encode_cursor(payload)
+    else:
+        next_cursor = None
+    return page_rows, total_count, next_cursor
+
+
+def _apply_sql_sort_and_cursor(
+    stmt: Any,
+    *,
+    cursor_mode: str,
+    cursor: str | None,
+) -> Any:
+    """Apply keyset cursor WHERE filter and ORDER BY for non-search SQL queries."""
+    sources_expr = coverage_count_expr("unique_original_count")
+
+    if cursor is not None:
+        cur = _decode_cursor(cursor, cursor_mode)
+        try:
+            cur_ts = datetime.fromisoformat(str(cur["ts"]))
+            cur_uuid = UUID(str(cur["id"]))
+            cur_corr = (
+                Decimal(str(cur["corr"]))
+                if cursor_mode in ("local_corr", "sources")
+                else None
+            )
+            cur_sources = int(cur["sources"]) if cursor_mode == "sources" else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ApiException(
+                status_code=400,
+                code="INVALID_CURSOR",
+                message="Invalid pagination cursor.",
+            ) from exc
+
+        if cursor_mode == "sources":
+            assert cur_sources is not None and cur_corr is not None
+            stmt = stmt.where(
+                or_(
+                    sources_expr < cur_sources,
+                    and_(
+                        sources_expr == cur_sources,
+                        or_(
+                            NewsCluster.corroboration_index < cur_corr,
+                            and_(
+                                NewsCluster.corroboration_index == cur_corr,
+                                or_(
+                                    NewsCluster.event_time < cur_ts,
+                                    and_(
+                                        NewsCluster.event_time == cur_ts,
+                                        NewsCluster.id < cur_uuid,
+                                    ),
                                 ),
                             ),
                         ),
-                    )
+                    ),
                 )
-            elif sort_asc:
-                stmt = stmt.where(
-                    or_(
-                        NewsCluster.event_time > cur_ts,
-                        and_(NewsCluster.event_time == cur_ts, NewsCluster.id > cur_uuid),
-                    )
-                )
-            else:
-                stmt = stmt.where(
-                    or_(
-                        NewsCluster.event_time < cur_ts,
-                        and_(NewsCluster.event_time == cur_ts, NewsCluster.id < cur_uuid),
-                    )
-                )
-
-        if cursor_mode == "local_corr":
-            stmt = stmt.order_by(
-                NewsCluster.corroboration_index.desc(),
-                NewsCluster.event_time.desc(),
-                NewsCluster.id.desc(),
             )
-        elif sort_asc:
-            stmt = stmt.order_by(NewsCluster.event_time.asc(), NewsCluster.id.asc())
-        else:
-            stmt = stmt.order_by(NewsCluster.event_time.desc(), NewsCluster.id.desc())
+        elif cursor_mode == "local_corr":
+            assert cur_corr is not None
+            stmt = stmt.where(
+                or_(
+                    NewsCluster.corroboration_index < cur_corr,
+                    and_(
+                        NewsCluster.corroboration_index == cur_corr,
+                        or_(
+                            NewsCluster.event_time < cur_ts,
+                            and_(
+                                NewsCluster.event_time == cur_ts,
+                                NewsCluster.id < cur_uuid,
+                            ),
+                        ),
+                    ),
+                )
+            )
+        elif cursor_mode == "asc":
+            stmt = stmt.where(
+                or_(
+                    NewsCluster.event_time > cur_ts,
+                    and_(NewsCluster.event_time == cur_ts, NewsCluster.id > cur_uuid),
+                )
+            )
+        else:  # "desc"
+            stmt = stmt.where(
+                or_(
+                    NewsCluster.event_time < cur_ts,
+                    and_(NewsCluster.event_time == cur_ts, NewsCluster.id < cur_uuid),
+                )
+            )
 
+    if cursor_mode == "sources":
+        return stmt.order_by(
+            sources_expr.desc(),
+            NewsCluster.corroboration_index.desc(),
+            NewsCluster.event_time.desc(),
+            NewsCluster.id.desc(),
+        )
+    if cursor_mode == "local_corr":
+        return stmt.order_by(
+            NewsCluster.corroboration_index.desc(),
+            NewsCluster.event_time.desc(),
+            NewsCluster.id.desc(),
+        )
+    if cursor_mode == "asc":
+        return stmt.order_by(NewsCluster.event_time.asc(), NewsCluster.id.asc())
+    return stmt.order_by(NewsCluster.event_time.desc(), NewsCluster.id.desc())
+
+
+@router.get("")
+async def list_news_clusters(
+    request: Request,
+    precision: str | None = Query(default=None),
+    date: str | None = Query(default=None),
+    from_raw: str | None = Query(default=None, alias="from"),
+    to_raw: str | None = Query(default=None, alias="to"),
+    all_dates: bool = Query(default=False),
+    division_id: str | None = Query(default=None),
+    district_id: str | None = Query(default=None),
+    upazila_id: str | None = Query(default=None),
+    include_mentioned_districts: bool = Query(default=False),
+    exclude_national: bool = Query(default=False),
+    category: str | None = Query(default=None),
+    content_type: str | None = Query(default=None),
+    min_corroboration: float | None = Query(default=None, ge=0.0, le=100.0),
+    min_sources: int | None = Query(default=None, ge=1, le=100),
+    coverage_scope: str | None = Query(default=None),
+    local_only: bool = Query(default=False),
+    travel_alerts_only: bool = Query(default=False),
+    developing_only: bool = Query(default=False),
+    language: str | None = Query(default=None),
+    outlet_id: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    sort: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+    cursor: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+    """List National or filtered Portal clusters with keyset pagination and hybrid RRF search."""
+    parsed = parse_cluster_filters(
+        precision=precision,
+        category=category,
+        content_type=content_type,
+        date_raw=date,
+        from_raw=from_raw,
+        to_raw=to_raw,
+        all_dates=all_dates,
+        division_id=division_id,
+        district_id=district_id,
+        upazila_id=upazila_id,
+        include_mentioned_districts=include_mentioned_districts,
+        exclude_national=exclude_national,
+        min_corroboration=min_corroboration,
+        min_sources=min_sources,
+        coverage_scope=coverage_scope,
+        local_only=local_only,
+        travel_alerts_only=travel_alerts_only,
+        developing_only=developing_only,
+        language=language,
+        outlet_id=outlet_id,
+        q=q,
+        sort=sort,
+    )
+    today = today_bst()
+    start_dt, end_dt, response_date = resolve_date_bounds(parsed, today=today)
+    conditions = build_sqlalchemy_conditions(parsed, start_dt=start_dt, end_dt=end_dt)
+
+    if parsed.q is not None:
+        pre_filter = to_search_pre_filter(parsed, start_dt=start_dt, end_dt=end_dt)
+        rrf_scores = await _compute_rrf_scores(session, parsed.q, filters=pre_filter)
+        if not rrf_scores:
+            payload = NewsClusterListResponse(
+                date=response_date,
+                timezone="Asia/Dhaka",
+                total_count=0,
+                next_cursor=None,
+                items=[],
+            )
+            return build_etag_json_response(payload, request)
+
+        conditions.append(NewsCluster.id.in_(list(rrf_scores.keys())))
+        stmt = cluster_detail_select().where(*conditions)
+        matched_rows = list((await session.execute(stmt)).all())
+        effective_sort = parsed.sort or "relevance"
+        page_rows, total_count, next_cursor = _paginate_rrf_rows(
+            matched_rows,
+            rrf_scores,
+            sort_mode=effective_sort,
+            cursor=cursor,
+            limit=limit,
+        )
+        items = await hydrate_pin_details(session, page_rows)
+    else:
+        count_stmt = select(func.count(NewsCluster.id)).where(*conditions)
+        total_count = int((await session.execute(count_stmt)).scalar_one())
+
+        effective_local_only = (
+            parsed.local_only or parsed.coverage_scope == "local_only"
+        )
+        if parsed.sort is None:
+            if effective_local_only:
+                effective_sort = "corroboration"
+            elif parsed.precisions == ("National",) and parsed.date is not None:
+                effective_sort = "oldest"
+            else:
+                effective_sort = "newest"
+        elif parsed.sort == "relevance":
+            effective_sort = "newest"
+        else:
+            effective_sort = parsed.sort
+
+        mode_map = {
+            "newest": "desc",
+            "oldest": "asc",
+            "corroboration": "local_corr",
+            "sources": "sources",
+        }
+        cursor_mode = mode_map[effective_sort]
+
+        stmt = _apply_sql_sort_and_cursor(
+            cluster_detail_select().where(*conditions),
+            cursor_mode=cursor_mode,
+            cursor=cursor,
+        )
         rows = list((await session.execute(stmt.limit(limit + 1))).all())
         has_more = len(rows) > limit
         page_rows = rows[:limit]
-        next_cursor = (
-            _encode_cursor(
-                {
-                    "mode": cursor_mode,
-                    **(
-                        {"corr": str(page_rows[-1][0].corroboration_index)}
-                        if cursor_mode == "local_corr"
-                        else {}
-                    ),
-                    "ts": page_rows[-1][0].event_time.isoformat(),
-                    "id": str(page_rows[-1][0].id),
-                }
-            )
-            if has_more and page_rows
-            else None
-        )
+        if has_more and page_rows:
+            last_cluster: NewsCluster = page_rows[-1][0]
+            cursor_payload: dict[str, Any] = {
+                "mode": cursor_mode,
+                "ts": last_cluster.event_time.isoformat(),
+                "id": str(last_cluster.id),
+            }
+            if cursor_mode in ("local_corr", "sources"):
+                cursor_payload["corr"] = str(last_cluster.corroboration_index)
+            if cursor_mode == "sources":
+                cursor_payload["sources"] = _cluster_sources_count(last_cluster)
+            next_cursor = _encode_cursor(cursor_payload)
+        else:
+            next_cursor = None
         items = await hydrate_pin_details(session, page_rows)
 
     payload = NewsClusterListResponse(
