@@ -325,7 +325,6 @@ class _WireEntry:
 
     minhash: MinHash
     published_time: datetime
-    tier: int
     outlet_id: str | None
     title_clean_norm: str
     body_quality: str
@@ -360,7 +359,6 @@ class WireDedupIndex:
         article_id: UUID,
         minhash_sig: bytes,
         published_time: datetime,
-        tier: int,
         outlet_id: str | None = None,
         title_clean_norm: str = "",
         body_quality: str = "full",
@@ -379,7 +377,6 @@ class WireDedupIndex:
         self._entries[article_id] = _WireEntry(
             minhash=cand_mh,
             published_time=published_time,
-            tier=int(tier),
             outlet_id=outlet_id,
             title_clean_norm=title_clean_norm,
             body_quality=body_quality or "full",
@@ -398,25 +395,23 @@ class WireDedupIndex:
                 NewsArticle.id,
                 NewsArticle.minhash_sig,
                 NewsArticle.published_time,
-                Outlet.tier,
                 NewsArticle.outlet_id,
                 NewsArticle.title_clean_norm,
                 NewsArticle.title_norm,
                 NewsArticle.body_quality,
                 NewsArticle.body_norm,
             )
-            .join(Outlet, NewsArticle.outlet_id == Outlet.id)
             .where(
                 NewsArticle.is_wire_duplicate.is_(False),
                 NewsArticle.published_time >= cutoff,
             )
-            .order_by(NewsArticle.published_time.asc(), Outlet.tier.asc())
+            .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
         )
         rows = (await session.execute(stmt)).all()
         loaded = 0
         for row in rows:
-            if len(row) == 4:
-                cand_id, cand_sig, cand_pub, cand_tier = row
+            if len(row) == 3:
+                cand_id, cand_sig, cand_pub = row
                 cand_outlet: str | None = None
                 cand_title_clean = ""
                 cand_quality = "full"
@@ -426,13 +421,12 @@ class WireDedupIndex:
                     cand_id,
                     cand_sig,
                     cand_pub,
-                    cand_tier,
                     cand_outlet,
                     title_clean_norm,
                     title_norm,
                     cand_quality,
                     cand_body,
-                ) = row[:9]
+                ) = row[:8]
                 cand_title_clean = (
                     title_clean_norm
                     or clean_headline_for_matching(title_norm or "")
@@ -443,7 +437,6 @@ class WireDedupIndex:
                     cand_id,
                     cand_sig,
                     cand_pub,
-                    int(cand_tier),
                     outlet_id=cand_outlet,
                     title_clean_norm=cand_title_clean,
                     body_quality=cand_quality or "full",
@@ -459,7 +452,7 @@ class WireDedupIndex:
 
         target_mh = minhash_from_bytes(article.minhash_sig)
         cutoff = article.published_time - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
-        best_match: tuple[datetime, int, float, UUID] | None = None
+        best_match: tuple[datetime, float, UUID] | None = None
 
         # 1. MinHash LSH candidate check with outlet-aware thresholds.
         for cand_id in self._lsh.query(target_mh):
@@ -476,7 +469,7 @@ class WireDedupIndex:
             )
             min_sim = self.same_outlet_threshold if is_same_outlet else self.threshold
             if sim >= min_sim:
-                candidate_key = (entry.published_time, entry.tier, -sim, cand_id)
+                candidate_key = (entry.published_time, -sim, cand_id)
                 if best_match is None or candidate_key < best_match:
                     best_match = candidate_key
 
@@ -523,14 +516,13 @@ class WireDedupIndex:
                 if containment is not None:
                     candidate_key = (
                         entry.published_time,
-                        entry.tier,
                         -containment,
                         cand_id,
                     )
                     if best_match is None or candidate_key < best_match:
                         best_match = candidate_key
 
-        return best_match[3] if best_match is not None else None
+        return best_match[2] if best_match is not None else None
 
 
 async def check_wire_duplicate(
@@ -549,20 +541,18 @@ async def check_wire_duplicate(
             NewsArticle.id,
             NewsArticle.minhash_sig,
             NewsArticle.published_time,
-            Outlet.tier,
             NewsArticle.outlet_id,
             NewsArticle.title_clean_norm,
             NewsArticle.title_norm,
             NewsArticle.body_quality,
             NewsArticle.body_norm,
         )
-        .join(Outlet, NewsArticle.outlet_id == Outlet.id)
         .where(
             NewsArticle.is_wire_duplicate.is_(False),
             NewsArticle.published_time >= cutoff,
             NewsArticle.id != article.id,
         )
-        .order_by(NewsArticle.published_time.asc(), Outlet.tier.asc())
+        .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
     )
     rows = (await session.execute(stmt)).all()
     if not rows or not article.minhash_sig:
@@ -578,11 +568,11 @@ async def check_wire_duplicate(
     art_4g = _word_4grams(art_body_words)
     art_quality = getattr(article, "body_quality", "full") or "full"
 
-    best_match: tuple[datetime, int, float, UUID] | None = None
+    best_match: tuple[datetime, float, UUID] | None = None
 
     for row in rows:
-        if len(row) == 4:
-            cand_id, cand_sig, cand_pub, cand_tier = row
+        if len(row) == 3:
+            cand_id, cand_sig, cand_pub = row
             cand_outlet: str | None = None
             cand_title_clean = ""
             cand_quality = "full"
@@ -592,13 +582,12 @@ async def check_wire_duplicate(
                 cand_id,
                 cand_sig,
                 cand_pub,
-                cand_tier,
                 cand_outlet,
                 title_clean_norm,
                 title_norm,
                 cand_quality,
                 cand_body,
-            ) = row[:9]
+            ) = row[:8]
             cand_title_clean = (
                 title_clean_norm
                 or clean_headline_for_matching(title_norm or "")
@@ -636,11 +625,11 @@ async def check_wire_duplicate(
             )
 
         if score is not None:
-            candidate_key = (cand_pub, int(cand_tier), -score, cand_id)
+            candidate_key = (cand_pub, -score, cand_id)
             if best_match is None or candidate_key < best_match:
                 best_match = candidate_key
 
-    return best_match[3] if best_match is not None else None
+    return best_match[2] if best_match is not None else None
 
 
 def _cluster_representative_text(

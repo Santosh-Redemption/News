@@ -511,7 +511,6 @@ async def _recompute_cluster_consensus(
                 art_cls.category,
                 art_cls.subcategory,
                 art_cls.content_type,
-                int(outlet.tier),
                 float(art_cls.confidence),
             )
         )
@@ -646,7 +645,6 @@ async def _process_single_article(
     skip_dup_check: bool = False,
     lsh_index: WireDedupIndex | None = None,
     ner: LocationNerProtocol | None = None,
-    outlet_tier: int | None = None,
     outlet: Outlet | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
     verifier: ClusterPairVerifierProtocol | None = None,
@@ -801,8 +799,8 @@ async def _process_single_article(
             headline_bn=article.title,
             summary_en="",
             summary_bn="",
-            trust_score=Decimal("0.0"),
-            source_tier_breakdown={},
+            corroboration_index=Decimal("0.0"),
+            coverage_breakdown={},
             fact_attributions=[],
             centroid_embedding=None,
             title_centroid_embedding=None,
@@ -825,14 +823,10 @@ async def _process_single_article(
             allow_llm=allow_llm_summary,
         )
         if lsh_index is not None:
-            tier_val = outlet_tier
-            if tier_val is None:
-                tier_val = int(outlet_obj.tier) if outlet_obj is not None else 2
             lsh_index.add_article(
                 article.id,
                 article.minhash_sig,
                 article.published_time,
-                tier_val,
                 outlet_id=article.outlet_id,
                 title_clean_norm=title_clean,
                 body_quality=article.body_quality,
@@ -1000,14 +994,10 @@ async def _process_single_article(
             return
 
     if lsh_index is not None:
-        tier_val = outlet_tier
-        if tier_val is None:
-            tier_val = int(outlet_obj.tier) if outlet_obj is not None else 2
         lsh_index.add_article(
             article.id,
             article.minhash_sig,
             article.published_time,
-            tier_val,
             outlet_id=article.outlet_id,
             title_clean_norm=title_clean,
             body_quality=article.body_quality,
@@ -1168,8 +1158,8 @@ async def _process_single_article(
         headline_bn=article.title,
         summary_en="",
         summary_bn="",
-        trust_score=Decimal("0.0"),
-        source_tier_breakdown={},
+        corroboration_index=Decimal("0.0"),
+        coverage_breakdown={},
         fact_attributions=[],
         centroid_embedding=vec,
         title_centroid_embedding=title_vec,
@@ -2065,14 +2055,12 @@ async def run_pipeline_once(
             .where(NewsArticle.pipeline_status.in_(("ingested", "embedded")))
             .order_by(
                 NewsArticle.published_time.asc(),
-                Outlet.tier.asc(),
                 NewsArticle.id.asc(),
             )
         )
         pending_rows = list((await session.execute(pending_stmt)).all())
         pending_ids = [art.id for art, _ in pending_rows]
         outlet_by_id = {art.id: outlet for art, outlet in pending_rows}
-        tier_by_id = {art.id: int(outlet.tier) for art, outlet in pending_rows}
 
         # §6: Build one outlet-aware MinHashLSH index over the prior 48h and run wire-dedup +
         # classification BEFORE dual-vector batch encoding so wire dups & non-news skip ML.
@@ -2095,26 +2083,23 @@ async def run_pipeline_once(
                     NewsArticle.id,
                     NewsArticle.minhash_sig,
                     NewsArticle.published_time,
-                    Outlet.tier,
                     NewsArticle.outlet_id,
                     NewsArticle.title_clean_norm,
                     NewsArticle.title_norm,
                     NewsArticle.body_quality,
                     NewsArticle.body_norm,
                 )
-                .join(Outlet, NewsArticle.outlet_id == Outlet.id)
                 .where(
                     NewsArticle.is_wire_duplicate.is_(False),
                     NewsArticle.pipeline_status == "completed",
                     NewsArticle.published_time >= cutoff,
                 )
-                .order_by(NewsArticle.published_time.asc(), Outlet.tier.asc())
+                .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
             )
             for (
                 cand_id,
                 cand_sig,
                 cand_pub,
-                cand_tier,
                 cand_outlet_id,
                 cand_title_clean,
                 cand_title_norm,
@@ -2132,7 +2117,6 @@ async def run_pipeline_once(
                     cand_id,
                     cand_sig,
                     cand_pub,
-                    int(cand_tier),
                     outlet_id=cand_outlet_id,
                     title_clean_norm=resolved_cand_title,
                     body_quality=cand_body_quality or "full",
@@ -2178,7 +2162,6 @@ async def run_pipeline_once(
                         art.id,
                         art.minhash_sig,
                         art.published_time,
-                        int(outlet.tier),
                         outlet_id=art.outlet_id,
                         title_clean_norm=title_clean,
                         body_quality=art.body_quality,
@@ -2292,7 +2275,6 @@ async def run_pipeline_once(
                         skip_dup_check=True,
                         lsh_index=lsh_index,
                         ner=active_ner,
-                        outlet_tier=tier_by_id.get(article_id),
                         outlet=outlet_by_id.get(article_id),
                         emb_classifier=active_emb_cls,
                         verifier=active_verifier,

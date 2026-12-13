@@ -43,7 +43,7 @@ def _make_outlet(
     feed_type: str = "rss",
     feed_url: str = "https://example.com/rss.xml",
     language: str = "en",
-    tier: int = 1,
+    scope: str = "national",
 ) -> Outlet:
     return Outlet(
         id=outlet_id,
@@ -52,8 +52,8 @@ def _make_outlet(
         domain="example.com",
         feed_url=feed_url,
         feed_type=feed_type,
-        tier=tier,
         language=language,
+        scope=scope,
         poll_interval_minutes=15,
         rate_limit_rpm=600,
         consecutive_failures=0,
@@ -523,33 +523,33 @@ async def test_wire_dedup_index_parity_and_tie_breaker() -> None:
         "with two uncapped fast bowlers earning maiden national call ups."
     )
 
-    id_earlier_tier2 = UUID("00000000-0000-0000-0000-000000000010")
-    id_later_tier1 = UUID("00000000-0000-0000-0000-000000000001")
-    id_same_time_tier1 = UUID("00000000-0000-0000-0000-000000000020")
-    id_same_time_tier2 = UUID("00000000-0000-0000-0000-000000000002")
+    id_earlier = UUID("00000000-0000-0000-0000-000000000010")
+    id_later = UUID("00000000-0000-0000-0000-000000000001")
+    id_same_time_high = UUID("00000000-0000-0000-0000-000000000020")
+    id_same_time_low = UUID("00000000-0000-0000-0000-000000000002")
     id_too_old = UUID("00000000-0000-0000-0000-000000000003")
     id_unrelated = UUID("00000000-0000-0000-0000-000000000099")
 
     wire_sig = compute_minhash_bytes(wire_title.lower(), wire_body.lower())
     unrelated_sig = compute_minhash_bytes(unrelated_title.lower(), unrelated_body.lower())
 
-    # Candidate rows simulating DB records: (id, sig, published_time, tier)
+    # Candidate rows simulating DB records: (id, sig, published_time)
     db_rows = [
         # Outside 48h window relative to target (base_time)
-        (id_too_old, wire_sig, base_time - timedelta(hours=50), 1),
-        # Earliest inside 48h window -> must win over later tier-1
-        (id_earlier_tier2, wire_sig, base_time - timedelta(hours=4), 2),
+        (id_too_old, wire_sig, base_time - timedelta(hours=50)),
+        # Earliest inside 48h window -> must win over later article
+        (id_earlier, wire_sig, base_time - timedelta(hours=4)),
         # Later inside 48h window
-        (id_later_tier1, wire_sig, base_time - timedelta(hours=2), 1),
+        (id_later, wire_sig, base_time - timedelta(hours=2)),
         # Unrelated story
-        (id_unrelated, unrelated_sig, base_time - timedelta(hours=1), 1),
+        (id_unrelated, unrelated_sig, base_time - timedelta(hours=1)),
     ]
 
     index = WireDedupIndex()
-    for cid, csig, cpub, ctier in db_rows:
-        index.add_article(cid, csig, cpub, ctier)
+    for cid, csig, cpub in db_rows:
+        index.add_article(cid, csig, cpub)
     # Re-adding existing ID is idempotent (must not raise ValueError)
-    index.add_article(id_earlier_tier2, wire_sig, base_time - timedelta(hours=4), 2)
+    index.add_article(id_earlier, wire_sig, base_time - timedelta(hours=4))
     assert len(index) == len(db_rows)
 
     target_near = _make_article_stub(
@@ -577,7 +577,7 @@ async def test_wire_dedup_index_parity_and_tie_breaker() -> None:
 
     brute_match = await check_wire_duplicate(fake_session, target_near)
     lsh_match = await check_wire_duplicate(fake_session, target_near, lsh_index=index)
-    assert brute_match == id_earlier_tier2
+    assert brute_match == id_earlier
     assert lsh_match == brute_match
 
     # Unrelated article -> None in both
@@ -586,22 +586,22 @@ async def test_wire_dedup_index_parity_and_tie_breaker() -> None:
 
     # Self-match guard: an article present in the index must never match itself
     self_only_index = WireDedupIndex()
-    self_only_index.add_article(target_near.id, target_near.minhash_sig, base_time, 1)
+    self_only_index.add_article(target_near.id, target_near.minhash_sig, base_time)
     assert self_only_index.query(target_near) is None
 
-    # Tie-breaker on equal published_time: lower tier wins (tier 1 beats tier 2)
+    # Tie-breaker on equal published_time & equal similarity: smaller cand_id wins
     tie_index = WireDedupIndex()
     same_pub = base_time - timedelta(hours=3)
-    tie_index.add_article(id_same_time_tier2, wire_sig, same_pub, 2)
-    tie_index.add_article(id_same_time_tier1, wire_sig, same_pub, 1)
-    assert tie_index.query(target_near) == id_same_time_tier1
+    tie_index.add_article(id_same_time_high, wire_sig, same_pub)
+    tie_index.add_article(id_same_time_low, wire_sig, same_pub)
+    assert tie_index.query(target_near) == id_same_time_low
 
     # Verify check_wire_duplicate with lsh_index does NOT hit session.execute
     never_called_session = MagicMock()
     never_called_session.execute = AsyncMock(side_effect=AssertionError("DB should not be queried"))
     assert (
         await check_wire_duplicate(never_called_session, target_near, lsh_index=tie_index)
-        == id_same_time_tier1
+        == id_same_time_low
     )
 
 
@@ -620,7 +620,7 @@ async def test_wire_dedup_index_load_recent() -> None:
 
     session = MagicMock()
     session.execute = AsyncMock(
-        return_value=MagicMock(all=MagicMock(return_value=[(orig_id, sig, pub, 1)]))
+        return_value=MagicMock(all=MagicMock(return_value=[(orig_id, sig, pub)]))
     )
 
     index = WireDedupIndex()

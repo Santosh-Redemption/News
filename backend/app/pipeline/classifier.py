@@ -1279,12 +1279,6 @@ _CONTENT_TYPE_PRIORITY: dict[str, int] = {
 
 _RSS_SPLIT_RE = re.compile(r"[/|>»]+")
 
-_OUTLET_TIER_WEIGHTS: dict[int, float] = {
-    1: 1.5,
-    2: 1.0,
-    3: 0.6,
-}
-
 
 @dataclass(frozen=True, slots=True)
 class ClassificationResult:
@@ -2133,11 +2127,11 @@ def fuse_lexical_and_embedding(
 
 
 def resolve_cluster_classification(
-    votes: Sequence[tuple[str, str | None, str, int, float]],
+    votes: Sequence[tuple[str, str | None, str, float]],
 ) -> tuple[str, str | None, str]:
-    """Resolve cluster (category, subcategory, content_type) via tier- & confidence-weighted vote.
+    """Resolve cluster (category, subcategory, content_type) via equal-weight confidence vote.
 
-    Each vote tuple is ``(category, subcategory, content_type, outlet_tier, confidence)``.
+    Each vote tuple is ``(category, subcategory, content_type, confidence)``.
     """
     if not votes:
         return ("other", None, "news")
@@ -2146,14 +2140,12 @@ def resolve_cluster_classification(
     ctype_weights: dict[str, float] = defaultdict(float)
     weighted_votes: list[tuple[str, str | None, str, float]] = []
 
-    for raw_cat, raw_sub, raw_ct, tier, confidence in votes:
+    for raw_cat, raw_sub, raw_ct, confidence in votes:
         cat = raw_cat if raw_cat in _NEWS_CATEGORY_SET else "other"
         ct = raw_ct if raw_ct in _CONTENT_TYPE_SET else "news"
         sub = raw_sub.strip().lower() if isinstance(raw_sub, str) and raw_sub.strip() else None
 
-        tier_w = _OUTLET_TIER_WEIGHTS.get(tier, 1.5 if tier < 1 else 0.6)
-        eff_conf = max(0.05, min(1.0, float(confidence)))
-        weight = tier_w * eff_conf
+        weight = max(0.05, min(1.0, float(confidence)))
 
         cat_weights[cat] += weight
         ctype_weights[ct] += weight

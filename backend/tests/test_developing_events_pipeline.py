@@ -48,9 +48,9 @@ def _make_memory_cluster(
     headline_bn: str = "পরীক্ষা শিরোনাম",
     summary_en: str = "Summary sentence [Prothom Alo].",
     summary_bn: str = "সারাংশ বাক্য [প্রথম আলো]।",
-    trust_score: float = 75.0,
+    corroboration_index: float = 75.0,
     unique_original_count: int = 3,
-    tier1_count: int = 1,
+    local_count: int = 0,
     fact_attributions: list[dict[str, Any]] | None = None,
 ) -> NewsCluster:
     now = event_time or datetime.now(UTC)
@@ -70,11 +70,11 @@ def _make_memory_cluster(
         headline_bn=headline_bn,
         summary_en=summary_en,
         summary_bn=summary_bn,
-        trust_score=Decimal(f"{trust_score:.2f}"),
-        source_tier_breakdown={
-            "tier1_count": tier1_count,
-            "tier2_count": max(0, unique_original_count - tier1_count),
-            "tier3_count": 0,
+        corroboration_index=Decimal(f"{corroboration_index:.2f}"),
+        coverage_breakdown={
+            "international_count": 0,
+            "national_count": max(0, unique_original_count - local_count),
+            "local_count": local_count,
             "unique_original_count": unique_original_count,
             "syndicated_duplicate_count": 0,
         },
@@ -92,36 +92,36 @@ def test_spotlight_score_crisis_outranks_trending_and_monitoring_stays_sticky() 
         status="developing",
         sensitivity_tier="crisis",
         unique_original_sources_count=8,
-        tier1_count=3,
+        scopes_present=2,
         distinct_bst_days=2,
-        max_trust_score=85.0,
+        max_corroboration_index=85.0,
         quiet_hours=2.0,
     )
     dev_trending = compute_event_spotlight_score(
         status="developing",
         sensitivity_tier="trending",
         unique_original_sources_count=12,
-        tier1_count=4,
+        scopes_present=2,
         distinct_bst_days=3,
-        max_trust_score=88.0,
+        max_corroboration_index=88.0,
         quiet_hours=2.0,
     )
     mon_crisis = compute_event_spotlight_score(
         status="monitoring",
         sensitivity_tier="crisis",
         unique_original_sources_count=10,
-        tier1_count=3,
+        scopes_present=2,
         distinct_bst_days=3,
-        max_trust_score=86.0,
+        max_corroboration_index=86.0,
         quiet_hours=49.0,
     )
     mon_trending = compute_event_spotlight_score(
         status="monitoring",
         sensitivity_tier="trending",
         unique_original_sources_count=10,
-        tier1_count=3,
+        scopes_present=2,
         distinct_bst_days=3,
-        max_trust_score=86.0,
+        max_corroboration_index=86.0,
         quiet_hours=49.0,
     )
 
@@ -132,7 +132,7 @@ def test_spotlight_score_crisis_outranks_trending_and_monitoring_stays_sticky() 
     assert dev_crisis > dev_trending > mon_crisis > mon_trending
 
 
-def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainment() -> None:
+def test_trending_gate_requires_multi_day_and_excludes_sports_entertainment() -> None:
     base_time = datetime(2026, 4, 2, 10, 0, tzinfo=UTC)
     c1 = _make_memory_cluster(
         category="politics",
@@ -140,9 +140,9 @@ def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainmen
         event_time=base_time,
         headline_en="Parliament debate intensifies over reform bill",
         headline_bn="সংস্কার বিল নিয়ে সংসদে বিতর্ক তীব্র",
-        trust_score=78.0,
+        corroboration_index=78.0,
         unique_original_count=3,
-        tier1_count=1,
+        local_count=3,
     )
     c2 = _make_memory_cluster(
         parent_cluster_id=c1.id,
@@ -151,9 +151,9 @@ def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainmen
         event_time=base_time + timedelta(hours=2),
         headline_en="Opposition calls talks over reform bill",
         headline_bn="সংস্কার বিল নিয়ে আলোচনার আহ্বান",
-        trust_score=76.0,
+        corroboration_index=76.0,
         unique_original_count=3,
-        tier1_count=1,
+        local_count=3,
     )
     c3 = _make_memory_cluster(
         parent_cluster_id=c2.id,
@@ -162,9 +162,9 @@ def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainmen
         event_time=base_time + timedelta(days=1, hours=3),
         headline_en="Committee submits revised draft of reform bill",
         headline_bn="কমিটি সংশোধিত খসড়া জমা দিয়েছে",
-        trust_score=79.0,
+        corroboration_index=79.0,
         unique_original_count=2,
-        tier1_count=1,
+        local_count=2,
     )
 
     assert classify_event_cluster_eligibility([c1, c2, c3]) == ("trending", None)
@@ -176,9 +176,8 @@ def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainmen
         subcategory="politics",
         event_time=base_time + timedelta(hours=4),
         headline_en="Committee submits revised draft",
-        trust_score=79.0,
+        corroboration_index=79.0,
         unique_original_count=2,
-        tier1_count=1,
     )
     assert classify_event_cluster_eligibility([c1, c2, c3_same_day]) is None
 
@@ -187,6 +186,22 @@ def test_trending_tier_requires_multi_day_tier1_and_excludes_sports_entertainmen
     assert classify_event_cluster_eligibility([c1, c2, c3]) is None
     c3.subcategory = "entertainment"
     assert classify_event_cluster_eligibility([c1, c2, c3]) is None
+
+
+def test_single_severe_local_cluster_promotes_without_national_prestige() -> None:
+    """4+ independent local outlets (76.3 >= 70.0) promote to crisis equally."""
+    c_local = _make_memory_cluster(
+        category="crime",
+        is_travel_alert=True,
+        headline_en="Clashes and highway blockade in Chattogram industrial zone",
+        headline_bn="চট্টগ্রামে শিল্প এলাকায় সংঘর্ষ ও মহাসড়ক অবরোধ",
+        summary_en="Protesters clashed with police on the highway leaving several injured.",
+        summary_bn="মহাসড়কে পুলিশ ও শ্রমিকদের সংঘর্ষে কয়েকজন আহত হয়েছে।",
+        corroboration_index=76.3,
+        unique_original_count=4,
+        local_count=4,
+    )
+    assert classify_event_cluster_eligibility([c_local]) == ("crisis", "unrest")
 
 
 def test_llm_synthesis_fallback_preserves_outlet_citations() -> None:
@@ -292,11 +307,11 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                         "[Prothom Alo]."
                     ),
                     summary_bn="বান্দরবানে বিজিবি ক্যাম্পে কেএনএফ হামলা চালিয়েছে [প্রথম আলো]।",
-                    trust_score=Decimal("72.00"),
-                    source_tier_breakdown={
-                        "tier1_count": 1,
-                        "tier2_count": 3,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("76.30"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
                         "unique_original_count": 4,
                         "syndicated_duplicate_count": 0,
                     },
@@ -390,11 +405,11 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                     headline_bn="বান্দরবানে কেএনএফ বিরোধী যৌথ অভিযান অব্যাহত",
                     summary_en="Joint forces expanded raids in Bandarban [The Daily Star].",
                     summary_bn="বান্দরবানে যৌথ বাহিনীর অভিযান জোরদার [ডেইলি স্টার]।",
-                    trust_score=Decimal("81.00"),
-                    source_tier_breakdown={
-                        "tier1_count": 1,
-                        "tier2_count": 0,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("81.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 1,
+                        "local_count": 0,
                         "unique_original_count": 1,
                         "syndicated_duplicate_count": 0,
                     },
@@ -422,11 +437,11 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                         "ISPR briefed reporters on Bandarban security operations [Prothom Alo]."
                     ),
                     summary_bn="বান্দরবানের নিরাপত্তা অভিযান নিয়ে আইএসপিআর ব্রিফ করেছে [প্রথম আলো]।",
-                    trust_score=Decimal("84.00"),
-                    source_tier_breakdown={
-                        "tier1_count": 1,
-                        "tier2_count": 0,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("84.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 1,
+                        "local_count": 0,
                         "unique_original_count": 1,
                         "syndicated_duplicate_count": 0,
                     },
@@ -536,8 +551,14 @@ async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: Non
                     cluster_count=1,
                     distinct_bst_days=1,
                     unique_original_sources_count=4,
-                    source_tier_breakdown={"tier1_count": 1, "unique_original_count": 4},
-                    max_trust_score=Decimal("80.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("80.00"),
                     spotlight_score=Decimal("1000.00"),
                     started_at=now - timedelta(hours=50),
                     last_development_at=now - timedelta(hours=49),
@@ -560,8 +581,8 @@ async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: Non
                     cluster_count=1,
                     distinct_bst_days=1,
                     unique_original_sources_count=4,
-                    source_tier_breakdown={},
-                    max_trust_score=Decimal("70.00"),
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("70.00"),
                     spotlight_score=Decimal("0.00"),
                     started_at=now - timedelta(hours=2),
                     last_development_at=now - timedelta(hours=1),
@@ -586,8 +607,14 @@ async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: Non
                     headline_bn="স্বয়ংক্রিয় শিরোনাম",
                     summary_en="Auto summary [Daily Star].",
                     summary_bn="স্বয়ংক্রিয় সারাংশ।",
-                    trust_score=Decimal("80.00"),
-                    source_tier_breakdown={"tier1_count": 1, "unique_original_count": 4},
+                    corroboration_index=Decimal("80.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
                     fact_attributions=[],
                     centroid_embedding=_unit_vec(20),
                 )
@@ -608,8 +635,14 @@ async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: Non
                     headline_bn="লকড ক্লাস্টার",
                     summary_en="Locked summary.",
                     summary_bn="লকড সারাংশ।",
-                    trust_score=Decimal("80.00"),
-                    source_tier_breakdown={"tier1_count": 1, "unique_original_count": 4},
+                    corroboration_index=Decimal("80.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
                     fact_attributions=[],
                     centroid_embedding=_unit_vec(20),
                 )

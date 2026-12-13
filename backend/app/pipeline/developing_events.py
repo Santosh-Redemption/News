@@ -136,21 +136,21 @@ def compute_event_spotlight_score(
     status: str,
     sensitivity_tier: str,
     unique_original_sources_count: int,
-    tier1_count: int,
+    scopes_present: int,
     distinct_bst_days: int,
-    max_trust_score: float,
+    max_corroboration_index: float,
     quiet_hours: float,
 ) -> float:
-    """Compute deterministic spotlight ranking score per Design Spec §5.2.C.3."""
+    """Compute deterministic spotlight ranking score without outlet prestige bias."""
     base = _BASE_SPOTLIGHT_WEIGHTS.get((status, sensitivity_tier), 0.0)
     if base <= 0.0:
         return 0.0
     score = (
         base
-        + min(max(0, unique_original_sources_count), 40) * 3.0
-        + min(max(0, tier1_count), 15) * 8.0
+        + min(max(0, unique_original_sources_count), 40) * 3.5
+        + min(max(0, scopes_present), 3) * 20.0
         + min(max(0, distinct_bst_days), 10) * 12.0
-        + float(max_trust_score) * 0.5
+        + float(max_corroboration_index) * 0.5
         - max(0.0, float(quiet_hours) - 12.0) * 1.5
     )
     return round(max(0.0, score), 2)
@@ -178,7 +178,6 @@ def classify_event_cluster_eligibility(
     clusters: Sequence[NewsCluster],
     *,
     unique_original_sources_count: int | None = None,
-    tier1_count: int | None = None,
 ) -> tuple[Literal["crisis", "trending"], str | None] | None:
     """Evaluate a connected cluster component against Hybrid Two-Tier promotion gates."""
     eligible = [
@@ -191,13 +190,13 @@ def classify_event_cluster_eligibility(
 
     ordered = sorted(eligible, key=_cluster_sort_key)
 
-    # 1. Tier-1 Crisis gate
+    # 1. Crisis gate
     classifications: list[tuple[NewsCluster, tuple[str, str, str, str] | None]] = []
     best_alert_category: str | None = None
     has_multi_crisis_signal = False
 
     for c in ordered:
-        trust = float(c.trust_score)
+        corr = float(c.corroboration_index)
         classified = classify_news_incident_alert(
             c.headline_en,
             c.headline_bn,
@@ -205,7 +204,7 @@ def classify_event_cluster_eligibility(
             c.summary_bn,
             category=c.category,
             is_travel_alert=bool(c.is_travel_alert),
-            trust_score=trust,
+            corroboration_index=corr,
             district_id=c.district_id,
             location_precision=c.location_precision,
         )
@@ -217,8 +216,8 @@ def classify_event_cluster_eligibility(
             ):
                 has_multi_crisis_signal = True
                 best_alert_category = alert_cat
-        if (c.category == "weather_disaster" and trust >= 60.0) or (
-            _matches_severe_incident_re(c) and trust >= 60.0
+        if (c.category == "weather_disaster" and corr >= 50.0) or (
+            _matches_severe_incident_re(c) and corr >= 50.0
         ):
             has_multi_crisis_signal = True
 
@@ -228,21 +227,20 @@ def classify_event_cluster_eligibility(
     if len(ordered) == 1:
         c = ordered[0]
         classified = classifications[0][1]
-        stb = c.source_tier_breakdown or {}
+        cb = c.coverage_breakdown or {}
         single_orig = (
             unique_original_sources_count
             if unique_original_sources_count is not None
-            else int(stb.get("unique_original_count", 0) or 0)
+            else int(cb.get("unique_original_count", 0) or 0)
         )
-        single_t1 = tier1_count if tier1_count is not None else int(stb.get("tier1_count", 0) or 0)
-        trust = float(c.trust_score)
+        corr = float(c.corroboration_index)
         is_single_severe = (classified is not None and classified[1] == "severe") or (
             _is_severe_weather_cluster(c)
         )
-        if is_single_severe and single_orig >= 4 and single_t1 >= 1 and trust >= 65.0:
+        if is_single_severe and single_orig >= 4 and corr >= 70.0:
             return ("crisis", classified[0] if classified is not None else None)
 
-    # 2. Tier-2 Trending gate
+    # 2. Trending gate
     if any(
         (getattr(c, "subcategory", None) or "").strip().lower() in _EXCLUDED_TRENDING_SUBCATEGORIES
         for c in ordered
@@ -250,27 +248,21 @@ def classify_event_cluster_eligibility(
         return None
 
     distinct_days = len({_to_bst(c.event_time).date() for c in ordered})
-    max_trust = max(float(c.trust_score) for c in ordered)
+    max_corr = max(float(c.corroboration_index) for c in ordered)
     total_orig = (
         unique_original_sources_count
         if unique_original_sources_count is not None
         else sum(
-            int((c.source_tier_breakdown or {}).get("unique_original_count", 0) or 0)
+            int((c.coverage_breakdown or {}).get("unique_original_count", 0) or 0)
             for c in ordered
         )
-    )
-    total_tier1 = (
-        tier1_count
-        if tier1_count is not None
-        else sum(int((c.source_tier_breakdown or {}).get("tier1_count", 0) or 0) for c in ordered)
     )
 
     if (
         len(ordered) >= 3
         and distinct_days >= 2
         and total_orig >= 8
-        and total_tier1 >= 3
-        and max_trust >= 75.0
+        and max_corr >= 75.0
     ):
         return ("trending", None)
 
@@ -602,13 +594,13 @@ async def _collect_cluster_source_stats(
     session: AsyncSession,
     clusters: Sequence[NewsCluster],
 ) -> tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]:
-    """Compute deduplicated (outlet_id, tier) breakdown & ArticleSource dicts across clusters."""
+    """Compute deduplicated (outlet_id, scope) breakdown & ArticleSource dicts across clusters."""
     if not clusters:
         return (
             {
-                "tier1_count": 0,
-                "tier2_count": 0,
-                "tier3_count": 0,
+                "international_count": 0,
+                "national_count": 0,
+                "local_count": 0,
                 "unique_original_count": 0,
                 "syndicated_duplicate_count": 0,
             },
@@ -622,28 +614,28 @@ async def _collect_cluster_source_stats(
             select(NewsArticle, Outlet)
             .join(Outlet, NewsArticle.outlet_id == Outlet.id)
             .where(NewsArticle.cluster_id.in_(cluster_ids))
-            .order_by(Outlet.tier.asc(), NewsArticle.published_time.asc(), NewsArticle.id.asc())
+            .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
         )
     ).all()
 
     if not art_rows:
         # Synthetic/unit-test fallback when clusters have no persisted NewsArticle rows.
-        t1 = sum(int((c.source_tier_breakdown or {}).get("tier1_count", 0) or 0) for c in clusters)
-        t2 = sum(int((c.source_tier_breakdown or {}).get("tier2_count", 0) or 0) for c in clusters)
-        t3 = sum(int((c.source_tier_breakdown or {}).get("tier3_count", 0) or 0) for c in clusters)
+        intl = sum(int((c.coverage_breakdown or {}).get("international_count", 0) or 0) for c in clusters)
+        nat = sum(int((c.coverage_breakdown or {}).get("national_count", 0) or 0) for c in clusters)
+        loc = sum(int((c.coverage_breakdown or {}).get("local_count", 0) or 0) for c in clusters)
         orig = sum(
-            int((c.source_tier_breakdown or {}).get("unique_original_count", 0) or 0)
+            int((c.coverage_breakdown or {}).get("unique_original_count", 0) or 0)
             for c in clusters
         )
         dup = sum(
-            int((c.source_tier_breakdown or {}).get("syndicated_duplicate_count", 0) or 0)
+            int((c.coverage_breakdown or {}).get("syndicated_duplicate_count", 0) or 0)
             for c in clusters
         )
         return (
             {
-                "tier1_count": t1,
-                "tier2_count": t2,
-                "tier3_count": t3,
+                "international_count": intl,
+                "national_count": nat,
+                "local_count": loc,
                 "unique_original_count": orig,
                 "syndicated_duplicate_count": dup,
             },
@@ -651,7 +643,7 @@ async def _collect_cluster_source_stats(
             [],
         )
 
-    unique_outlets: dict[str, int] = {}
+    unique_outlets: dict[str, str] = {}
     dup_count = 0
     outlet_names_by_cluster: dict[UUID, list[str]] = {cid: [] for cid in cluster_ids}
     seen_outlet_in_cluster: dict[UUID, set[str]] = {cid: set() for cid in cluster_ids}
@@ -662,7 +654,7 @@ async def _collect_cluster_source_stats(
         if article.is_wire_duplicate:
             dup_count += 1
             continue
-        unique_outlets[outlet.id] = int(outlet.tier)
+        unique_outlets[outlet.id] = str(outlet.scope)
         if article.cluster_id is not None:
             cid = article.cluster_id
             if outlet.id not in seen_outlet_in_cluster[cid]:
@@ -675,7 +667,7 @@ async def _collect_cluster_source_stats(
                     "outlet_id": outlet.id,
                     "outlet_name_en": outlet.name_en,
                     "outlet_name_bn": outlet.name_bn,
-                    "tier": int(outlet.tier),
+                    "outlet_scope": outlet.scope,
                     "language": article.language,
                     "is_wire_duplicate": False,
                     "title": article.title,
@@ -684,13 +676,13 @@ async def _collect_cluster_source_stats(
                 }
             )
 
-    t1 = sum(1 for tier in unique_outlets.values() if tier == 1)
-    t2 = sum(1 for tier in unique_outlets.values() if tier == 2)
-    t3 = sum(1 for tier in unique_outlets.values() if tier == 3)
+    intl = sum(1 for sc in unique_outlets.values() if sc == "international")
+    nat = sum(1 for sc in unique_outlets.values() if sc == "national")
+    loc = sum(1 for sc in unique_outlets.values() if sc == "local")
     breakdown = {
-        "tier1_count": t1,
-        "tier2_count": t2,
-        "tier3_count": t3,
+        "international_count": intl,
+        "national_count": nat,
+        "local_count": loc,
         "unique_original_count": len(unique_outlets),
         "syndicated_duplicate_count": dup_count,
     }
@@ -703,7 +695,7 @@ async def _build_event_outbox_summary(
     clusters: Sequence[NewsCluster],
     sources: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Serialize a DevelopingEventSummary dict matching Contract v2.5."""
+    """Serialize a DevelopingEventSummary dict matching Contract v2.6."""
     ordered = sorted(clusters, key=_cluster_sort_key)
     dist_ids = {
         d for d in [event.primary_district_id, *(c.district_id for c in ordered)] if d is not None
@@ -723,7 +715,7 @@ async def _build_event_outbox_summary(
     else:
         mid_idx = max(
             range(1, n - 1),
-            key=lambda i: (float(ordered[i].trust_score), i),
+            key=lambda i: (float(ordered[i].corroboration_index), i),
         )
         chosen_indices = [0, mid_idx, n - 1]
 
@@ -747,9 +739,9 @@ async def _build_event_outbox_summary(
                 "district_name_en": dist.name_en if dist else None,
                 "district_name_bn": dist.name_bn if dist else None,
                 "original_sources_count": int(
-                    (c.source_tier_breakdown or {}).get("unique_original_count", 0) or 0
+                    (c.coverage_breakdown or {}).get("unique_original_count", 0) or 0
                 ),
-                "trust_score": float(c.trust_score),
+                "corroboration_index": float(c.corroboration_index),
             }
         )
 
@@ -775,8 +767,8 @@ async def _build_event_outbox_summary(
         "cluster_count": int(event.cluster_count),
         "distinct_bst_days": int(event.distinct_bst_days),
         "unique_original_sources_count": int(event.unique_original_sources_count),
-        "source_tier_breakdown": dict(event.source_tier_breakdown or {}),
-        "max_trust_score": float(event.max_trust_score),
+        "coverage_breakdown": dict(event.coverage_breakdown or {}),
+        "max_corroboration_index": float(event.max_corroboration_index),
         "spotlight_score": float(event.spotlight_score),
         "started_at": _to_bst_iso(event.started_at),
         "started_at_epoch": _to_epoch(event.started_at),
@@ -873,7 +865,7 @@ async def recompute_event_aggregates(
     started_at = root.event_time
     last_dev = latest.event_time
     distinct_days = len({_to_bst(c.event_time).date() for c in ordered})
-    max_trust = max(Decimal(str(c.trust_score)) for c in ordered)
+    max_corr = max(Decimal(str(c.corroboration_index)) for c in ordered)
 
     category_counts = Counter(c.category for c in ordered)
     best_cat_count = max(category_counts.values())
@@ -905,7 +897,11 @@ async def recompute_event_aggregates(
         session, ordered
     )
     unique_orig = int(breakdown.get("unique_original_count", 0) or 0)
-    tier1_count = int(breakdown.get("tier1_count", 0) or 0)
+    scopes_present = sum(
+        1
+        for k in ("international_count", "national_count", "local_count")
+        if int(breakdown.get(k, 0) or 0) > 0
+    )
 
     running_centroid: list[float] | None = None
     centroid_count = 0
@@ -932,7 +928,7 @@ async def recompute_event_aggregates(
                 c.summary_bn,
                 category=c.category,
                 is_travel_alert=bool(c.is_travel_alert),
-                trust_score=float(c.trust_score),
+                corroboration_index=float(c.corroboration_index),
                 district_id=c.district_id,
                 location_precision=c.location_precision,
             )
@@ -958,9 +954,9 @@ async def recompute_event_aggregates(
         status=event.status,
         sensitivity_tier=event.sensitivity_tier,
         unique_original_sources_count=unique_orig,
-        tier1_count=tier1_count,
+        scopes_present=scopes_present,
         distinct_bst_days=distinct_days,
-        max_trust_score=float(max_trust),
+        max_corroboration_index=float(max_corr),
         quiet_hours=quiet_hours,
     )
 
@@ -976,8 +972,8 @@ async def recompute_event_aggregates(
     event.cluster_count = len(ordered)
     event.distinct_bst_days = distinct_days
     event.unique_original_sources_count = unique_orig
-    event.source_tier_breakdown = breakdown
-    event.max_trust_score = max_trust
+    event.coverage_breakdown = breakdown
+    event.max_corroboration_index = max_corr
     event.spotlight_score = Decimal(f"{score:.2f}")
     event.started_at = started_at
     event.last_development_at = last_dev
@@ -1240,7 +1236,6 @@ async def sync_developing_events(
         eligibility = classify_event_cluster_eligibility(
             component,
             unique_original_sources_count=int(breakdown.get("unique_original_count", 0) or 0),
-            tier1_count=int(breakdown.get("tier1_count", 0) or 0),
         )
         if eligibility is None:
             continue

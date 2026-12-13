@@ -54,7 +54,7 @@ from app.pipeline.llm_utils import (
     select_candidates_for_task,
 )
 from app.pipeline.pair_verifier import extract_significant_numbers
-from app.pipeline.trust_score import count_original_outlets_and_breakdown
+from app.pipeline.corroboration import count_original_outlets_and_breakdown
 from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
@@ -234,26 +234,50 @@ def _select_summary_sources(
     max_items: int,
     is_update: bool = False,
 ) -> list[tuple[NewsArticle, Outlet]]:
-    """Select up to max_items originals while guaranteeing the latest update is included."""
+    """Select up to max_items originals balancing latest update, scope/lang diversity, and time."""
     if not originals:
         return []
-    ranked = sorted(
+    chronological = sorted(
         originals,
-        key=lambda pair: (pair[1].tier, _normalize_bst(pair[0].published_time)),
+        key=lambda pair: (_normalize_bst(pair[0].published_time), str(pair[0].id)),
     )
-    if len(ranked) <= max_items:
-        return ranked
+    if len(chronological) <= max_items:
+        return chronological
 
     selected: list[tuple[NewsArticle, Outlet]] = []
     selected_ids: set[UUID] = set()
+    seen_outlets: set[str] = set()
+    seen_scopes: set[str] = set()
+    seen_langs: set[str] = set()
 
     latest_pair = max(originals, key=lambda pair: _article_recency_key(pair[0]))
     if is_update or int(getattr(latest_pair[0], "update_count", 0) or 0) > 0:
         selected.append(latest_pair)
         selected_ids.add(latest_pair[0].id)
+        seen_outlets.add(latest_pair[1].id)
+        seen_scopes.add(str(getattr(latest_pair[1], "scope", "national")))
+        if latest_pair[0].language:
+            seen_langs.add(str(latest_pair[0].language))
 
-    seen_outlets: set[str] = {pair[1].id for pair in selected}
-    for pair in ranked:
+    # First pass: prioritize distinct outlets bringing unseen scope or language diversity.
+    for pair in chronological:
+        if len(selected) >= max_items:
+            break
+        art, outlet = pair
+        if art.id in selected_ids or outlet.id in seen_outlets:
+            continue
+        scope = str(getattr(outlet, "scope", "national"))
+        lang = str(art.language or "")
+        if scope not in seen_scopes or (lang and lang not in seen_langs):
+            selected.append(pair)
+            selected_ids.add(art.id)
+            seen_outlets.add(outlet.id)
+            seen_scopes.add(scope)
+            if lang:
+                seen_langs.add(lang)
+
+    # Second pass: fill remaining distinct outlets in chronological order.
+    for pair in chronological:
         if len(selected) >= max_items:
             break
         art, outlet = pair
@@ -263,7 +287,7 @@ def _select_summary_sources(
         selected_ids.add(art.id)
         seen_outlets.add(outlet.id)
 
-    # Fill remaining slots with most recent remaining updates first.
+    # Third pass: fill remaining slots with most recent remaining updates first.
     if len(selected) < max_items:
         by_recency = sorted(
             originals,
@@ -280,7 +304,7 @@ def _select_summary_sources(
 
     return sorted(
         selected,
-        key=lambda pair: (pair[1].tier, _normalize_bst(pair[0].published_time)),
+        key=lambda pair: (_normalize_bst(pair[0].published_time), str(pair[0].id)),
     )
 
 
@@ -289,15 +313,16 @@ def _pick_extractive_headline(
     *,
     is_update: bool,
 ) -> str:
-    """Pick top-tier headline, preferring the latest update when cluster is updating."""
+    """Pick headline from latest update when updating, or earliest full-body original."""
     if not pairs:
         return ""
     if is_update:
-        best_tier = min(outlet.tier for _, outlet in pairs)
-        top_tier = [pair for pair in pairs if pair[1].tier == best_tier]
-        latest = max(top_tier, key=lambda pair: _article_recency_key(pair[0]))
+        latest = max(pairs, key=lambda pair: _article_recency_key(pair[0]))
         return latest[0].title
-    return pairs[0][0].title
+    full_body = [
+        pair for pair in pairs if getattr(pair[0], "body_quality", "full") == "full"
+    ]
+    return (full_body[0] if full_body else pairs[0])[0].title
 
 
 def _safe_minhash_jaccard(sig_a: bytes | None, sig_b: bytes | None) -> float | None:
@@ -399,7 +424,7 @@ def synthesize_extractive_fallback(
                         "outlet_id": outlet.id,
                         "outlet_name_en": outlet.name_en,
                         "outlet_name_bn": outlet.name_bn,
-                        "tier": outlet.tier,
+                        "outlet_scope": outlet.scope,
                         "verbatim_quote": verbatim,
                         "article_url": art.url,
                         "published_time": pub_bst.isoformat(),
@@ -460,7 +485,7 @@ def has_material_fact_diff(
     if cluster.current_revision_no < 1 or not cluster.summary_en:
         return True
 
-    old_breakdown = cluster.source_tier_breakdown or {}
+    old_breakdown = cluster.coverage_breakdown or {}
     if int(old_breakdown.get("unique_original_count", 0)) != int(
         new_breakdown.get("unique_original_count", 0)
     ):
@@ -571,7 +596,7 @@ async def _call_llm_summarizer(
         upd_count = int(getattr(art, "update_count", 0) or 0)
         source_blocks.append(
             f"- outlet_id: {outlet.id} | article_id: {art.id} | name_en: {outlet.name_en} "
-            f"| name_bn: {outlet.name_bn} | tier: {outlet.tier} | lang: {art.language} "
+            f"| name_bn: {outlet.name_bn} | scope: {outlet.scope} | lang: {art.language} "
             f"| published: {pub_str} | updates: {upd_count}\n"
             f"  title: {art.title}\n"
             f"  body: {art.body[:1200]}"
@@ -802,7 +827,7 @@ async def _call_llm_summarizer(
                     "outlet_id": outlet.id,
                     "outlet_name_en": outlet.name_en,
                     "outlet_name_bn": outlet.name_bn,
-                    "tier": outlet.tier,
+                    "outlet_scope": outlet.scope,
                     "verbatim_quote": verbatim,
                     "article_url": art.url,
                     "published_time": pub_bst.isoformat(),
@@ -913,7 +938,7 @@ async def _build_outbox_payload(
                 "district_id": cluster.district_id,
                 "upazila_id": cluster.upazila_id,
                 "location_precision": cluster.location_precision,
-                "trust_score": float(cluster.trust_score),
+                "corroboration_index": float(cluster.corroboration_index),
                 "category": cluster.category,
                 "is_travel_alert": bool(cluster.is_travel_alert),
                 "event_time": evt_bst.isoformat(),
@@ -934,15 +959,16 @@ async def _build_outbox_payload(
         if cluster.upazila_id
         else None
     )
-    originals = [
-        (a, o) for a, o in articles_with_outlets if not a.is_wire_duplicate
-    ]
+    originals = sorted(
+        [(a, o) for a, o in articles_with_outlets if not a.is_wire_duplicate],
+        key=lambda pair: (_normalize_bst(pair[0].published_time), str(pair[0].id)),
+    )
     sources = [
         {
             "outlet_id": outlet.id,
             "outlet_name_en": outlet.name_en,
             "outlet_name_bn": outlet.name_bn,
-            "tier": outlet.tier,
+            "outlet_scope": outlet.scope,
             "language": art.language,
             "is_wire_duplicate": False,
             "title": art.title,
@@ -982,8 +1008,8 @@ async def _build_outbox_payload(
         "headline_bn": cluster.headline_bn,
         "summary_en": cluster.summary_en,
         "summary_bn": cluster.summary_bn,
-        "trust_score": float(cluster.trust_score),
-        "source_tier_breakdown": cluster.source_tier_breakdown,
+        "corroboration_index": float(cluster.corroboration_index),
+        "coverage_breakdown": cluster.coverage_breakdown,
         "fact_attributions": _strip_evidence(cluster.fact_attributions),
         "sources": sources,
         "portal_url": f"{portal_base}/cluster/{cluster.id}",
@@ -1004,7 +1030,7 @@ async def apply_cluster_summary_and_emit(
     require_llm: bool = False,
     on_synthesis: Callable[[SummarySynthesisResult], Awaitable[None] | None] | None = None,
 ) -> bool:
-    """Recompute trust score, synthesize summary on fact-diff, append revision, emit outbox.
+    """Recompute corroboration index, synthesize summary on fact-diff, append revision, emit outbox.
 
     Returns True if a new revision was appended.
     """
@@ -1014,7 +1040,9 @@ async def apply_cluster_summary_and_emit(
     if not articles_with_outlets:
         return False
 
-    breakdown, trust_score = count_original_outlets_and_breakdown(articles_with_outlets)
+    breakdown, corroboration_index = count_original_outlets_and_breakdown(
+        articles_with_outlets
+    )
     existing_revs = await list_cluster_revisions(session, cluster.id)
     is_new_cluster = len(existing_revs) == 0
 
@@ -1044,8 +1072,8 @@ async def apply_cluster_summary_and_emit(
     elif require_llm:
         return False
 
-    cluster.source_tier_breakdown = breakdown
-    cluster.trust_score = Decimal(str(trust_score))
+    cluster.coverage_breakdown = breakdown
+    cluster.corroboration_index = Decimal(str(corroboration_index))
 
     if diff_detected and synth is not None:
         cluster.headline_en = synth.headline_en
@@ -1073,8 +1101,8 @@ async def apply_cluster_summary_and_emit(
             headline_bn=synth.headline_bn,
             summary_en=synth.summary_en,
             summary_bn=synth.summary_bn,
-            trust_score=Decimal(str(trust_score)),
-            source_tier_breakdown=breakdown,
+            corroboration_index=Decimal(str(corroboration_index)),
+            coverage_breakdown=breakdown,
             fact_attributions=synth.fact_attributions,
         )
         session.add(rev)

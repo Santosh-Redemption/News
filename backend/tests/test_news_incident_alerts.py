@@ -54,13 +54,14 @@ def test_classify_news_incident_alert_categories_and_foreign_filter() -> None:
         "ঢাকা-আরিচা মহাসড়কে পুলিশ ও শ্রমিকদের সংঘর্ষ হয়েছে।",
         category="politics",
         is_travel_alert=True,
-        trust_score=78.0,
+        corroboration_index=78.0,
         district_id="BD3026",
         location_precision="Upazila",
     )
     assert unrest is not None
     assert unrest[0] == "unrest"
     assert unrest[1] == "severe"
+    assert unrest[3] == "observed"
 
     law_enf = classify_news_incident_alert(
         "Joint forces arrest 4 in Dhaka arms raid",
@@ -69,13 +70,14 @@ def test_classify_news_incident_alert_categories_and_foreign_filter() -> None:
         "পুলিশ ও সেনাবাহিনীর যৌথ অভিযানে অস্ত্র উদ্ধার হয়েছে।",
         category="crime",
         is_travel_alert=False,
-        trust_score=72.0,
+        corroboration_index=72.0,
         district_id="BD3026",
         location_precision="Exact",
     )
     assert law_enf is not None
     assert law_enf[0] == "law_enforcement"
     assert law_enf[1] == "severe"
+    assert law_enf[3] == "observed"
 
     travel = classify_news_incident_alert(
         "Ferry services suspended on Paturia-Daulatdia route due to dense fog",
@@ -84,12 +86,13 @@ def test_classify_news_incident_alert_categories_and_foreign_filter() -> None:
         "ঘাটে শতাধিক যানবাহন আটকা পড়েছে।",
         category="transport",
         is_travel_alert=True,
-        trust_score=65.0,
+        corroboration_index=61.3,
         district_id="BD3056",
         location_precision="District-wide",
     )
     assert travel is not None
     assert travel[0] == "transport"
+    assert travel[3] == "likely"
 
     foreign_noise = classify_news_incident_alert(
         "Aspiring actress arrested with four pistols in Mumbai",
@@ -98,7 +101,7 @@ def test_classify_news_incident_alert_categories_and_foreign_filter() -> None:
         "মুম্বাই পুলিশ অভিযান চালিয়েছে।",
         category="crime",
         is_travel_alert=False,
-        trust_score=70.0,
+        corroboration_index=70.0,
         district_id=None,
         location_precision="National",
     )
@@ -134,11 +137,11 @@ async def test_extract_news_incident_alerts_roundtrip() -> None:
                     headline_bn="ঢাকার কাছে সড়ক অবরোধ ও সংঘর্ষ",
                     summary_en="Police dispersed protesters after clashes on the highway.",
                     summary_bn="মহাসড়কে সংঘর্ষের পর পুলিশ অবরোধকারীদের সরিয়ে দেয়।",
-                    trust_score=Decimal("74.50"),
-                    source_tier_breakdown={
-                        "tier1_count": 2,
-                        "tier2_count": 0,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("74.50"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
                         "unique_original_count": 2,
                         "syndicated_duplicate_count": 0,
                     },
@@ -199,11 +202,11 @@ async def test_followup_crisis_cluster_in_developing_event_updates_single_event_
                     headline_bn="বান্দরবানে বিজিবি ক্যাম্পে কেএনএফ গোলাগুলি",
                     summary_en="Armed KNF members attacked a BGB post in Bandarban.",
                     summary_bn="বান্দরবানে বিজিবি ক্যাম্পে কেএনএফ হামলা চালিয়েছে।",
-                    trust_score=Decimal("78.00"),
-                    source_tier_breakdown={
-                        "tier1_count": 2,
-                        "tier2_count": 2,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("78.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
                         "unique_original_count": 4,
                         "syndicated_duplicate_count": 0,
                     },
@@ -246,8 +249,14 @@ async def test_followup_crisis_cluster_in_developing_event_updates_single_event_
                     cluster_count=2,
                     distinct_bst_days=2,
                     unique_original_sources_count=5,
-                    source_tier_breakdown={"tier1_count": 2, "unique_original_count": 5},
-                    max_trust_score=Decimal("82.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 5,
+                        "local_count": 0,
+                        "unique_original_count": 5,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("82.00"),
                     spotlight_score=Decimal("1120.00"),
                     started_at=day1_time,
                     last_development_at=day2_time,
@@ -274,11 +283,11 @@ async def test_followup_crisis_cluster_in_developing_event_updates_single_event_
                     headline_bn="বান্দরবানে সেনাবাহিনী ও বিজিবির যৌথ চিরুনি অভিযান",
                     summary_en="Joint forces launched combing operations across Bandarban.",
                     summary_bn="বান্দরবান জুড়ে যৌথ বাহিনী চিরুনি অভিযান শুরু করেছে।",
-                    trust_score=Decimal("82.00"),
-                    source_tier_breakdown={
-                        "tier1_count": 2,
-                        "tier2_count": 1,
-                        "tier3_count": 0,
+                    corroboration_index=Decimal("82.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 3,
+                        "local_count": 0,
                         "unique_original_count": 3,
                         "syndicated_duplicate_count": 0,
                     },
@@ -349,7 +358,7 @@ async def test_weather_disaster_event_does_not_emit_news_incident_alert() -> Non
             "আবহাওয়া অধিদপ্তর সমুদ্রবন্দরগুলোকে ৪ নম্বর সতর্ক সংকেত দেখাতে বলেছে।",
             category="weather_disaster",
             is_travel_alert=False,
-            trust_score=84.0,
+            corroboration_index=84.0,
             district_id="BD2022",
             location_precision="District-wide",
         )
@@ -379,8 +388,14 @@ async def test_weather_disaster_event_does_not_emit_news_incident_alert() -> Non
                     cluster_count=1,
                     distinct_bst_days=1,
                     unique_original_sources_count=4,
-                    source_tier_breakdown={"tier1_count": 2, "unique_original_count": 4},
-                    max_trust_score=Decimal("84.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("84.00"),
                     spotlight_score=Decimal("1080.00"),
                     started_at=now_utc - timedelta(hours=3),
                     last_development_at=now_utc - timedelta(hours=1),
@@ -406,8 +421,14 @@ async def test_weather_disaster_event_does_not_emit_news_incident_alert() -> Non
                         headline_bn="কক্সবাজার বন্দরে ঘূর্ণিঝড়ের সতর্ক সংকেত",
                         summary_en="Meteorological office raised cyclone warning signal.",
                         summary_bn="আবহাওয়া অফিস সতর্ক সংকেত বাড়িয়েছে।",
-                        trust_score=Decimal("84.00"),
-                        source_tier_breakdown={"tier1_count": 2, "unique_original_count": 4},
+                        corroboration_index=Decimal("84.00"),
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 4,
+                            "local_count": 0,
+                            "unique_original_count": 4,
+                            "syndicated_duplicate_count": 0,
+                        },
                         fact_attributions=[],
                         mentioned_district_ids=["BD2022"],
                         is_seeded_mock=False,
@@ -425,6 +446,144 @@ async def test_weather_disaster_event_does_not_emit_news_incident_alert() -> Non
                     )
                 ).scalar_one_or_none()
                 assert ev_alert is None
+                await session.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_corroboration_gating_rejects_single_source_and_promotes_local_clusters() -> None:
+    """Single-source (30.2) stays rejected; 2 local (51.3) & 3 outlets (66.0) promote equally."""
+    c_single_id = uuid4()
+    c_two_local_id = uuid4()
+    c_three_id = uuid4()
+    now_utc = datetime.now(UTC)
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await seed_alert_sources(session)
+                session.add_all(
+                    [
+                        NewsCluster(
+                            id=c_single_id,
+                            district_id="BD6091",
+                            location_precision="District-wide",
+                            geom=func.ST_SetSRID(func.ST_MakePoint(91.8687, 24.8949), 4326),
+                            category="transport",
+                            content_type="news",
+                            is_travel_alert=True,
+                            event_time=now_utc - timedelta(minutes=30),
+                            event_time_confidence="high",
+                            published_time=now_utc - timedelta(minutes=30),
+                            headline_en="Ferry suspended on Sylhet river crossing due to fog",
+                            headline_bn="কুয়াশায় সিলেটে ফেরি চলাচল বন্ধ",
+                            summary_en="Single paper reported fog halting ferry crossings.",
+                            summary_bn="একটি পত্রিকা ফেরি বন্ধের খবর দিয়েছে।",
+                            corroboration_index=Decimal("30.20"),
+                            coverage_breakdown={
+                                "international_count": 0,
+                                "national_count": 0,
+                                "local_count": 1,
+                                "unique_original_count": 1,
+                                "syndicated_duplicate_count": 0,
+                            },
+                            fact_attributions=[],
+                            mentioned_district_ids=["BD6091"],
+                            is_seeded_mock=False,
+                        ),
+                        NewsCluster(
+                            id=c_two_local_id,
+                            district_id="BD6091",
+                            location_precision="District-wide",
+                            geom=func.ST_SetSRID(func.ST_MakePoint(91.8687, 24.8949), 4326),
+                            category="transport",
+                            content_type="news",
+                            is_travel_alert=True,
+                            event_time=now_utc - timedelta(minutes=25),
+                            event_time_confidence="high",
+                            published_time=now_utc - timedelta(minutes=25),
+                            headline_en="10 km highway tailback in Sylhet after truck breakdown",
+                            headline_bn="ট্রাক বিকল হওয়ায় সিলেটে মহাসড়কে ১০ কিলোমিটার যানজট",
+                            summary_en="Two local papers confirmed heavy tailback on the highway.",
+                            summary_bn="দুটি স্থানীয় পত্রিকা মহাসড়কে যানজটের খবর নিশ্চিত করেছে।",
+                            corroboration_index=Decimal("51.30"),
+                            coverage_breakdown={
+                                "international_count": 0,
+                                "national_count": 0,
+                                "local_count": 2,
+                                "unique_original_count": 2,
+                                "syndicated_duplicate_count": 0,
+                            },
+                            fact_attributions=[],
+                            mentioned_district_ids=["BD6091"],
+                            is_seeded_mock=False,
+                        ),
+                        NewsCluster(
+                            id=c_three_id,
+                            district_id="BD2015",
+                            location_precision="District-wide",
+                            geom=func.ST_SetSRID(func.ST_MakePoint(91.7832, 22.3569), 4326),
+                            category="transport",
+                            content_type="news",
+                            is_travel_alert=True,
+                            event_time=now_utc - timedelta(minutes=20),
+                            event_time_confidence="high",
+                            published_time=now_utc - timedelta(minutes=20),
+                            headline_en="Ferry movement halted across Karnaphuli due to dense fog",
+                            headline_bn="ঘন কুয়াশায় কর্ণফুলীতে ফেরি চলাচল বন্ধ",
+                            summary_en="Three district dailies confirmed ferry service suspension.",
+                            summary_bn="তিনটি জেলা পত্রিকা ফেরি চলাচল বন্ধের খবর জানিয়েছে।",
+                            corroboration_index=Decimal("66.00"),
+                            coverage_breakdown={
+                                "international_count": 0,
+                                "national_count": 0,
+                                "local_count": 3,
+                                "unique_original_count": 3,
+                                "syndicated_duplicate_count": 0,
+                            },
+                            fact_attributions=[],
+                            mentioned_district_ids=["BD2015"],
+                            is_seeded_mock=False,
+                        ),
+                    ]
+                )
+                await session.flush()
+
+                await extract_news_incident_alerts(session)
+
+                single_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == f"cluster:{c_single_id}",
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert single_alert is None
+
+                two_local_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == f"cluster:{c_two_local_id}",
+                        )
+                    )
+                ).scalar_one()
+                assert two_local_alert.certainty == "likely"
+                assert two_local_alert.is_high_priority is False
+                assert two_local_alert.raw_payload["corroboration_index"] == 51.3
+
+                three_local_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == f"cluster:{c_three_id}",
+                        )
+                    )
+                ).scalar_one()
+                assert three_local_alert.certainty == "observed"
+                assert three_local_alert.is_high_priority is True
+                assert three_local_alert.raw_payload["corroboration_index"] == 66.0
+
                 await session.rollback()
     finally:
         await engine.dispose()

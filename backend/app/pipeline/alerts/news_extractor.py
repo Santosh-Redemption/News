@@ -148,7 +148,7 @@ def classify_news_incident_alert(
     *,
     category: str,
     is_travel_alert: bool,
-    trust_score: float,
+    corroboration_index: float,
     district_id: str | None,
     location_precision: str,
 ) -> tuple[str, str, str, str] | None:
@@ -188,11 +188,11 @@ def classify_news_incident_alert(
         return None
 
     is_severe = bool(_SEVERE_INCIDENT_RE.search(combined)) or (
-        trust_score >= 70.0 and alert_category in ("unrest", "law_enforcement")
+        corroboration_index >= 70.0 and alert_category in ("unrest", "law_enforcement")
     )
     severity = "severe" if is_severe else "moderate"
     urgency = "immediate" if severity == "severe" else "expected"
-    certainty = "observed" if trust_score >= 55.0 else "likely"
+    certainty = "observed" if corroboration_index >= 65.0 else "likely"
     return (alert_category, severity, urgency, certainty)
 
 
@@ -373,7 +373,7 @@ async def extract_news_incident_alerts(
     source_id: str = "news-incident-alerts",
     lookback_hours: int = 72,
     expiry_hours: int = 48,
-    min_trust_score: float = 40.0,
+    min_corroboration: float = 50.0,
 ) -> dict[str, int]:
     """Promote recent verified travel/unrest/law-enforcement clusters into alerts."""
     stats = {"upserted_alerts": 0, "changed_alerts": 0, "expired_alerts": 0}
@@ -405,7 +405,7 @@ async def extract_news_incident_alerts(
             ),
             NewsCluster.is_seeded_mock.is_(False),
             NewsCluster.event_time >= cutoff_utc,
-            NewsCluster.trust_score >= min_trust_score,
+            NewsCluster.corroboration_index >= min_corroboration,
         )
         .order_by(NewsCluster.event_time.desc())
         .limit(300)
@@ -421,7 +421,7 @@ async def extract_news_incident_alerts(
             if event.id in seen_event_ids:
                 continue
 
-        trust_val = float(cluster.trust_score)
+        corr_val = float(cluster.corroboration_index)
         classified = classify_news_incident_alert(
             cluster.headline_en,
             cluster.headline_bn,
@@ -429,7 +429,7 @@ async def extract_news_incident_alerts(
             cluster.summary_bn,
             category=cluster.category,
             is_travel_alert=bool(cluster.is_travel_alert),
-            trust_score=trust_val,
+            corroboration_index=corr_val,
             district_id=cluster.district_id,
             location_precision=cluster.location_precision,
         )
@@ -444,7 +444,7 @@ async def extract_news_incident_alerts(
         )
         expires_utc = issued_utc + timedelta(hours=expiry_hours)
         is_active = expires_utc > now_utc
-        is_high_priority = severity in ("extreme", "severe") or trust_val >= 55.0
+        is_high_priority = severity in ("extreme", "severe") or corr_val >= 65.0
 
         if event is not None:
             seen_event_ids.add(event.id)
@@ -484,7 +484,7 @@ async def extract_news_incident_alerts(
                     "cluster_id": str(cluster.id),
                     "cluster_category": cluster.category,
                     "is_travel_alert": bool(cluster.is_travel_alert),
-                    "trust_score": trust_val,
+                    "corroboration_index": corr_val,
                 },
             }
             await _upsert_and_emit_incident_alert(
@@ -534,7 +534,7 @@ async def extract_news_incident_alerts(
                 "cluster_id": str(cluster.id),
                 "cluster_category": cluster.category,
                 "is_travel_alert": bool(cluster.is_travel_alert),
-                "trust_score": trust_val,
+                "corroboration_index": corr_val,
             },
         }
         await _upsert_and_emit_incident_alert(

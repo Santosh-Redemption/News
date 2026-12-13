@@ -484,7 +484,6 @@ async def run_backfill(
             )
         non_mock_stmt = non_mock_stmt.order_by(
             NewsArticle.published_time.asc(),
-            Outlet.tier.asc(),
             NewsArticle.id.asc(),
         )
         non_mock_rows = list((await session.execute(non_mock_stmt)).all())
@@ -589,14 +588,12 @@ async def run_backfill(
             .where(NewsArticle.id.in_(surviving_ids))
             .order_by(
                 NewsArticle.published_time.asc(),
-                Outlet.tier.asc(),
                 NewsArticle.id.asc(),
             )
         )
         rows = list((await session.execute(art_stmt)).all())
         ordered_ids = [art.id for art, _ in rows]
         outlet_by_id = {art.id: outlet for art, outlet in rows}
-        tier_by_id = {art.id: int(outlet.tier) for art, outlet in rows}
 
         lsh_index = WireDedupIndex()
         pre_cls_by_id: dict[UUID, ClassificationResult] = {}
@@ -636,7 +633,6 @@ async def run_backfill(
                 art.id,
                 art.minhash_sig,
                 art.published_time,
-                int(outlet.tier),
                 outlet_id=art.outlet_id,
                 title_clean_norm=title_clean,
                 body_quality=art.body_quality,
@@ -708,7 +704,6 @@ async def run_backfill(
                         skip_dup_check=True,
                         lsh_index=lsh_index,
                         ner=null_ner,
-                        outlet_tier=tier_by_id.get(art_id),
                         outlet=outlet_by_id.get(art_id),
                         emb_classifier=active_emb_cls,
                         verifier=active_verifier,

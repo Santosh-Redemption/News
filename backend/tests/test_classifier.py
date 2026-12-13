@@ -418,48 +418,57 @@ class TestEmbeddingCategoryClassifier:
 
 
 class TestResolveClusterClassification:
-    """§4.5: tier- and confidence-weighted cluster majority vote."""
+    """Equal-weight confidence majority vote for cluster classification."""
 
     def test_empty_votes_defaults(self) -> None:
         assert resolve_cluster_classification([]) == ("other", None, "news")
 
-    def test_tier1_url_section_outvotes_tier3_keywords(self) -> None:
+    def test_high_conf_url_section_outvotes_low_conf_keywords(self) -> None:
         votes = [
-            ("politics", None, "news", 1, 0.92),
-            ("crime", None, "news", 3, 0.45),
+            ("politics", None, "news", 0.92),
+            ("crime", None, "news", 0.45),
         ]
         assert resolve_cluster_classification(votes) == ("politics", None, "news")
 
-    def test_two_tier2_articles_outvote_one_low_conf_tier1(self) -> None:
+    def test_two_moderate_articles_outvote_one_low_conf_article(self) -> None:
         votes = [
-            ("politics", None, "news", 1, 0.40),
-            ("economy", "business", "news", 2, 0.75),
-            ("economy", "business", "news", 2, 0.70),
+            ("politics", None, "news", 0.40),
+            ("economy", "business", "news", 0.75),
+            ("economy", "business", "news", 0.70),
+        ]
+        assert resolve_cluster_classification(votes) == ("economy", "business", "news")
+
+    def test_equal_weight_majority_independent_of_outlet_prestige(self) -> None:
+        """Two equal-confidence district articles outvote one single article cleanly."""
+        votes = [
+            ("politics", None, "news", 0.80),
+            ("economy", "business", "news", 0.75),
+            ("economy", "business", "news", 0.75),
         ]
         assert resolve_cluster_classification(votes) == ("economy", "business", "news")
 
     def test_b5_snippet_fallback_overridden_by_confident_joiner(self) -> None:
         """Snippet-only first article ('other', conf=0.0) is overridden when full article joins."""
         votes = [
-            ("other", None, "news", 1, 0.0),
-            ("transport", None, "news", 2, 0.72),
+            ("other", None, "news", 0.0),
+            ("transport", None, "news", 0.72),
         ]
         assert resolve_cluster_classification(votes) == ("transport", None, "news")
 
     def test_subcategory_isolated_to_winning_category(self) -> None:
         """A losing vote's subcategory ('sports') must not attach to winning 'politics' cluster."""
         votes = [
-            ("politics", None, "news", 1, 0.92),
-            ("politics", None, "news", 2, 0.80),
-            ("other", "sports", "news", 3, 0.50),
+            ("politics", None, "news", 0.92),
+            ("politics", None, "news", 0.80),
+            ("other", "sports", "news", 0.50),
         ]
         assert resolve_cluster_classification(votes) == ("politics", None, "news")
 
     def test_opinion_content_type_vote(self) -> None:
         votes = [
-            ("economy", "opinion", "opinion", 1, 0.85),
-            ("economy", "opinion", "opinion", 2, 0.80),
-            ("economy", None, "news", 3, 0.50),
+            ("economy", "opinion", "opinion", 0.85),
+            ("economy", "opinion", "opinion", 0.80),
+            ("economy", None, "news", 0.50),
         ]
         assert resolve_cluster_classification(votes) == ("economy", "opinion", "opinion")
 

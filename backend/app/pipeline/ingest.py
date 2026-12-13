@@ -1388,7 +1388,7 @@ async def poll_due_outlets(
     outlets_res = await session.execute(
         select(Outlet)
         .where(Outlet.is_active.is_(True))
-        .order_by(Outlet.tier.asc(), Outlet.id.asc())
+        .order_by(Outlet.scope.asc(), Outlet.id.asc())
     )
     all_outlets = list(outlets_res.scalars().all())
 

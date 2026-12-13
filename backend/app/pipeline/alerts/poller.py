@@ -254,7 +254,7 @@ async def poll_due_alert_sources(
                                 source_id=source.id,
                                 lookback_hours=int(cfg.get("lookback_hours", 72)),
                                 expiry_hours=int(cfg.get("expiry_hours", 48)),
-                                min_trust_score=float(cfg.get("min_trust_score", 40.0)),
+                                min_corroboration=float(cfg.get("min_corroboration", 50.0)),
                             )
                         stats["upserted_alerts"] += ext_stats["upserted_alerts"]
                         stats["changed_alerts"] += ext_stats["changed_alerts"]
