@@ -16,6 +16,7 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
+import { hasAnyActiveFilter, parseFeedFilterParams } from "@/lib/filterUrl";
 import { ALL_CATEGORIES, CATEGORY_LABELS, getDictionary } from "@/lib/i18n";
 import { getMapBaseUrl } from "@/lib/mapLink";
 import type { LanguageCode, NewsCategory } from "@/types/contract";
@@ -52,7 +53,13 @@ export function LeftSidebar({
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  const currentQ = searchParams.get("q") ?? "";
+  const rawParams: Record<string, string | string[]> = {};
+  for (const key of searchParams.keys()) {
+    const all = searchParams.getAll(key);
+    rawParams[key] = all.length > 1 ? all : (all[0] ?? "");
+  }
+  const filterState = parseFeedFilterParams(rawParams);
+  const currentQ = filterState.q ?? "";
   const [searchInput, setSearchInput] = useState(currentQ);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -72,32 +79,25 @@ export function LeftSidebar({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [mobileOpen, onCloseMobile]);
 
-  const currentPrecision = searchParams.get("precision");
-  const currentView = searchParams.get("view");
-  const currentCategory = searchParams.get("category");
-  const currentTravelOnly = searchParams.get("travel_alerts_only") === "true";
-  const currentDistrict = searchParams.get("district_id");
-  const currentDivision = searchParams.get("division_id");
-
   const isFeedPage =
     pathname === `/${locale}` || pathname === `/${locale}/`;
 
   const isBriefingActive =
-    isFeedPage &&
-    !currentPrecision &&
-    !currentView &&
-    !currentCategory &&
-    !currentTravelOnly &&
-    !currentDistrict &&
-    !currentDivision &&
-    !currentQ;
+    isFeedPage && !hasAnyActiveFilter(filterState) && !filterState.cursor;
 
-  const isNationalActive = isFeedPage && currentPrecision === "National";
-  const isBlindspotActive = isFeedPage && currentView === "blindspot";
+  const isNationalActive =
+    isFeedPage && filterState.precisions.includes("National");
+  const isBlindspotActive =
+    isFeedPage &&
+    (filterState.activeView === "blindspot" ||
+      filterState.coverage_scope === "local_only");
   const isLocalActive =
     isFeedPage &&
-    (currentView === "local" || Boolean(currentDistrict) || Boolean(currentDivision));
-  const isTravelActive = isFeedPage && currentTravelOnly;
+    (filterState.activeView === "local" ||
+      Boolean(filterState.district_id) ||
+      Boolean(filterState.division_id) ||
+      Boolean(filterState.upazila_id));
+  const isTravelActive = isFeedPage && Boolean(filterState.travel_alerts_only);
   const isAlertsActive =
     pathname === `/${locale}/alerts` || pathname === `/${locale}/alerts/`;
   const isEventsActive =
@@ -221,7 +221,7 @@ export function LeftSidebar({
             <span>{dict.navBriefing}</span>
           </Link>
           <Link
-            href={`/${locale}?precision=National`}
+            href={`/${locale}?precision=National&all_dates=true`}
             onClick={onCloseMobile}
             aria-current={isNationalActive ? "page" : undefined}
             className={navLinkClass(isNationalActive)}
@@ -284,7 +284,8 @@ export function LeftSidebar({
           <ul className="space-y-0.5">
             {TOPIC_ORDER.filter((cat) => ALL_CATEGORIES.includes(cat)).map(
               (cat) => {
-                const active = isFeedPage && currentCategory === cat;
+                const active =
+                  isFeedPage && filterState.categories.includes(cat);
                 return (
                   <li key={cat}>
                     <Link

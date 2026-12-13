@@ -9,7 +9,6 @@ import {
   MapPin,
   Plus,
   ServerOff,
-  X,
 } from "lucide-react";
 import { DevelopingEventSpotlightBand } from "@/components/DevelopingEventSpotlightBand";
 import {
@@ -17,7 +16,9 @@ import {
   type DivisionPulseRow,
 } from "@/components/DivisionActivityPulse";
 import { FeedFilterBar } from "@/components/FeedFilterBar";
+import { ActiveFilterChips } from "@/components/filters/ActiveFilterChips";
 import { HomepageFeedStream } from "@/components/HomepageFeedStream";
+import { HomepageFilterToggle } from "@/components/HomepageFilterToggle";
 import { LeadDispatchCarousel } from "@/components/LeadDispatchCarousel";
 import { LocalNewsWidget } from "@/components/LocalNewsWidget";
 import { MediaCoveragePulse } from "@/components/MediaCoveragePulse";
@@ -33,12 +34,25 @@ import {
 } from "@/components/RegionalDivisionDesk";
 import { CoverageScopeBar } from "@/components/CoverageScopeBar";
 import { StoryRow } from "@/components/StoryRow";
-import { fetchAlerts, fetchClusters, fetchDevelopingEvents } from "@/lib/api";
+import {
+  fetchAlerts,
+  fetchClusters,
+  fetchDevelopingEvents,
+  fetchFilterOptions,
+  fetchNewsFacets,
+} from "@/lib/api";
 import { cleanDisplayText } from "@/lib/editorialText";
-import { DIVISIONS, getDistrictById, getDivisionById } from "@/lib/geo";
+import {
+  buildFeedHref,
+  getTodayBst,
+  hasAnyActiveFilter,
+  parseFeedFilterParams,
+  toClusterApiFilters,
+  type RawSearchParams,
+} from "@/lib/filterUrl";
+import { DIVISIONS } from "@/lib/geo";
 import {
   ALL_CATEGORIES,
-  ALL_PRECISIONS,
   CATEGORY_LABELS,
   CONTENT_TYPE_LABELS,
   getDictionary,
@@ -50,76 +64,14 @@ import {
   formatRelativeDhakaTime,
   getMapBaseUrl,
 } from "@/lib/mapLink";
-import type {
-  LanguageCode,
-  LocationPrecision,
-  NewsCategory,
-  NewsPinDetail,
-} from "@/types/contract";
-import type { ClusterSearchFilters, ContentType } from "@/types/trace";
+import type { LanguageCode, NewsCategory, NewsPinDetail } from "@/types/contract";
+import type { ContentType } from "@/types/trace";
 
 export const dynamic = "force-dynamic";
-
-type RawSearchParams = Record<string, string | string[] | undefined>;
-
-const VALID_CONTENT_TYPES: readonly ContentType[] = [
-  "news",
-  "opinion",
-  "editorial",
-  "feature",
-  "analysis",
-] as const;
 
 interface LocaleFeedPageProps {
   params: Promise<{ locale: string }>;
   searchParams: Promise<RawSearchParams>;
-}
-
-function firstParam(val: string | string[] | undefined): string | undefined {
-  if (Array.isArray(val)) return val[0];
-  return val;
-}
-
-function buildLocaleHref(
-  targetLocale: LanguageCode,
-  rawParams: RawSearchParams,
-): string {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(rawParams)) {
-    const val = firstParam(v);
-    if (val) qs.set(k, val);
-  }
-  const str = qs.toString();
-  return str ? `/${targetLocale}?${str}` : `/${targetLocale}`;
-}
-
-function buildWithoutParamHref(
-  locale: LanguageCode,
-  rawParams: RawSearchParams,
-  keysToOmit: string[],
-): string {
-  const qs = new URLSearchParams();
-  const omit = new Set(keysToOmit);
-  for (const [k, v] of Object.entries(rawParams)) {
-    const val = firstParam(v);
-    if (val && !omit.has(k) && k !== "cursor") qs.set(k, val);
-  }
-  const str = qs.toString();
-  return str ? `/${locale}?${str}` : `/${locale}`;
-}
-
-function buildNextCursorHref(
-  locale: LanguageCode,
-  rawParams: RawSearchParams,
-  nextCursor: string,
-): string {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(rawParams)) {
-    const val = firstParam(v);
-    if (val && k !== "cursor") qs.set(k, val);
-  }
-  qs.set("cursor", nextCursor);
-  return `/${locale}?${qs.toString()}`;
 }
 
 function getSourceCount(item: NewsPinDetail): number {
@@ -271,66 +223,18 @@ export default async function LocaleFeedPage({
   const dict = getDictionary(locale);
   const rawQuery = await searchParams;
 
-  const rawPrecision = firstParam(rawQuery.precision);
-  const precision = ALL_PRECISIONS.includes(rawPrecision as LocationPrecision)
-    ? (rawPrecision as LocationPrecision)
-    : undefined;
-
-  const rawCategory = firstParam(rawQuery.category);
-  const category = ALL_CATEGORIES.includes(rawCategory as NewsCategory)
-    ? (rawCategory as NewsCategory)
-    : undefined;
-
-  const rawContentType = firstParam(rawQuery.content_type);
-  const contentType = VALID_CONTENT_TYPES.includes(rawContentType as ContentType)
-    ? (rawContentType as ContentType)
-    : undefined;
-
-  const rawMinCorr = firstParam(rawQuery.min_corroboration);
-  const parsedMinCorr = rawMinCorr ? Number(rawMinCorr) : undefined;
-  const minCorroboration =
-    parsedMinCorr !== undefined && Number.isFinite(parsedMinCorr)
-      ? parsedMinCorr
-      : undefined;
-
-  const rawView = firstParam(rawQuery.view);
-  const activeView: "blindspot" | "local" | undefined =
-    rawView === "blindspot" || rawView === "local" ? rawView : undefined;
-
-  const filters: ClusterSearchFilters = {
-    precision,
-    date: firstParam(rawQuery.date),
-    division_id: firstParam(rawQuery.division_id),
-    district_id: firstParam(rawQuery.district_id),
-    upazila_id: firstParam(rawQuery.upazila_id),
-    category,
-    content_type: contentType,
-    min_corroboration: minCorroboration,
-    local_only: activeView === "blindspot" ? true : undefined,
-    travel_alerts_only: firstParam(rawQuery.travel_alerts_only) === "true",
-    q: firstParam(rawQuery.q),
-    cursor: firstParam(rawQuery.cursor),
-    limit: 30,
-  };
-
-  const isDefaultBriefing =
-    !activeView &&
-    !filters.precision &&
-    !filters.date &&
-    !filters.division_id &&
-    !filters.district_id &&
-    !filters.upazila_id &&
-    !filters.category &&
-    !filters.content_type &&
-    filters.min_corroboration === undefined &&
-    !filters.travel_alerts_only &&
-    !filters.q &&
-    !filters.cursor;
+  const filterState = parseFeedFilterParams(rawQuery);
+  const isDefaultBriefing = !hasAnyActiveFilter(filterState) && !filterState.cursor;
+  const todayBst = getTodayBst();
+  const apiFilters = toClusterApiFilters(filterState, { limit: 30 });
 
   const referenceNowMs = Date.now();
 
   const [
     result,
+    facetsResult,
+    outletsOptResult,
+    upazilasOptResult,
     verifiedResult,
     blindspotResult,
     travelResult,
@@ -342,46 +246,111 @@ export default async function LocaleFeedPage({
     eventsResult,
     ...divisionResults
   ] = isDefaultBriefing
-    ? await Promise.all([
-        fetchClusters({ ...filters, content_type: "news", limit: 50 }),
-        fetchClusters({
-          min_corroboration: 70,
-          content_type: "news",
-          limit: 15,
-        }),
-        fetchClusters({ local_only: true, limit: 4 }),
-        fetchClusters({ travel_alerts_only: true, limit: 5 }),
-        fetchClusters({ content_type: "analysis", limit: 3 }),
-        fetchClusters({ content_type: "editorial", limit: 3 }),
-        fetchClusters({ content_type: "opinion", limit: 3 }),
-        fetchClusters({ content_type: "feature", limit: 3 }),
-        fetchAlerts({ limit: 6 }),
-        fetchDevelopingEvents({ limit: 10 }),
-        ...DIVISIONS.map((div) =>
+    ? await (async () => {
+        const [
+          mainRes,
+          verRes,
+          blindRes,
+          travRes,
+          anaRes,
+          edRes,
+          opRes,
+          featRes,
+          alRes,
+          evRes,
+          ...divRes
+        ] = await Promise.all([
+          fetchClusters({ content_type: "news", limit: 50 }),
           fetchClusters({
-            division_id: div.id,
+            min_corroboration: 70,
             content_type: "news",
-            limit: 4,
+            limit: 15,
           }),
-        ),
-      ])
-    : [
-        await fetchClusters(filters),
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-      ];
+          fetchClusters({ local_only: true, limit: 4 }),
+          fetchClusters({ travel_alerts_only: true, limit: 5 }),
+          fetchClusters({ content_type: "analysis", limit: 3 }),
+          fetchClusters({ content_type: "editorial", limit: 3 }),
+          fetchClusters({ content_type: "opinion", limit: 3 }),
+          fetchClusters({ content_type: "feature", limit: 3 }),
+          fetchAlerts({ limit: 6 }),
+          fetchDevelopingEvents({ limit: 10 }),
+          ...DIVISIONS.map((div) =>
+            fetchClusters({
+              division_id: div.id,
+              content_type: "news",
+              limit: 4,
+            }),
+          ),
+        ]);
+        return [
+          mainRes,
+          null,
+          null,
+          null,
+          verRes,
+          blindRes,
+          travRes,
+          anaRes,
+          edRes,
+          opRes,
+          featRes,
+          alRes,
+          evRes,
+          ...divRes,
+        ] as const;
+      })()
+    : await (async () => {
+        const [mainRes, facRes, outRes, upzRes] = await Promise.all([
+          fetchClusters(apiFilters),
+          fetchNewsFacets(apiFilters),
+          filterState.outlet_ids.length > 0
+            ? fetchFilterOptions({ includeUpazilas: false })
+            : Promise.resolve(null),
+          filterState.upazila_id
+            ? fetchFilterOptions({
+                districtId: filterState.district_id,
+                includeOutlets: false,
+                includeUpazilas: !filterState.district_id,
+              })
+            : Promise.resolve(null),
+        ]);
+        return [
+          mainRes,
+          facRes,
+          outRes,
+          upzRes,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+        ] as const;
+      })();
 
-  const selectedDivision = getDivisionById(filters.division_id);
-  const selectedDistrict = getDistrictById(filters.district_id);
-  const switchHrefBn = buildLocaleHref("bn", rawQuery);
-  const switchHrefEn = buildLocaleHref("en", rawQuery);
+  const facetsData = facetsResult?.ok ? facetsResult.data : null;
+  const initialOutlets = outletsOptResult?.ok
+    ? outletsOptResult.data.outlets
+    : undefined;
+  const initialUpazilas = upazilasOptResult?.ok
+    ? upazilasOptResult.data.upazilas
+    : undefined;
+  const outletsById = initialOutlets
+    ? new Map(initialOutlets.map((o) => [o.id, o]))
+    : undefined;
+  const upazilasById = initialUpazilas
+    ? new Map(initialUpazilas.map((u) => [u.id, u]))
+    : undefined;
+
+  const switchHrefBn = buildFeedHref("bn", filterState, {
+    includeCursor: Boolean(filterState.cursor),
+  });
+  const switchHrefEn = buildFeedHref("en", filterState, {
+    includeCursor: Boolean(filterState.cursor),
+  });
   const mapBaseUrl = getMapBaseUrl();
 
   /* Error / Offline state */
@@ -396,8 +365,11 @@ export default async function LocaleFeedPage({
           {!isDefaultBriefing && (
             <FeedFilterBar
               locale={locale}
-              initialFilters={filters}
-              activeView={activeView}
+              initialState={filterState}
+              todayBst={todayBst}
+              facets={facetsData}
+              initialOutlets={initialOutlets}
+              initialUpazilas={initialUpazilas}
             />
           )}
           <div
@@ -432,20 +404,33 @@ export default async function LocaleFeedPage({
       >
         <div className="space-y-6">
           {!isDefaultBriefing && (
-            <FeedFilterBar
-              locale={locale}
-              initialFilters={filters}
-              activeView={activeView}
-            />
+            <>
+              <FeedFilterBar
+                locale={locale}
+                initialState={filterState}
+                todayBst={todayBst}
+                facets={facetsData}
+                initialOutlets={initialOutlets}
+                initialUpazilas={initialUpazilas}
+              />
+              <ActiveFilterChips
+                locale={locale}
+                state={filterState}
+                totalCount={0}
+                shownCount={0}
+                outletsById={outletsById}
+                upazilasById={upazilasById}
+              />
+            </>
           )}
           <div className="rounded-[var(--radius-sm)] border border-dashed border-[var(--border-rule)] bg-[var(--bg-surface)] p-12 text-center space-y-3">
             <h1 className="font-editorial text-xl font-bold text-[var(--ink-primary)]">
-              {activeView === "blindspot"
+              {filterState.activeView === "blindspot"
                 ? dict.blindspotEmptyTitle
                 : dict.noResultsTitle}
             </h1>
             <p className="text-sm text-[var(--ink-secondary)] max-w-md mx-auto">
-              {activeView === "blindspot"
+              {filterState.activeView === "blindspot"
                 ? dict.blindspotEmptyBody
                 : dict.noResultsBody}
             </p>
@@ -470,33 +455,28 @@ export default async function LocaleFeedPage({
   /* ======================================================================== */
   if (!isDefaultBriefing) {
     let displayItems = result.data.items;
-    if (activeView === "blindspot") {
+    if (filterState.activeView === "blindspot") {
       displayItems = sortBlindspotFirst(
         displayItems.filter(isLocalOnlyBlindspot),
       );
-    } else if (activeView === "local") {
-      const localized = displayItems.filter(
-        (item) => item.location_precision !== "National",
-      );
-      if (localized.length > 0) {
-        displayItems = localized;
-      }
     }
 
     const viewHeading =
-      activeView === "blindspot"
+      filterState.activeView === "blindspot"
         ? dict.blindspotFeedHeading
-        : activeView === "local"
+        : filterState.activeView === "local"
           ? dict.localFeedHeading
-          : filters.content_type
-            ? CONTENT_TYPE_LABELS[filters.content_type][locale]
-            : filters.category
-              ? CATEGORY_LABELS[filters.category][locale]
-              : filters.precision
-                ? PRECISION_LABELS[filters.precision][locale]
-                : filters.travel_alerts_only
+          : filterState.content_types.length === 1
+            ? CONTENT_TYPE_LABELS[filterState.content_types[0]][locale]
+            : filterState.categories.length === 1
+              ? CATEGORY_LABELS[filterState.categories[0]][locale]
+              : filterState.precisions.length === 1
+                ? PRECISION_LABELS[filterState.precisions[0]][locale]
+                : filterState.travel_alerts_only
                   ? dict.navTravelAlerts
-                  : dict.filteredFeedHeading;
+                  : filterState.developing_only
+                    ? dict.navDevelopingEvents
+                    : dict.filteredFeedHeading;
 
     return (
       <PortalShell
@@ -516,95 +496,21 @@ export default async function LocaleFeedPage({
 
           <FeedFilterBar
             locale={locale}
-            initialFilters={filters}
-            activeView={activeView}
+            initialState={filterState}
+            todayBst={todayBst}
+            facets={facetsData}
+            initialOutlets={initialOutlets}
+            initialUpazilas={initialUpazilas}
           />
 
-          {/* Active filter chips + Result count */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-secondary)]">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-[var(--ink-primary)]">
-                {dict.resultsCount}:{" "}
-                <span className="tabular-nums font-mono">{displayItems.length}</span>
-                {result.data.total_count > displayItems.length && (
-                  <span className="font-mono font-normal text-[var(--ink-secondary)]">
-                    {" "}
-                    / {result.data.total_count}
-                  </span>
-                )}
-              </span>
-
-              {activeView && (
-                <Link
-                  href={buildWithoutParamHref(locale, rawQuery, ["view"])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                >
-                  <span>
-                    {activeView === "blindspot"
-                      ? dict.navBlindspot
-                      : dict.navLocal}
-                  </span>
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              )}
-              {filters.content_type && (
-                <Link
-                  href={buildWithoutParamHref(locale, rawQuery, ["content_type"])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                >
-                  <span>{CONTENT_TYPE_LABELS[filters.content_type][locale]}</span>
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              )}
-              {selectedDivision && (
-                <Link
-                  href={buildWithoutParamHref(locale, rawQuery, [
-                    "division_id",
-                    "district_id",
-                  ])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] px-2.5 py-0.5 font-medium text-[var(--scope-national-ink)] hover:border-[var(--scope-national)]"
-                >
-                  <span>
-                    {locale === "bn"
-                      ? selectedDivision.name_bn
-                      : selectedDivision.name_en}
-                  </span>
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              )}
-              {selectedDistrict && (
-                <Link
-                  href={buildWithoutParamHref(locale, rawQuery, ["district_id"])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] px-2.5 py-0.5 font-medium text-[var(--scope-national-ink)] hover:border-[var(--scope-national)]"
-                >
-                  <span>
-                    {locale === "bn"
-                      ? selectedDistrict.name_bn
-                      : selectedDistrict.name_en}
-                  </span>
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              )}
-              {filters.category && (
-                <Link
-                  href={buildWithoutParamHref(locale, rawQuery, ["category"])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                >
-                  <span>{CATEGORY_LABELS[filters.category][locale]}</span>
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              )}
-              {filters.q && (
-                <Link
-                  href={buildWithoutParamHref(locale, rawQuery, ["q"])}
-                  className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                >
-                  <span>“{filters.q}”</span>
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </Link>
-              )}
-            </div>
-          </div>
+          <ActiveFilterChips
+            locale={locale}
+            state={filterState}
+            totalCount={result.data.total_count}
+            shownCount={displayItems.length}
+            outletsById={outletsById}
+            upazilasById={upazilasById}
+          />
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             <div className="lg:col-span-8">
@@ -622,10 +528,10 @@ export default async function LocaleFeedPage({
               {result.data.next_cursor && (
                 <div className="pt-6 flex justify-center">
                   <Link
-                    href={buildNextCursorHref(
+                    href={buildFeedHref(
                       locale,
-                      rawQuery,
-                      result.data.next_cursor,
+                      { ...filterState, cursor: result.data.next_cursor },
+                      { includeCursor: true },
                     )}
                     className="inline-flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-5 py-2.5 text-xs font-bold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest)] hover:text-[var(--rail-ink-primary)] transition-colors"
                   >
@@ -639,7 +545,7 @@ export default async function LocaleFeedPage({
             <aside className="lg:col-span-4 lg:border-l lg:border-[var(--border-rule)] lg:pl-6 space-y-6">
               <LocalNewsWidget
                 locale={locale}
-                selectedDistrictId={filters.district_id}
+                selectedDistrictId={filterState.district_id}
               />
               <ExploreTopicsRail locale={locale} />
             </aside>
@@ -853,7 +759,11 @@ export default async function LocaleFeedPage({
   );
 
   const nextCursorHref = result.data.next_cursor
-    ? buildNextCursorHref(locale, rawQuery, result.data.next_cursor)
+    ? buildFeedHref(
+        locale,
+        { ...filterState, cursor: result.data.next_cursor },
+        { includeCursor: true },
+      )
     : null;
 
   const spotlightEvent = eventsResult?.ok
@@ -1103,7 +1013,8 @@ export default async function LocaleFeedPage({
 
         {/* 4) Balanced Latest Stream (12 initial rows) + Sticky Intelligence Rail */}
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          <div className="lg:col-span-8">
+          <div className="lg:col-span-8 space-y-4">
+            <HomepageFilterToggle locale={locale} todayBst={todayBst} />
             <HomepageFeedStream
               items={latestFeedItems}
               locale={locale}

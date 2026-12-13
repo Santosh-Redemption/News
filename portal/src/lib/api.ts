@@ -8,7 +8,12 @@ import type {
   DevelopingEventListResponse,
   NewsClusterListResponse,
 } from "@/types/contract";
-import type { ClusterSearchFilters, ClusterTraceResponse } from "@/types/trace";
+import type {
+  ClusterSearchFilters,
+  ClusterTraceResponse,
+  NewsFacetsResponse,
+  NewsFilterOptionsResponse,
+} from "@/types/trace";
 
 export function getNewsApiBaseUrl(): string {
   const raw = process.env.NEXT_PUBLIC_NEWS_API_URL || "http://localhost:8000";
@@ -19,20 +24,71 @@ export type ApiResult<T> =
   | { ok: true; data: T }
   | { ok: false; offline: boolean; notFound: boolean; message: string };
 
-function buildClustersQueryString(filters: ClusterSearchFilters): string {
+export function buildClustersQueryString(
+  filters: ClusterSearchFilters,
+  opts: { forFacets?: boolean } = {},
+): string {
   const params = new URLSearchParams();
-  if (filters.precision) params.set("precision", filters.precision);
+  const precisions =
+    filters.precisions && filters.precisions.length > 0
+      ? filters.precisions
+      : filters.precision
+        ? [filters.precision]
+        : [];
+  if (precisions.length > 0) {
+    params.set("precision", precisions.join(","));
+  }
+
   if (filters.date) params.set("date", filters.date);
+  if (filters.from) params.set("from", filters.from);
+  if (filters.to) params.set("to", filters.to);
+  if (filters.all_dates === true) params.set("all_dates", "true");
+
   if (filters.division_id) params.set("division_id", filters.division_id);
   if (filters.district_id) params.set("district_id", filters.district_id);
   if (filters.upazila_id) params.set("upazila_id", filters.upazila_id);
-  if (filters.category) params.set("category", filters.category);
-  if (filters.content_type) params.set("content_type", filters.content_type);
+  if (filters.include_mentioned_districts === true) {
+    params.set("include_mentioned_districts", "true");
+  }
+  if (filters.exclude_national === true) {
+    params.set("exclude_national", "true");
+  }
+
+  const categories =
+    filters.categories && filters.categories.length > 0
+      ? filters.categories
+      : filters.category
+        ? [filters.category]
+        : [];
+  if (categories.length > 0) {
+    params.set("category", categories.join(","));
+  }
+
+  const contentTypes =
+    filters.content_types && filters.content_types.length > 0
+      ? filters.content_types
+      : filters.content_type
+        ? [filters.content_type]
+        : [];
+  if (contentTypes.length > 0) {
+    params.set("content_type", contentTypes.join(","));
+  }
+
   if (
     typeof filters.min_corroboration === "number" &&
     !Number.isNaN(filters.min_corroboration)
   ) {
     params.set("min_corroboration", String(filters.min_corroboration));
+  }
+  if (
+    typeof filters.min_sources === "number" &&
+    Number.isInteger(filters.min_sources) &&
+    filters.min_sources >= 1
+  ) {
+    params.set("min_sources", String(filters.min_sources));
+  }
+  if (filters.coverage_scope) {
+    params.set("coverage_scope", filters.coverage_scope);
   }
   if (filters.local_only === true) {
     params.set("local_only", "true");
@@ -40,14 +96,29 @@ function buildClustersQueryString(filters: ClusterSearchFilters): string {
   if (filters.travel_alerts_only === true) {
     params.set("travel_alerts_only", "true");
   }
+  if (filters.developing_only === true) {
+    params.set("developing_only", "true");
+  }
+  if (filters.language) {
+    params.set("language", filters.language);
+  }
+  if (filters.outlet_ids && filters.outlet_ids.length > 0) {
+    params.set("outlet_id", filters.outlet_ids.slice(0, 20).join(","));
+  }
   if (filters.q && filters.q.trim().length > 0) {
     params.set("q", filters.q.trim());
   }
-  if (typeof filters.limit === "number" && filters.limit > 0) {
-    params.set("limit", String(filters.limit));
-  }
-  if (filters.cursor) {
-    params.set("cursor", filters.cursor);
+
+  if (!opts.forFacets) {
+    if (filters.sort) {
+      params.set("sort", filters.sort);
+    }
+    if (typeof filters.limit === "number" && filters.limit > 0) {
+      params.set("limit", String(filters.limit));
+    }
+    if (filters.cursor) {
+      params.set("cursor", filters.cursor);
+    }
   }
   const qs = params.toString();
   return qs ? `?${qs}` : "";
@@ -110,6 +181,38 @@ export async function fetchClusters(
   const qs = buildClustersQueryString(filters);
   return safeFetchJson<NewsClusterListResponse>(
     `${getNewsApiBaseUrl()}/api/v1/news/clusters${qs}`,
+  );
+}
+
+export async function fetchNewsFacets(
+  filters: ClusterSearchFilters = {},
+): Promise<ApiResult<NewsFacetsResponse>> {
+  const qs = buildClustersQueryString(filters, { forFacets: true });
+  return safeFetchJson<NewsFacetsResponse>(
+    `${getNewsApiBaseUrl()}/api/v1/news/facets${qs}`,
+  );
+}
+
+export async function fetchFilterOptions(
+  opts: {
+    districtId?: string;
+    includeOutlets?: boolean;
+    includeUpazilas?: boolean;
+  } = {},
+): Promise<ApiResult<NewsFilterOptionsResponse>> {
+  const params = new URLSearchParams();
+  if (opts.districtId) {
+    params.set("district_id", opts.districtId);
+  }
+  if (opts.includeOutlets === false) {
+    params.set("include_outlets", "false");
+  }
+  if (opts.includeUpazilas === true) {
+    params.set("include_upazilas", "true");
+  }
+  const qs = params.toString();
+  return safeFetchJson<NewsFilterOptionsResponse>(
+    `${getNewsApiBaseUrl()}/api/v1/news/filter-options${qs ? `?${qs}` : ""}`,
   );
 }
 

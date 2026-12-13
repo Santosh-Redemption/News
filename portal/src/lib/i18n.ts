@@ -12,7 +12,12 @@ import type {
   NewsCategory,
   OutletScope,
 } from "@/types/contract";
-import type { ContentType } from "@/types/trace";
+import type {
+  ClusterSortMode,
+  ContentType,
+  CoverageScopeFilter,
+  FilterLanguage,
+} from "@/types/trace";
 
 export const SUPPORTED_LOCALES: readonly LanguageCode[] = ["bn", "en"] as const;
 
@@ -85,6 +90,38 @@ export const CONTENT_TYPE_LABELS: Record<ContentType, { bn: string; en: string }
   editorial: { bn: "সম্পাদকীয়", en: "Editorial" },
   opinion: { bn: "মতামত", en: "Opinion" },
   feature: { bn: "ফিচার", en: "Feature" },
+};
+
+export const ALL_CONTENT_TYPES: readonly ContentType[] = [
+  "news",
+  "analysis",
+  "editorial",
+  "opinion",
+  "feature",
+] as const;
+
+export const FILTER_LANGUAGE_LABELS: Record<FilterLanguage, { bn: string; en: string }> = {
+  bn: { bn: "বাংলা", en: "Bangla" },
+  en: { bn: "ইংরেজি", en: "English" },
+  bilingual: { bn: "দ্বিভাষিক BN+EN", en: "Bilingual BN+EN" },
+};
+
+export const COVERAGE_SCOPE_FILTER_LABELS: Record<
+  CoverageScopeFilter,
+  { bn: string; en: string }
+> = {
+  international: { bn: "আন্তর্জাতিক", en: "International" },
+  national: { bn: "জাতীয়", en: "National" },
+  local: { bn: "স্থানীয়", en: "Local" },
+  local_only: { bn: "শুধু স্থানীয়", en: "Local-Only" },
+};
+
+export const SORT_MODE_LABELS: Record<ClusterSortMode, { bn: string; en: string }> = {
+  relevance: { bn: "প্রাসঙ্গিকতা", en: "Relevance" },
+  newest: { bn: "নতুন আগে", en: "Latest" },
+  oldest: { bn: "পুরোনো আগে", en: "Oldest" },
+  corroboration: { bn: "সর্বোচ্চ সহ-প্রতিবেদন", en: "Highest Corroboration" },
+  sources: { bn: "সর্বাধিক সূত্র", en: "Most Sources" },
 };
 
 export const ALL_ALERT_CATEGORIES: readonly AlertCategory[] = [
@@ -396,6 +433,56 @@ export interface Dictionary {
   recentArchivedSectionTitle: string;
   filterTierAll: string;
   stepLabel: string;
+  // Advanced Multi-Facet Feed Filters
+  moreFiltersLabel: string;
+  clearSearchLabel: string;
+  localBlindspotQuick: string;
+  developingQuick: string;
+  timeWindowLabel: string;
+  presetAllDates: string;
+  presetToday: string;
+  preset24h: string;
+  preset7d: string;
+  preset30d: string;
+  presetCustom: string;
+  fromDateLabel: string;
+  toDateLabel: string;
+  upazilaLabel: string;
+  allUpazilas: string;
+  searchUpazilaPlaceholder: string;
+  loadingOptions: string;
+  noMatchingOptions: string;
+  includeMentionedDistrictsLabel: string;
+  sortLabel: string;
+  sortRelevance: string;
+  sortOldest: string;
+  contentTypeLabel: string;
+  languageFilterLabel: string;
+  langAll: string;
+  langBn: string;
+  langEn: string;
+  langBilingual: string;
+  minSourcesLabel: string;
+  sourcesAny: string;
+  coverageScopeFilterLabel: string;
+  scopeFilterAll: string;
+  scopeFilterIntl: string;
+  scopeFilterNational: string;
+  scopeFilterLocal: string;
+  scopeFilterLocalOnly: string;
+  outletsLabel: string;
+  allOutlets: string;
+  searchOutletPlaceholder: string;
+  searchCategoryPlaceholder: string;
+  presetVerifiedToday: string;
+  presetDistrictBlindspots: string;
+  presetIntlCoverage: string;
+  presetBilingualCorroborated: string;
+  editorialPresetsLabel: string;
+  nationalGeoConflictTitle: string;
+  includeLocalizedPrecisionCta: string;
+  clearLocationCta: string;
+  advancedFiltersButtonLabel: string;
 }
 
 export const EVENT_STATUS_LABELS: Record<
@@ -674,6 +761,56 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     recentArchivedSectionTitle: "সাম্প্রতিক সমাধান ও সংরক্ষিত ঘটনা (১৪ দিন)",
     filterTierAll: "সব ধরন",
     stepLabel: "ধাপ",
+    moreFiltersLabel: "আরও ফিল্টার",
+    clearSearchLabel: "অনুসন্ধান মুছুন",
+    localBlindspotQuick: "স্থানীয় ব্লাইন্ডস্পট",
+    developingQuick: "চলমান ঘটনা",
+    timeWindowLabel: "সময়সীমা (BST)",
+    presetAllDates: "সব সময়",
+    presetToday: "আজ",
+    preset24h: "২৪ ঘণ্টা",
+    preset7d: "৭ দিন",
+    preset30d: "৩০ দিন",
+    presetCustom: "নির্দিষ্ট",
+    fromDateLabel: "শুরু",
+    toDateLabel: "শেষ",
+    upazilaLabel: "উপজেলা / সিটি কর্পোরেশন",
+    allUpazilas: "সব উপজেলা",
+    searchUpazilaPlaceholder: "উপজেলা খুঁজুন...",
+    loadingOptions: "লোড হচ্ছে...",
+    noMatchingOptions: "কোনো ফলাফল পাওয়া যায়নি",
+    includeMentionedDistrictsLabel: "উল্লিখিত জেলাসহ",
+    sortLabel: "সাজান",
+    sortRelevance: "প্রাসঙ্গিকতা",
+    sortOldest: "পুরোনো আগে",
+    contentTypeLabel: "প্রতিবেদনের ধরন",
+    languageFilterLabel: "ভাষা",
+    langAll: "সব",
+    langBn: "বাংলা",
+    langEn: "EN",
+    langBilingual: "দ্বিভাষিক BN+EN",
+    minSourcesLabel: "ন্যূনতম মৌলিক সূত্র",
+    sourcesAny: "যেকোনো",
+    coverageScopeFilterLabel: "সংবাদমাধ্যম পরিসর",
+    scopeFilterAll: "সব পরিসর",
+    scopeFilterIntl: "আন্তর্জাতিক",
+    scopeFilterNational: "জাতীয়",
+    scopeFilterLocal: "স্থানীয়",
+    scopeFilterLocalOnly: "শুধু স্থানীয়",
+    outletsLabel: "সংবাদমাধ্যম",
+    allOutlets: "সব সংবাদমাধ্যম",
+    searchOutletPlaceholder: "সংবাদমাধ্যম খুঁজুন...",
+    searchCategoryPlaceholder: "বিষয় খুঁজুন...",
+    presetVerifiedToday: "আজকের যাচাইকৃত",
+    presetDistrictBlindspots: "জেলা ব্লাইন্ডস্পট",
+    presetIntlCoverage: "আন্তর্জাতিক কভারেজ",
+    presetBilingualCorroborated: "দ্বিভাষিক ৭০+",
+    editorialPresetsLabel: "দ্রুত লেন্স:",
+    nationalGeoConflictTitle:
+      "জাতীয় পর্যায়ের খবরে জেলা বা উপজেলা নির্ধারিত থাকে না — এই দুটি ফিল্টার একসাথে দিলে শূন্য ফলাফল আসবে।",
+    includeLocalizedPrecisionCta: "স্থানীয় অবস্থান যুক্ত করুন",
+    clearLocationCta: "অবস্থান ফিল্টার মুছুন",
+    advancedFiltersButtonLabel: "উন্নত ফিল্টার",
   },
   en: {
     brandTitle: "Aparajeyo News Intelligence",
@@ -932,6 +1069,56 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     recentArchivedSectionTitle: "Recent Resolved & Archived Events (14d)",
     filterTierAll: "All Tiers",
     stepLabel: "Step",
+    moreFiltersLabel: "More Filters",
+    clearSearchLabel: "Clear search",
+    localBlindspotQuick: "Local Blindspot",
+    developingQuick: "Developing",
+    timeWindowLabel: "Time Window (BST)",
+    presetAllDates: "All",
+    presetToday: "Today",
+    preset24h: "24h",
+    preset7d: "7d",
+    preset30d: "30d",
+    presetCustom: "Custom",
+    fromDateLabel: "From",
+    toDateLabel: "To",
+    upazilaLabel: "Upazila / City Corp",
+    allUpazilas: "All Upazilas",
+    searchUpazilaPlaceholder: "Filter upazilas...",
+    loadingOptions: "Loading...",
+    noMatchingOptions: "No matches found",
+    includeMentionedDistrictsLabel: "Include mentioned districts",
+    sortLabel: "Sort",
+    sortRelevance: "Relevance",
+    sortOldest: "Oldest",
+    contentTypeLabel: "Content Type",
+    languageFilterLabel: "Language",
+    langAll: "All",
+    langBn: "বাংলা",
+    langEn: "EN",
+    langBilingual: "Bilingual BN+EN",
+    minSourcesLabel: "Min Original Sources",
+    sourcesAny: "Any",
+    coverageScopeFilterLabel: "Coverage Scope",
+    scopeFilterAll: "All",
+    scopeFilterIntl: "International",
+    scopeFilterNational: "National",
+    scopeFilterLocal: "Local",
+    scopeFilterLocalOnly: "Local-Only",
+    outletsLabel: "Outlets",
+    allOutlets: "All Outlets",
+    searchOutletPlaceholder: "Filter outlets...",
+    searchCategoryPlaceholder: "Filter categories...",
+    presetVerifiedToday: "Verified Today",
+    presetDistrictBlindspots: "District Blindspots",
+    presetIntlCoverage: "Intl Coverage",
+    presetBilingualCorroborated: "Bilingual 70+",
+    editorialPresetsLabel: "Quick lenses:",
+    nationalGeoConflictTitle:
+      "National stories have no district or upazila — combining National precision with a location filter matches 0 stories.",
+    includeLocalizedPrecisionCta: "Include Localized",
+    clearLocationCta: "Clear Location",
+    advancedFiltersButtonLabel: "Advanced Filters",
   },
 };
 
