@@ -389,8 +389,9 @@ export function FeedFilterBar({
   return (
     <section
       aria-label={locale === "bn" ? "অনুসন্ধান ও ফিল্টার" : "Search and filters"}
-      className={`rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] ${compact ? "p-3.5 sm:p-4 space-y-3" : "p-4 sm:p-5 space-y-4"
-        } ${isPending ? "opacity-85 transition-opacity" : ""}`}
+      className={`rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] ${
+        compact ? "p-3.5 sm:p-4 space-y-3" : "p-4 sm:p-5 space-y-4"
+      } ${isPending ? "opacity-85 transition-opacity" : ""}`}
     >
       {/* Tier 1 Row 1: Hybrid Search + Quick Lenses */}
       <form
@@ -445,10 +446,11 @@ export function FeedFilterBar({
                 travel_alerts_only: state.travel_alerts_only ? undefined : true,
               })
             }
-            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${state.travel_alerts_only
+            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              state.travel_alerts_only
                 ? "border-[var(--alert-hazard)] bg-[var(--alert-hazard)] text-white"
                 : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--alert-hazard)] hover:text-[var(--alert-hazard-ink)]"
-              }`}
+            }`}
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{dict.travelAlertsOnly}</span>
@@ -465,10 +467,11 @@ export function FeedFilterBar({
                 coverage_scope: blindspotActive ? undefined : "local_only",
               })
             }
-            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${blindspotActive
+            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              blindspotActive
                 ? "border-[var(--scope-local)] bg-[var(--scope-local)] text-white"
                 : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--scope-local)] hover:text-[var(--scope-local-ink)]"
-              }`}
+            }`}
           >
             <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{dict.localBlindspotQuick}</span>
@@ -483,10 +486,11 @@ export function FeedFilterBar({
                 developing_only: state.developing_only ? undefined : true,
               })
             }
-            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${state.developing_only
+            className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              state.developing_only
                 ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                 : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-              }`}
+            }`}
           >
             <Activity className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{dict.developingQuick}</span>
@@ -525,10 +529,11 @@ export function FeedFilterBar({
                       type="button"
                       aria-pressed={active}
                       onClick={() => handleDatePresetClick(item.key)}
-                      className={`rounded-[var(--radius-xs)] px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${active
+                      className={`rounded-[var(--radius-xs)] px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        active
                           ? "bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                           : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                        }`}
+                      }`}
                     >
                       {item.label}
                     </button>
@@ -598,10 +603,11 @@ export function FeedFilterBar({
               aria-expanded={tier2Open}
               aria-controls="feed-filter-tier2"
               onClick={() => setTier2Open((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${tier2Open || advancedCount > 0
+              className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                tier2Open || advancedCount > 0
                   ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                   : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                }`}
+              }`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{dict.moreFiltersLabel}</span>
@@ -719,10 +725,11 @@ export function FeedFilterBar({
         {/* Include Mentioned Districts + Quick Editorial Presets */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
           <label
-            className={`inline-flex items-center gap-2 text-xs ${geoActive
+            className={`inline-flex items-center gap-2 text-xs ${
+              geoActive
                 ? "cursor-pointer font-medium text-[var(--ink-primary)]"
                 : "cursor-not-allowed text-[var(--ink-muted)]"
-              }`}
+            }`}
           >
             <input
               type="checkbox"
@@ -791,16 +798,18 @@ export function FeedFilterBar({
                           : [...state.content_types, ct];
                         navigateTo({ ...state, content_types: next });
                       }}
-                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${selected
+                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        selected
                           ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                           : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                        }`}
+                      }`}
                     >
                       <span>{CONTENT_TYPE_LABELS[ct][locale]}</span>
                       {count !== undefined && (
                         <span
-                          className={`font-mono text-[10.5px] tabular-nums ${selected ? "opacity-85" : "text-[var(--ink-secondary)]"
-                            }`}
+                          className={`font-mono text-[10.5px] tabular-nums ${
+                            selected ? "opacity-85" : "text-[var(--ink-secondary)]"
+                          }`}
                         >
                           {count}
                         </span>
@@ -846,16 +855,18 @@ export function FeedFilterBar({
                       onClick={() =>
                         navigateTo({ ...state, language: item.value })
                       }
-                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${active
+                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        active
                           ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                           : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                        }`}
+                      }`}
                     >
                       <span>{item.label}</span>
                       {item.count !== undefined && (
                         <span
-                          className={`font-mono text-[10.5px] tabular-nums ${active ? "opacity-85" : "text-[var(--ink-secondary)]"
-                            }`}
+                          className={`font-mono text-[10.5px] tabular-nums ${
+                            active ? "opacity-85" : "text-[var(--ink-secondary)]"
+                          }`}
                         >
                           {item.count}
                         </span>
@@ -917,16 +928,18 @@ export function FeedFilterBar({
                       onClick={() =>
                         navigateTo({ ...state, coverage_scope: item.value })
                       }
-                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${active
+                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        active
                           ? item.activeClass
                           : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                        }`}
+                      }`}
                     >
                       <span>{item.label}</span>
                       {count !== undefined && (
                         <span
-                          className={`font-mono text-[10.5px] tabular-nums ${active ? "opacity-90" : "text-[var(--ink-secondary)]"
-                            }`}
+                          className={`font-mono text-[10.5px] tabular-nums ${
+                            active ? "opacity-90" : "text-[var(--ink-secondary)]"
+                          }`}
                         >
                           {count}
                         </span>
@@ -958,10 +971,11 @@ export function FeedFilterBar({
                       onClick={() =>
                         navigateTo({ ...state, min_corroboration: item.value })
                       }
-                      className={`rounded-[var(--radius-xs)] border px-2.5 py-1 text-xs font-semibold font-mono tabular-nums transition-colors cursor-pointer ${active
+                      className={`rounded-[var(--radius-xs)] border px-2.5 py-1 text-xs font-semibold font-mono tabular-nums transition-colors cursor-pointer ${
+                        active
                           ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                           : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                        }`}
+                      }`}
                     >
                       {item.label}
                     </button>
@@ -991,10 +1005,11 @@ export function FeedFilterBar({
                       onClick={() =>
                         navigateTo({ ...state, min_sources: item.value })
                       }
-                      className={`rounded-[var(--radius-xs)] border px-2.5 py-1 text-xs font-semibold font-mono tabular-nums transition-colors cursor-pointer ${active
+                      className={`rounded-[var(--radius-xs)] border px-2.5 py-1 text-xs font-semibold font-mono tabular-nums transition-colors cursor-pointer ${
+                        active
                           ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                           : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                        }`}
+                      }`}
                     >
                       {item.label}
                     </button>
@@ -1036,20 +1051,22 @@ export function FeedFilterBar({
                               : state.all_dates,
                         });
                       }}
-                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${isConflictPill
+                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                        isConflictPill
                           ? "border-[var(--scope-local)] bg-[var(--scope-local-tint)] text-[var(--scope-local-ink)]"
                           : selected
                             ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
                             : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                        }`}
+                      }`}
                     >
                       <span>{PRECISION_LABELS[prec][locale]}</span>
                       {count !== undefined && (
                         <span
-                          className={`font-mono text-[10.5px] tabular-nums ${selected && !isConflictPill
+                          className={`font-mono text-[10.5px] tabular-nums ${
+                            selected && !isConflictPill
                               ? "opacity-85"
                               : "text-[var(--ink-secondary)]"
-                            }`}
+                          }`}
                         >
                           {count}
                         </span>

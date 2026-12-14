@@ -13,7 +13,7 @@ web
 
 ## Product Purpose
 
-Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news Intelligence portal that turns multi-outlet reporting from curated international, national, and district-level Bangladeshi sources (`135` curated / `91` active across international/national & `37` local districts) into single-event clusters with transparent Corroboration Index scoring, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
+Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news intelligence portal that turns multi-outlet reporting from curated international, national, and district-level Bangladeshi sources (`135` curated / `91` active across international/national & `37` local districts) into single-event clusters with transparent Corroboration Index scoring, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
 
 ## Positioning
 

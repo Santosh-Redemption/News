@@ -1,6 +1,6 @@
 ---
 name: Aparajeyo News Intelligence Portal
-description: Bilingual Bangladesh news Intelligence portal designed as an archival broadsheet and press dossier with deep Bengal forest-ink navigation and warm newsprint reading columns.
+description: Bilingual Bangladesh news intelligence portal designed as an archival broadsheet and press dossier with deep Bengal forest-ink navigation and warm newsprint reading columns.
 colors:
   brand-forest: "#0e2b23"
   brand-forest-accent: "#145340"
@@ -113,7 +113,7 @@ components:
 
 **Creative North Star: "Dhaka Press Dossier & Archival Broadsheet"**
 
-Aparajeyo frames bilingual (`Bangla / English`) Bangladesh news Intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, source-tier ratios, and verbatim provenance carry the visual weight.
+Aparajeyo frames bilingual (`Bangla / English`) Bangladesh news intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, source-tier ratios, and verbatim provenance carry the visual weight.
 
 Every surface separates the **authoritative frame** (forest-ink rail, sticky BST edition bar, double-rule section openers, inked stamps) from the **calm reading column** (65–68ch prose measure, generous line height, clear hairline dividers). Readers can scan 30+ clustered incidents quickly on the homepage broadsheet, then step into a forensic Event Traceback workspace where clicking any `[Outlet]` citation isolates its verbatim source quote and revision trail.
 

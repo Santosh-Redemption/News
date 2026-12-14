@@ -520,7 +520,7 @@ async def test_clusters_multi_select_date_range_and_all_dates(
         assert r_nat_all_total.json()["total_count"] > r_nat_banner.json()["total_count"]
 
 
-async def test_clusters_Intelligence_facets_and_mentioned_districts(
+async def test_clusters_intelligence_facets_and_mentioned_districts(
     client: httpx.AsyncClient,
 ) -> None:
     """Verify mentioned districts, exclude_national, language, scope, sources, outlet."""

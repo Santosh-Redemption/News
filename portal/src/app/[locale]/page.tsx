@@ -78,8 +78,8 @@ function getSourceCount(item: NewsPinDetail): number {
   return (
     item.sources.length ||
     item.coverage_breakdown.international_count +
-    item.coverage_breakdown.national_count +
-    item.coverage_breakdown.local_count
+      item.coverage_breakdown.national_count +
+      item.coverage_breakdown.local_count
   );
 }
 
@@ -246,7 +246,7 @@ export default async function LocaleFeedPage({
     eventsResult,
     ...divisionResults
   ] = isDefaultBriefing
-      ? await (async () => {
+    ? await (async () => {
         const [
           mainRes,
           verRes,
@@ -299,7 +299,7 @@ export default async function LocaleFeedPage({
           ...divRes,
         ] as const;
       })()
-      : await (async () => {
+    : await (async () => {
         const [mainRes, facRes, outRes, upzRes] = await Promise.all([
           fetchClusters(apiFilters),
           fetchNewsFacets(apiFilters),
@@ -308,10 +308,10 @@ export default async function LocaleFeedPage({
             : Promise.resolve(null),
           filterState.upazila_id
             ? fetchFilterOptions({
-              districtId: filterState.district_id,
-              includeOutlets: false,
-              includeUpazilas: !filterState.district_id,
-            })
+                districtId: filterState.district_id,
+                includeOutlets: false,
+                includeUpazilas: !filterState.district_id,
+              })
             : Promise.resolve(null),
         ]);
         return [
@@ -604,10 +604,10 @@ export default async function LocaleFeedPage({
   // 3) Local-Only Blindspot Watch (up to 2 genuine local-only items; hides card when 0 exist)
   const blindspotPool = blindspotResult?.ok
     ? sortBlindspotFirst(
-      blindspotResult.data.items.filter(
-        (i) => isLocalOnlyBlindspot(i) && !usedIds.has(i.id),
-      ),
-    )
+        blindspotResult.data.items.filter(
+          (i) => isLocalOnlyBlindspot(i) && !usedIds.has(i.id),
+        ),
+      )
     : [];
   const blindspotCards = blindspotPool.slice(0, 2);
   for (const bc of blindspotCards) {
@@ -678,23 +678,23 @@ export default async function LocaleFeedPage({
     ct: Exclude<ContentType, "news">;
     items: NewsPinDetail[];
   }[] = [
-      {
-        ct: "analysis",
-        items: analysisResult?.ok ? analysisResult.data.items : [],
-      },
-      {
-        ct: "editorial",
-        items: editorialResult?.ok ? editorialResult.data.items : [],
-      },
-      {
-        ct: "opinion",
-        items: opinionResult?.ok ? opinionResult.data.items : [],
-      },
-      {
-        ct: "feature",
-        items: featureResult?.ok ? featureResult.data.items : [],
-      },
-    ];
+    {
+      ct: "analysis",
+      items: analysisResult?.ok ? analysisResult.data.items : [],
+    },
+    {
+      ct: "editorial",
+      items: editorialResult?.ok ? editorialResult.data.items : [],
+    },
+    {
+      ct: "opinion",
+      items: opinionResult?.ok ? opinionResult.data.items : [],
+    },
+    {
+      ct: "feature",
+      items: featureResult?.ok ? featureResult.data.items : [],
+    },
+  ];
   const opinionEntries: OpinionAnalysisEntry[] = [];
   const usedOpinionIds = new Set<string>();
   for (const bucket of opinionSources) {
@@ -760,10 +760,10 @@ export default async function LocaleFeedPage({
 
   const nextCursorHref = result.data.next_cursor
     ? buildFeedHref(
-      locale,
-      { ...filterState, cursor: result.data.next_cursor },
-      { includeCursor: true },
-    )
+        locale,
+        { ...filterState, cursor: result.data.next_cursor },
+        { includeCursor: true },
+      )
     : null;
 
   const spotlightEvent = eventsResult?.ok
@@ -938,10 +938,11 @@ export default async function LocaleFeedPage({
 
                         <div className="flex items-center justify-between gap-2">
                           <span
-                            className={`rounded-[var(--radius-xs)] px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wider ${isPrimaryLocal
+                            className={`rounded-[var(--radius-xs)] px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wider ${
+                              isPrimaryLocal
                                 ? "bg-[var(--scope-local-tint)] text-[var(--scope-local-ink)]"
                                 : "bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]"
-                              }`}
+                            }`}
                           >
                             {dict.blindspotTag}
                           </span>
