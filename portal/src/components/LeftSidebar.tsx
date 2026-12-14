@@ -128,18 +128,29 @@ export function LeftSidebar({
       <div className="space-y-4 overflow-y-auto pr-0.5">
         {/* Masthead + Locale Switcher */}
         <div className="flex items-start justify-between gap-2 border-b border-[var(--rail-border)] pb-3.5">
-          <div className="min-w-0">
-            <Link
-              href={`/${locale}`}
-              onClick={onCloseMobile}
-              className="font-editorial block text-[17px] font-bold tracking-[0.1em] uppercase text-[var(--rail-ink-primary)] hover:text-white"
-            >
-              APARAJEYO
-            </Link>
-            <span className="mt-0.5 block text-[11px] font-medium text-[var(--rail-ink-secondary)] truncate">
-              {dict.intelligence}
+          <Link
+            href={`/${locale}`}
+            onClick={onCloseMobile}
+            className="group flex min-w-0 items-center gap-2"
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--bg-canvas)] p-1 shadow-[inset_0_0_0_1px_rgba(245,242,235,0.2)] transition-transform group-hover:scale-[1.03]">
+              <img
+                src="/brand/aparajeyo-emblem.png"
+                alt=""
+                width={24}
+                height={24}
+                className="h-6 w-6 object-contain"
+              />
             </span>
-          </div>
+            <span className="min-w-0">
+              <span className="font-editorial block whitespace-nowrap text-[14.5px] font-bold tracking-[0.06em] uppercase text-[var(--rail-ink-primary)] group-hover:text-white">
+                APARAJEYO
+              </span>
+              <span className="mt-0.5 block truncate text-[10.5px] font-medium text-[var(--rail-ink-secondary)]">
+                {dict.intelligence}
+              </span>
+            </span>
+          </Link>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <div

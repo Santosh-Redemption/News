@@ -32,9 +32,16 @@ export function TopUtilityBar({
         </button>
         <Link
           href={`/${locale}`}
-          className="font-editorial text-sm font-bold tracking-[0.1em] uppercase text-[var(--brand-forest)]"
+          aria-label="APARAJEYO — News Intelligence"
+          className="inline-flex items-center py-0.5"
         >
-          APARAJEYO
+          <img
+            src="/brand/aparajeyo-masthead.png"
+            alt="Aparajeyo News Intelligence"
+            width={109}
+            height={28}
+            className="h-7 w-auto object-contain"
+          />
         </Link>
       </div>
 
