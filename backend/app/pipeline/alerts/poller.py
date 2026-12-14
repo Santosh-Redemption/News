@@ -37,7 +37,7 @@ from app.pipeline.alerts.normalizer import (
 from app.pipeline.geocoder import GeoGazetteer
 from app.pipeline.llm_profiles import get_llm_profile
 from app.pipeline.llm_utils import hydrate_model_quota_state
-from app.worker_telemetry import AlertSourceEvent, StageEvent, emit
+from app.worker_telemetry import AlertSourceEvent, JobEvent, StageEvent, emit
 
 logger = logging.getLogger(__name__)
 
@@ -227,19 +227,11 @@ async def poll_due_alert_sources(
 
     if due_sources and active_gazetteer is not None:
         total_due = len(due_sources)
+        poll_t0 = time.monotonic()
         async with AsyncExitStack() as stack:
             clients_by_verify: dict[bool, httpx.AsyncClient] = {}
 
             for idx, source in enumerate(due_sources, start=1):
-                emit(
-                    StageEvent(
-                        stage="alerts",
-                        status="progress",
-                        current=idx - 1,
-                        total=total_due,
-                        detail=source.id,
-                    )
-                )
                 src_t0 = time.monotonic()
                 before_up = stats["upserted_alerts"]
                 before_chg = stats["changed_alerts"]
@@ -292,6 +284,16 @@ async def poll_due_alert_sources(
                                 error=err_detail,
                             )
                         )
+                    emit(
+                        StageEvent(
+                            stage="alerts",
+                            status="progress",
+                            current=idx,
+                            total=total_due,
+                            detail=source.id,
+                            elapsed_s=time.monotonic() - poll_t0,
+                        )
+                    )
                     continue
 
                 verify_ssl = bool(cfg.get("verify_ssl", True))
@@ -357,19 +359,76 @@ async def poll_due_alert_sources(
                             error=err_detail,
                         )
                     )
-
-    expired = await expire_stale_alerts(session, now_utc)
-    for exp_alert in expired:
-        stats["expired_alerts"] += 1
-        await insert_outbox_event(
-            session,
-            event_type="alert_expired",
-            district_id=exp_alert.primary_district_id,
-            affected_dates=_compute_affected_dates(
-                exp_alert.issued_at, exp_alert.expires_at
-            ),
-            payload=_build_expired_outbox_payload(exp_alert),
+                emit(
+                    StageEvent(
+                        stage="alerts",
+                        status="progress",
+                        current=idx,
+                        total=total_due,
+                        detail=source.id,
+                        elapsed_s=time.monotonic() - poll_t0,
+                    )
+                )
+    elif not due_sources:
+        emit(
+            StageEvent(
+                stage="alerts",
+                status="done",
+                current=0,
+                total=0,
+                detail="0 due sources",
+            )
         )
+
+    exp_t0 = time.monotonic()
+    emit(
+        JobEvent(
+            job_id="alerts:expire_stale",
+            kind="task",
+            name="expire_stale_alerts",
+            status="running",
+            parent="alerts",
+        )
+    )
+    try:
+        expired = await expire_stale_alerts(session, now_utc)
+        for exp_alert in expired:
+            stats["expired_alerts"] += 1
+            await insert_outbox_event(
+                session,
+                event_type="alert_expired",
+                district_id=exp_alert.primary_district_id,
+                affected_dates=_compute_affected_dates(
+                    exp_alert.issued_at, exp_alert.expires_at
+                ),
+                payload=_build_expired_outbox_payload(exp_alert),
+            )
+        emit(
+            JobEvent(
+                job_id="alerts:expire_stale",
+                kind="task",
+                name="expire_stale_alerts",
+                status="done",
+                current=len(expired),
+                total=len(expired),
+                detail=f"expired={len(expired)}",
+                elapsed_s=time.monotonic() - exp_t0,
+                parent="alerts",
+            )
+        )
+    except Exception as exc:
+        emit(
+            JobEvent(
+                job_id="alerts:expire_stale",
+                kind="task",
+                name="expire_stale_alerts",
+                status="error",
+                detail=str(exc) or type(exc).__name__,
+                elapsed_s=time.monotonic() - exp_t0,
+                parent="alerts",
+            )
+        )
+        raise
 
     await session.flush()
     return stats

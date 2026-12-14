@@ -8,6 +8,7 @@ import logging
 import re
 import shutil
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin
@@ -29,6 +30,7 @@ from app.pipeline.alerts import (
     sha256_external_id,
     strip_html_and_normalize,
 )
+from app.worker_telemetry import JobEvent, emit
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +208,12 @@ def _extract_pdf_url_date(url: str) -> datetime | None:
     return dt_bst.astimezone(UTC)
 
 
-def _extract_pdf_text(pdf_bytes: bytes, *, max_chars: int = 800) -> str:
+def _extract_pdf_text(
+    pdf_bytes: bytes,
+    *,
+    max_chars: int = 800,
+    source_label: str = "",
+) -> str:
     """Extract normalized plain text from PDF bytes using pypdf or pdftotext."""
     if not pdf_bytes or not pdf_bytes.lstrip().startswith(b"%PDF"):
         return ""
@@ -220,6 +227,18 @@ def _extract_pdf_text(pdf_bytes: bytes, *, max_chars: int = 800) -> str:
     except Exception:
         pdftotext_bin = shutil.which("pdftotext")
         if pdftotext_bin:
+            job_id = f"pdftotext:{source_label or 'pdf'}"
+            sub_t0 = time.monotonic()
+            emit(
+                JobEvent(
+                    job_id=job_id,
+                    kind="subprocess",
+                    name="pdftotext",
+                    status="running",
+                    detail=source_label,
+                    parent="alerts",
+                )
+            )
             try:
                 proc = subprocess.run(
                     [pdftotext_bin, "-layout", "-", "-"],
@@ -228,10 +247,45 @@ def _extract_pdf_text(pdf_bytes: bytes, *, max_chars: int = 800) -> str:
                     timeout=10,
                     check=False,
                 )
+                elapsed_s = time.monotonic() - sub_t0
                 if proc.returncode == 0:
                     raw_text = proc.stdout.decode("utf-8", errors="replace")
-            except Exception:
+                    emit(
+                        JobEvent(
+                            job_id=job_id,
+                            kind="subprocess",
+                            name="pdftotext",
+                            status="done",
+                            detail=f"{len(raw_text)} chars",
+                            elapsed_s=elapsed_s,
+                            parent="alerts",
+                        )
+                    )
+                else:
+                    emit(
+                        JobEvent(
+                            job_id=job_id,
+                            kind="subprocess",
+                            name="pdftotext",
+                            status="error",
+                            detail=f"rc={proc.returncode}",
+                            elapsed_s=elapsed_s,
+                            parent="alerts",
+                        )
+                    )
+            except Exception as exc:
                 raw_text = ""
+                emit(
+                    JobEvent(
+                        job_id=job_id,
+                        kind="subprocess",
+                        name="pdftotext",
+                        status="error",
+                        detail=str(exc) or type(exc).__name__,
+                        elapsed_s=time.monotonic() - sub_t0,
+                        parent="alerts",
+                    )
+                )
 
     cleaned = strip_html_and_normalize(raw_text.replace("\ufffd", " "))
     if not cleaned:
@@ -280,7 +334,7 @@ async def _fetch_pdf_summary(
         return ""
     if "pdf" not in content_type and not raw_bytes.lstrip().startswith(b"%PDF"):
         return ""
-    return await asyncio.to_thread(_extract_pdf_text, raw_bytes)
+    return await asyncio.to_thread(_extract_pdf_text, raw_bytes, source_label=pdf_url)
 
 
 class HtmlBulletinAdapter:

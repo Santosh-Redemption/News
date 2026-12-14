@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -60,7 +61,7 @@ from app.pipeline.summarizer import (
     extract_bracket_citations,
     normalize_citation_brackets,
 )
-from app.worker_telemetry import LlmCallEvent, emit
+from app.worker_telemetry import LlmCallEvent, StageEvent, emit
 
 logger = logging.getLogger(__name__)
 litellm.drop_params = True
@@ -678,7 +679,7 @@ async def synthesize_event_dossier_batch_llm(
                     exhausted_models.append((candidate_model, until_utc))
             emit(
                 LlmCallEvent(
-                    caller="summarizer",
+                    caller="developing_events",
                     model=candidate_model,
                     status="error",
                     items=len(prepared),
@@ -739,7 +740,7 @@ async def synthesize_event_dossier_batch_llm(
     ]
     emit(
         LlmCallEvent(
-            caller="summarizer",
+            caller="developing_events",
             model=active_model,
             status="ok",
             items=len(prepared),
@@ -839,7 +840,7 @@ async def synthesize_event_dossier_llm(
         if today_spend >= settings.DAILY_LLM_BUDGET_USD:
             emit(
                 LlmCallEvent(
-                    caller="summarizer",
+                    caller="developing_events",
                     model=candidate_models[0],
                     status="budget_skip",
                     detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
@@ -900,7 +901,7 @@ async def synthesize_event_dossier_llm(
                     )
             emit(
                 LlmCallEvent(
-                    caller="summarizer",
+                    caller="developing_events",
                     model=candidate_model,
                     status="error",
                     items=len(ordered),
@@ -948,7 +949,7 @@ async def synthesize_event_dossier_llm(
     )
     emit(
         LlmCallEvent(
-            caller="summarizer",
+            caller="developing_events",
             model=active_model,
             status="ok",
             items=len(ordered),
@@ -1479,6 +1480,7 @@ async def sync_developing_events(
     allow_llm: bool = True,
 ) -> dict[str, int]:
     """Attach eligible clusters, promote qualifying events, refresh scores, and emit SSE."""
+    dev_t0 = time.monotonic()
     now = _ensure_utc(now_utc or datetime.now(UTC))
     archive_cutoff = now - timedelta(days=settings.EVENT_ARCHIVE_AFTER_DAYS)
     stats = {
@@ -1602,6 +1604,16 @@ async def sync_developing_events(
             stats["attached_clusters"] += 1
 
     await session.flush()
+    emit(
+        StageEvent(
+            stage="developing_events",
+            status="progress",
+            current=1,
+            total=3,
+            detail=f"attached={stats['attached_clusters']}",
+            elapsed_s=time.monotonic() - dev_t0,
+        )
+    )
 
     # Step B: Evaluate remaining unattached components for Two-Tier promotion
     remaining_unattached = [c for c in eligible_unattached if c.developing_event_id is None]
@@ -1681,6 +1693,15 @@ async def sync_developing_events(
             today_spend = await get_today_llm_spend_usd(session)
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
                 budget_ok = False
+                emit(
+                    LlmCallEvent(
+                        caller="developing_events",
+                        model=lead_model,
+                        status="budget_skip",
+                        items=max(1, len(promoted_pairs)),
+                        detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+                    )
+                )
 
         if budget_ok:
             dirty_event_clusters: list[
@@ -1833,6 +1854,17 @@ async def sync_developing_events(
             await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
             stats["promoted_events"] += 1
 
+    emit(
+        StageEvent(
+            stage="developing_events",
+            status="progress",
+            current=2,
+            total=3,
+            detail=f"promoted={stats['promoted_events']}",
+            elapsed_s=time.monotonic() - dev_t0,
+        )
+    )
+
     # Step C: Refresh all existing non-archived events
     for ev in existing_events:
         if ev.id in promoted_event_ids:
@@ -1880,4 +1912,14 @@ async def sync_developing_events(
         else:
             stats["updated_events"] += 1
 
+    emit(
+        StageEvent(
+            stage="developing_events",
+            status="progress",
+            current=3,
+            total=3,
+            detail=f"updated={stats['updated_events']} retired={stats['retired_events']}",
+            elapsed_s=time.monotonic() - dev_t0,
+        )
+    )
     return stats

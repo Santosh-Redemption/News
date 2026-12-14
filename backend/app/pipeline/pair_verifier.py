@@ -32,6 +32,7 @@ from app.pipeline.llm_utils import (
     resolve_instructor_mode,
     select_candidates_for_task,
 )
+from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
 litellm.drop_params = True
@@ -870,6 +871,15 @@ class HybridLlmPairVerifier:
         global _verifier_consecutive_failures, _verifier_cooldown_until
         global _pair_verifier_gemma_calls_this_tick
         if time.monotonic() < _verifier_cooldown_until:
+            emit(
+                LlmCallEvent(
+                    caller="pair_verifier",
+                    model=settings.CLOUD_LLM_MODEL,
+                    status="cooldown",
+                    items=1,
+                    detail="verifier_cooldown",
+                )
+            )
             return rule_decision
 
         prompt = (
@@ -908,6 +918,16 @@ class HybridLlmPairVerifier:
             pair_verifier_gemma_used=_pair_verifier_gemma_calls_this_tick,
         )
         if not candidate_models:
+            lane_models = profile.lanes.get("pair_verifier") or [settings.CLOUD_LLM_MODEL]
+            emit(
+                LlmCallEvent(
+                    caller="pair_verifier",
+                    model=lane_models[0],
+                    status="cooldown",
+                    items=1,
+                    detail="no_candidates",
+                )
+            )
             return rule_decision
 
         if profile.enforce_usd_budget and session is not None:
@@ -916,6 +936,15 @@ class HybridLlmPairVerifier:
             except Exception:
                 today_spend = 0.0
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                emit(
+                    LlmCallEvent(
+                        caller="pair_verifier",
+                        model=candidate_models[0],
+                        status="budget_skip",
+                        items=1,
+                        detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+                    )
+                )
                 return rule_decision
 
         client = build_instructor_client(
@@ -988,6 +1017,15 @@ class HybridLlmPairVerifier:
                             model=candidate_model,
                             exhausted_until=until_utc,
                         )
+                emit(
+                    LlmCallEvent(
+                        caller="pair_verifier",
+                        model=candidate_model,
+                        status="error",
+                        items=1,
+                        detail=str(exc) or type(exc).__name__,
+                    )
+                )
                 logger.warning(
                     "Grey-zone LLM verifier failed for %s: %s",
                     candidate_model,
@@ -995,6 +1033,15 @@ class HybridLlmPairVerifier:
                 )
 
         if parsed is None:
+            emit(
+                LlmCallEvent(
+                    caller="pair_verifier",
+                    model=candidate_models[0],
+                    status="fallback",
+                    items=1,
+                    detail=f"rule={rule_decision}",
+                )
+            )
             logger.warning(
                 "Grey-zone LLM verifier failed; using deterministic decision '%s': %s",
                 rule_decision,
@@ -1038,6 +1085,17 @@ class HybridLlmPairVerifier:
             except Exception as exc:
                 logger.warning("Failed to record grey-zone verifier LLM usage: %s", exc)
 
+        emit(
+            LlmCallEvent(
+                caller="pair_verifier",
+                model=active_model,
+                status="ok",
+                items=1,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=cost_usd,
+            )
+        )
         return parsed.decision
 
 

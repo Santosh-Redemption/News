@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 import traceback as tb_mod
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,7 +27,6 @@ _NOISY_LOGGER_PREFIXES: tuple[str, ...] = (
     "httpcore",
     "LiteLLM",
     "litellm",
-    "apscheduler",
     "trafilatura",
     "htmldate",
     "courlan",
@@ -117,6 +117,19 @@ class LogEvent:
     is_noise: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class JobEvent:
+    job_id: str
+    kind: Literal["tick", "stage", "task", "subprocess", "model_load", "scheduler"]
+    name: str
+    status: Literal["queued", "running", "done", "error", "skipped"]
+    current: int = 0
+    total: int = 0
+    detail: str = ""
+    elapsed_s: float = 0.0
+    parent: str = ""
+
+
 TelemetryEvent = (
     StageEvent
     | AlertSourceEvent
@@ -125,6 +138,7 @@ TelemetryEvent = (
     | LlmCallEvent
     | TickSummaryEvent
     | LogEvent
+    | JobEvent
 )
 
 
@@ -142,6 +156,9 @@ class SessionSummary:
     warnings_and_errors: list[LogEvent] = field(default_factory=list)
     llm_calls: int = 0
     llm_fallbacks: int = 0
+    llm_errors: int = 0
+    llm_budget_skips: int = 0
+    alert_llm_calls: int = 0
     daily_spend_usd: float | None = None
     daily_budget_usd: float = 0.0
     log_file: Path | None = None
@@ -152,13 +169,20 @@ class SessionSummary:
 
 _lock = threading.RLock()
 _subscribers: list[Callable[[Any], None]] = []
+_event_history: deque[Any] = deque(maxlen=2000)
 
 
-def subscribe(cb: Callable[[Any], None]) -> None:
-    """Register a telemetry event callback (no-op if already registered)."""
+def subscribe(cb: Callable[[Any], None], *, replay: bool = False) -> None:
+    """Register a telemetry event callback, optionally replaying buffered history."""
     with _lock:
         if cb not in _subscribers:
             _subscribers.append(cb)
+        history = list(_event_history) if replay else []
+    for event in history:
+        try:
+            cb(event)
+        except Exception:
+            pass
 
 
 def unsubscribe(cb: Callable[[Any], None]) -> None:
@@ -170,6 +194,12 @@ def unsubscribe(cb: Callable[[Any], None]) -> None:
             pass
 
 
+def clear_event_history() -> None:
+    """Clear the bounded pre-subscriber telemetry replay buffer."""
+    with _lock:
+        _event_history.clear()
+
+
 def has_subscribers() -> bool:
     """Return True when at least one telemetry subscriber is attached."""
     with _lock:
@@ -179,6 +209,7 @@ def has_subscribers() -> bool:
 def emit(event: Any) -> None:
     """Broadcast a telemetry event to all active subscribers without raising."""
     with _lock:
+        _event_history.append(event)
         cbs = list(_subscribers)
     for cb in cbs:
         try:
@@ -198,14 +229,12 @@ def is_noisy_logger(logger_name: str) -> bool:
 class TelemetryLogHandler(logging.Handler):
     """Forward formatted logging records + tracebacks into the telemetry event bus."""
 
-    _MAX_TRACEBACK_CHARS = 8000
+    _MAX_TRACEBACK_CHARS = 32000
 
     def __init__(self, level: int = logging.INFO) -> None:
         super().__init__(level=level)
 
     def emit(self, record: logging.LogRecord) -> None:
-        if not has_subscribers():
-            return
         try:
             ts = datetime.fromtimestamp(record.created, tz=_BST).strftime("%H:%M:%S")
             message = record.getMessage()
@@ -272,7 +301,7 @@ def format_llm_quota_summary(llm_profile: str) -> str:
 class SummaryCollector:
     """Collects telemetry events into a SessionSummary for non-TUI --once runs."""
 
-    _MAX_ISSUES = 5000
+    _MAX_ISSUES = 20000
 
     def __init__(
         self,
@@ -301,8 +330,14 @@ class SummaryCollector:
         elif isinstance(event, LlmCallEvent):
             if event.status == "ok":
                 self.summary.llm_calls += 1
+                if event.caller in ("alert_batch", "alert_bilingual"):
+                    self.summary.alert_llm_calls += 1
             elif event.status in ("fallback", "cooldown"):
                 self.summary.llm_fallbacks += 1
+            elif event.status == "error":
+                self.summary.llm_errors += 1
+            elif event.status == "budget_skip":
+                self.summary.llm_budget_skips += 1
         elif isinstance(event, TickSummaryEvent):
             self.summary.ticks_completed += 1
             self.summary.stats.update(event.stats)
@@ -332,15 +367,22 @@ def configure_worker_logging(
     tui_mode: bool,
     log_file: Path | None,
     verbose: bool = False,
+    max_bytes: int = 50 * 1024 * 1024,
+    backup_count: int = 10,
 ) -> logging.Handler | None:
     """Configure clean worker logging, rotating file persistence, and telemetry capture."""
+    logging.captureWarnings(True)
+    handler_level = logging.DEBUG if verbose else logging.INFO
+
     root = logging.getLogger()
     root.handlers.clear()
-    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    root.setLevel(handler_level)
 
     noisy_level = logging.INFO if verbose else logging.WARNING
     for prefix in _NOISY_LOGGER_PREFIXES:
         logging.getLogger(prefix).setLevel(noisy_level)
+    logging.getLogger("apscheduler").setLevel(logging.NOTSET)
+    logging.getLogger("apscheduler.scheduler").setLevel(logging.NOTSET)
 
     detailed_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
@@ -348,11 +390,11 @@ def configure_worker_logging(
         log_file.parent.mkdir(parents=True, exist_ok=True)
         file_handler = RotatingFileHandler(
             log_file,
-            maxBytes=10 * 1024 * 1024,
-            backupCount=5,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
             encoding="utf-8",
         )
-        file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+        file_handler.setLevel(handler_level)
         file_handler.setFormatter(detailed_fmt)
         root.addHandler(file_handler)
 
@@ -361,7 +403,7 @@ def configure_worker_logging(
     if tui_mode:
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         os.environ["TQDM_DISABLE"] = "1"
-        telemetry_handler = TelemetryLogHandler(level=logging.INFO)
+        telemetry_handler = TelemetryLogHandler(level=handler_level)
         root.addHandler(telemetry_handler)
         return telemetry_handler
 
@@ -377,11 +419,11 @@ def configure_worker_logging(
     else:
         console_handler = logging.StreamHandler(sys.stderr)
         console_handler.setFormatter(detailed_fmt)
-    console_handler.setLevel(logging.INFO)
+    console_handler.setLevel(handler_level)
     root.addHandler(console_handler)
 
     if has_subscribers():
-        telemetry_handler = TelemetryLogHandler(level=logging.INFO)
+        telemetry_handler = TelemetryLogHandler(level=handler_level)
         root.addHandler(telemetry_handler)
 
     return telemetry_handler

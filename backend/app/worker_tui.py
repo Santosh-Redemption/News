@@ -40,6 +40,7 @@ from textual.widgets import (
 from app.pipeline.llm_utils import get_cooldown_snapshot
 from app.worker_telemetry import (
     AlertSourceEvent,
+    JobEvent,
     LlmCallEvent,
     LogEvent,
     OutletPollEvent,
@@ -129,6 +130,7 @@ _PIPELINE_STAGES: tuple[tuple[str, str, str], ...] = (
     ("process", "Process", "Proc"),
     ("consolidate", "Merge", "Mrge"),
     ("summarize", "Summ", "Summ"),
+    ("developing_events", "Events", "Evts"),
     ("prune", "Prune", "Prun"),
 )
 
@@ -140,6 +142,7 @@ _STAGE_LABELS: dict[str, str] = {
     "process": "Processing Articles",
     "consolidate": "Cluster Consolidation",
     "summarize": "LLM Summarization",
+    "developing_events": "Developing Events",
     "prune": "Storage Pruning",
     "idle": "Waiting for Next Tick",
 }
@@ -212,6 +215,8 @@ def _err_cell(value: int) -> Text:
 class _LiveEntry:
     plain: str
     rich_markup: str
+    level: str = "INFO"
+    is_noise: bool = False
 
 
 class WorkerTuiApp(App[SessionSummary]):
@@ -438,7 +443,8 @@ class WorkerTuiApp(App[SessionSummary]):
     }}
     #alerts-table,
     #outlets-table,
-    #ticks-table {{
+    #ticks-table,
+    #jobs-table {{
         height: 1fr;
     }}
 
@@ -453,9 +459,11 @@ class WorkerTuiApp(App[SessionSummary]):
         Binding("2", "switch_tab('tab-sources')", "Sources"),
         Binding("3", "switch_tab('tab-issues')", "Issues"),
         Binding("4", "switch_tab('tab-ticks')", "Ticks"),
+        Binding("5", "switch_tab('tab-jobs')", "Jobs"),
         Binding("slash", "toggle_filter", "Filter"),
         Binding("escape", "clear_or_hide_filter", "Clear", show=False),
         Binding("p", "toggle_pause", "Pause"),
+        Binding("v", "toggle_verbose", "Verbose"),
         Binding("r", "trigger_tick", "Run Now"),
         Binding("q", "quit_worker", "Quit"),
         Binding("ctrl+c", "quit_worker", "Quit", show=False),
@@ -472,7 +480,9 @@ class WorkerTuiApp(App[SessionSummary]):
         log_file: Path | None = None,
         auto_exit_on_complete: bool = False,
         interval_minutes: int | None = None,
+        alert_interval_minutes: int | None = None,
         llm_profile: str = "paid",
+        verbose: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -487,7 +497,9 @@ class WorkerTuiApp(App[SessionSummary]):
         self._log_file = log_file
         self._auto_exit_on_complete = auto_exit_on_complete
         self._interval_minutes = interval_minutes
+        self._alert_interval_minutes = alert_interval_minutes
         self._llm_profile = (llm_profile or "paid").strip().lower() or "paid"
+        self._verbose = bool(verbose)
 
         self._stop_event = asyncio.Event()
         self._trigger_event = asyncio.Event()
@@ -516,8 +528,10 @@ class WorkerTuiApp(App[SessionSummary]):
         self._stage_states: dict[str, StageState] = {
             key: "pending" for key, _, _ in self._stages_spec
         }
+        self._active_stages: dict[str, StageEvent] = {}
+        self._stage_started_mono_by_key: dict[str, float] = {}
 
-        self._live_entries: deque[_LiveEntry] = deque(maxlen=2000)
+        self._live_entries: deque[_LiveEntry] = deque(maxlen=20000)
         self._issue_count = 0
         self._warning_count = 0
         self._error_count = 0
@@ -526,10 +540,16 @@ class WorkerTuiApp(App[SessionSummary]):
         self._ingested_new = 0
         self._ingested_edits = 0
         self._ingested_filtered = 0
+        self._tick_outlet_ok = 0
+        self._tick_outlet_err = 0
+        self._tick_ingested_new = 0
+        self._tick_ingested_filtered = 0
         self._alert_llm_calls = 0
 
         self._alert_row_keys: set[str] = set()
         self._outlet_row_keys: set[str] = set()
+        self._jobs: dict[str, JobEvent] = {}
+        self._job_row_keys: set[str] = set()
         self._main_thread_id = threading.get_ident()
         self._worker_task: Any = None
         self._subscribed = False
@@ -568,7 +588,7 @@ class WorkerTuiApp(App[SessionSummary]):
                     highlight=False,
                     markup=True,
                     wrap=True,
-                    max_lines=2000,
+                    max_lines=20000,
                 )
             with TabPane("Alerts & Outlets", id="tab-sources"):
                 yield Static(
@@ -609,7 +629,7 @@ class WorkerTuiApp(App[SessionSummary]):
                     highlight=False,
                     markup=True,
                     wrap=True,
-                    max_lines=5000,
+                    max_lines=20000,
                 )
             with TabPane("Tick History", id="tab-ticks"):
                 yield Static(
@@ -623,6 +643,18 @@ class WorkerTuiApp(App[SessionSummary]):
                     classes="empty-state",
                 )
                 yield DataTable(id="ticks-table", zebra_stripes=True, cursor_type="row")
+            with TabPane("Jobs (0)", id="tab-jobs"):
+                yield Static(
+                    "0 active · 0 total",
+                    id="jobs-header",
+                    classes="section-title",
+                )
+                yield Static(
+                    "No jobs or background tasks recorded yet.",
+                    id="jobs-empty",
+                    classes="empty-state",
+                )
+                yield DataTable(id="jobs-table", zebra_stripes=True, cursor_type="row")
         yield Footer(compact=True, show_command_palette=False)
 
     def on_mount(self) -> None:
@@ -658,12 +690,22 @@ class WorkerTuiApp(App[SessionSummary]):
             "Filtered",
             "Failed",
             "Merged",
+            "Summ",
+            "Evts",
             "Alerts Up/Chg/Exp",
             "Spend",
         ):
             ticks_table.add_column(col)
 
-        subscribe(self._on_telemetry_event)
+        jobs_table = self.query_one("#jobs-table", DataTable)
+        jobs_table.add_column("Job", key="job")
+        jobs_table.add_column("Kind", key="kind")
+        jobs_table.add_column("Status", key="status")
+        jobs_table.add_column("Progress", key="progress")
+        jobs_table.add_column("Elapsed", key="elapsed")
+        jobs_table.add_column("Detail", key="detail")
+
+        subscribe(self._on_telemetry_event, replay=True)
         self._subscribed = True
         self._refresh_header_meta()
         self._refresh_stepper()
@@ -744,12 +786,35 @@ class WorkerTuiApp(App[SessionSummary]):
             self._handle_llm_event(event)
         elif isinstance(event, TickSummaryEvent):
             self._handle_tick_summary_event(event)
+        elif isinstance(event, JobEvent):
+            self._handle_job_event(event)
         elif isinstance(event, LogEvent):
             self._handle_log_event(event)
 
-    def _append_live_entry(self, plain: str, rich_markup: str) -> None:
-        entry = _LiveEntry(plain=plain, rich_markup=rich_markup)
+    def _is_entry_visible(self, entry: _LiveEntry) -> bool:
+        if not self._verbose and (entry.is_noise or entry.level == "DEBUG"):
+            return False
+        if self._filter_text and self._filter_text.lower() not in entry.plain.lower():
+            return False
+        return True
+
+    def _append_live_entry(
+        self,
+        plain: str,
+        rich_markup: str,
+        *,
+        level: str = "INFO",
+        is_noise: bool = False,
+    ) -> None:
+        entry = _LiveEntry(
+            plain=plain,
+            rich_markup=rich_markup,
+            level=level,
+            is_noise=is_noise,
+        )
         self._live_entries.append(entry)
+        if not self._verbose and (is_noise or level == "DEBUG"):
+            return
         try:
             self.query_one("#live-empty", Static).add_class("hidden")
         except Exception:
@@ -772,8 +837,13 @@ class WorkerTuiApp(App[SessionSummary]):
                 status.add_class("hidden")
                 return
             low = needle.lower()
-            total = len(self._live_entries)
-            matches = sum(1 for entry in self._live_entries if low in entry.plain.lower())
+            visible_pool = [
+                entry
+                for entry in self._live_entries
+                if self._verbose or (not entry.is_noise and entry.level != "DEBUG")
+            ]
+            total = len(visible_pool)
+            matches = sum(1 for entry in visible_pool if low in entry.plain.lower())
             status.remove_class("hidden")
             status.update(
                 f"[{INK_SECONDARY}]Showing [bold {INK_PRIMARY}]{matches}[/] / {total} "
@@ -786,59 +856,30 @@ class WorkerTuiApp(App[SessionSummary]):
         try:
             live_log = self.query_one("#live-log", RichLog)
             live_log.clear()
-            needle = self._filter_text.lower().strip()
+            any_visible = False
             for entry in self._live_entries:
-                if not needle or needle in entry.plain.lower():
+                if self._is_entry_visible(entry):
                     live_log.write(entry.rich_markup, scroll_end=False)
+                    any_visible = True
+            try:
+                empty = self.query_one("#live-empty", Static)
+                if any_visible:
+                    empty.add_class("hidden")
+                else:
+                    empty.remove_class("hidden")
+            except Exception:
+                pass
             if not self._paused:
                 live_log.scroll_end(animate=False)
             self._refresh_filter_status()
         except Exception:
             pass
 
-    def _handle_stage_event(self, event: StageEvent) -> None:
-        label = _STAGE_LABELS.get(event.stage, event.stage)
-        stage_keys = [k for k, _, _ in self._stages_spec]
-
-        if event.stage == "idle":
-            self._is_idle = True
-            self._current_stage = label
-            if self._interval_minutes:
-                self._next_tick_at_mono = time.monotonic() + (self._interval_minutes * 60)
-            self._refresh_header_meta()
-        else:
-            self._is_idle = False
-            if event.status == "started":
-                if event.stage in stage_keys:
-                    idx = stage_keys.index(event.stage)
-                    if self._stage_states.get(event.stage) in ("done", "error") or any(
-                        self._stage_states.get(k) != "pending" for k in stage_keys[idx:]
-                    ):
-                        for k in stage_keys[idx:]:
-                            self._stage_states[k] = "pending"
-                    self._stage_states[event.stage] = "active"
-                self._current_stage = label
-                self._stage_started_mono = time.monotonic()
-                self._next_tick_at_mono = None
-                self._refresh_header_meta()
-            elif event.status == "progress":
-                if event.stage in stage_keys:
-                    self._stage_states[event.stage] = "active"
-            elif event.status == "done":
-                if event.stage in stage_keys:
-                    self._stage_states[event.stage] = "done"
-            elif event.status == "error":
-                if event.stage in stage_keys:
-                    self._stage_states[event.stage] = "error"
-
-        self._refresh_stepper()
-
+    def _stage_bar_values(self, event: StageEvent) -> tuple[float | None, str]:
         pct: float | None = None
         if event.total > 0:
             pct = max(0.0, min(100.0, (event.current / event.total) * 100.0))
-        elif event.status == "done":
-            pct = 100.0
-        elif event.stage == "idle":
+        elif event.status == "done" or event.stage == "idle":
             pct = 100.0
 
         detail_parts: list[str] = []
@@ -848,9 +889,87 @@ class WorkerTuiApp(App[SessionSummary]):
             detail_parts.append(event.detail)
         if event.elapsed_s > 0:
             detail_parts.append(f"{event.elapsed_s:.1f}s")
-        self._update_stage_bar(progress=pct, detail=" · ".join(detail_parts))
+        return pct, " · ".join(detail_parts)
 
-        if event.status in ("done", "error"):
+    def _select_primary_active_stage(self) -> StageEvent | None:
+        if not self._active_stages:
+            return None
+        news_active = [ev for k, ev in self._active_stages.items() if k != "alerts"]
+        if news_active:
+            return news_active[-1]
+        return self._active_stages.get("alerts")
+
+    def _handle_stage_event(self, event: StageEvent) -> None:
+        label = _STAGE_LABELS.get(event.stage, event.stage)
+        stage_keys = [k for k, _, _ in self._stages_spec]
+
+        if event.stage == "idle":
+            if self._active_stages:
+                return
+            self._is_idle = True
+            self._current_stage = label
+            if self._interval_minutes:
+                self._next_tick_at_mono = time.monotonic() + (self._interval_minutes * 60)
+            self._refresh_header_meta()
+            self._refresh_stepper()
+            pct, detail = self._stage_bar_values(event)
+            self._update_stage_bar(progress=pct, detail=detail)
+            return
+
+        self._is_idle = False
+        self._next_tick_at_mono = None
+        now_mono = time.monotonic()
+
+        if event.status == "started":
+            if event.stage in stage_keys:
+                if event.stage == "alerts":
+                    self._stage_states["alerts"] = "active"
+                else:
+                    news_keys = [k for k in stage_keys if k != "alerts"]
+                    if event.stage in news_keys:
+                        idx = news_keys.index(event.stage)
+                        if self._stage_states.get(event.stage) in ("done", "error") or any(
+                            self._stage_states.get(k) != "pending" for k in news_keys[idx:]
+                        ):
+                            for k in news_keys[idx:]:
+                                self._stage_states[k] = "pending"
+                    self._stage_states[event.stage] = "active"
+            self._active_stages[event.stage] = event
+            self._stage_started_mono_by_key[event.stage] = now_mono
+            self._refresh_header_meta()
+        elif event.status == "progress":
+            if event.stage in stage_keys:
+                self._stage_states[event.stage] = "active"
+            self._active_stages[event.stage] = event
+            self._stage_started_mono_by_key.setdefault(event.stage, now_mono)
+        elif event.status == "done":
+            if event.stage in stage_keys:
+                self._stage_states[event.stage] = "done"
+            self._active_stages.pop(event.stage, None)
+        elif event.status == "error":
+            if event.stage in stage_keys:
+                self._stage_states[event.stage] = "error"
+            self._active_stages.pop(event.stage, None)
+
+        self._refresh_stepper()
+
+        primary = self._select_primary_active_stage()
+        if primary is not None:
+            self._current_stage = _STAGE_LABELS.get(primary.stage, primary.stage)
+            self._stage_started_mono = self._stage_started_mono_by_key.get(
+                primary.stage, now_mono
+            )
+            pct, detail = self._stage_bar_values(primary)
+            self._update_stage_bar(progress=pct, detail=detail)
+        else:
+            self._current_stage = label
+            self._stage_started_mono = self._stage_started_mono_by_key.get(
+                event.stage, now_mono
+            )
+            pct, detail = self._stage_bar_values(event)
+            self._update_stage_bar(progress=pct, detail=detail)
+
+        if event.status in ("started", "done", "error"):
             ts = _now_bst_hms()
             is_err = event.status == "error"
             badge = (
@@ -858,7 +977,12 @@ class WorkerTuiApp(App[SessionSummary]):
                 if is_err
                 else f"[bold {SEM_INFO} on {SEM_INFO_BG}] STG [/]"
             )
-            detail_txt = event.detail or event.status
+            if event.status == "started":
+                detail_txt = event.detail or (
+                    f"started ({event.total})" if event.total > 0 else "started"
+                )
+            else:
+                detail_txt = event.detail or event.status
             suffix = f" · {event.elapsed_s:.1f}s" if event.elapsed_s > 0 else ""
             plain = f"[{ts}] {label}: {detail_txt}{suffix}"
             msg_markup = (
@@ -923,7 +1047,7 @@ class WorkerTuiApp(App[SessionSummary]):
                 "error": Text("✕ ERR", style=f"bold {SEM_ERR}"),
             }.get(event.status, Text(event.status, style=INK_PRIMARY))
             err_cell = (
-                Text(event.error[:60], style=SEM_ERR)
+                Text(event.error[:160], style=SEM_ERR)
                 if event.error
                 else Text("—", style=INK_MUTED)
             )
@@ -967,73 +1091,85 @@ class WorkerTuiApp(App[SessionSummary]):
     def _handle_outlet_event(self, event: OutletPollEvent) -> None:
         if event.status == "ok":
             self._outlet_ok += 1
+            self._tick_outlet_ok += 1
         else:
             self._outlet_err += 1
+            self._tick_outlet_err += 1
         self._ingested_new += event.inserted
+        self._tick_ingested_new += event.inserted
         self._ingested_filtered += event.filtered
+        self._tick_ingested_filtered += event.filtered
 
-        if event.status == "error" or event.inserted > 0 or event.filtered > 0:
-            try:
-                self.query_one("#outlets-empty", Static).add_class("hidden")
-                table = self.query_one("#outlets-table", DataTable)
-                status_cell = (
-                    Text("✕ ERR", style=f"bold {SEM_ERR}")
-                    if event.status == "error"
-                    else Text("● ok", style=SEM_OK)
+        try:
+            self.query_one("#outlets-empty", Static).add_class("hidden")
+            table = self.query_one("#outlets-table", DataTable)
+            status_cell = (
+                Text("✕ ERR", style=f"bold {SEM_ERR}")
+                if event.status == "error"
+                else Text("● ok", style=SEM_OK)
+            )
+            err_cell = (
+                Text(event.error[:160], style=SEM_ERR)
+                if event.error
+                else Text("—", style=INK_MUTED)
+            )
+            vals = (
+                Text(event.outlet_id, style=INK_PRIMARY),
+                Text(event.feed_type, style=INK_SECONDARY),
+                status_cell,
+                _num_cell(event.candidates),
+                _num_cell(event.inserted),
+                _num_cell(event.filtered),
+                err_cell,
+            )
+            if event.outlet_id in self._outlet_row_keys:
+                cols = (
+                    "outlet",
+                    "feed",
+                    "status",
+                    "candidates",
+                    "inserted",
+                    "filtered",
+                    "error",
                 )
-                err_cell = (
-                    Text(event.error[:50], style=SEM_ERR)
-                    if event.error
-                    else Text("—", style=INK_MUTED)
-                )
-                vals = (
-                    Text(event.outlet_id, style=INK_PRIMARY),
-                    Text(event.feed_type, style=INK_SECONDARY),
-                    status_cell,
-                    _num_cell(event.candidates),
-                    _num_cell(event.inserted),
-                    _num_cell(event.filtered),
-                    err_cell,
-                )
-                if event.outlet_id in self._outlet_row_keys:
-                    cols = (
-                        "outlet",
-                        "feed",
-                        "status",
-                        "candidates",
-                        "inserted",
-                        "filtered",
-                        "error",
-                    )
-                    for col_key, val in zip(cols, vals, strict=True):
-                        table.update_cell(event.outlet_id, col_key, val)
-                else:
-                    table.add_row(*vals, key=event.outlet_id)
-                    self._outlet_row_keys.add(event.outlet_id)
-                self.query_one("#outlets-section-title", Static).update(
-                    f"OUTLET FEED ACTIVITY  ·  {self._outlet_ok} ok, {self._outlet_err} err"
-                )
-            except Exception:
-                pass
+                for col_key, val in zip(cols, vals, strict=True):
+                    table.update_cell(event.outlet_id, col_key, val)
+            else:
+                table.add_row(*vals, key=event.outlet_id)
+                self._outlet_row_keys.add(event.outlet_id)
+            self.query_one("#outlets-section-title", Static).update(
+                f"OUTLET FEED ACTIVITY  ·  {self._outlet_ok} ok, {self._outlet_err} err"
+            )
+        except Exception:
+            pass
         self._refresh_kpi_cards()
 
     def _handle_outlet_summary_event(self, event: OutletPollSummaryEvent) -> None:
-        self._outlet_ok = event.ok_outlets
-        self._outlet_err = event.failed_outlets
-        self._ingested_new = event.new_articles
-        self._ingested_edits = event.updated_edits
-        self._ingested_filtered = event.filtered_tombstones
+        self._outlet_ok = max(0, self._outlet_ok - self._tick_outlet_ok) + event.ok_outlets
+        self._outlet_err = max(0, self._outlet_err - self._tick_outlet_err) + event.failed_outlets
+        self._ingested_new = (
+            max(0, self._ingested_new - self._tick_ingested_new) + event.new_articles
+        )
+        self._ingested_filtered = (
+            max(0, self._ingested_filtered - self._tick_ingested_filtered)
+            + event.filtered_tombstones
+        )
+        self._ingested_edits += event.updated_edits
+        self._tick_outlet_ok = 0
+        self._tick_outlet_err = 0
+        self._tick_ingested_new = 0
+        self._tick_ingested_filtered = 0
         try:
             self.query_one("#outlets-section-title", Static).update(
                 f"OUTLET FEED ACTIVITY  ·  {event.ok_outlets}/{event.total_outlets} ok, "
-                f"{event.failed_outlets} err"
+                f"{event.failed_outlets} err (session {self._outlet_ok} ok, {self._outlet_err} err)"
             )
         except Exception:
             pass
         self._refresh_kpi_cards()
 
     def _handle_llm_event(self, event: LlmCallEvent) -> None:
-        if event.caller == "alert_batch" and event.status == "ok":
+        if event.caller in ("alert_batch", "alert_bilingual") and event.status == "ok":
             self._alert_llm_calls += 1
         ts = _now_bst_hms()
         badge_map = {
@@ -1094,6 +1230,8 @@ class WorkerTuiApp(App[SessionSummary]):
                 _num_cell(s.get("filtered", 0)),
                 _err_cell(failed_cnt),
                 _num_cell(s.get("consolidated", 0)),
+                _num_cell(s.get("summarized", 0)),
+                _num_cell(s.get("events_synced", 0)),
                 Text(alerts_triplet, justify="right", style=INK_PRIMARY),
                 Text(spend, justify="right", style=INK_SECONDARY),
             )
@@ -1102,6 +1240,91 @@ class WorkerTuiApp(App[SessionSummary]):
             )
         except Exception:
             pass
+
+    def _handle_job_event(self, event: JobEvent) -> None:
+        prev = self._jobs.get(event.job_id)
+        self._jobs[event.job_id] = event
+        total_jobs = len(self._jobs)
+        active_jobs = sum(
+            1 for job in self._jobs.values() if job.status in ("queued", "running")
+        )
+        try:
+            tabs = self.query_one("#main-tabs", TabbedContent)
+            tab = tabs.get_tab("tab-jobs")
+            tab.label = f"Jobs ({active_jobs}/{total_jobs})"
+            self.query_one("#jobs-empty", Static).add_class("hidden")
+            self.query_one("#jobs-header", Static).update(
+                f"{active_jobs} active · {total_jobs} total"
+            )
+            jobs_table = self.query_one("#jobs-table", DataTable)
+            status_cell = {
+                "queued": Text("◌ queued", style=INK_MUTED),
+                "running": Text("◉ running", style=SEM_INFO),
+                "done": Text("● done", style=SEM_OK),
+                "error": Text("✕ ERR", style=f"bold {SEM_ERR}"),
+                "skipped": Text("◌ skip", style=SEM_WARN),
+            }.get(event.status, Text(event.status, style=INK_PRIMARY))
+            if event.total > 0:
+                prog_txt = f"{event.current}/{event.total}"
+            elif event.current > 0:
+                prog_txt = str(event.current)
+            else:
+                prog_txt = "—"
+            elapsed_txt = f"{event.elapsed_s:.1f}s" if event.elapsed_s > 0 else "—"
+            detail_clean = event.detail.strip()
+            if len(detail_clean) > 160:
+                detail_clean = f"{detail_clean[:159]}…"
+            detail_cell = (
+                Text(detail_clean, style=SEM_ERR if event.status == "error" else INK_SECONDARY)
+                if detail_clean
+                else Text("—", style=INK_MUTED)
+            )
+            row_values = (
+                Text(event.name, style=INK_PRIMARY),
+                Text(event.kind, style=INK_SECONDARY),
+                status_cell,
+                Text(prog_txt, justify="right", style=INK_PRIMARY),
+                Text(elapsed_txt, justify="right", style=INK_SECONDARY),
+                detail_cell,
+            )
+            if event.job_id in self._job_row_keys:
+                cols = ("job", "kind", "status", "progress", "elapsed", "detail")
+                for col_key, val in zip(cols, row_values, strict=True):
+                    jobs_table.update_cell(event.job_id, col_key, val)
+            else:
+                jobs_table.add_row(*row_values, key=event.job_id)
+                self._job_row_keys.add(event.job_id)
+        except Exception:
+            pass
+
+        if event.status in ("running", "done", "error") and (
+            prev is None or prev.status != event.status
+        ):
+            ts = _now_bst_hms()
+            badge_map = {
+                "running": f"[bold {SEM_INFO} on {SEM_INFO_BG}] JOB [/]",
+                "done": f"[bold {SEM_OK} on {SEM_OK_BG}] JOB [/]",
+                "error": f"[bold {SEM_ERR} on {SEM_ERR_BG}] ERR [/]",
+            }
+            detail_part = f" · {event.detail}" if event.detail else ""
+            elapsed_part = f" · {event.elapsed_s:.1f}s" if event.elapsed_s > 0 else ""
+            plain = (
+                f"[{ts}] JOB {event.kind} {event.name} ({event.status})"
+                f"{detail_part}{elapsed_part}"
+            )
+            msg_color = SEM_ERR if event.status == "error" else INK_PRIMARY
+            msg_markup = (
+                f"[{msg_color}]{escape(event.name)} ({escape(event.status)})"
+                f"{escape(detail_part)}[/][{INK_MUTED}]{escape(elapsed_part)}[/]"
+            )
+            rich_msg = _format_live_line(
+                ts,
+                badge_map[event.status],
+                event.kind,
+                msg_markup,
+                source_width=14 if self._is_compact else 18,
+            )
+            self._append_live_entry(plain, rich_msg)
 
     def _handle_log_event(self, event: LogEvent) -> None:
         src_w = 14 if self._is_compact else 18
@@ -1150,21 +1373,35 @@ class WorkerTuiApp(App[SessionSummary]):
                 f"[{msg_color}]{escape(event.message)}[/]",
                 source_width=src_w,
             )
-            self._append_live_entry(plain, rich_msg)
+            self._append_live_entry(plain, rich_msg, level=event.level, is_noise=False)
             return
 
-        if event.is_noise:
-            return
+        if event.level == "DEBUG":
+            badge = f"[bold {INK_SECONDARY} on {BG_ELEVATED}] DBG [/]"
+            plain = f"[{event.timestamp}] DEBUG {event.logger_name}: {event.message}"
+            msg_markup = f"[{INK_MUTED}]{escape(event.message)}[/]"
+        elif event.is_noise:
+            badge = f"[bold {INK_MUTED} on {BG_ELEVATED}] NOI [/]"
+            plain = f"[{event.timestamp}] {event.logger_name}: {event.message}"
+            msg_markup = f"[{INK_SECONDARY}]{escape(event.message)}[/]"
+        else:
+            badge = f"[bold {SEM_OK} on {SEM_OK_BG}] LOG [/]"
+            plain = f"[{event.timestamp}] {event.logger_name}: {event.message}"
+            msg_markup = escape(event.message)
 
-        plain = f"[{event.timestamp}] {event.logger_name}: {event.message}"
         rich_msg = _format_live_line(
             event.timestamp,
-            f"[bold {SEM_OK} on {SEM_OK_BG}] LOG [/]",
+            badge,
             event.logger_name,
-            escape(event.message),
+            msg_markup,
             source_width=src_w,
         )
-        self._append_live_entry(plain, rich_msg)
+        self._append_live_entry(
+            plain,
+            rich_msg,
+            level=event.level,
+            is_noise=event.is_noise,
+        )
 
     def _refresh_kpi_cards(self) -> None:
         stats = self._collector.summary.stats
@@ -1181,6 +1418,8 @@ class WorkerTuiApp(App[SessionSummary]):
         spend_str = f"${spend:.4f}" if spend is not None else "$0.0000"
         llm_calls = self._collector.summary.llm_calls
         llm_fb = self._collector.summary.llm_fallbacks
+        llm_err = self._collector.summary.llm_errors
+        llm_skip = self._collector.summary.llm_budget_skips
 
         compact = self._is_compact
 
@@ -1203,6 +1442,8 @@ class WorkerTuiApp(App[SessionSummary]):
 
         if compact:
             news_val = f"[bold {INK_PRIMARY}]{self._ingested_new}n[/]·{proc}p·{merged}m"
+            if self._ingested_edits:
+                news_val += f"·{self._ingested_edits}e"
             if fail:
                 news_val += f"·[{SEM_ERR}]{fail}f[/]"
         else:
@@ -1211,6 +1452,8 @@ class WorkerTuiApp(App[SessionSummary]):
                 f"[bold {INK_PRIMARY}]{proc}p[/] · "
                 f"[bold {INK_PRIMARY}]{merged}m[/]"
             )
+            if self._ingested_edits:
+                news_val += f" · {self._ingested_edits} ed"
             if fail:
                 news_val += f" · [{SEM_ERR}]{fail} fail[/]"
 
@@ -1219,17 +1462,25 @@ class WorkerTuiApp(App[SessionSummary]):
         elif compact:
             err_a = f"[{SEM_ERR}]{a_err}e[/]" if a_err else f"[{INK_MUTED}]0e[/]"
             alerts_val = f"[{SEM_OK}]{a_ok}[/]/{a_304}/{err_a} · [{SEM_INFO}]{up}↑[/]"
+            if self._alert_llm_calls:
+                alerts_val += f"·{self._alert_llm_calls}llm"
         else:
             err_a = f"[{SEM_ERR}]{a_err}e[/]" if a_err else f"[{INK_MUTED}]0e[/]"
             alerts_val = (
                 f"[{SEM_OK}]{a_ok}ok[/] [{SEM_WARN}]{a_304}·304[/] "
                 f"{err_a} · [{SEM_INFO}]{up} up[/]"
             )
+            if self._alert_llm_calls:
+                alerts_val += f" · {self._alert_llm_calls} llm"
 
         if compact:
             llm_val = f"[bold {INK_PRIMARY}]{spend_str}[/]·{llm_calls}c"
             if llm_fb:
                 llm_val += f"·[{SEM_WARN}]{llm_fb}fb[/]"
+            if llm_err:
+                llm_val += f"·[{SEM_ERR}]{llm_err}e[/]"
+            if llm_skip:
+                llm_val += f"·[{SEM_WARN}]{llm_skip}cap[/]"
         else:
             budget_short = (
                 f"${self._daily_budget_usd:.0f}"
@@ -1242,6 +1493,10 @@ class WorkerTuiApp(App[SessionSummary]):
             )
             if llm_fb:
                 llm_val += f" · [{SEM_WARN}]{llm_fb} fb[/]"
+            if llm_err:
+                llm_val += f" · [{SEM_ERR}]{llm_err} err[/]"
+            if llm_skip:
+                llm_val += f" · [{SEM_WARN}]{llm_skip} cap[/]"
 
         try:
             self.query_one("#kpi-outlets", Static).update(
@@ -1387,6 +1642,11 @@ class WorkerTuiApp(App[SessionSummary]):
         self._refresh_header_meta()
         self._refresh_live_banner()
 
+    def action_toggle_verbose(self) -> None:
+        self._verbose = not self._verbose
+        self._rebuild_live_log()
+        self._refresh_header_meta()
+
     def action_trigger_tick(self) -> None:
         self._trigger_event.set()
         ts = _now_bst_hms()
@@ -1447,19 +1707,26 @@ def render_final_summary(
         "News",
         f"ingested={s.get('ingested', 0)} · processed={s.get('processed', 0)} · "
         f"filtered={s.get('filtered', 0)} · failed={s.get('failed', 0)} · "
-        f"consolidated={s.get('consolidated', 0)} · summarized={s.get('summarized', 0)}",
+        f"consolidated={s.get('consolidated', 0)} · summarized={s.get('summarized', 0)} · "
+        f"events_synced={s.get('events_synced', 0)}",
     )
-    grid.add_row(
-        "Alerts",
+    alerts_line = (
         f"polled={alerts_polled} · ok={alerts_ok} · failed={alerts_fail} · "
-        f"upserted={alerts_up} · changed={alerts_chg} · expired={alerts_exp}",
+        f"upserted={alerts_up} · changed={alerts_chg} · expired={alerts_exp}"
     )
-    grid.add_row(
-        "LLM",
+    if summary.alert_llm_calls:
+        alerts_line += f" · llm_calls={summary.alert_llm_calls}"
+    grid.add_row("Alerts", alerts_line)
+    llm_line = (
         f"profile={escape(summary.llm_profile)} · "
-        f"calls={summary.llm_calls} · fallbacks/cooldowns={summary.llm_fallbacks} · "
-        f"spend={escape(spend_str)}",
+        f"calls={summary.llm_calls} · fallbacks/cooldowns={summary.llm_fallbacks}"
     )
+    if summary.llm_errors:
+        llm_line += f" · errors={summary.llm_errors}"
+    if summary.llm_budget_skips:
+        llm_line += f" · budget_skips={summary.llm_budget_skips}"
+    llm_line += f" · spend={escape(spend_str)}"
+    grid.add_row("LLM", llm_line)
     if summary.llm_quota_summary:
         grid.add_row("Quota", escape(summary.llm_quota_summary))
     if summary.log_file is not None:
@@ -1498,7 +1765,7 @@ def render_final_summary(
                 "error": f"[bold {SEM_ERR}]✕ ERR[/]",
             }.get(src.status, escape(src.status))
             err_str = (
-                f"[{SEM_ERR}]{escape(src.error[:60])}[/]"
+                f"[{SEM_ERR}]{escape(src.error[:160])}[/]"
                 if src.error
                 else f"[{INK_MUTED}]—[/]"
             )
@@ -1519,11 +1786,11 @@ def render_final_summary(
             f"• [bold {INK_PRIMARY}]{escape(o.outlet_id)}[/] "
             f"[{INK_SECONDARY}]({escape(o.feed_type)})[/]: "
             f"[{SEM_ERR}]{escape(o.error)}[/]"
-            for o in summary.failed_outlets[:15]
+            for o in summary.failed_outlets[:50]
         ]
-        if len(summary.failed_outlets) > 15:
+        if len(summary.failed_outlets) > 50:
             out_lines.append(
-                f"[{INK_MUTED}]… and {len(summary.failed_outlets) - 15} more failed outlets[/]"
+                f"[{INK_MUTED}]… and {len(summary.failed_outlets) - 50} more failed outlets[/]"
             )
         con.print(
             Panel(
@@ -1537,7 +1804,7 @@ def render_final_summary(
 
     if summary.warnings_and_errors:
         issue_lines: list[str] = []
-        for idx, issue in enumerate(summary.warnings_and_errors[:30], start=1):
+        for idx, issue in enumerate(summary.warnings_and_errors[:100], start=1):
             lvl_color = SEM_WARN if issue.level == "WARNING" else SEM_ERR
             issue_lines.append(
                 f"[{INK_MUTED}]{idx}.[/] [{INK_MUTED}]{issue.timestamp}[/] "
@@ -1545,10 +1812,10 @@ def render_final_summary(
                 f"[{INK_SECONDARY}]{escape(issue.logger_name)}[/]: {escape(issue.message)}"
             )
             if issue.traceback:
-                last_tb = issue.traceback.strip().splitlines()[-1]
-                issue_lines.append(f"   [{SEM_ERR}]{escape(last_tb)}[/]")
-        if len(summary.warnings_and_errors) > 30:
-            rem = len(summary.warnings_and_errors) - 30
+                for tb_line in issue.traceback.strip().splitlines()[-3:]:
+                    issue_lines.append(f"   [{SEM_ERR}]{escape(tb_line)}[/]")
+        if len(summary.warnings_and_errors) > 100:
+            rem = len(summary.warnings_and_errors) - 100
             issue_lines.append(f"[{INK_MUTED}]… and {rem} more issues (see full log file)[/]")
         con.print(
             Panel(

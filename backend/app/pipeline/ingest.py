@@ -42,6 +42,7 @@ from app.pipeline.normalize import (
 )
 from app.pipeline.scope_filter import check_article_scope, check_candidate_scope
 from app.worker_telemetry import (
+    JobEvent,
     OutletPollEvent,
     OutletPollSummaryEvent,
     StageEvent,
@@ -1402,12 +1403,33 @@ async def poll_due_outlets(
             due_outlets.append(outlet)
 
     if not due_outlets:
+        emit(
+            StageEvent(
+                stage="feed_poll",
+                status="done",
+                current=0,
+                total=0,
+                detail="0 due outlets",
+                elapsed_s=0.0,
+            )
+        )
+        emit(OutletPollSummaryEvent(0, 0, 0, 0, 0, 0, 0.0))
         return []
 
     poll_t0 = time.monotonic()
-    total_due = len(due_outlets)
+    total_due = len(due_sources := due_outlets)
+    total_steps = total_due * 3
     collected_done = 0
-    emit(StageEvent("feed_poll", "started", current=0, total=total_due))
+    fetched_done = 0
+    emit(
+        StageEvent(
+            "feed_poll",
+            "started",
+            current=0,
+            total=total_steps,
+            detail=f"{total_due} outlets",
+        )
+    )
     logger.info("Polling %d outlets (target_date=%s)...", total_due, target_date)
     limiter = _DomainRateLimiter(max_concurrency=4)
     bypass_conditional = force_all or target_date is not None
@@ -1444,8 +1466,8 @@ async def poll_due_outlets(
                     stage="feed_poll",
                     status="progress",
                     current=collected_done,
-                    total=total_due,
-                    detail=outlet.id,
+                    total=total_steps,
+                    detail=f"feed {outlet.id}",
                     elapsed_s=time.monotonic() - poll_t0,
                 )
             )
@@ -1458,7 +1480,7 @@ async def poll_due_outlets(
             )
 
         raw_feed_outputs = await asyncio.gather(
-            *(_collect_one(outlet) for outlet in due_outlets),
+            *(_collect_one(outlet) for outlet in due_sources),
             return_exceptions=True,
         )
 
@@ -1476,6 +1498,16 @@ async def poll_due_outlets(
                     candidate_urls.append(cand.url)
 
         # Phase 2: Query ONLY candidate URLs against DB in batches.
+        emit(
+            StageEvent(
+                stage="feed_poll",
+                status="progress",
+                current=total_due,
+                total=total_steps,
+                detail=f"dedup {len(candidate_urls)} urls",
+                elapsed_s=time.monotonic() - poll_t0,
+            )
+        )
         existing_urls = await _fetch_existing_urls(session, candidate_urls)
 
         # Phase 2b: Check existing URLs for bounded in-place edits (max 2/outlet/poll).
@@ -1499,9 +1531,24 @@ async def poll_due_outlets(
                 )
 
         # Phase 3: Fetch article HTML concurrently for new URLs + bounded edit re-checks.
-        poll_outputs = await asyncio.gather(
-            *(
-                _fetch_outlet_articles(
+        html_t0 = time.monotonic()
+        emit(
+            JobEvent(
+                job_id="ingest:html_extract",
+                kind="task",
+                name="HTML fetch & extract",
+                status="running",
+                current=0,
+                total=len(feed_results),
+                detail=f"{len(feed_results)} outlets",
+                parent="feed_poll",
+            )
+        )
+
+        async def _fetch_one_outlet(feed_res: _OutletFeedFetch) -> _OutletPollResult:
+            nonlocal fetched_done
+            try:
+                return await _fetch_outlet_articles(
                     client,
                     limiter,
                     feed_res,
@@ -1509,34 +1556,77 @@ async def poll_due_outlets(
                     max_articles_per_outlet,
                     target_date=target_date,
                 )
-                for feed_res in feed_results
-            ),
-            return_exceptions=True,
-        )
-
-        outlet_by_id = {o.id: o for o in due_outlets}
-        refetched_edits: list[tuple[_EditableExistingCandidate, _FetchedArticle]] = []
-        if editable_candidates:
-            edit_fetch_outputs = await asyncio.gather(
-                *(
-                    _fetch_and_build_article(
-                        client,
-                        limiter,
-                        outlet_by_id[ec.outlet_id],
-                        ec.candidate,
+            finally:
+                fetched_done += 1
+                emit(
+                    StageEvent(
+                        stage="feed_poll",
+                        status="progress",
+                        current=total_due + fetched_done,
+                        total=total_steps,
+                        detail=f"html {feed_res.outlet.id}",
+                        elapsed_s=time.monotonic() - poll_t0,
                     )
-                    for ec in editable_candidates
-                    if ec.outlet_id in outlet_by_id
-                ),
+                )
+
+        try:
+            poll_outputs = await asyncio.gather(
+                *(_fetch_one_outlet(feed_res) for feed_res in feed_results),
                 return_exceptions=True,
             )
-            valid_edit_cands = [
-                ec for ec in editable_candidates if ec.outlet_id in outlet_by_id
-            ]
-            for ec, fetched in zip(valid_edit_cands, edit_fetch_outputs, strict=False):
-                if isinstance(fetched, Exception) or fetched is None:
-                    continue
-                refetched_edits.append((ec, fetched))
+
+            outlet_by_id = {o.id: o for o in due_sources}
+            refetched_edits: list[tuple[_EditableExistingCandidate, _FetchedArticle]] = []
+            if editable_candidates:
+                edit_fetch_outputs = await asyncio.gather(
+                    *(
+                        _fetch_and_build_article(
+                            client,
+                            limiter,
+                            outlet_by_id[ec.outlet_id],
+                            ec.candidate,
+                        )
+                        for ec in editable_candidates
+                        if ec.outlet_id in outlet_by_id
+                    ),
+                    return_exceptions=True,
+                )
+                valid_edit_cands = [
+                    ec for ec in editable_candidates if ec.outlet_id in outlet_by_id
+                ]
+                for ec, fetched in zip(valid_edit_cands, edit_fetch_outputs, strict=False):
+                    if isinstance(fetched, Exception) or fetched is None:
+                        continue
+                    refetched_edits.append((ec, fetched))
+        except Exception as exc:
+            emit(
+                JobEvent(
+                    job_id="ingest:html_extract",
+                    kind="task",
+                    name="HTML fetch & extract",
+                    status="error",
+                    current=fetched_done,
+                    total=len(feed_results),
+                    detail=str(exc) or type(exc).__name__,
+                    elapsed_s=time.monotonic() - html_t0,
+                    parent="feed_poll",
+                )
+            )
+            raise
+
+        emit(
+            JobEvent(
+                job_id="ingest:html_extract",
+                kind="task",
+                name="HTML fetch & extract",
+                status="done",
+                current=len(feed_results),
+                total=len(feed_results),
+                detail=f"{len(refetched_edits)} edits",
+                elapsed_s=time.monotonic() - html_t0,
+                parent="feed_poll",
+            )
+        )
 
     inserted_ids: list[UUID] = []
     filtered_count = 0
@@ -1551,10 +1641,20 @@ async def poll_due_outlets(
     has_content_type = hasattr(NewsArticle, "content_type")
     has_subcategory = hasattr(NewsArticle, "subcategory")
 
-    for result in poll_outputs:
+    for db_idx, result in enumerate(poll_outputs, start=1):
         if isinstance(result, Exception):
             failed_outlets += 1
             logger.warning("Unexpected outlet poll exception: %s", result)
+            emit(
+                StageEvent(
+                    stage="feed_poll",
+                    status="progress",
+                    current=min(total_steps, (total_due * 2) + db_idx),
+                    total=total_steps,
+                    detail="db error",
+                    elapsed_s=time.monotonic() - poll_t0,
+                )
+            )
             continue
 
         outlet = outlet_by_id[result.outlet_id]
@@ -1642,6 +1742,16 @@ async def poll_due_outlets(
                 ),
             )
         )
+        emit(
+            StageEvent(
+                stage="feed_poll",
+                status="progress",
+                current=min(total_steps, (total_due * 2) + db_idx),
+                total=total_steps,
+                detail=f"db {outlet.id}",
+                elapsed_s=time.monotonic() - poll_t0,
+            )
+        )
 
     for ec, refetched in refetched_edits:
         if not _is_material_inplace_edit(ec, refetched):
@@ -1703,8 +1813,8 @@ async def poll_due_outlets(
         StageEvent(
             stage="feed_poll",
             status="done",
-            current=total_due,
-            total=total_due,
+            current=total_steps,
+            total=total_steps,
             detail=f"{new_count} new, {updated_count} edits, {filtered_count} filtered",
             elapsed_s=poll_elapsed,
         )

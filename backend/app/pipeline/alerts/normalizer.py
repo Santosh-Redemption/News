@@ -583,11 +583,30 @@ async def maybe_translate_alert_payload(
             estimated_tokens=estimated_tokens,
         )
         if not candidate_models:
+            lane_models = profile.lanes.get("alert_single") or [settings.CLOUD_LLM_MODEL]
+            emit(
+                LlmCallEvent(
+                    caller="alert_bilingual",
+                    model=lane_models[0],
+                    status="cooldown",
+                    items=1,
+                    detail="no_candidates",
+                )
+            )
             return payload
 
         if profile.enforce_usd_budget:
             today_spend = await get_today_llm_spend_usd(session)
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                emit(
+                    LlmCallEvent(
+                        caller="alert_bilingual",
+                        model=candidate_models[0],
+                        status="budget_skip",
+                        items=1,
+                        detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+                    )
+                )
                 return payload
 
         import litellm
@@ -646,6 +665,15 @@ async def maybe_translate_alert_payload(
                             model=candidate_model,
                             exhausted_until=until_utc,
                         )
+                emit(
+                    LlmCallEvent(
+                        caller="alert_bilingual",
+                        model=candidate_model,
+                        status="error",
+                        items=1,
+                        detail=str(exc) or type(exc).__name__,
+                    )
+                )
                 logger.warning(
                     "Alert bilingual translation failed for %s: %s",
                     candidate_model,
@@ -653,6 +681,15 @@ async def maybe_translate_alert_payload(
                 )
 
         if resp is None or parsed is None:
+            emit(
+                LlmCallEvent(
+                    caller="alert_bilingual",
+                    model=candidate_models[0],
+                    status="fallback",
+                    items=1,
+                    detail=str(last_exc) if last_exc is not None else "offline_fallback",
+                )
+            )
             logger.warning(
                 "Alert bilingual translation failed; keeping offline text: %s",
                 last_exc,
@@ -688,6 +725,17 @@ async def maybe_translate_alert_payload(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_usd=cost_usd,
+        )
+        emit(
+            LlmCallEvent(
+                caller="alert_bilingual",
+                model=active_model,
+                status="ok",
+                items=1,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=cost_usd,
+            )
         )
 
         tr_headline = normalize_bangla(str(parsed.get("headline") or ""))
@@ -773,6 +821,15 @@ async def maybe_translate_alert_batch(
         try:
             today_spend = await get_today_llm_spend_usd(session)
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                emit(
+                    LlmCallEvent(
+                        caller="alert_batch",
+                        model=initial_candidates[0],
+                        status="budget_skip",
+                        items=len(payloads),
+                        detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
+                    )
+                )
                 return payloads
         except Exception as exc:
             logger.warning(

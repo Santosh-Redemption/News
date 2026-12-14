@@ -6,7 +6,9 @@ import asyncio
 import logging
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import pytest
@@ -22,7 +24,9 @@ from app.pipeline.llm_utils import (
     reset_model_cooldowns,
 )
 from app.worker_telemetry import (
+    _NOISY_LOGGER_PREFIXES,
     AlertSourceEvent,
+    JobEvent,
     LlmCallEvent,
     LogEvent,
     OutletPollEvent,
@@ -32,8 +36,10 @@ from app.worker_telemetry import (
     SummaryCollector,
     TelemetryLogHandler,
     TickSummaryEvent,
+    clear_event_history,
     configure_worker_logging,
     emit,
+    is_noisy_logger,
     subscribe,
     unsubscribe,
 )
@@ -44,6 +50,13 @@ from app.worker_tui import (
     _mask_db_target,
     render_final_summary,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_telemetry_history() -> Iterator[None]:
+    clear_event_history()
+    yield
+    clear_event_history()
 
 
 def test_telemetry_pubsub_and_log_handler_noise_and_traceback() -> None:
@@ -671,3 +684,282 @@ async def test_worker_tui_displays_llm_profile_and_populates_free_summary() -> N
         assert "3.5-flash-lite 1/500" in app.return_value.llm_quota_summary
     finally:
         reset_model_cooldowns()
+
+
+def test_telemetry_replay_pre_mount_logs_and_raised_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "apscheduler" not in _NOISY_LOGGER_PREFIXES
+    assert not is_noisy_logger("apscheduler.scheduler")
+    assert TelemetryLogHandler._MAX_TRACEBACK_CHARS == 32000
+    assert SummaryCollector._MAX_ISSUES == 20000
+
+    capture_calls: list[bool] = []
+    orig_capture = logging.captureWarnings
+
+    def _spy_capture(flag: bool) -> None:
+        capture_calls.append(flag)
+        orig_capture(flag)
+
+    monkeypatch.setattr(logging, "captureWarnings", _spy_capture)
+
+    log_path = tmp_path / "worker.log"
+    root_before = list(logging.getLogger().handlers)
+    try:
+        handler = configure_worker_logging(tui_mode=True, log_file=log_path, verbose=True)
+        assert capture_calls == [True]
+        assert isinstance(handler, TelemetryLogHandler)
+        assert handler.level == logging.DEBUG
+
+        file_handlers = [
+            h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)
+        ]
+        assert len(file_handlers) == 1
+        assert file_handlers[0].maxBytes == 50 * 1024 * 1024
+        assert file_handlers[0].backupCount == 10
+
+        logging.getLogger("app.worker.pre").debug("Pre-mount debug record")
+        logging.getLogger("apscheduler.scheduler").info("Scheduler started")
+        logging.getLogger("py.warnings").warning("Pre-mount python warning")
+
+        replayed: list[object] = []
+        subscribe(replayed.append, replay=True)
+        try:
+            msgs = [e.message for e in replayed if isinstance(e, LogEvent)]
+            assert any("Pre-mount debug record" in m for m in msgs)
+            assert any("Scheduler started" in m for m in msgs)
+            assert any("Pre-mount python warning" in m for m in msgs)
+            ap_events = [
+                e
+                for e in replayed
+                if isinstance(e, LogEvent) and e.logger_name == "apscheduler.scheduler"
+            ]
+            assert ap_events and ap_events[0].is_noise is False
+        finally:
+            unsubscribe(replayed.append)
+    finally:
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            if h not in root_before:
+                h.close()
+        root.handlers = root_before
+
+    # Also verify real warnings.warn -> py.warnings -> TelemetryLogHandler outside pytest's hook
+    backend_dir = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import warnings; "
+                "from app.worker_telemetry import configure_worker_logging, subscribe, LogEvent; "
+                "configure_worker_logging(tui_mode=True, log_file=None, verbose=False); "
+                "warnings.warn('Captured real warning', UserWarning); "
+                "ev = []; subscribe(ev.append, replay=True); "
+                "assert any('Captured real warning' in e.message "
+                "for e in ev if isinstance(e, LogEvent)); "
+                "print('OK')"
+            ),
+        ],
+        cwd=backend_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+
+
+def test_worker_tui_pipeline_stages_includes_developing_events() -> None:
+    assert _STAGE_LABELS.get("developing_events") == "Developing Events"
+    stage_keys = [key for key, _, _ in _PIPELINE_STAGES]
+    assert "developing_events" in stage_keys
+    assert ("developing_events", "Events", "Evts") in _PIPELINE_STAGES
+    assert (
+        stage_keys.index("summarize")
+        < stage_keys.index("developing_events")
+        < stage_keys.index("prune")
+    )
+
+
+def test_summary_collector_tracks_llm_errors_and_budget_skips() -> None:
+    collector = SummaryCollector(mode="once", daily_budget_usd=2.0, log_file=None)
+    subscribe(collector.on_event)
+    try:
+        emit(LlmCallEvent("summarizer", "gemini/gemini-3.5-flash-lite", "ok"))
+        emit(LlmCallEvent("alert_batch", "gemini/gemini-3.5-flash-lite", "ok"))
+        emit(LlmCallEvent("pair_verifier", "gemini/gemini-3.5-flash-lite", "error"))
+        emit(LlmCallEvent("developing_events", "gemini/gemini-3.5-flash-lite", "budget_skip"))
+        emit(LlmCallEvent("summarizer", "gemini/gemini-3.5-flash-lite", "cooldown"))
+    finally:
+        unsubscribe(collector.on_event)
+
+    summary = collector.build_summary()
+    assert summary.llm_calls == 2
+    assert summary.alert_llm_calls == 1
+    assert summary.llm_fallbacks == 1
+    assert summary.llm_errors == 1
+    assert summary.llm_budget_skips == 1
+
+    summary.stats["events_synced"] = 4
+    summary.failed_outlets = [
+        OutletPollEvent(
+            outlet_id=f"outlet-{i}",
+            feed_type="rss",
+            status="error",
+            error="E" * 120,
+        )
+        for i in range(55)
+    ]
+    summary.warnings_and_errors = [
+        LogEvent(
+            "12:00:00",
+            "ERROR",
+            "app.worker",
+            f"err-{i}",
+            traceback="L1\nL2\nL3\nL4",
+        )
+        for i in range(105)
+    ]
+
+    rec_console = Console(record=True, width=160)
+    render_final_summary(summary, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "events_synced=4" in rendered
+    assert "errors=1" in rendered
+    assert "budget_skips=1" in rendered
+    assert "llm_calls=1" in rendered
+    assert "and 5 more failed outlets" in rendered
+    assert "and 5 more issues" in rendered
+    assert "L2" in rendered and "L3" in rendered and "L4" in rendered
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_jobs_tab_concurrent_stages_outlets_ticks_and_verbose() -> None:
+    gate = asyncio.Event()
+    emit(LogEvent("17:58:00", "DEBUG", "app.worker", "Pre-mount debug boot"))
+
+    async def _worker_coro(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        emit(
+            JobEvent(
+                job_id="task:embed",
+                kind="task",
+                name="BGE-M3 encode",
+                status="running",
+                current=1,
+                total=4,
+                detail="batch 1",
+            )
+        )
+        emit(
+            JobEvent(
+                job_id="subprocess:pdftotext",
+                kind="subprocess",
+                name="pdftotext",
+                status="done",
+                elapsed_s=0.3,
+                detail="extracted 2 pages",
+            )
+        )
+
+        # Concurrent news & alerts stages must not clobber each other
+        emit(StageEvent("process", "started", current=1, total=5, detail="prothom-alo"))
+        emit(StageEvent("alerts", "started", total=2))
+        emit(StageEvent("alerts", "done", current=2, total=2, elapsed_s=0.4))
+        emit(StageEvent("idle", "started", detail="Every 5m"))
+        emit(StageEvent("developing_events", "started", total=2))
+        emit(StageEvent("developing_events", "done", current=2, total=2, elapsed_s=0.2))
+
+        # Quiet outlet with 0 inserts/filtered must still show in #outlets-table;
+        # multi-tick OutletPollSummaryEvent must accumulate, not overwrite.
+        emit(OutletPollEvent("quiet-outlet", "rss", "ok", candidates=5, inserted=0, filtered=0))
+        emit(OutletPollSummaryEvent(1, 1, 0, 0, 0, 1, 0.5))
+        emit(OutletPollEvent("active-outlet", "rss", "ok", candidates=4, inserted=3, filtered=1))
+        emit(OutletPollSummaryEvent(1, 1, 0, 3, 1, 2, 0.7))
+
+        emit(LogEvent("17:59:00", "DEBUG", "app.worker", "Hidden until verbose"))
+        emit(LogEvent("17:59:01", "INFO", "httpx", "GET 200 OK noisy", is_noise=True))
+
+        emit(
+            TickSummaryEvent(
+                kind="news",
+                stats={
+                    "ingested": 3,
+                    "processed": 3,
+                    "filtered": 1,
+                    "failed": 0,
+                    "consolidated": 1,
+                    "summarized": 2,
+                    "events_synced": 5,
+                },
+                duration_s=1.2,
+                daily_spend_usd=0.01,
+                daily_budget_usd=2.0,
+            )
+        )
+        await gate.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="daemon",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+        interval_minutes=5,
+        alert_interval_minutes=5,
+        verbose=False,
+    )
+
+    async with app.run_test(size=(130, 40)) as pilot:
+        await pilot.pause()
+
+        assert app._live_entries.maxlen == 20000
+        assert app.query_one("#live-log", RichLog).max_lines == 20000
+        assert app.query_one("#issues-log", RichLog).max_lines == 20000
+
+        # Jobs tab & table populated including active/total counts
+        tabs = app.query_one("#main-tabs", TabbedContent)
+        jobs_tab = tabs.get_tab("tab-jobs")
+        assert "Jobs (1/2)" in str(jobs_tab.label)
+        assert app.query_one("#jobs-table", DataTable).row_count == 2
+        await pilot.press("5")
+        assert tabs.active == "tab-jobs"
+
+        # Process was not reset by alerts starting, and idle did not activate while process active
+        assert app._stage_states["process"] == "active"
+        assert app._stage_states["alerts"] == "done"
+        assert app._stage_states["developing_events"] == "done"
+        assert app._is_idle is False
+        assert str(app.query_one("#stage-label", Static).render()) == "Processing Articles"
+
+        # Quiet outlet shown & cumulative counts across ticks preserved
+        assert app.query_one("#outlets-table", DataTable).row_count == 2
+        assert app._outlet_ok == 2
+        assert app._ingested_new == 3
+        assert app._ingested_edits == 3
+        assert "3 ed" in str(app.query_one("#kpi-news", Static).render())
+
+        # #ticks-table has Summ (idx 8) and Evts (idx 9) columns
+        ticks_table = app.query_one("#ticks-table", DataTable)
+        assert len(ticks_table.columns) == 12
+        row_cells = ticks_table.get_row_at(0)
+        assert str(row_cells[8]) == "2"
+        assert str(row_cells[9]) == "5"
+
+        # Verbose off hides DEBUG & noise; pressing 'v' reveals pre-mount & runtime DEBUG/noise
+        live_log = app.query_one("#live-log", RichLog)
+        before_lines = "\n".join(line.text for line in live_log.lines)
+        assert "Pre-mount debug boot" not in before_lines
+        assert "Hidden until verbose" not in before_lines
+        assert "GET 200 OK noisy" not in before_lines
+
+        await pilot.press("v")
+        await pilot.pause()
+        after_lines = "\n".join(line.text for line in live_log.lines)
+        assert "Pre-mount debug boot" in after_lines
+        assert "Hidden until verbose" in after_lines
+        assert "GET 200 OK noisy" in after_lines
+
+        gate.set()
+        await pilot.press("q")
