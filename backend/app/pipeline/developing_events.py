@@ -20,6 +20,7 @@ import litellm
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import settings
 from app.db.models import (
@@ -32,6 +33,7 @@ from app.db.models import (
 from app.db.repositories import (
     get_today_llm_spend_usd,
     insert_outbox_event,
+    list_clusters_articles_bulk,
     record_llm_usage,
 )
 from app.pipeline.alerts.news_extractor import (
@@ -210,6 +212,38 @@ def _matches_severe_incident_re(cluster: NewsCluster) -> bool:
         f"{(cluster.summary_en or '')[:280]}\n{(cluster.summary_bn or '')[:280]}"
     )
     return bool(_SEVERE_INCIDENT_RE.search(combined))
+
+
+def _component_can_possibly_promote(component: Sequence[NewsCluster]) -> bool:
+    """Fast pure-Python pre-gate rejecting singletons that cannot pass promotion gates."""
+    eligible = [
+        c
+        for c in component
+        if getattr(c, "content_type", "news") == "news"
+        and not getattr(c, "is_seeded_mock", False)
+    ]
+    if not eligible:
+        return False
+    if len(eligible) >= 2:
+        return True
+    c = eligible[0]
+    if float(c.corroboration_index) < 70.0:
+        return False
+    classified = classify_news_incident_alert(
+        c.headline_en,
+        c.headline_bn,
+        c.summary_en,
+        c.summary_bn,
+        category=c.category,
+        is_travel_alert=bool(c.is_travel_alert),
+        corroboration_index=float(c.corroboration_index),
+        district_id=c.district_id,
+        location_precision=c.location_precision,
+    )
+    return bool(
+        (classified is not None and classified[1] == "severe")
+        or _is_severe_weather_cluster(c)
+    )
 
 
 def classify_event_cluster_eligibility(
@@ -965,11 +999,11 @@ async def synthesize_event_dossier_llm(
 _DEFAULT_SYNTHESIZE_EVENT_DOSSIER_LLM = synthesize_event_dossier_llm
 
 
-async def _collect_cluster_source_stats(
-    session: AsyncSession,
+def _aggregate_cluster_source_stats(
     clusters: Sequence[NewsCluster],
+    art_rows: Sequence[tuple[NewsArticle, Outlet]],
 ) -> tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]:
-    """Compute deduplicated (outlet_id, scope) breakdown & ArticleSource dicts across clusters."""
+    """Compute deduplicated (outlet_id, scope) breakdown & source dicts from preloaded rows."""
     if not clusters:
         return (
             {
@@ -984,20 +1018,20 @@ async def _collect_cluster_source_stats(
         )
 
     cluster_ids = [c.id for c in clusters]
-    art_rows = (
-        await session.execute(
-            select(NewsArticle, Outlet)
-            .join(Outlet, NewsArticle.outlet_id == Outlet.id)
-            .where(NewsArticle.cluster_id.in_(cluster_ids))
-            .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
-        )
-    ).all()
-
     if not art_rows:
         # Synthetic/unit-test fallback when clusters have no persisted NewsArticle rows.
-        intl = sum(int((c.coverage_breakdown or {}).get("international_count", 0) or 0) for c in clusters)
-        nat = sum(int((c.coverage_breakdown or {}).get("national_count", 0) or 0) for c in clusters)
-        loc = sum(int((c.coverage_breakdown or {}).get("local_count", 0) or 0) for c in clusters)
+        intl = sum(
+            int((c.coverage_breakdown or {}).get("international_count", 0) or 0)
+            for c in clusters
+        )
+        nat = sum(
+            int((c.coverage_breakdown or {}).get("national_count", 0) or 0)
+            for c in clusters
+        )
+        loc = sum(
+            int((c.coverage_breakdown or {}).get("local_count", 0) or 0)
+            for c in clusters
+        )
         orig = sum(
             int((c.coverage_breakdown or {}).get("unique_original_count", 0) or 0)
             for c in clusters
@@ -1018,6 +1052,15 @@ async def _collect_cluster_source_stats(
             [],
         )
 
+    ordered_rows = (
+        sorted(
+            art_rows,
+            key=lambda pair: (_ensure_utc(pair[0].published_time), str(pair[0].id)),
+        )
+        if len(clusters) > 1
+        else art_rows
+    )
+
     unique_outlets: dict[str, str] = {}
     dup_count = 0
     outlet_names_by_cluster: dict[UUID, list[str]] = {cid: [] for cid in cluster_ids}
@@ -1025,12 +1068,12 @@ async def _collect_cluster_source_stats(
     dedup_sources: list[dict[str, Any]] = []
     seen_source_outlets: set[str] = set()
 
-    for article, outlet in art_rows:
+    for article, outlet in ordered_rows:
         if article.is_wire_duplicate:
             dup_count += 1
             continue
         unique_outlets[outlet.id] = str(outlet.scope)
-        if article.cluster_id is not None:
+        if article.cluster_id is not None and article.cluster_id in seen_outlet_in_cluster:
             cid = article.cluster_id
             if outlet.id not in seen_outlet_in_cluster[cid]:
                 seen_outlet_in_cluster[cid].add(outlet.id)
@@ -1064,25 +1107,54 @@ async def _collect_cluster_source_stats(
     return (breakdown, outlet_names_by_cluster, dedup_sources[:12])
 
 
+async def _collect_cluster_source_stats(
+    session: AsyncSession,
+    clusters: Sequence[NewsCluster],
+) -> tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]:
+    """Compute deduplicated (outlet_id, scope) breakdown & ArticleSource dicts across clusters."""
+    if not clusters:
+        return _aggregate_cluster_source_stats(clusters, [])
+
+    cluster_ids = [c.id for c in clusters]
+    art_rows = (
+        await session.execute(
+            select(NewsArticle, Outlet)
+            .join(Outlet, NewsArticle.outlet_id == Outlet.id)
+            .options(
+                defer(NewsArticle.dense_embedding),
+                defer(NewsArticle.title_embedding),
+                defer(NewsArticle.raw_html_zstd),
+            )
+            .where(NewsArticle.cluster_id.in_(cluster_ids))
+            .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
+        )
+    ).all()
+    return _aggregate_cluster_source_stats(clusters, art_rows)
+
+
 async def _build_event_outbox_summary(
     session: AsyncSession,
     event: DevelopingEvent,
     clusters: Sequence[NewsCluster],
     sources: list[dict[str, Any]],
+    *,
+    districts_by_id: dict[str, District] | None = None,
 ) -> dict[str, Any]:
     """Serialize a DevelopingEventSummary dict matching Contract v2.6."""
     ordered = sorted(clusters, key=_cluster_sort_key)
     dist_ids = {
         d for d in [event.primary_district_id, *(c.district_id for c in ordered)] if d is not None
     }
-    districts_by_id: dict[str, District] = {}
-    if dist_ids:
+    resolved_districts: dict[str, District] = {}
+    if districts_by_id is not None:
+        resolved_districts = districts_by_id
+    elif dist_ids:
         rows = (
             (await session.execute(select(District).where(District.id.in_(dist_ids))))
             .scalars()
             .all()
         )
-        districts_by_id = {d.id: d for d in rows}
+        resolved_districts = {d.id: d for d in rows}
 
     n = len(ordered)
     if n <= 3:
@@ -1101,7 +1173,7 @@ async def _build_event_outbox_summary(
     for idx in chosen_indices:
         c = ordered[idx]
         c_bst = _to_bst(c.event_time)
-        dist = districts_by_id.get(c.district_id) if c.district_id else None
+        dist = resolved_districts.get(c.district_id) if c.district_id else None
         recent_steps.append(
             {
                 "cluster_id": str(c.id),
@@ -1121,7 +1193,7 @@ async def _build_event_outbox_summary(
         )
 
     prim_dist = (
-        districts_by_id.get(event.primary_district_id) if event.primary_district_id else None
+        resolved_districts.get(event.primary_district_id) if event.primary_district_id else None
     )
     portal_base = settings.NEWS_PORTAL_BASE_URL.rstrip("/")
     return {
@@ -1172,6 +1244,7 @@ async def _emit_event_outbox(
     sources: list[dict[str, Any]],
     *,
     retired: bool,
+    districts_by_id: dict[str, District] | None = None,
 ) -> None:
     affected_dates = _event_affected_dates(event, clusters)
     if retired:
@@ -1183,7 +1256,13 @@ async def _emit_event_outbox(
             payload={"id": str(event.id), "status": event.status},
         )
         return
-    summary_payload = await _build_event_outbox_summary(session, event, clusters, sources)
+    summary_payload = await _build_event_outbox_summary(
+        session,
+        event,
+        clusters,
+        sources,
+        districts_by_id=districts_by_id,
+    )
     await insert_outbox_event(
         session,
         event_type="developing_event_upserted",
@@ -1200,18 +1279,25 @@ async def recompute_event_aggregates(
     now_utc: datetime | None = None,
     allow_llm: bool = True,
     precomputed_synthesis: tuple[str, str, str, str, list[dict[str, Any]]] | None = None,
+    preloaded_clusters: Sequence[NewsCluster] | None = None,
+    preloaded_source_stats: (
+        tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]] | None
+    ) = None,
 ) -> bool:
     """Recompute stats, lifecycle status, spotlight_score, and dossier synthesis for one event."""
     now = _ensure_utc(now_utc or datetime.now(UTC))
-    raw_clusters = (
-        (
-            await session.execute(
-                select(NewsCluster).where(NewsCluster.developing_event_id == event.id)
+    if preloaded_clusters is not None:
+        raw_clusters = list(preloaded_clusters)
+    else:
+        raw_clusters = (
+            (
+                await session.execute(
+                    select(NewsCluster).where(NewsCluster.developing_event_id == event.id)
+                )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
     ordered = sorted(raw_clusters, key=_cluster_sort_key)
 
     if not ordered:
@@ -1269,9 +1355,12 @@ async def recompute_event_aggregates(
             if c.district_id and district_counts[c.district_id] == top_dist_count
         )
 
-    breakdown, outlet_names_by_cluster, dedup_sources = await _collect_cluster_source_stats(
-        session, ordered
-    )
+    if preloaded_source_stats is not None:
+        breakdown, outlet_names_by_cluster, dedup_sources = preloaded_source_stats
+    else:
+        breakdown, outlet_names_by_cluster, dedup_sources = await _collect_cluster_source_stats(
+            session, ordered
+        )
     unique_orig = int(breakdown.get("unique_original_count", 0) or 0)
     scopes_present = sum(
         1
@@ -1508,6 +1597,7 @@ async def sync_developing_events(
         (
             await session.execute(
                 select(NewsCluster)
+                .options(defer(NewsCluster.title_centroid_embedding))
                 .where(
                     NewsCluster.developing_event_id.is_(None),
                     NewsCluster.content_type == "news",
@@ -1638,8 +1728,31 @@ async def sync_developing_events(
         and (concurrency > 1 or event_batch_items > 1)
     )
 
-    for component in _connected_unattached_components(remaining_unattached):
-        breakdown, _, _ = await _collect_cluster_source_stats(session, component)
+    all_components = _connected_unattached_components(remaining_unattached)
+    candidate_components = [
+        comp for comp in all_components if _component_can_possibly_promote(comp)
+    ]
+    candidate_cids = [c.id for comp in candidate_components for c in comp]
+    candidate_articles_by_cid = (
+        await list_clusters_articles_bulk(
+            session,
+            candidate_cids,
+            include_wire_duplicates=True,
+            include_embeddings=False,
+        )
+        if candidate_cids
+        else {}
+    )
+    promoted_source_stats_by_ev: dict[
+        UUID, tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]
+    ] = {}
+
+    for component in candidate_components:
+        comp_rows = [
+            pair for c in component for pair in candidate_articles_by_cid.get(c.id, ())
+        ]
+        source_stats = _aggregate_cluster_source_stats(component, comp_rows)
+        breakdown, _, _ = source_stats
         eligibility = classify_event_cluster_eligibility(
             component,
             unique_original_sources_count=int(breakdown.get("unique_original_count", 0) or 0),
@@ -1670,11 +1783,19 @@ async def sync_developing_events(
             c.developing_event_id = ev.id
         await session.flush()
         promoted_event_ids.add(ev.id)
+        promoted_source_stats_by_ev[ev.id] = source_stats
         if use_batch_concurrent:
             promoted_pairs.append((ev, ordered_comp))
         else:
-            await recompute_event_aggregates(session, ev, now_utc=now, allow_llm=allow_llm)
-            _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
+            await recompute_event_aggregates(
+                session,
+                ev,
+                now_utc=now,
+                allow_llm=allow_llm,
+                preloaded_clusters=ordered_comp,
+                preloaded_source_stats=source_stats,
+            )
+            _, _, sources = source_stats
             await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
             stats["promoted_events"] += 1
 
@@ -1683,6 +1804,80 @@ async def sync_developing_events(
         .scalars()
         .all()
     )
+
+    non_promoted_ev_ids = [ev.id for ev in existing_events if ev.id not in promoted_event_ids]
+    clusters_by_event_id: dict[UUID, list[NewsCluster]] = {
+        ev_id: [] for ev_id in non_promoted_ev_ids
+    }
+    if non_promoted_ev_ids:
+        existing_member_clusters = (
+            (
+                await session.execute(
+                    select(NewsCluster)
+                    .options(defer(NewsCluster.title_centroid_embedding))
+                    .where(NewsCluster.developing_event_id.in_(non_promoted_ev_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for cl in existing_member_clusters:
+            if (
+                cl.developing_event_id is not None
+                and cl.developing_event_id in clusters_by_event_id
+            ):
+                clusters_by_event_id[cl.developing_event_id].append(cl)
+
+    all_member_cids = [
+        cl.id for cl_list in clusters_by_event_id.values() for cl in cl_list
+    ]
+    existing_articles_by_cid = (
+        await list_clusters_articles_bulk(
+            session,
+            all_member_cids,
+            include_wire_duplicates=True,
+            include_embeddings=False,
+        )
+        if all_member_cids
+        else {}
+    )
+    existing_source_stats_by_ev: dict[
+        UUID, tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]
+    ] = {}
+    for ev_id, ev_clusters in clusters_by_event_id.items():
+        ordered_ev_clusters = sorted(ev_clusters, key=_cluster_sort_key)
+        clusters_by_event_id[ev_id] = ordered_ev_clusters
+        ev_rows = [
+            pair for cl in ordered_ev_clusters for pair in existing_articles_by_cid.get(cl.id, ())
+        ]
+        existing_source_stats_by_ev[ev_id] = _aggregate_cluster_source_stats(
+            ordered_ev_clusters, ev_rows
+        )
+
+    all_outbox_dist_ids: set[str] = set()
+    for ev in existing_events:
+        if ev.primary_district_id:
+            all_outbox_dist_ids.add(ev.primary_district_id)
+    for cl_list in clusters_by_event_id.values():
+        for cl in cl_list:
+            if cl.district_id:
+                all_outbox_dist_ids.add(cl.district_id)
+    for _ev, ordered_comp in promoted_pairs:
+        for cl in ordered_comp:
+            if cl.district_id:
+                all_outbox_dist_ids.add(cl.district_id)
+    shared_districts_by_id: dict[str, District] = {}
+    if all_outbox_dist_ids:
+        dist_rows = (
+            (
+                await session.execute(
+                    select(District).where(District.id.in_(all_outbox_dist_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        shared_districts_by_id = {d.id: d for d in dist_rows}
 
     precomputed_dossiers: dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]] = {}
     attempted_event_ids: set[UUID] = set()
@@ -1709,7 +1904,7 @@ async def sync_developing_events(
             ] = []
             for ev, ordered_comp in promoted_pairs:
                 if not ev.is_manual_title or not ev.is_manual_summary:
-                    _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
+                    _, _, sources = promoted_source_stats_by_ev[ev.id]
                     dirty_event_clusters.append((ev, ordered_comp, sources))
 
             for ev in existing_events:
@@ -1717,16 +1912,7 @@ async def sync_developing_events(
                     continue
                 if ev.is_manual_title and ev.is_manual_summary:
                     continue
-                raw_clusters = (
-                    (
-                        await session.execute(
-                            select(NewsCluster).where(NewsCluster.developing_event_id == ev.id)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                ordered = sorted(raw_clusters, key=_cluster_sort_key)
+                ordered = clusters_by_event_id.get(ev.id, [])
                 if not ordered:
                     continue
                 old_cluster_count = int(ev.cluster_count)
@@ -1748,28 +1934,13 @@ async def sync_developing_events(
                     or cluster_updated_newer
                 )
                 if is_dirty:
-                    _, _, sources = await _collect_cluster_source_stats(session, ordered)
+                    _, _, sources = existing_source_stats_by_ev[ev.id]
                     dirty_event_clusters.append((ev, ordered, sources))
 
             if dirty_event_clusters:
-                all_dist_ids = {
-                    c.district_id
-                    for _, ordered_c, _ in dirty_event_clusters
-                    for c in ordered_c
-                    if c.district_id
+                district_names: dict[str, str] = {
+                    did: d.name_en for did, d in shared_districts_by_id.items()
                 }
-                district_names: dict[str, str] = {}
-                if all_dist_ids:
-                    dist_rows = (
-                        (
-                            await session.execute(
-                                select(District).where(District.id.in_(all_dist_ids))
-                            )
-                        )
-                        .scalars()
-                        .all()
-                    )
-                    district_names = {d.id: d.name_en for d in dist_rows}
 
                 dossier_inputs: list[EventDossierInput] = []
                 for ev, ordered_c, sources in dirty_event_clusters:
@@ -1843,15 +2014,25 @@ async def sync_developing_events(
                         )
 
         for ev, ordered_comp in promoted_pairs:
+            source_stats = promoted_source_stats_by_ev[ev.id]
             await recompute_event_aggregates(
                 session,
                 ev,
                 now_utc=now,
                 allow_llm=allow_llm and ev.id not in attempted_event_ids,
                 precomputed_synthesis=precomputed_dossiers.get(ev.id),
+                preloaded_clusters=ordered_comp,
+                preloaded_source_stats=source_stats,
             )
-            _, _, sources = await _collect_cluster_source_stats(session, ordered_comp)
-            await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
+            _, _, sources = source_stats
+            await _emit_event_outbox(
+                session,
+                ev,
+                ordered_comp,
+                sources,
+                retired=False,
+                districts_by_id=shared_districts_by_id,
+            )
             stats["promoted_events"] += 1
 
     emit(
@@ -1874,12 +2055,16 @@ async def sync_developing_events(
         prev_count = int(ev.cluster_count)
         prev_last = _ensure_utc(ev.last_development_at)
 
+        member_clusters = clusters_by_event_id.get(ev.id, [])
+        ev_source_stats = existing_source_stats_by_ev.get(ev.id)
         await recompute_event_aggregates(
             session,
             ev,
             now_utc=now,
             allow_llm=allow_llm and ev.id not in attempted_event_ids,
             precomputed_synthesis=precomputed_dossiers.get(ev.id),
+            preloaded_clusters=member_clusters,
+            preloaded_source_stats=ev_source_stats,
         )
 
         retired_now = ev.status in ("resolved", "archived") and prev_status in (
@@ -1896,17 +2081,15 @@ async def sync_developing_events(
         if not retired_now and not updated_now:
             continue
 
-        member_clusters = (
-            (
-                await session.execute(
-                    select(NewsCluster).where(NewsCluster.developing_event_id == ev.id)
-                )
-            )
-            .scalars()
-            .all()
+        _, _, sources = ev_source_stats or ({}, {}, [])
+        await _emit_event_outbox(
+            session,
+            ev,
+            member_clusters,
+            sources,
+            retired=retired_now,
+            districts_by_id=shared_districts_by_id,
         )
-        _, _, sources = await _collect_cluster_source_stats(session, member_clusters)
-        await _emit_event_outbox(session, ev, member_clusters, sources, retired=retired_now)
         if retired_now:
             stats["retired_events"] += 1
         else:

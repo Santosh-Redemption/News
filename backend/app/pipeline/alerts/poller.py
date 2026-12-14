@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import time
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
 _MAX_BACKFILL_TRANSLATIONS_PER_SOURCE = 20
+_DEFAULT_UPSERT_ALERT = upsert_alert
 
 
 def _compute_affected_dates(*timestamps: datetime | None) -> list[str]:
@@ -230,6 +232,40 @@ async def poll_due_alert_sources(
         poll_t0 = time.monotonic()
         async with AsyncExitStack() as stack:
             clients_by_verify: dict[bool, httpx.AsyncClient] = {}
+            http_sources: list[AlertSource] = []
+            for source in due_sources:
+                if source.adapter_type == "news_derived":
+                    continue
+                cfg = source.adapter_config or {}
+                verify_ssl = bool(cfg.get("verify_ssl", True))
+                if verify_ssl not in clients_by_verify:
+                    clients_by_verify[verify_ssl] = await stack.enter_async_context(
+                        _build_client(client_factory, verify_ssl=verify_ssl)
+                    )
+                http_sources.append(source)
+
+            async def _fetch_one_http(
+                source: AlertSource,
+            ) -> tuple[AdapterFetchResult | None, Exception | None, float]:
+                src_fetch_t0 = time.monotonic()
+                cfg = source.adapter_config or {}
+                verify_ssl = bool(cfg.get("verify_ssl", True))
+                client = clients_by_verify[verify_ssl]
+                try:
+                    res = await _fetch_source_items(client, source)
+                    return (res, None, time.monotonic() - src_fetch_t0)
+                except Exception as exc:
+                    return (None, exc, time.monotonic() - src_fetch_t0)
+
+            prefetched_http: dict[
+                str, tuple[AdapterFetchResult | None, Exception | None, float]
+            ] = {}
+            if http_sources:
+                fetch_results = await asyncio.gather(
+                    *(_fetch_one_http(src) for src in http_sources)
+                )
+                for src, res_tuple in zip(http_sources, fetch_results, strict=True):
+                    prefetched_http[src.id] = res_tuple
 
             for idx, source in enumerate(due_sources, start=1):
                 src_t0 = time.monotonic()
@@ -296,30 +332,28 @@ async def poll_due_alert_sources(
                     )
                     continue
 
-                verify_ssl = bool(cfg.get("verify_ssl", True))
-                client = clients_by_verify.get(verify_ssl)
-                if client is None:
-                    client = await stack.enter_async_context(
-                        _build_client(client_factory, verify_ssl=verify_ssl)
-                    )
-                    clients_by_verify[verify_ssl] = client
-
+                fetch_res, fetch_exc, fetch_dur = prefetched_http[source.id]
                 try:
-                    fetch_res = await _fetch_source_items(client, source)
+                    if fetch_exc is not None:
+                        raise fetch_exc
+                    assert fetch_res is not None
                     if fetch_res.not_modified:
                         stats["not_modified_sources"] += 1
                     else:
-                        prepared = await _prepare_source_items_for_upsert(
-                            session,
-                            source,
-                            fetch_res.items,
-                            active_gazetteer,
+                        prepared, existing_by_ext_id = (
+                            await _prepare_source_items_with_existing(
+                                session,
+                                source,
+                                fetch_res.items,
+                                active_gazetteer,
+                            )
                         )
                         async with session.begin_nested():
                             await _upsert_prepared_source_items(
                                 session,
                                 prepared,
                                 stats=stats,
+                                existing_by_ext_id=existing_by_ext_id,
                             )
                     source.last_polled_at = now_utc
                     source.consecutive_failures = 0
@@ -336,7 +370,7 @@ async def poll_due_alert_sources(
                             upserted=stats["upserted_alerts"] - before_up,
                             changed=stats["changed_alerts"] - before_chg,
                             expired=stats["expired_alerts"] - before_exp,
-                            duration_s=time.monotonic() - src_t0,
+                            duration_s=fetch_dur + (time.monotonic() - src_t0),
                         )
                     )
                 except Exception as exc:
@@ -355,7 +389,7 @@ async def poll_due_alert_sources(
                             source_id=source.id,
                             adapter_type=source.adapter_type,
                             status="error",
-                            duration_s=time.monotonic() - src_t0,
+                            duration_s=fetch_dur + (time.monotonic() - src_t0),
                             error=err_detail,
                         )
                     )
@@ -434,14 +468,17 @@ async def poll_due_alert_sources(
     return stats
 
 
-async def _prepare_source_items_for_upsert(
+async def _prepare_source_items_with_existing(
     session: AsyncSession,
     source: AlertSource,
     items: list[RawAlertItem],
     gazetteer: GeoGazetteer,
     *,
     max_backfill_translations: int | None = None,
-) -> list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]]:
+) -> tuple[
+    list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]],
+    dict[str, Alert] | None,
+]:
     """Normalize, reuse valid existing translations, and batch-translate outside savepoints."""
     llm_enabled = bool(settings.LLM_API_KEY.strip())
     effective_backfill_cap = (
@@ -462,25 +499,63 @@ async def _prepare_source_items_for_upsert(
     tgt_hl = "headline_en" if source.language == "bn" else "headline_bn"
     tgt_sum = "summary_en" if source.language == "bn" else "summary_bn"
 
-    for raw_item in items:
-        payload = normalize_and_geocode_alert(raw_item, source, gazetteer)
-        coords = _extract_coords_from_wkt(payload.get("geom"))
-
-        existing_was_active: bool | None = None
-        existing_row = (
-            await session.execute(
-                select(
-                    Alert.is_active,
-                    Alert.headline_en,
-                    Alert.headline_bn,
-                    Alert.summary_en,
-                    Alert.summary_bn,
-                ).where(
-                    Alert.source_id == source.id,
-                    Alert.external_id == payload["external_id"],
+    can_bulk_alert_db = (
+        isinstance(session, AsyncSession) and upsert_alert is _DEFAULT_UPSERT_ALERT
+    )
+    normalized_items = [
+        (
+            payload := normalize_and_geocode_alert(raw_item, source, gazetteer),
+            _extract_coords_from_wkt(payload.get("geom")),
+        )
+        for raw_item in items
+    ]
+    existing_by_ext_id: dict[str, Alert] | None = None
+    if can_bulk_alert_db:
+        existing_by_ext_id = {}
+        ext_ids = list(dict.fromkeys(p["external_id"] for p, _ in normalized_items))
+        for start in range(0, len(ext_ids), 500):
+            chunk = ext_ids[start : start + 500]
+            rows = (
+                await session.execute(
+                    select(Alert).where(
+                        Alert.source_id == source.id,
+                        Alert.external_id.in_(chunk),
+                    )
                 )
+            ).scalars().all()
+            for alert_row in rows:
+                existing_by_ext_id[alert_row.external_id] = alert_row
+
+    for payload, coords in normalized_items:
+        existing_was_active: bool | None = None
+        if existing_by_ext_id is not None:
+            ex_alert = existing_by_ext_id.get(payload["external_id"])
+            existing_row = (
+                (
+                    ex_alert.is_active,
+                    ex_alert.headline_en,
+                    ex_alert.headline_bn,
+                    ex_alert.summary_en,
+                    ex_alert.summary_bn,
+                )
+                if ex_alert is not None
+                else None
             )
-        ).first()
+        else:
+            existing_row = (
+                await session.execute(
+                    select(
+                        Alert.is_active,
+                        Alert.headline_en,
+                        Alert.headline_bn,
+                        Alert.summary_en,
+                        Alert.summary_bn,
+                    ).where(
+                        Alert.source_id == source.id,
+                        Alert.external_id == payload["external_id"],
+                    )
+                )
+            ).first()
         if existing_row is not None:
             existing_was_active = bool(existing_row[0])
             stored_hl = existing_row[2] if source.language == "bn" else existing_row[1]
@@ -520,6 +595,25 @@ async def _prepare_source_items_for_upsert(
             source_language=source.language,
         )
 
+    return prepared, existing_by_ext_id
+
+
+async def _prepare_source_items_for_upsert(
+    session: AsyncSession,
+    source: AlertSource,
+    items: list[RawAlertItem],
+    gazetteer: GeoGazetteer,
+    *,
+    max_backfill_translations: int | None = None,
+) -> list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]]:
+    """Normalize, reuse valid existing translations, and batch-translate outside savepoints."""
+    prepared, _ = await _prepare_source_items_with_existing(
+        session,
+        source,
+        items,
+        gazetteer,
+        max_backfill_translations=max_backfill_translations,
+    )
     return prepared
 
 
@@ -528,10 +622,24 @@ async def _upsert_prepared_source_items(
     prepared: list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]],
     *,
     stats: dict[str, int],
+    existing_by_ext_id: dict[str, Alert] | None = None,
 ) -> None:
     """Upsert prepared alert payloads and emit alert_upserted/alert_expired outbox rows."""
+    use_preloaded = (
+        existing_by_ext_id is not None and upsert_alert is _DEFAULT_UPSERT_ALERT
+    )
     for payload, coords, existing_was_active in prepared:
-        alert, changed = await upsert_alert(session, payload)
+        if use_preloaded:
+            assert existing_by_ext_id is not None
+            ext_id = payload["external_id"]
+            alert, changed = await upsert_alert(
+                session,
+                payload,
+                existing=existing_by_ext_id.get(ext_id),
+            )
+            existing_by_ext_id[ext_id] = alert
+        else:
+            alert, changed = await upsert_alert(session, payload)
         stats["upserted_alerts"] += 1
         if not changed:
             continue
@@ -566,11 +674,16 @@ async def _persist_source_items(
     max_backfill_translations: int | None = None,
 ) -> None:
     """Normalize, optionally translate, upsert alerts, and emit alert_upserted outbox rows."""
-    prepared = await _prepare_source_items_for_upsert(
+    prepared, existing_by_ext_id = await _prepare_source_items_with_existing(
         session,
         source,
         items,
         gazetteer,
         max_backfill_translations=max_backfill_translations,
     )
-    await _upsert_prepared_source_items(session, prepared, stats=stats)
+    await _upsert_prepared_source_items(
+        session,
+        prepared,
+        stats=stats,
+        existing_by_ext_id=existing_by_ext_id,
+    )

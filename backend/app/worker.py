@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -28,6 +28,7 @@ from apscheduler.events import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import settings
 from app.db.models import (
@@ -43,6 +44,8 @@ from app.db.repositories import (
     insert_outbox_event,
     list_cluster_articles,
     list_cluster_revisions,
+    list_clusters_articles_bulk,
+    list_clusters_revisions_bulk,
     record_cluster_merge,
     record_llm_usage,
 )
@@ -57,9 +60,11 @@ from app.pipeline.classifier import (
     resolve_cluster_classification,
 )
 from app.pipeline.dedup_cluster import (
+    PARENT_CLUSTER_LOOKBACK_DAYS,
     WIRE_DEDUP_WINDOW_HOURS,
     BgeM3Embedder,
     ClusterMatchResult,
+    ClusterVectorIndex,
     EmbedderProtocol,
     WireDedupIndex,
     build_embedding_text,
@@ -117,6 +122,10 @@ from app.worker_telemetry import (
 
 logger = logging.getLogger("app.worker")
 _DEFAULT_APPLY_CLUSTER_SUMMARY = apply_cluster_summary_and_emit
+_DEFAULT_LIST_CLUSTER_ARTICLES = list_cluster_articles
+_DEFAULT_LIST_CLUSTER_REVISIONS = list_cluster_revisions
+_VECTOR_INDEX_MIN_PENDING = 8
+_PROCESS_COMMIT_BATCH_SIZE = 20
 
 BST = ZoneInfo("Asia/Dhaka")
 _TIME_CONF_RANK: dict[str, int] = {"fallback": 0, "medium": 1, "high": 2}
@@ -563,7 +572,7 @@ async def _recompute_cluster_consensus(
         cluster.is_travel_alert
         or (current_cls.is_travel_alert if current_cls is not None else False)
     )
-    for art, outlet in originals:
+    for art, _outlet in originals:
         if (
             current_article_id is not None
             and current_cls is not None
@@ -632,6 +641,9 @@ async def _mark_article_filtered(
     session: AsyncSession,
     article: NewsArticle,
     cls_res: ClassificationResult,
+    *,
+    cluster_index: ClusterVectorIndex | None = None,
+    staged_cluster_ops: list[tuple[str, Any]] | None = None,
 ) -> None:
     """Convert an out-of-scope article into a lightweight filtered URL tombstone."""
     old_cluster_id = article.cluster_id
@@ -692,6 +704,10 @@ async def _mark_article_filtered(
                         },
                     )
                 await session.delete(old_cluster)
+                if staged_cluster_ops is not None:
+                    staged_cluster_ops.append(("remove", old_cluster_id))
+                elif cluster_index is not None:
+                    cluster_index.remove(old_cluster_id)
 
     article.pipeline_status = "filtered"
     article.content_type = cls_res.content_type
@@ -731,6 +747,9 @@ async def _process_single_article(
     verifier: ClusterPairVerifierProtocol | None = None,
     allow_llm_summary: bool = True,
     dirty_summary_clusters: dict[UUID, dict[str, Any]] | None = None,
+    cluster_index: ClusterVectorIndex | None = None,
+    staged_cluster_ops: list[tuple[str, Any]] | None = None,
+    staged_lsh_ops: list[dict[str, Any]] | None = None,
 ) -> None:
     """Run dedup, geo/time/category extraction, dual-vector clustering, and summarization."""
     outlet_obj = outlet if outlet is not None else await session.get(Outlet, article.outlet_id)
@@ -761,7 +780,13 @@ async def _process_single_article(
         classification=cls_res,
     )
     if not scope_dec.in_scope:
-        await _mark_article_filtered(session, article, cls_res)
+        await _mark_article_filtered(
+            session,
+            article,
+            cls_res,
+            cluster_index=cluster_index,
+            staged_cluster_ops=staged_cluster_ops,
+        )
         return
 
     if is_inplace_edit:
@@ -867,6 +892,7 @@ async def _process_single_article(
                 return
 
         standalone_cluster = NewsCluster(
+            id=uuid4(),
             parent_cluster_id=None,
             district_id=None,
             upazila_id=None,
@@ -900,18 +926,38 @@ async def _process_single_article(
         )
         session.add(standalone_cluster)
         await session.flush()
-
         article.cluster_id = standalone_cluster.id
         article.pipeline_status = "completed"
         await session.flush()
+
+        standalone_summary_kwargs: dict[str, Any] = {}
+        if (
+            apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY
+            and outlet_obj is not None
+        ):
+            standalone_summary_kwargs["preloaded_articles"] = [(article, outlet_obj)]
+            standalone_summary_kwargs["preloaded_revisions"] = []
 
         await apply_cluster_summary_and_emit(
             session,
             standalone_cluster,
             trigger_article_ids=[article.id],
             allow_llm=allow_llm_summary,
+            **standalone_summary_kwargs,
         )
-        if lsh_index is not None:
+        if staged_lsh_ops is not None:
+            staged_lsh_ops.append(
+                {
+                    "article_id": article.id,
+                    "minhash_sig": article.minhash_sig,
+                    "published_time": article.published_time,
+                    "outlet_id": article.outlet_id,
+                    "title_clean_norm": title_clean,
+                    "body_quality": article.body_quality,
+                    "body_norm": article.body_norm,
+                }
+            )
+        elif lsh_index is not None:
             lsh_index.add_article(
                 article.id,
                 article.minhash_sig,
@@ -997,7 +1043,13 @@ async def _process_single_article(
             classification=cls_res,
         )
         if not post_emb_scope.in_scope:
-            await _mark_article_filtered(session, article, cls_res)
+            await _mark_article_filtered(
+                session,
+                article,
+                cls_res,
+                cluster_index=cluster_index,
+                staged_cluster_ops=staged_cluster_ops,
+            )
             return
 
     article.extracted_district_ids = geo_res.extracted_district_ids
@@ -1009,7 +1061,8 @@ async def _process_single_article(
     article.dense_embedding = vec
     article.title_embedding = title_vec
     article.pipeline_status = "embedded"
-    await session.flush()
+    if is_inplace_edit:
+        await session.flush()
 
     # In-place update on an existing clustered article: refresh centroids + B5 consensus
     # and append a new ClusterRevision WITHOUT creating a duplicate cluster.
@@ -1078,6 +1131,10 @@ async def _process_single_article(
                 allow_llm=allow_llm_summary,
                 on_synthesis=_verify_on_inplace_edit,
             )
+            if staged_cluster_ops is not None:
+                staged_cluster_ops.append(("upsert", existing_cluster))
+            elif cluster_index is not None:
+                cluster_index.upsert(existing_cluster)
             if (
                 dirty_summary_clusters is not None
                 and not allow_llm_summary
@@ -1100,7 +1157,19 @@ async def _process_single_article(
                 )
             return
 
-    if lsh_index is not None:
+    if staged_lsh_ops is not None:
+        staged_lsh_ops.append(
+            {
+                "article_id": article.id,
+                "minhash_sig": article.minhash_sig,
+                "published_time": article.published_time,
+                "outlet_id": article.outlet_id,
+                "title_clean_norm": title_clean,
+                "body_quality": article.body_quality,
+                "body_norm": article.body_norm,
+            }
+        )
+    elif lsh_index is not None:
         lsh_index.add_article(
             article.id,
             article.minhash_sig,
@@ -1125,6 +1194,7 @@ async def _process_single_article(
         article_language=article.language,
         body_quality=article.body_quality,
         verifier=active_verifier,
+        cluster_index=cluster_index,
     )
 
     if match_res.cluster is not None:
@@ -1133,13 +1203,13 @@ async def _process_single_article(
         prev_precision = matched_cluster.location_precision
         prev_district_id = matched_cluster.district_id
 
-        orig_count_res = await session.execute(
-            select(func.count(NewsArticle.id)).where(
-                NewsArticle.cluster_id == matched_cluster.id,
-                NewsArticle.is_wire_duplicate.is_(False),
-            )
+        existing_originals = await list_cluster_articles(
+            session,
+            matched_cluster.id,
+            include_wire_duplicates=False,
+            include_embeddings=True,
         )
-        orig_count = int(orig_count_res.scalar_one() or 0)
+        orig_count = len(existing_originals)
 
         existing_centroid = (
             list(matched_cluster.centroid_embedding)
@@ -1169,9 +1239,15 @@ async def _process_single_article(
         article.pipeline_status = "completed"
         await session.flush()
 
-        originals = await list_cluster_articles(
-            session, matched_cluster.id, include_wire_duplicates=False
-        )
+        if outlet_obj is not None and all(art.id != article.id for art, _ in existing_originals):
+            originals = [*existing_originals, (article, outlet_obj)]
+        else:
+            originals = await list_cluster_articles(
+                session,
+                matched_cluster.id,
+                include_wire_duplicates=False,
+                include_embeddings=True,
+            )
         max_cls_conf = await _recompute_cluster_consensus(
             matched_cluster,
             originals,
@@ -1202,6 +1278,10 @@ async def _process_single_article(
             allow_llm=allow_llm_summary,
             on_synthesis=_verify_on_join,
         )
+        if staged_cluster_ops is not None:
+            staged_cluster_ops.append(("upsert", matched_cluster))
+        elif cluster_index is not None:
+            cluster_index.upsert(matched_cluster)
         if (
             dirty_summary_clusters is not None
             and not allow_llm_summary
@@ -1238,12 +1318,14 @@ async def _process_single_article(
             article_body=article.body_norm,
             article_language=article.language,
             body_quality=article.body_quality,
+            cluster_index=cluster_index,
         )
 
     initial_mentioned = sorted(
         {d for d in (*geo_res.extracted_district_ids, geo_res.district_id) if d}
     )
     new_cluster = NewsCluster(
+        id=uuid4(),
         parent_cluster_id=parent_cluster_id,
         district_id=geo_res.district_id,
         upazila_id=geo_res.upazila_id,
@@ -1277,7 +1359,6 @@ async def _process_single_article(
     )
     session.add(new_cluster)
     await session.flush()
-
     article.cluster_id = new_cluster.id
     article.pipeline_status = "completed"
     await session.flush()
@@ -1292,13 +1373,24 @@ async def _process_single_article(
             language=article.language,
         )
 
+    new_summary_kwargs: dict[str, Any] = {}
+    if apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY and outlet_obj is not None:
+        new_summary_kwargs["preloaded_articles"] = [(article, outlet_obj)]
+        new_summary_kwargs["preloaded_revisions"] = []
+        new_summary_kwargs["precomputed_coords"] = geo_res.coordinates
+
     diff_detected = await apply_cluster_summary_and_emit(
         session,
         new_cluster,
         trigger_article_ids=[article.id],
         allow_llm=allow_llm_summary,
         on_synthesis=_verify_on_create,
+        **new_summary_kwargs,
     )
+    if staged_cluster_ops is not None:
+        staged_cluster_ops.append(("upsert", new_cluster))
+    elif cluster_index is not None:
+        cluster_index.upsert(new_cluster)
     if (
         dirty_summary_clusters is not None
         and not allow_llm_summary
@@ -1421,14 +1513,65 @@ async def _run_coalesced_llm_summaries(
         survivor_id = _resolve_surviving_cluster_id(raw_cid, merged_into)
         _merge_dirty_cluster_entry(resolved_dirty, survivor_id, entry)
 
+    can_bulk_db = (
+        isinstance(session, AsyncSession)
+        and list_cluster_articles is _DEFAULT_LIST_CLUSTER_ARTICLES
+        and list_cluster_revisions is _DEFAULT_LIST_CLUSTER_REVISIONS
+    )
+    clusters_by_id: dict[UUID, NewsCluster] = {}
+    articles_by_cid: dict[UUID, list[tuple[NewsArticle, Outlet]]] = {}
+    revs_by_cid: dict[UUID, list[Any]] = {}
+    coords_by_cid: dict[UUID, tuple[float, float]] = {}
+
+    if can_bulk_db and resolved_dirty:
+        dirty_cids = list(resolved_dirty.keys())
+        fetched_clusters = (
+            (
+                await session.execute(
+                    select(NewsCluster)
+                    .options(
+                        defer(NewsCluster.centroid_embedding),
+                        defer(NewsCluster.title_centroid_embedding),
+                    )
+                    .where(NewsCluster.id.in_(dirty_cids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        clusters_by_id = {cl.id: cl for cl in fetched_clusters}
+        news_ids = [
+            cid
+            for cid, cl in clusters_by_id.items()
+            if getattr(cl, "content_type", "news") == "news"
+        ]
+        if news_ids:
+            articles_by_cid = await list_clusters_articles_bulk(
+                session,
+                news_ids,
+                include_wire_duplicates=True,
+                include_embeddings=False,
+            )
+
     eligible: list[tuple[UUID, dict[str, Any]]] = []
     for survivor_id, meta in resolved_dirty.items():
-        cluster = await session.get(NewsCluster, survivor_id)
+        cluster = (
+            clusters_by_id.get(survivor_id)
+            if can_bulk_db
+            else await session.get(NewsCluster, survivor_id)
+        )
         if cluster is None or getattr(cluster, "content_type", "news") != "news":
             continue
-        originals = await list_cluster_articles(
-            session, survivor_id, include_wire_duplicates=False
-        )
+        if can_bulk_db:
+            originals = [
+                pair
+                for pair in articles_by_cid.get(survivor_id, ())
+                if not pair[0].is_wire_duplicate
+            ]
+        else:
+            originals = await list_cluster_articles(
+                session, survivor_id, include_wire_duplicates=False
+            )
         if not originals:
             continue
         distinct_outlets = {art.outlet_id for art, _ in originals}
@@ -1440,6 +1583,33 @@ async def _run_coalesced_llm_summaries(
         if len(distinct_outlets) < 2 and not (is_update and len(originals) >= 2):
             continue
         eligible.append((survivor_id, meta))
+
+    if can_bulk_db and eligible:
+        eligible_ids = [cid for cid, _ in eligible]
+        revs_by_cid = await list_clusters_revisions_bulk(session, eligible_ids)
+        localized_ids = [
+            cid
+            for cid in eligible_ids
+            if (cl := clusters_by_id.get(cid)) is not None
+            and cl.location_precision != "National"
+            and cl.district_id is not None
+        ]
+        if localized_ids:
+            coord_rows = (
+                await session.execute(
+                    select(
+                        NewsCluster.id,
+                        func.ST_X(NewsCluster.geom),
+                        func.ST_Y(NewsCluster.geom),
+                    ).where(
+                        NewsCluster.id.in_(localized_ids),
+                        NewsCluster.geom.is_not(None),
+                    )
+                )
+            ).all()
+            for cid, lon, lat in coord_rows:
+                if lon is not None and lat is not None:
+                    coords_by_cid[cid] = (float(lon), float(lat))
 
     sum_t0 = time.monotonic()
     total = len(eligible)
@@ -1489,15 +1659,27 @@ async def _run_coalesced_llm_summaries(
         meta_by_id: dict[UUID, dict[str, Any]] = {}
         summary_inputs: list[ClusterSummaryInput] = []
         for survivor_id, meta in eligible:
-            cluster = await session.get(NewsCluster, survivor_id)
+            cluster = (
+                clusters_by_id.get(survivor_id)
+                if can_bulk_db
+                else await session.get(NewsCluster, survivor_id)
+            )
             if cluster is None or getattr(cluster, "content_type", "news") != "news":
                 continue
-            articles_with_outlets = await list_cluster_articles(
-                session, survivor_id, include_wire_duplicates=True
+            articles_with_outlets = (
+                articles_by_cid.get(survivor_id, [])
+                if can_bulk_db
+                else await list_cluster_articles(
+                    session, survivor_id, include_wire_duplicates=True
+                )
             )
             if not articles_with_outlets:
                 continue
-            existing_revs = await list_cluster_revisions(session, survivor_id)
+            existing_revs = (
+                revs_by_cid.get(survivor_id, [])
+                if can_bulk_db
+                else await list_cluster_revisions(session, survivor_id)
+            )
             is_new_cluster = len(existing_revs) == 0
             meta_by_id[survivor_id] = meta
             summary_inputs.append(
@@ -1563,6 +1745,8 @@ async def _run_coalesced_llm_summaries(
                 )
                 continue
 
+            batch_dirty = False
+            batch_summarized = 0
             if usage_recs or exh_list:
                 try:
                     async with session.begin_nested():
@@ -1589,9 +1773,15 @@ async def _run_coalesced_llm_summaries(
                                 model=exh_model,
                                 exhausted_until=until_utc,
                             )
-                    await session.commit()
+                    batch_dirty = True
                 except Exception as exc:
-                    await session.rollback()
+                    if not getattr(session, "is_active", True):
+                        await session.rollback()
+                        clusters_by_id.clear()
+                        articles_by_cid.clear()
+                        revs_by_cid.clear()
+                        coords_by_cid.clear()
+                        can_bulk_db = False
                     logger.warning("Failed to persist batch LLM usage: %s", exc)
 
             for item in batch_list:
@@ -1602,7 +1792,11 @@ async def _run_coalesced_llm_summaries(
                     try:
                         updated = False
                         async with session.begin_nested():
-                            cluster = await session.get(NewsCluster, item.cluster_id)
+                            cluster = (
+                                clusters_by_id.get(item.cluster_id)
+                                if can_bulk_db
+                                else await session.get(NewsCluster, item.cluster_id)
+                            )
                             if (
                                 cluster is not None
                                 and getattr(cluster, "content_type", "news") == "news"
@@ -1662,6 +1856,22 @@ async def _run_coalesced_llm_summaries(
                                         language=_lang,
                                     )
 
+                                extra_summary_kwargs: dict[str, Any] = {}
+                                if (
+                                    can_bulk_db
+                                    and apply_cluster_summary_and_emit
+                                    is _DEFAULT_APPLY_CLUSTER_SUMMARY
+                                ):
+                                    extra_summary_kwargs["preloaded_articles"] = (
+                                        articles_by_cid.get(item.cluster_id)
+                                    )
+                                    extra_summary_kwargs["preloaded_revisions"] = (
+                                        revs_by_cid.get(item.cluster_id)
+                                    )
+                                    extra_summary_kwargs["precomputed_coords"] = (
+                                        coords_by_cid.get(item.cluster_id)
+                                    )
+
                                 updated = await apply_cluster_summary_and_emit(
                                     session,
                                     cluster,
@@ -1674,13 +1884,24 @@ async def _run_coalesced_llm_summaries(
                                     require_llm=True,
                                     on_synthesis=_verify_on_batched,
                                     precomputed_synthesis=synth,
+                                    **extra_summary_kwargs,
                                 )
-                        await session.commit()
+                        batch_dirty = True
                         if updated:
-                            summarized += 1
+                            batch_summarized += 1
                     except Exception as exc:
-                        await session.rollback()
-                        failed += 1
+                        if not getattr(session, "is_active", True):
+                            await session.rollback()
+                            batch_dirty = False
+                            failed += batch_summarized + 1
+                            batch_summarized = 0
+                            clusters_by_id.clear()
+                            articles_by_cid.clear()
+                            revs_by_cid.clear()
+                            coords_by_cid.clear()
+                            can_bulk_db = False
+                        else:
+                            failed += 1
                         logger.exception(
                             "Coalesced LLM commit failed for cluster %s: %s",
                             item.cluster_id,
@@ -1694,13 +1915,27 @@ async def _run_coalesced_llm_summaries(
                         current=completed_count,
                         total=total,
                         detail=(
-                            f"ok={summarized} fail={failed}"
+                            f"ok={summarized + batch_summarized} fail={failed}"
                             if failed
-                            else f"ok={summarized}"
+                            else f"ok={summarized + batch_summarized}"
                         ),
                         elapsed_s=time.monotonic() - sum_t0,
                     )
                 )
+
+            if batch_dirty:
+                try:
+                    await session.commit()
+                    summarized += batch_summarized
+                except Exception as exc:
+                    await session.rollback()
+                    failed += batch_summarized
+                    clusters_by_id.clear()
+                    articles_by_cid.clear()
+                    revs_by_cid.clear()
+                    coords_by_cid.clear()
+                    can_bulk_db = False
+                    logger.warning("Batch summary commit failed: %s", exc)
 
         emit(
             StageEvent(
@@ -1835,6 +2070,7 @@ async def consolidate_recent_clusters(
     allow_llm_summary: bool = True,
     merged_into: dict[UUID, UUID] | None = None,
     dirty_summary_clusters: dict[UUID, dict[str, Any]] | None = None,
+    cluster_index: ClusterVectorIndex | None = None,
 ) -> int:
     """Merge converged split non-mock news clusters within lookback_hours.
 
@@ -1860,23 +2096,47 @@ async def consolidate_recent_clusters(
 
     if not include_all_active:
         if anchor_set is not None:
-            anchor_times = (
-                await session.execute(
-                    select(
-                        func.min(cluster_time_expr),
-                        func.max(cluster_time_expr),
-                    ).where(
-                        NewsCluster.id.in_(anchor_set),
-                        NewsCluster.is_seeded_mock.is_(False),
-                        NewsCluster.content_type == "news",
+            min_ts: datetime | None = None
+            max_ts: datetime | None = None
+            prefilter_ids: set[UUID] | None = None
+            if cluster_index is not None:
+                idx_entries = [cluster_index.get_entry(aid) for aid in anchor_set]
+                if idx_entries and all(entry is not None for entry in idx_entries):
+                    eff_times = [
+                        (entry.last_article_time or entry.published_time)
+                        for entry in idx_entries
+                        if entry is not None
+                    ]
+                    min_ts, max_ts = min(eff_times), max(eff_times)
+                    prefilter_ids = cluster_index.find_consolidation_candidate_ids(
+                        anchor_set,
+                        min_ts=min_ts,
+                        max_ts=max_ts,
+                        lookback_hours=lookback_hours,
+                        min_cos=_CONSOLIDATION_PREFILTER_MIN_COS,
                     )
-                )
-            ).first()
-            if anchor_times is None or anchor_times[0] is None or anchor_times[1] is None:
-                return 0
-            min_ts, max_ts = anchor_times[0], anchor_times[1]
+                    if len(prefilter_ids) < 2:
+                        return 0
+            if min_ts is None or max_ts is None:
+                anchor_times = (
+                    await session.execute(
+                        select(
+                            func.min(cluster_time_expr),
+                            func.max(cluster_time_expr),
+                        ).where(
+                            NewsCluster.id.in_(anchor_set),
+                            NewsCluster.is_seeded_mock.is_(False),
+                            NewsCluster.content_type == "news",
+                        )
+                    )
+                ).first()
+                if anchor_times is None or anchor_times[0] is None or anchor_times[1] is None:
+                    return 0
+                min_ts, max_ts = anchor_times[0], anchor_times[1]
             base_conditions.append(cluster_time_expr >= min_ts - timedelta(hours=lookback_hours))
             base_conditions.append(cluster_time_expr <= max_ts + timedelta(hours=lookback_hours))
+            if prefilter_ids is not None:
+                base_conditions.append(NewsCluster.id.in_(prefilter_ids))
         elif reference_time is not None:
             base_conditions.append(
                 cluster_time_expr >= reference_time - timedelta(hours=lookback_hours)
@@ -2219,6 +2479,9 @@ async def consolidate_recent_clusters(
                 )
 
             dead_ids.add(absorbed_id)
+            if cluster_index is not None:
+                cluster_index.remove(absorbed_id)
+                cluster_index.upsert(older)
             if anchor_set is not None:
                 anchor_set.add(older.id)
             merged_count += 1
@@ -2435,6 +2698,71 @@ async def run_alert_pipeline_once(
             return dict(_EMPTY_ALERT_STATS)
 
 
+async def _mark_articles_failed_safe(article_ids: Sequence[UUID]) -> None:
+    """Best-effort mark failed article IDs in an isolated session without raising."""
+    unique_ids = list(dict.fromkeys(article_ids))
+    if not unique_ids:
+        return
+    try:
+        async with AsyncSessionLocal() as err_session:
+            for aid in unique_ids:
+                failed_row = await err_session.get(NewsArticle, aid)
+                if failed_row is not None:
+                    failed_row.pipeline_status = "failed"
+            await err_session.commit()
+    except Exception as err_exc:
+        logger.warning("Failed to mark articles %s as failed: %s", unique_ids, err_exc)
+
+
+async def _commit_article_chunk(
+    session: AsyncSession,
+    *,
+    chunk_article_ids: list[UUID],
+    chunk_processed: int,
+    chunk_filtered: int,
+    chunk_dirty_clusters: dict[UUID, dict[str, Any]],
+    chunk_touched_ids: list[UUID],
+    chunk_lsh_ops: list[dict[str, Any]],
+    stats: dict[str, int],
+    dirty_summary_clusters: dict[UUID, dict[str, Any]],
+    touched_cluster_ids: list[UUID],
+    seen_touched: set[UUID],
+    lsh_index: WireDedupIndex | None,
+    cluster_index: ClusterVectorIndex | None,
+) -> ClusterVectorIndex | None:
+    """Commit staged article chunk; on failure roll back, invalidate index, and mark failed."""
+    if not chunk_article_ids:
+        return cluster_index
+    try:
+        await session.commit()
+    except Exception as exc:
+        logger.exception(
+            "Failed committing %d-article chunk (%s); rolling back chunk.",
+            len(chunk_article_ids),
+            exc,
+        )
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        await _mark_articles_failed_safe(chunk_article_ids)
+        stats["failed"] += len(chunk_article_ids)
+        return None
+
+    stats["processed"] += chunk_processed
+    stats["filtered"] += chunk_filtered
+    for cid, entry in chunk_dirty_clusters.items():
+        _merge_dirty_cluster_entry(dirty_summary_clusters, cid, entry)
+    for cid in chunk_touched_ids:
+        if cid not in seen_touched:
+            seen_touched.add(cid)
+            touched_cluster_ids.append(cid)
+    if lsh_index is not None:
+        for lsh_kwargs in chunk_lsh_ops:
+            lsh_index.add_article(**lsh_kwargs)
+    return cluster_index
+
+
 async def run_pipeline_once(
     *,
     force_all: bool = False,
@@ -2444,6 +2772,7 @@ async def run_pipeline_once(
     ner: LocationNerProtocol | None = None,
     emb_classifier: EmbeddingCategoryClassifier | None = None,
     verifier: ClusterPairVerifierProtocol | None = None,
+    gazetteer: GeoGazetteer | None = None,
     run_alerts: bool = False,
     alerts_only: bool = False,
 ) -> dict[str, int]:
@@ -2464,9 +2793,55 @@ async def run_pipeline_once(
         "alerts_changed": 0,
         "alerts_expired": 0,
     }
+    shared_gazetteer = gazetteer
+    if run_alerts and not alerts_only and shared_gazetteer is None:
+        gaz_t0 = time.monotonic()
+        emit(
+            JobEvent(
+                job_id="init:gazetteer",
+                kind="model_load",
+                name="GeoGazetteer.from_db",
+                status="running",
+                parent=None,
+            )
+        )
+        try:
+            async with AsyncSessionLocal() as gaz_session:
+                loaded_gaz = await GeoGazetteer.from_db(gaz_session)
+            shared_gazetteer = (
+                loaded_gaz if getattr(loaded_gaz, "districts", None) else None
+            )
+            emit(
+                JobEvent(
+                    job_id="init:gazetteer",
+                    kind="model_load",
+                    name="GeoGazetteer.from_db",
+                    status="done",
+                    detail=f"{len(getattr(loaded_gaz, 'districts', ()) or ())} districts",
+                    elapsed_s=time.monotonic() - gaz_t0,
+                    parent=None,
+                )
+            )
+        except Exception as exc:
+            emit(
+                JobEvent(
+                    job_id="init:gazetteer",
+                    kind="model_load",
+                    name="GeoGazetteer.from_db",
+                    status="error",
+                    detail=str(exc) or type(exc).__name__,
+                    elapsed_s=time.monotonic() - gaz_t0,
+                    parent=None,
+                )
+            )
+            shared_gazetteer = None
+
     if run_alerts or alerts_only:
         try:
-            alert_stats = await run_alert_pipeline_once(force_all=force_all)
+            alert_stats = await run_alert_pipeline_once(
+                force_all=force_all,
+                gazetteer=shared_gazetteer,
+            )
         except Exception:
             logger.exception("Alert polling wrapper failed; continuing news pipeline.")
             alert_stats = dict(_EMPTY_ALERT_STATS)
@@ -2582,42 +2957,46 @@ async def run_pipeline_once(
             dirty_summary_clusters: dict[UUID, dict[str, Any]] = {}
             merged_into: dict[UUID, UUID] = {}
 
-            gaz_t0 = time.monotonic()
-            emit(
-                JobEvent(
-                    job_id="init:gazetteer",
-                    kind="model_load",
-                    name="GeoGazetteer.from_db",
-                    status="running",
-                    parent="tick:news",
-                )
-            )
-            try:
-                gazetteer = await GeoGazetteer.from_db(session)
-            except Exception as exc:
+            if shared_gazetteer is not None:
+                active_gazetteer = shared_gazetteer
+            else:
+                gaz_t0 = time.monotonic()
                 emit(
                     JobEvent(
                         job_id="init:gazetteer",
                         kind="model_load",
                         name="GeoGazetteer.from_db",
-                        status="error",
-                        detail=str(exc) or type(exc).__name__,
+                        status="running",
+                        parent="tick:news",
+                    )
+                )
+                try:
+                    active_gazetteer = await GeoGazetteer.from_db(session)
+                except Exception as exc:
+                    emit(
+                        JobEvent(
+                            job_id="init:gazetteer",
+                            kind="model_load",
+                            name="GeoGazetteer.from_db",
+                            status="error",
+                            detail=str(exc) or type(exc).__name__,
+                            elapsed_s=time.monotonic() - gaz_t0,
+                            parent="tick:news",
+                        )
+                    )
+                    raise
+                emit(
+                    JobEvent(
+                        job_id="init:gazetteer",
+                        kind="model_load",
+                        name="GeoGazetteer.from_db",
+                        status="done",
+                        detail=f"{len(getattr(active_gazetteer, 'districts', ()) or ())} districts",
                         elapsed_s=time.monotonic() - gaz_t0,
                         parent="tick:news",
                     )
                 )
-                raise
-            emit(
-                JobEvent(
-                    job_id="init:gazetteer",
-                    kind="model_load",
-                    name="GeoGazetteer.from_db",
-                    status="done",
-                    detail=f"{len(getattr(gazetteer, 'districts', ()) or ())} districts",
-                    elapsed_s=time.monotonic() - gaz_t0,
-                    parent="tick:news",
-                )
-            )
+            gazetteer = active_gazetteer
 
             pending_stmt = (
                 select(NewsArticle, Outlet)
@@ -2631,6 +3010,28 @@ async def run_pipeline_once(
             pending_rows = list((await session.execute(pending_stmt)).all())
             pending_ids = [art.id for art, _ in pending_rows]
             outlet_by_id = {art.id: outlet for art, outlet in pending_rows}
+            if pending_rows and isinstance(session, AsyncSession):
+                outlet_ids = sorted({art.outlet_id for art, _ in pending_rows if art.outlet_id})
+                if outlet_ids:
+                    try:
+                        async with AsyncSessionLocal() as out_session:
+                            out_rows = (
+                                (
+                                    await out_session.execute(
+                                        select(Outlet).where(Outlet.id.in_(outlet_ids))
+                                    )
+                                )
+                                .scalars()
+                                .all()
+                            )
+                        detached_outlets = {o.id: o for o in out_rows}
+                        outlet_by_id = {
+                            art.id: detached_outlets[art.outlet_id]
+                            for art, _ in pending_rows
+                            if art.outlet_id in detached_outlets
+                        }
+                    except Exception:
+                        pass
 
             # §6: Build one outlet-aware MinHashLSH index over the prior 48h and run wire-dedup +
             # classification BEFORE dual-vector batch encoding so wire dups & non-news skip ML.
@@ -2895,18 +3296,73 @@ async def run_pipeline_once(
                 emit(StageEvent("embed", "done", current=0, total=0, detail="0 pending"))
 
             total_pending = len(pending_ids)
+            cluster_index: ClusterVectorIndex | None = None
+            if total_pending >= _VECTOR_INDEX_MIN_PENDING:
+                earliest_pub = min(art.published_time for art, _ in pending_rows)
+                vec_cutoff = earliest_pub - timedelta(days=PARENT_CLUSTER_LOOKBACK_DAYS)
+                idx_t0 = time.monotonic()
+                emit(
+                    JobEvent(
+                        job_id="init:cluster_index",
+                        kind="model_load",
+                        name="ClusterVectorIndex.load_recent",
+                        status="running",
+                        parent="tick:news",
+                    )
+                )
+                try:
+                    cluster_index = await ClusterVectorIndex.load_recent(
+                        session, cutoff=vec_cutoff
+                    )
+                    emit(
+                        JobEvent(
+                            job_id="init:cluster_index",
+                            kind="model_load",
+                            name="ClusterVectorIndex.load_recent",
+                            status="done",
+                            detail=f"{len(cluster_index)} clusters",
+                            elapsed_s=time.monotonic() - idx_t0,
+                            parent="tick:news",
+                        )
+                    )
+                except Exception as exc:
+                    emit(
+                        JobEvent(
+                            job_id="init:cluster_index",
+                            kind="model_load",
+                            name="ClusterVectorIndex.load_recent",
+                            status="error",
+                            detail=str(exc) or type(exc).__name__,
+                            elapsed_s=time.monotonic() - idx_t0,
+                            parent="tick:news",
+                        )
+                    )
+                    logger.warning(
+                        "ClusterVectorIndex preload failed; falling back to SQL: %s",
+                        exc,
+                    )
+                    cluster_index = None
+
             touched_cluster_ids: list[UUID] = []
             seen_touched: set[UUID] = set()
             proc_t0 = time.monotonic()
             if total_pending:
                 emit(StageEvent("process", "started", current=0, total=total_pending))
 
+            chunk_article_ids: list[UUID] = []
+            chunk_processed = 0
+            chunk_filtered = 0
+            chunk_dirty_clusters: dict[UUID, dict[str, Any]] = {}
+            chunk_touched_ids: list[UUID] = []
+            chunk_lsh_ops: list[dict[str, Any]] = []
             for idx, article_id in enumerate(pending_ids, start=1):
                 article = await session.get(NewsArticle, article_id)
                 if article is None or article.pipeline_status in ("completed", "filtered"):
                     continue
                 try:
                     article_dirty: dict[UUID, dict[str, Any]] = {}
+                    article_cluster_ops: list[tuple[str, Any]] = []
+                    article_lsh_ops: list[dict[str, Any]] = []
                     async with session.begin_nested():
                         await _process_single_article(
                             session,
@@ -2925,22 +3381,35 @@ async def run_pipeline_once(
                             verifier=active_verifier,
                             allow_llm_summary=allow_llm_summary,
                             dirty_summary_clusters=article_dirty if coalesce_summaries else None,
+                            cluster_index=cluster_index,
+                            staged_cluster_ops=(
+                                article_cluster_ops if cluster_index is not None else None
+                            ),
+                            staged_lsh_ops=article_lsh_ops,
                         )
-                    await session.commit()
+                    if cluster_index is not None:
+                        for op, payload in article_cluster_ops:
+                            if op == "remove":
+                                cluster_index.remove(payload)
+                            elif op == "upsert":
+                                cluster_index.upsert(payload)
+                    chunk_article_ids.append(article_id)
+                    if article.pipeline_status == "filtered":
+                        chunk_filtered += 1
+                    else:
+                        chunk_processed += 1
                     if article_dirty:
                         for cid, entry in article_dirty.items():
-                            _merge_dirty_cluster_entry(dirty_summary_clusters, cid, entry)
-                    if article.pipeline_status == "filtered":
-                        stats["filtered"] += 1
-                    else:
-                        stats["processed"] += 1
+                            _merge_dirty_cluster_entry(chunk_dirty_clusters, cid, entry)
                     if (
                         article.cluster_id is not None
                         and article.content_type == "news"
                         and article.cluster_id not in seen_touched
+                        and article.cluster_id not in chunk_touched_ids
                     ):
-                        seen_touched.add(article.cluster_id)
-                        touched_cluster_ids.append(article.cluster_id)
+                        chunk_touched_ids.append(article.cluster_id)
+                    if article_lsh_ops:
+                        chunk_lsh_ops.extend(article_lsh_ops)
                     emit(
                         StageEvent(
                             stage="process",
@@ -2953,15 +3422,64 @@ async def run_pipeline_once(
                     )
                     if idx % 50 == 0 or idx == total_pending:
                         logger.info("Processed %d/%d pending articles...", idx, total_pending)
+                    if len(chunk_article_ids) >= _PROCESS_COMMIT_BATCH_SIZE:
+                        cluster_index = await _commit_article_chunk(
+                            session,
+                            chunk_article_ids=chunk_article_ids,
+                            chunk_processed=chunk_processed,
+                            chunk_filtered=chunk_filtered,
+                            chunk_dirty_clusters=chunk_dirty_clusters,
+                            chunk_touched_ids=chunk_touched_ids,
+                            chunk_lsh_ops=chunk_lsh_ops,
+                            stats=stats,
+                            dirty_summary_clusters=dirty_summary_clusters,
+                            touched_cluster_ids=touched_cluster_ids,
+                            seen_touched=seen_touched,
+                            lsh_index=lsh_index,
+                            cluster_index=cluster_index,
+                        )
+                        chunk_article_ids = []
+                        chunk_processed = 0
+                        chunk_filtered = 0
+                        chunk_dirty_clusters = {}
+                        chunk_touched_ids = []
+                        chunk_lsh_ops = []
                 except Exception as exc:
-                    await session.rollback()
                     logger.exception("Failed processing article %s: %s", article_id, exc)
-                    async with AsyncSessionLocal() as err_session:
-                        failed_row = await err_session.get(NewsArticle, article_id)
-                        if failed_row is not None:
-                            failed_row.pipeline_status = "failed"
-                            await err_session.commit()
-                    stats["failed"] += 1
+                    if not getattr(session, "is_active", True):
+                        try:
+                            await session.rollback()
+                        except Exception:
+                            pass
+                        cluster_index = None
+                        failed_ids = [*chunk_article_ids, article_id]
+                        await _mark_articles_failed_safe(failed_ids)
+                        stats["failed"] += len(failed_ids)
+                    else:
+                        if chunk_article_ids:
+                            cluster_index = await _commit_article_chunk(
+                                session,
+                                chunk_article_ids=chunk_article_ids,
+                                chunk_processed=chunk_processed,
+                                chunk_filtered=chunk_filtered,
+                                chunk_dirty_clusters=chunk_dirty_clusters,
+                                chunk_touched_ids=chunk_touched_ids,
+                                chunk_lsh_ops=chunk_lsh_ops,
+                                stats=stats,
+                                dirty_summary_clusters=dirty_summary_clusters,
+                                touched_cluster_ids=touched_cluster_ids,
+                                seen_touched=seen_touched,
+                                lsh_index=lsh_index,
+                                cluster_index=cluster_index,
+                            )
+                        await _mark_articles_failed_safe([article_id])
+                        stats["failed"] += 1
+                    chunk_article_ids = []
+                    chunk_processed = 0
+                    chunk_filtered = 0
+                    chunk_dirty_clusters = {}
+                    chunk_touched_ids = []
+                    chunk_lsh_ops = []
                     emit(
                         StageEvent(
                             stage="process",
@@ -2972,6 +3490,23 @@ async def run_pipeline_once(
                             elapsed_s=time.monotonic() - proc_t0,
                         )
                     )
+
+            if chunk_article_ids:
+                cluster_index = await _commit_article_chunk(
+                    session,
+                    chunk_article_ids=chunk_article_ids,
+                    chunk_processed=chunk_processed,
+                    chunk_filtered=chunk_filtered,
+                    chunk_dirty_clusters=chunk_dirty_clusters,
+                    chunk_touched_ids=chunk_touched_ids,
+                    chunk_lsh_ops=chunk_lsh_ops,
+                    stats=stats,
+                    dirty_summary_clusters=dirty_summary_clusters,
+                    touched_cluster_ids=touched_cluster_ids,
+                    seen_touched=seen_touched,
+                    lsh_index=lsh_index,
+                    cluster_index=cluster_index,
+                )
 
             if total_pending:
                 emit(
@@ -3005,6 +3540,7 @@ async def run_pipeline_once(
                         allow_llm_summary=allow_llm_summary,
                         merged_into=con_merged_into if coalesce_summaries else None,
                         dirty_summary_clusters=con_dirty if coalesce_summaries else None,
+                        cluster_index=cluster_index,
                     )
                     await session.commit()
                     if coalesce_summaries:
@@ -3022,6 +3558,7 @@ async def run_pipeline_once(
                     )
                 except Exception as exc:
                     await session.rollback()
+                    cluster_index = None
                     emit(
                         StageEvent(
                             stage="consolidate",
@@ -3125,6 +3662,7 @@ async def run_pipeline_once(
                     )
                 except Exception as exc:
                     await session.rollback()
+                    cluster_index = None
                     emit(
                         StageEvent(
                             stage="prune",

@@ -1470,10 +1470,29 @@ def _strip_evidence(fact_attributions: Sequence[dict[str, Any]]) -> list[dict[st
     ]
 
 
+def _extract_coords_from_geom_wkt(geom: Any) -> tuple[float, float] | None:
+    """Parse (lon, lat) from an EWKT/WKT POINT string when available."""
+    if not isinstance(geom, str):
+        return None
+    idx = geom.find("POINT(")
+    if idx == -1:
+        return None
+    inner = geom[idx + len("POINT(") :].split(")", 1)[0]
+    parts = inner.split()
+    if len(parts) < 2:
+        return None
+    try:
+        return (float(parts[0]), float(parts[1]))
+    except ValueError:
+        return None
+
+
 async def _build_outbox_payload(
     session: AsyncSession,
     cluster: NewsCluster,
-    articles_with_outlets: Sequence[tuple[NewsArticle, Outlet]],
+    articles_with_outlets: Sequence[tuple[Any, Any]],
+    *,
+    precomputed_coords: tuple[float, float] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build contract-compliant SSE payload for cluster_upserted or national_cluster_upserted."""
     evt_bst = (
@@ -1488,14 +1507,20 @@ async def _build_outbox_payload(
     )
 
     if cluster.location_precision != "National" and cluster.district_id is not None:
-        coord_res = await session.execute(
-            select(func.ST_X(NewsCluster.geom), func.ST_Y(NewsCluster.geom)).where(
-                NewsCluster.id == cluster.id
+        wkt_coords = _extract_coords_from_geom_wkt(getattr(cluster, "geom", None))
+        if wkt_coords is not None:
+            lon, lat = wkt_coords
+        elif precomputed_coords is not None:
+            lon, lat = float(precomputed_coords[0]), float(precomputed_coords[1])
+        else:
+            coord_res = await session.execute(
+                select(func.ST_X(NewsCluster.geom), func.ST_Y(NewsCluster.geom)).where(
+                    NewsCluster.id == cluster.id
+                )
             )
-        )
-        row = coord_res.first()
-        lon = float(row[0]) if row and row[0] is not None else 90.4125
-        lat = float(row[1]) if row and row[1] is not None else 23.8103
+            row = coord_res.first()
+            lon = float(row[0]) if row and row[0] is not None else 90.4125
+            lat = float(row[1]) if row and row[1] is not None else 23.8103
         feature_payload = {
             "type": "Feature",
             "id": str(cluster.id),
@@ -1598,13 +1623,23 @@ async def apply_cluster_summary_and_emit(
     require_llm: bool = False,
     on_synthesis: Callable[[SummarySynthesisResult], Awaitable[None] | None] | None = None,
     precomputed_synthesis: SummarySynthesisResult | None = None,
+    preloaded_articles: Sequence[tuple[Any, Any]] | None = None,
+    preloaded_revisions: Sequence[ClusterRevision] | None = None,
+    precomputed_coords: tuple[float, float] | None = None,
 ) -> bool:
     """Recompute corroboration index, synthesize summary on fact-diff, append revision, emit outbox.
 
     Returns True if a new revision was appended.
     """
-    articles_with_outlets = await list_cluster_articles(
-        session, cluster.id, include_wire_duplicates=True
+    articles_with_outlets = (
+        list(preloaded_articles)
+        if preloaded_articles is not None
+        else await list_cluster_articles(
+            session,
+            cluster.id,
+            include_wire_duplicates=True,
+            include_embeddings=False,
+        )
     )
     if not articles_with_outlets:
         return False
@@ -1612,7 +1647,11 @@ async def apply_cluster_summary_and_emit(
     breakdown, corroboration_index = count_original_outlets_and_breakdown(
         articles_with_outlets
     )
-    existing_revs = await list_cluster_revisions(session, cluster.id)
+    existing_revs = (
+        list(preloaded_revisions)
+        if preloaded_revisions is not None
+        else await list_cluster_revisions(session, cluster.id)
+    )
     is_new_cluster = len(existing_revs) == 0
 
     diff_detected = (
@@ -1730,7 +1769,10 @@ async def apply_cluster_summary_and_emit(
         return diff_detected
 
     event_type, payload = await _build_outbox_payload(
-        session, cluster, articles_with_outlets
+        session,
+        cluster,
+        articles_with_outlets,
+        precomputed_coords=precomputed_coords,
     )
     await insert_outbox_event(
         session,

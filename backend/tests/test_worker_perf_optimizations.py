@@ -1,0 +1,1867 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import numpy as np
+import pytest
+from geoalchemy2.shape import from_shape
+from shapely.geometry import Point
+from sqlalchemy import delete, func, select
+
+from app import worker
+from app.db import repositories as repo
+from app.db.models import (
+    Alert,
+    AlertSource,
+    ClusterRevision,
+    DevelopingEvent,
+    District,
+    NewsArticle,
+    NewsCluster,
+    Outlet,
+    RealtimeOutbox,
+)
+from app.db.session import AsyncSessionLocal
+from app.pipeline.alerts import AdapterFetchResult, RawAlertItem
+from app.pipeline.alerts import poller as alert_poller
+from app.pipeline.classifier import ClassificationResult
+from app.pipeline.dedup_cluster import (
+    ClusterVectorIndex,
+    find_matching_cluster_detailed,
+    find_parent_cluster,
+)
+from app.pipeline.developing_events import (
+    _aggregate_cluster_source_stats,
+    _component_can_possibly_promote,
+    classify_event_cluster_eligibility,
+    sync_developing_events,
+)
+from app.pipeline.geocoder import DistrictEntry, GeoGazetteer, NullLocationNer
+from app.pipeline.ingest import compute_minhash_bytes
+from app.pipeline.summarizer import (
+    SummarySynthesisResult,
+    _build_outbox_payload,
+    _extract_coords_from_geom_wkt,
+)
+
+
+def _unit_vec(
+    dim: int,
+    idx: int,
+    *,
+    second_idx: int | None = None,
+    second_weight: float = 0.0,
+) -> list[float]:
+    arr = np.zeros(dim, dtype=np.float32)
+    arr[idx] = 1.0
+    if second_idx is not None and second_weight != 0.0:
+        arr[second_idx] = float(second_weight)
+    norm = float(np.linalg.norm(arr))
+    return (arr / norm).tolist()
+
+
+def _make_outlet(name: str = "Test Outlet") -> Outlet:
+    slug = f"{name.lower().replace(' ', '-')}-{uuid4().hex[:8]}"
+    return Outlet(
+        id=f"test-outlet-{uuid4().hex[:8]}",
+        name_en=name,
+        name_bn="পরীক্ষা আউটলেট",
+        domain=f"{slug}.example.com",
+        feed_url=f"https://{slug}.example.com/rss.xml",
+        feed_type="rss",
+        language="en",
+        scope="national",
+    )
+
+
+def _make_cluster(
+    *,
+    now: datetime,
+    embedding: list[float],
+    title_embedding: list[float] | None = None,
+    headline_en: str = "Test headline",
+    summary_en: str = "Test summary",
+    category: str = "crime",
+    subcategory: str | None = None,
+    corroboration_index: Decimal = Decimal("50.00"),
+    location_precision: str = "National",
+    is_travel_alert: bool = False,
+    district_id: str | None = None,
+) -> NewsCluster:
+    return NewsCluster(
+        id=uuid4(),
+        district_id=district_id,
+        location_precision=location_precision,
+        category=category,
+        subcategory=subcategory,
+        content_type="news",
+        is_travel_alert=is_travel_alert,
+        event_time=now,
+        event_time_confidence="high",
+        published_time=now,
+        last_article_time=now,
+        headline_en=headline_en,
+        headline_bn="পরীক্ষা শিরোনাম",
+        summary_en=summary_en,
+        summary_bn="পরীক্ষা সারাংশ",
+        corroboration_index=corroboration_index,
+        coverage_breakdown={},
+        fact_attributions=[],
+        centroid_embedding=embedding,
+        title_centroid_embedding=title_embedding,
+    )
+
+
+def _make_article(
+    *,
+    outlet_id: str,
+    cluster_id: UUID,
+    embedding: list[float],
+    now: datetime,
+    title: str = "Article title",
+) -> NewsArticle:
+    body = "Article body text for testing."
+    return NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet_id,
+        cluster_id=cluster_id,
+        title=title,
+        title_norm=title.lower(),
+        body=body,
+        body_norm=body.lower(),
+        url=f"https://example.com/{uuid4().hex}",
+        language="en",
+        published_time=now,
+        minhash_sig=b"\x00" * 16,
+        extracted_district_ids=[],
+        dense_embedding=embedding,
+        title_embedding=embedding,
+        pipeline_status="completed",
+    )
+
+
+def test_cluster_vector_index_operations_and_filters() -> None:
+    now = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+    emb_a = _unit_vec(8, 0)
+    emb_a_title = _unit_vec(8, 1)
+    emb_b = _unit_vec(8, 0, second_idx=2, second_weight=0.25)
+    emb_c = _unit_vec(8, 4)
+
+    c_a = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=emb_a,
+        title_centroid_embedding=emb_a_title,
+        published_time=now - timedelta(hours=2),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=2),
+        content_type="news",
+        is_seeded_mock=False,
+    )
+    c_b = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=emb_b,
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=3),
+        last_article_time=now - timedelta(hours=2),
+        created_at=now - timedelta(hours=3),
+        content_type="news",
+        is_seeded_mock=False,
+    )
+    c_c = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=emb_c,
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=1),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=1),
+        content_type="news",
+        is_seeded_mock=False,
+    )
+
+    idx = ClusterVectorIndex()
+    idx.upsert(c_a)
+    idx.upsert(c_b)
+    idx.upsert(c_c)
+
+    matches = idx.search_matching_candidates(
+        emb_a,
+        emb_a_title,
+        now - timedelta(hours=6),
+        now + timedelta(hours=1),
+        max_dist=0.5,
+        limit=10,
+    )
+    match_ids = [entry.id for entry, _, _ in matches]
+    assert match_ids[0] == c_a.id
+    assert c_b.id in match_ids
+    assert c_c.id not in match_ids
+    # Missing title_centroid_embedding on cluster entry masks title_dist to 1.0 (SQL coalesce)
+    # and reports cos_title == cos_body when matched via body.
+    emb_ortho = _unit_vec(8, 5)
+    matches_no_cluster_title = idx.search_matching_candidates(
+        emb_ortho,
+        emb_b,  # matches c_b's body vector, but c_b has title_centroid_embedding=None
+        now - timedelta(hours=6),
+        now + timedelta(hours=1),
+        max_dist=0.5,
+        limit=10,
+    )
+    assert c_b.id not in [entry.id for entry, _, _ in matches_no_cluster_title]
+
+    matches_with_query_title = idx.search_matching_candidates(
+        emb_b,
+        emb_a_title,
+        now - timedelta(hours=6),
+        now + timedelta(hours=1),
+        max_dist=0.5,
+        limit=10,
+    )
+    b_scores = next(
+        (cb, ct) for entry, cb, ct in matches_with_query_title if entry.id == c_b.id
+    )
+    assert b_scores[0] == pytest.approx(b_scores[1], abs=1e-6)
+
+    # Query title_embedding=None falls back to body vector for all entries.
+    matches_no_title = idx.search_matching_candidates(
+        emb_a,
+        None,
+        now - timedelta(hours=6),
+        now + timedelta(hours=1),
+        max_dist=0.5,
+        limit=10,
+    )
+    entry_a_dists = next((bd, td) for entry, bd, td in matches_no_title if entry.id == c_a.id)
+    assert entry_a_dists[0] == pytest.approx(entry_a_dists[1], abs=1e-6)
+
+    # NaN / Inf vectors and non-news / seeded-mock entries are safely handled/filtered.
+    c_nan = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=[float("nan")] + [0.0] * 7,
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=1),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=1),
+        content_type="news",
+        is_seeded_mock=False,
+    )
+    c_mock = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=emb_a,
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=1),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=1),
+        content_type="news",
+        is_seeded_mock=True,
+    )
+    c_opinion = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=emb_a,
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=1),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=1),
+        content_type="opinion",
+        is_seeded_mock=False,
+    )
+    idx.upsert(c_nan)
+    idx.upsert(c_mock)
+    idx.upsert(c_opinion)
+    assert idx.get_entry(c_mock.id) is None
+    assert idx.get_entry(c_opinion.id) is None
+    assert idx.search_matching_candidates(
+        [float("nan")] + [0.0] * 7,
+        None,
+        now - timedelta(hours=6),
+        now + timedelta(hours=1),
+        max_dist=0.5,
+        limit=10,
+    ) == []
+    # Valid c_a still matches without being poisoned by c_nan.
+    valid_after_nan = idx.search_matching_candidates(
+        emb_a,
+        emb_a_title,
+        now - timedelta(hours=6),
+        now + timedelta(hours=1),
+        max_dist=0.5,
+        limit=10,
+    )
+    assert any(entry.id == c_a.id for entry, _, _ in valid_after_nan)
+
+    # Parent search respects exclude_cluster_id.
+    parents = idx.search_parent_candidates(
+        emb_a,
+        emb_a_title,
+        now - timedelta(hours=48),
+        now,
+        exclude_cluster_id=c_a.id,
+        max_dist=0.5,
+        limit=10,
+    )
+    parent_ids = [entry.id for entry, _, _ in parents]
+    assert c_a.id not in parent_ids
+    assert c_b.id in parent_ids
+
+    # Consolidation candidate prefilter finds nearby b and excludes orthogonal c.
+    cand_ids = idx.find_consolidation_candidate_ids(
+        {c_a.id},
+        min_ts=now - timedelta(hours=48),
+        max_ts=now + timedelta(hours=1),
+        lookback_hours=48,
+        min_cos=0.65,
+    )
+    assert cand_ids == {c_a.id, c_b.id}
+
+    # Remove evicts entry cleanly.
+    idx.remove(c_b.id)
+    assert idx.get_entry(c_b.id) is None
+    assert (
+        idx.find_consolidation_candidate_ids(
+            {c_a.id},
+            min_ts=now - timedelta(hours=48),
+            max_ts=now + timedelta(hours=1),
+            lookback_hours=48,
+            min_cos=0.65,
+        )
+        == set()
+    )
+
+
+@pytest.mark.asyncio
+async def test_cluster_vector_index_db_parity(seeded_db: None) -> None:
+    now = datetime.now(UTC)
+    emb_target = _unit_vec(1024, 3)
+    emb_title = _unit_vec(1024, 5)
+    emb_parent = _unit_vec(1024, 3, second_idx=7, second_weight=0.35)
+    emb_parent_title = _unit_vec(1024, 5, second_idx=9, second_weight=0.35)
+
+    emb_no_title_body = _unit_vec(1024, 15)
+    emb_ortho_body = _unit_vec(1024, 16)
+    emb_ortho_title = _unit_vec(1024, 17)
+
+    c_match = _make_cluster(
+        now=now - timedelta(hours=1),
+        embedding=emb_target,
+        title_embedding=emb_title,
+        headline_en="Exact match cluster",
+    )
+    c_parent = _make_cluster(
+        now=now - timedelta(hours=20),
+        embedding=emb_parent,
+        title_embedding=emb_parent_title,
+        headline_en="Earlier parent cluster",
+    )
+    c_no_title = _make_cluster(
+        now=now - timedelta(hours=2),
+        embedding=emb_no_title_body,
+        title_embedding=None,
+        headline_en="Cluster without title centroid",
+    )
+
+    async with AsyncSessionLocal() as session:
+        session.add_all([c_match, c_parent, c_no_title])
+        await session.flush()
+
+        idx = await ClusterVectorIndex.load_recent(session, cutoff=now - timedelta(days=3))
+
+        sql_match = await find_matching_cluster_detailed(
+            session,
+            emb_target,
+            now,
+            None,
+            None,
+            [],
+            title_embedding=emb_title,
+        )
+        idx_match = await find_matching_cluster_detailed(
+            session,
+            emb_target,
+            now,
+            None,
+            None,
+            [],
+            title_embedding=emb_title,
+            cluster_index=idx,
+        )
+        assert sql_match.cluster is not None
+        assert idx_match.cluster is not None
+        assert sql_match.cluster.id == idx_match.cluster.id == c_match.id
+
+        # NULL title_centroid_embedding parity: query title matching cluster's body vector
+        # must NOT match when query body is orthogonal (SQL coalesce(title_dist, 1.0)).
+        sql_no_title_miss = await find_matching_cluster_detailed(
+            session,
+            emb_ortho_body,
+            now,
+            None,
+            None,
+            [],
+            title_embedding=emb_no_title_body,
+        )
+        idx_no_title_miss = await find_matching_cluster_detailed(
+            session,
+            emb_ortho_body,
+            now,
+            None,
+            None,
+            [],
+            title_embedding=emb_no_title_body,
+            cluster_index=idx,
+        )
+        assert sql_no_title_miss.cluster is None
+        assert idx_no_title_miss.cluster is None
+
+        # When matched via body vector, cos_title falls back to cos_body in both paths.
+        sql_no_title_hit = await find_matching_cluster_detailed(
+            session,
+            emb_no_title_body,
+            now,
+            None,
+            None,
+            [],
+            title_embedding=emb_ortho_title,
+        )
+        idx_no_title_hit = await find_matching_cluster_detailed(
+            session,
+            emb_no_title_body,
+            now,
+            None,
+            None,
+            [],
+            title_embedding=emb_ortho_title,
+            cluster_index=idx,
+        )
+        assert sql_no_title_hit.cluster is not None and idx_no_title_hit.cluster is not None
+        assert sql_no_title_hit.cluster.id == idx_no_title_hit.cluster.id == c_no_title.id
+        assert idx_no_title_hit.cos_title == pytest.approx(idx_no_title_hit.cos_body, abs=1e-5)
+        assert sql_no_title_hit.score == pytest.approx(idx_no_title_hit.score, abs=1e-5)
+
+        sql_parent = await find_parent_cluster(
+            session,
+            emb_parent,
+            now,
+            None,
+            title_embedding=emb_parent_title,
+            exclude_cluster_id=c_match.id,
+        )
+        idx_parent = await find_parent_cluster(
+            session,
+            emb_parent,
+            now,
+            None,
+            title_embedding=emb_parent_title,
+            exclude_cluster_id=c_match.id,
+            cluster_index=idx,
+        )
+        assert sql_parent == idx_parent == c_parent.id
+
+        # Parent search parity with title_centroid_embedding=None.
+        sql_parent_nt = await find_parent_cluster(
+            session,
+            emb_ortho_body,
+            now,
+            None,
+            title_embedding=emb_no_title_body,
+        )
+        idx_parent_nt = await find_parent_cluster(
+            session,
+            emb_ortho_body,
+            now,
+            None,
+            title_embedding=emb_no_title_body,
+            cluster_index=idx,
+        )
+        assert sql_parent_nt is None and idx_parent_nt is None
+        await session.rollback()
+
+
+def test_component_can_possibly_promote_parity() -> None:
+    now = datetime.now(UTC)
+    cases = [
+        ("crime", "Major clash and gunfire erupt in capital", 40.0, False),
+        ("crime", "Major clash and curfew imposed after deadly arson", 75.0, True),
+        ("weather_disaster", "Routine rain forecast", 69.0, False),
+        (
+            "weather_disaster",
+            "Deadly cyclone leaves 12 killed and highway blocked in coast",
+            78.0,
+            True,
+        ),
+        ("politics", "Parliament holds budget session", 85.0, False),
+    ]
+    for category, headline, corr, expect_eligible in cases:
+        cluster = _make_cluster(
+            now=now,
+            embedding=_unit_vec(8, 0),
+            category=category,
+            headline_en=headline,
+            summary_en=headline,
+            corroboration_index=Decimal(str(corr)),
+        )
+        eligible = classify_event_cluster_eligibility(
+            [cluster],
+            unique_original_sources_count=4,
+        )
+        can_promote = _component_can_possibly_promote([cluster])
+        if expect_eligible:
+            assert eligible is not None, (category, headline, corr)
+        if eligible is not None:
+            assert can_promote is True, (category, headline, corr)
+
+    attached_cluster = _make_cluster(
+        now=now,
+        embedding=_unit_vec(8, 0),
+        category="politics",
+        corroboration_index=Decimal("10.00"),
+    )
+    attached_cluster.developing_event_id = uuid4()
+    assert _component_can_possibly_promote([attached_cluster]) is False
+    assert (
+        classify_event_cluster_eligibility(
+            [attached_cluster],
+            unique_original_sources_count=4,
+        )
+        is None
+    )
+
+    assert (
+        _component_can_possibly_promote(
+            [
+                _make_cluster(
+                    now=now,
+                    embedding=_unit_vec(8, 0),
+                    category="politics",
+                    headline_en="Parliament holds budget session",
+                    summary_en="Parliament holds budget session",
+                    corroboration_index=Decimal("85.00"),
+                )
+            ]
+        )
+        is False
+    )
+    assert (
+        _component_can_possibly_promote(
+            [
+                _make_cluster(
+                    now=now,
+                    embedding=_unit_vec(8, 0),
+                    category="weather_disaster",
+                    headline_en="Deadly cyclone leaves 12 killed and highway blocked",
+                    summary_en="Cyclone kills residents along coast",
+                    corroboration_index=Decimal("69.00"),
+                )
+            ]
+        )
+        is False
+    )
+    assert (
+        _component_can_possibly_promote(
+            [
+                _make_cluster(
+                    now=now,
+                    embedding=_unit_vec(8, 0),
+                    category="weather_disaster",
+                    headline_en="Deadly cyclone leaves 12 killed and highway blocked",
+                    summary_en="Cyclone kills residents along coast",
+                    corroboration_index=Decimal("78.00"),
+                )
+            ]
+        )
+        is True
+    )
+    assert (
+        _component_can_possibly_promote(
+            [
+                _make_cluster(
+                    now=now,
+                    embedding=_unit_vec(8, 0),
+                    category="politics",
+                    corroboration_index=Decimal("10.00"),
+                ),
+                _make_cluster(
+                    now=now,
+                    embedding=_unit_vec(8, 1),
+                    category="politics",
+                    corroboration_index=Decimal("10.00"),
+                ),
+            ]
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_developing_events_skips_ineligible_singletons_and_promotes_eligible(
+    seeded_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    outlets = [_make_outlet(f"Dev Outlet {i}") for i in range(4)]
+    ineligible_singleton = _make_cluster(
+        now=now - timedelta(minutes=30),
+        embedding=_unit_vec(1024, 10),
+        category="politics",
+        corroboration_index=Decimal("40.00"),
+        headline_en="Routine political briefing",
+        summary_en="Leaders hold routine meeting in Dhaka",
+    )
+    eligible_singleton = _make_cluster(
+        now=now - timedelta(minutes=20),
+        embedding=_unit_vec(1024, 20),
+        category="weather_disaster",
+        corroboration_index=Decimal("78.00"),
+        headline_en="Deadly cyclone leaves 12 killed in coastal Bangladesh",
+        summary_en="Cyclone kills 12 and highway blocked along Chattogram coast",
+    )
+    articles = [
+        _make_article(
+            outlet_id=outlets[0].id,
+            cluster_id=ineligible_singleton.id,
+            embedding=_unit_vec(1024, 10),
+            now=now - timedelta(minutes=30),
+            title="Briefing report",
+        ),
+        *[
+            _make_article(
+                outlet_id=outlets[i].id,
+                cluster_id=eligible_singleton.id,
+                embedding=_unit_vec(1024, 20),
+                now=now - timedelta(minutes=20 - i),
+                title=f"Cyclone alert update {i}",
+            )
+            for i in range(4)
+        ],
+    ]
+
+    max_outbox_seq = 0
+    promoted_event_id: UUID | None = None
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all(outlets)
+            await session.flush()
+            session.add_all([ineligible_singleton, eligible_singleton])
+            await session.flush()
+            session.add_all(articles)
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            query_sql_log: list[str] = []
+            original_execute = session.execute
+
+            async def _recording_execute(statement, *args, **kwargs):
+                query_sql_log.append(str(statement))
+                return await original_execute(statement, *args, **kwargs)
+
+            monkeypatch.setattr(session, "execute", _recording_execute)
+            dev_stats = await sync_developing_events(session, now_utc=now, allow_llm=False)
+            assert dev_stats["promoted_events"] >= 1
+
+            article_selects = [s for s in query_sql_log if "FROM news_articles" in s]
+            assert len(article_selects) <= 2
+
+            refreshed_inelig = await session.get(NewsCluster, ineligible_singleton.id)
+            refreshed_elig = await session.get(NewsCluster, eligible_singleton.id)
+            assert refreshed_inelig is not None and refreshed_inelig.developing_event_id is None
+            assert refreshed_elig is not None and refreshed_elig.developing_event_id is not None
+            promoted_event_id = refreshed_elig.developing_event_id
+            await session.commit()
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            if promoted_event_id is not None:
+                await cleanup.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id == promoted_event_id)
+                )
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([a.id for a in articles]))
+            )
+            await cleanup.execute(
+                delete(NewsCluster).where(
+                    NewsCluster.id.in_([ineligible_singleton.id, eligible_singleton.id])
+                )
+            )
+            await cleanup.execute(delete(Outlet).where(Outlet.id.in_([o.id for o in outlets])))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+def test_developing_events_cross_cluster_source_stats_ordering() -> None:
+    now = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+    shared_outlet = _make_outlet("Shared Outlet")
+    other_outlet = _make_outlet("Other Outlet")
+    c_early_evt = _make_cluster(
+        now=now - timedelta(hours=3),
+        embedding=_unit_vec(8, 0),
+        headline_en="Early event cluster",
+    )
+    c_late_evt = _make_cluster(
+        now=now - timedelta(hours=1),
+        embedding=_unit_vec(8, 1),
+        headline_en="Late event cluster",
+    )
+    later_art = _make_article(
+        outlet_id=shared_outlet.id,
+        cluster_id=c_early_evt.id,
+        embedding=_unit_vec(8, 0),
+        now=now - timedelta(minutes=10),
+        title="Later shared report",
+    )
+    earlier_art = _make_article(
+        outlet_id=shared_outlet.id,
+        cluster_id=c_late_evt.id,
+        embedding=_unit_vec(8, 1),
+        now=now - timedelta(minutes=50),
+        title="Earlier shared report",
+    )
+    middle_art = _make_article(
+        outlet_id=other_outlet.id,
+        cluster_id=c_early_evt.id,
+        embedding=_unit_vec(8, 0),
+        now=now - timedelta(minutes=30),
+        title="Middle other report",
+    )
+
+    # Deliberately pass rows grouped by c_early_evt first (later_art before earlier_art).
+    breakdown, _, dedup_sources = _aggregate_cluster_source_stats(
+        [c_early_evt, c_late_evt],
+        [(later_art, shared_outlet), (middle_art, other_outlet), (earlier_art, shared_outlet)],
+    )
+    assert breakdown["unique_original_count"] == 2
+    assert [s["title"] for s in dedup_sources] == ["Earlier shared report", "Middle other report"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_repositories_and_upsert_alert_existing(seeded_db: None) -> None:
+    now = datetime.now(UTC)
+    outlet = _make_outlet("Bulk Repo Outlet")
+    c1 = _make_cluster(now=now, embedding=_unit_vec(1024, 1), headline_en="Cluster One")
+    c2 = _make_cluster(now=now, embedding=_unit_vec(1024, 2), headline_en="Cluster Two")
+    art1_early = _make_article(
+        outlet_id=outlet.id,
+        cluster_id=c1.id,
+        embedding=_unit_vec(1024, 1),
+        now=now - timedelta(minutes=10),
+        title="A1 Early",
+    )
+    art1_late = _make_article(
+        outlet_id=outlet.id,
+        cluster_id=c1.id,
+        embedding=_unit_vec(1024, 1),
+        now=now,
+        title="A1 Late",
+    )
+    art1_dup = _make_article(
+        outlet_id=outlet.id,
+        cluster_id=c1.id,
+        embedding=_unit_vec(1024, 1),
+        now=now - timedelta(minutes=5),
+        title="A1 Wire Dup",
+    )
+    art1_dup.is_wire_duplicate = True
+    art2 = _make_article(
+        outlet_id=outlet.id, cluster_id=c2.id, embedding=_unit_vec(1024, 2), now=now, title="A2"
+    )
+    rev1 = ClusterRevision(
+        id=uuid4(),
+        cluster_id=c1.id,
+        revision_no=1,
+        trigger_article_ids=[art1_early.id],
+        what_changed_en="Initial report",
+        what_changed_bn="প্রাথমিক প্রতিবেদন",
+        headline_en="Cluster One",
+        headline_bn="ক্লাস্টার এক",
+        summary_en="Initial",
+        summary_bn="প্রাথমিক",
+        corroboration_index=Decimal("50.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+    )
+    rev2 = ClusterRevision(
+        id=uuid4(),
+        cluster_id=c1.id,
+        revision_no=2,
+        trigger_article_ids=[art1_late.id],
+        what_changed_en="Update report",
+        what_changed_bn="আপডেট প্রতিবেদন",
+        headline_en="Cluster One",
+        headline_bn="ক্লাস্টার এক",
+        summary_en="Updated",
+        summary_bn="হালনাগাদ",
+        corroboration_index=Decimal("55.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+    )
+    source = AlertSource(
+        id=f"test-alert-src-{uuid4().hex[:8]}",
+        name_en="Test Source",
+        name_bn="টেস্ট সোর্স",
+        agency_en="Test Agency",
+        agency_bn="টেস্ট এজেন্সি",
+        domain="test-alert.example.com",
+        source_url="https://test-alert.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+    )
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(outlet)
+            await session.flush()
+            session.add_all([c1, c2, source])
+            await session.flush()
+            session.add_all([art1_late, art1_dup, art1_early, art2, rev2, rev1])
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            articles_map = await repo.list_clusters_articles_bulk(
+                session,
+                [c1.id, c2.id],
+                include_wire_duplicates=False,
+                include_embeddings=False,
+            )
+            assert set(articles_map.keys()) == {c1.id, c2.id}
+            assert [a.id for a, _ in articles_map[c1.id]] == [art1_early.id, art1_late.id]
+            assert articles_map[c2.id][0][0].id == art2.id
+
+            revs_map = await repo.list_clusters_revisions_bulk(session, [c1.id, c2.id])
+            assert [r.revision_no for r in revs_map[c1.id]] == [1, 2]
+            assert revs_map.get(c2.id, []) == []
+
+            payload_new = {
+                "source_id": source.id,
+                "external_id": "ext-1",
+                "alert_category": "weather_cyclone",
+                "severity": "moderate",
+                "urgency": "expected",
+                "certainty": "likely",
+                "is_high_priority": False,
+                "headline_en": "Initial Alert",
+                "headline_bn": "প্রাথমিক সতর্কতা",
+                "summary_en": "Summary",
+                "summary_bn": "সারাংশ",
+                "source_url": "https://test-alert.example.com/1",
+                "affected_district_ids": [],
+                "primary_district_id": None,
+                "location_precision": "National",
+                "issued_at": now,
+                "expires_at": now + timedelta(hours=6),
+            }
+            created_alert, changed1 = await repo.upsert_alert(session, payload_new, existing=None)
+            assert changed1 is True
+
+            payload_update = {**payload_new, "severity": "severe", "headline_en": "Updated Alert"}
+            updated_alert, changed2 = await repo.upsert_alert(
+                session, payload_update, existing=created_alert
+            )
+            assert changed2 is True
+            assert updated_alert.id == created_alert.id
+            assert updated_alert.severity == "severe"
+            assert updated_alert.headline_en == "Updated Alert"
+
+            noop_alert, changed3 = await repo.upsert_alert(
+                session, payload_update, existing=updated_alert
+            )
+            assert changed3 is False
+            assert noop_alert.id == updated_alert.id
+            await session.rollback()
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(Alert).where(Alert.source_id == source.id))
+            await cleanup.execute(delete(AlertSource).where(AlertSource.id == source.id))
+            await cleanup.execute(
+                delete(ClusterRevision).where(ClusterRevision.id.in_([rev1.id, rev2.id]))
+            )
+            await cleanup.execute(
+                delete(NewsArticle).where(
+                    NewsArticle.id.in_([art1_early.id, art1_late.id, art1_dup.id, art2.id])
+                )
+            )
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1.id, c2.id])))
+            await cleanup.execute(delete(Outlet).where(Outlet.id == outlet.id))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_build_outbox_payload_prefers_refined_wkt_over_stale_precomputed_coords(
+    seeded_db: None,
+) -> None:
+    now = datetime.now(UTC)
+    outlet = _make_outlet("Outbox Outlet")
+    async with AsyncSessionLocal() as session:
+        district = (await session.execute(select(District).limit(1))).scalar_one_or_none()
+        refined_lng, refined_lat = 90.4125, 23.8103
+        cluster = SimpleNamespace(
+            id=uuid4(),
+            event_time=now,
+            published_time=now,
+            location_precision="District-wide",
+            district_id=district.id if district else None,
+            upazila_id=None,
+            geom=f"SRID=4326;POINT({refined_lng} {refined_lat})",
+            corroboration_index=1.0,
+            category="crime",
+            is_travel_alert=False,
+            headline_en="Refined Headline",
+            headline_bn="শিরোনাম",
+            locality_name_en="Gulshan",
+            locality_name_bn=None,
+            resolved_landmark=None,
+            subcategory=None,
+            event_time_confidence="high",
+            event_time_evidence=None,
+            summary_en="Summary",
+            summary_bn="সারাংশ",
+            coverage_breakdown={},
+            fact_attributions=[],
+        )
+        article = SimpleNamespace(
+            id=uuid4(), published_at=now, title="Art", url="https://example.com/a", language="en"
+        )
+        stale_coords = (89.1234, 22.5678)
+
+        assert _extract_coords_from_geom_wkt(cluster.geom) == pytest.approx(
+            (refined_lng, refined_lat)
+        )
+
+        _, payload = await _build_outbox_payload(
+            session,
+            cluster,  # type: ignore[arg-type]
+            [(article, outlet)],
+            precomputed_coords=stale_coords,
+        )
+        assert payload["geometry"]["coordinates"] == pytest.approx([refined_lng, refined_lat])
+
+        # WKBElement (non-str) and geom=None both fall back to precomputed_coords.
+        wkb_geom = from_shape(Point(90.5555, 23.9999), srid=4326)
+        assert _extract_coords_from_geom_wkt(wkb_geom) is None
+        cluster.geom = wkb_geom
+        _, payload_wkb = await _build_outbox_payload(
+            session,
+            cluster,  # type: ignore[arg-type]
+            [(article, outlet)],
+            precomputed_coords=stale_coords,
+        )
+        assert payload_wkb["geometry"]["coordinates"] == pytest.approx(list(stale_coords))
+
+        cluster.geom = None
+        _, payload_none = await _build_outbox_payload(
+            session,
+            cluster,  # type: ignore[arg-type]
+            [(article, outlet)],
+            precomputed_coords=stale_coords,
+        )
+        assert payload_none["geometry"]["coordinates"] == pytest.approx(list(stale_coords))
+
+
+@pytest.mark.asyncio
+async def test_poll_due_alert_sources_fetches_concurrently_and_isolates_failures(
+    seeded_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "")
+    s1 = AlertSource(
+        id=f"test-src-1-{uuid4().hex[:8]}",
+        name_en="Alert Source 1",
+        name_bn="উৎস ১",
+        agency_en="Agency 1",
+        agency_bn="এজেন্সি ১",
+        domain="s1.example.com",
+        source_url="https://s1.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+    )
+    s2 = AlertSource(
+        id=f"test-src-2-{uuid4().hex[:8]}",
+        name_en="Alert Source 2",
+        name_bn="উৎস ২",
+        agency_en="Agency 2",
+        agency_bn="এজেন্সি ২",
+        domain="s2.example.com",
+        source_url="https://s2.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+    )
+    s3_fail = AlertSource(
+        id=f"test-src-3-{uuid4().hex[:8]}",
+        name_en="Alert Source 3 Failing",
+        name_bn="উৎস ৩",
+        agency_en="Agency 3",
+        agency_bn="এজেন্সি ৩",
+        domain="s3.example.com",
+        source_url="https://s3.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+    )
+    src_ids = [s1.id, s2.id, s3_fail.id]
+
+    active_fetches = 0
+    max_concurrent_fetches = 0
+    both_started = asyncio.Event()
+
+    class _FakeAdapter:
+        async def fetch(self, client, source) -> list[RawAlertItem]:
+            nonlocal active_fetches, max_concurrent_fetches
+            if source.id == s3_fail.id:
+                raise RuntimeError("simulated network error")
+            if source.id not in {s1.id, s2.id}:
+                return []
+            active_fetches += 1
+            max_concurrent_fetches = max(max_concurrent_fetches, active_fetches)
+            try:
+                if active_fetches >= 2:
+                    both_started.set()
+                else:
+                    await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                now = datetime.now(UTC)
+                return [
+                    RawAlertItem(
+                        external_id=f"dup-{source.domain}",
+                        title=f"Headline {source.domain} v1",
+                        summary="Body 1",
+                        source_url=f"https://{source.domain}/1",
+                        issued_at=now,
+                        expires_at=now + timedelta(hours=3),
+                    ),
+                    RawAlertItem(
+                        external_id=f"dup-{source.domain}",
+                        title=f"Headline {source.domain} v2",
+                        summary="Body 2",
+                        source_url=f"https://{source.domain}/2",
+                        issued_at=now,
+                        expires_at=now + timedelta(hours=4),
+                    ),
+                ]
+            finally:
+                active_fetches -= 1
+
+    class _DummyAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    orig_list_sources = alert_poller.list_active_alert_sources
+
+    async def _scoped_list_sources(sess):
+        return [s for s in await orig_list_sources(sess) if s.id in set(src_ids)]
+
+    async def _no_expire(_sess, _now):
+        return []
+
+    monkeypatch.setattr(alert_poller, "get_adapter", lambda adapter_type: _FakeAdapter())
+    monkeypatch.setattr(alert_poller, "list_active_alert_sources", _scoped_list_sources)
+    monkeypatch.setattr(alert_poller, "expire_stale_alerts", _no_expire)
+
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all([s1, s2, s3_fail])
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            summary = await alert_poller.poll_due_alert_sources(
+                session,
+                gazetteer=None,
+                force_all=True,
+                client_factory=lambda: _DummyAsyncClient(),
+            )
+            assert max_concurrent_fetches >= 2
+            assert summary["polled_sources"] == 3
+            assert summary["succeeded_sources"] == 2
+            assert summary["failed_sources"] == 1
+            assert summary["upserted_alerts"] == 4
+            assert summary["changed_alerts"] == 4
+            assert summary["expired_alerts"] == 0
+
+            rows = (
+                await session.execute(select(Alert).where(Alert.source_id.in_(src_ids)))
+            ).scalars().all()
+            assert len(rows) == 2
+            assert {r.headline_en for r in rows} == {
+                "Headline s1.example.com v2",
+                "Headline s2.example.com v2",
+            }
+
+            refreshed_sources = {
+                src.id: src
+                for src in (
+                    await session.execute(select(AlertSource).where(AlertSource.id.in_(src_ids)))
+                )
+                .scalars()
+                .all()
+            }
+            assert refreshed_sources[s3_fail.id].consecutive_failures >= 1
+            assert refreshed_sources[s1.id].consecutive_failures == 0
+            assert refreshed_sources[s2.id].consecutive_failures == 0
+            assert all(src.last_polled_at is not None for src in refreshed_sources.values())
+
+            outbox_rows = (
+                await session.execute(
+                    select(RealtimeOutbox)
+                    .where(RealtimeOutbox.seq > max_outbox_seq)
+                    .order_by(RealtimeOutbox.seq.asc())
+                )
+            ).scalars().all()
+            assert len(outbox_rows) == 4
+            assert all(r.event_type == "alert_upserted" for r in outbox_rows)
+            assert {r.payload["headline_en"] for r in outbox_rows} == {
+                "Headline s1.example.com v1",
+                "Headline s1.example.com v2",
+                "Headline s2.example.com v1",
+                "Headline s2.example.com v2",
+            }
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(Alert).where(Alert.source_id.in_(src_ids)))
+            await cleanup.execute(delete(AlertSource).where(AlertSource.id.in_(src_ids)))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_poll_due_alert_sources_bulk_preload_verify_ssl_gating_and_expiry(
+    seeded_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    s_verify_a = AlertSource(
+        id=f"test-v-a-{uuid4().hex[:8]}",
+        name_en="Verify True A",
+        name_bn="উৎস ক",
+        agency_en="Agency A",
+        agency_bn="এজেন্সি ক",
+        domain="va.example.com",
+        source_url="https://va.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+        adapter_config={"verify_ssl": True},
+    )
+    s_verify_b = AlertSource(
+        id=f"test-v-b-{uuid4().hex[:8]}",
+        name_en="Verify True B",
+        name_bn="উৎস খ",
+        agency_en="Agency B",
+        agency_bn="এজেন্সি খ",
+        domain="vb.example.com",
+        source_url="https://vb.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+        adapter_config={"verify_ssl": True},
+    )
+    s_noverify = AlertSource(
+        id=f"test-nv-{uuid4().hex[:8]}",
+        name_en="Verify False C",
+        name_bn="উৎস গ",
+        agency_en="Agency C",
+        agency_bn="এজেন্সি গ",
+        domain="vc.example.com",
+        source_url="https://vc.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+        adapter_config={"verify_ssl": False},
+    )
+    src_ids = [s_verify_a.id, s_verify_b.id, s_noverify.id]
+
+    existing_reuse = Alert(
+        id=uuid4(),
+        source_id=s_verify_a.id,
+        external_id="ext-reuse",
+        alert_category="weather_cyclone",
+        severity="moderate",
+        urgency="expected",
+        certainty="unknown",
+        is_high_priority=True,
+        headline_en="Cyclone warning",
+        headline_bn="ঘূর্ণিঝড় সতর্কতা",
+        summary_en="Coastal warning",
+        summary_bn="উপকূলীয় সতর্কতা",
+        source_url="https://va.example.com/reuse",
+        affected_district_ids=[],
+        primary_district_id=None,
+        location_precision="National",
+        issued_at=now - timedelta(hours=2),
+        expires_at=now + timedelta(hours=6),
+        is_active=True,
+        raw_payload={},
+    )
+    existing_expire = Alert(
+        id=uuid4(),
+        source_id=s_verify_a.id,
+        external_id="ext-expire",
+        alert_category="weather_cyclone",
+        severity="moderate",
+        urgency="expected",
+        certainty="unknown",
+        is_high_priority=True,
+        headline_en="Old active alert",
+        headline_bn="পুরনো সতর্কতা",
+        summary_en="Old active summary",
+        summary_bn="পুরনো সারাংশ",
+        source_url="https://va.example.com/expire",
+        affected_district_ids=[],
+        primary_district_id=None,
+        location_precision="National",
+        issued_at=now - timedelta(hours=4),
+        expires_at=now + timedelta(hours=2),
+        is_active=True,
+        raw_payload={},
+    )
+
+    seen_verify_flags: list[bool] = []
+    client_by_source: dict[str, object] = {}
+
+    class _CountingClient:
+        def __init__(self, verify: bool) -> None:
+            self.verify = verify
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    def _client_factory(*, verify: bool = True) -> _CountingClient:
+        seen_verify_flags.append(verify)
+        return _CountingClient(verify)
+
+    class _Adapter:
+        async def fetch_result(self, client, source) -> AdapterFetchResult:
+            client_by_source[source.id] = client
+            if source.id == s_verify_a.id:
+                return AdapterFetchResult(
+                    items=[
+                        RawAlertItem(
+                            external_id="ext-reuse",
+                            title="Cyclone warning",
+                            summary="Coastal warning",
+                            source_url="https://va.example.com/reuse",
+                            issued_at=existing_reuse.issued_at,
+                            expires_at=existing_reuse.expires_at,
+                        ),
+                        RawAlertItem(
+                            external_id="ext-expire",
+                            title="Old active alert",
+                            summary="Old active summary",
+                            source_url="https://va.example.com/expire",
+                            issued_at=existing_expire.issued_at,
+                            expires_at=now - timedelta(minutes=5),
+                        ),
+                    ],
+                    etag='"va-etag-1"',
+                )
+            if source.id == s_verify_b.id:
+                return AdapterFetchResult(
+                    items=[],
+                    etag='"vb-etag-304"',
+                    last_modified="Wed, 09 Dec 2026 00:00:00 GMT",
+                    not_modified=True,
+                )
+            return AdapterFetchResult(items=[])
+
+    translate_calls: list[list[str]] = []
+
+    async def _fake_translate(_session, payloads, *, source_language: str = "en"):
+        del source_language
+        translate_calls.append([p["external_id"] for p in payloads])
+        return payloads
+
+    orig_list_sources = alert_poller.list_active_alert_sources
+
+    async def _scoped_list_sources(sess):
+        return [s for s in await orig_list_sources(sess) if s.id in set(src_ids)]
+
+    async def _no_expire(_sess, _now):
+        return []
+
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(alert_poller, "get_adapter", lambda _t: _Adapter())
+    monkeypatch.setattr(alert_poller, "maybe_translate_alert_batch", _fake_translate)
+    monkeypatch.setattr(alert_poller, "list_active_alert_sources", _scoped_list_sources)
+    monkeypatch.setattr(alert_poller, "expire_stale_alerts", _no_expire)
+
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all([s_verify_a, s_verify_b, s_noverify])
+            await session.flush()
+            session.add_all([existing_reuse, existing_expire])
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            summary = await alert_poller.poll_due_alert_sources(
+                session,
+                gazetteer=GeoGazetteer.from_json(),
+                force_all=True,
+                client_factory=_client_factory,  # type: ignore[arg-type]
+            )
+            assert set(seen_verify_flags) == {True, False}
+            assert len(seen_verify_flags) == 2
+            assert client_by_source[s_verify_a.id] is client_by_source[s_verify_b.id]
+            assert client_by_source[s_noverify.id] is not client_by_source[s_verify_a.id]
+            assert summary["not_modified_sources"] == 1
+            assert summary["changed_alerts"] == 1
+            assert summary["expired_alerts"] == 1
+            # Existing translated alert was reused without LLM translation.
+            assert translate_calls == []
+
+            db_b = await session.get(AlertSource, s_verify_b.id)
+            assert db_b is not None
+            assert db_b.last_etag == '"vb-etag-304"'
+            assert db_b.last_modified == "Wed, 09 Dec 2026 00:00:00 GMT"
+
+            outbox_rows = (
+                await session.execute(
+                    select(RealtimeOutbox)
+                    .where(RealtimeOutbox.seq > max_outbox_seq)
+                    .order_by(RealtimeOutbox.seq.asc())
+                )
+            ).scalars().all()
+            assert len(outbox_rows) == 1
+            assert outbox_rows[0].event_type == "alert_expired"
+            assert outbox_rows[0].payload["id"] == str(existing_expire.id)
+            await session.rollback()
+
+        # can_bulk_alert_db gating: monkeypatched 2-arg upsert_alert must NOT receive existing=.
+        two_arg_calls: list[str] = []
+
+        async def _two_arg_upsert(_sess, payload: dict[str, object]):
+            two_arg_calls.append(str(payload["external_id"]))
+            return (
+                SimpleNamespace(
+                    id=uuid4(),
+                    source_id=payload["source_id"],
+                    external_id=payload["external_id"],
+                    alert_category=payload["alert_category"],
+                    severity=payload["severity"],
+                    urgency=payload["urgency"],
+                    certainty=payload["certainty"],
+                    is_high_priority=payload["is_high_priority"],
+                    headline_en=payload["headline_en"],
+                    headline_bn=payload["headline_bn"],
+                    summary_en=payload["summary_en"],
+                    summary_bn=payload["summary_bn"],
+                    instruction_en=payload["instruction_en"],
+                    instruction_bn=payload["instruction_bn"],
+                    source_url=payload["source_url"],
+                    primary_district_id=payload["primary_district_id"],
+                    affected_district_ids=payload["affected_district_ids"],
+                    location_precision=payload["location_precision"],
+                    issued_at=payload["issued_at"],
+                    expires_at=payload["expires_at"],
+                    is_active=payload["is_active"],
+                ),
+                False,
+            )
+
+        monkeypatch.setattr(alert_poller, "upsert_alert", _two_arg_upsert)
+        monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "")
+        async with AsyncSessionLocal() as session:
+            prep, ex_map = await alert_poller._prepare_source_items_with_existing(
+                session,
+                s_verify_a,
+                [
+                    RawAlertItem(
+                        external_id="ext-reuse",
+                        title="Cyclone warning",
+                        summary="Coastal warning",
+                        issued_at=now,
+                    )
+                ],
+                GeoGazetteer.from_json(),
+            )
+            assert ex_map is None
+            stats_gated = {"upserted_alerts": 0, "changed_alerts": 0, "expired_alerts": 0}
+            await alert_poller._upsert_prepared_source_items(
+                session,
+                prep,
+                stats=stats_gated,
+                existing_by_ext_id=ex_map,
+            )
+            assert two_arg_calls == ["ext-reuse"]
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(Alert).where(Alert.source_id.in_(src_ids)))
+            await cleanup.execute(delete(AlertSource).where(AlertSource.id.in_(src_ids)))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_worker_standalone_non_news_flush_and_rollback_safety(
+    seeded_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
+    gazetteer = GeoGazetteer.from_json()
+    embedder = SimpleNamespace(encode=lambda texts: [_unit_vec(1024, 1) for _ in texts])
+
+    outlet = _make_outlet("Standalone NonNews Outlet")
+    title_non_news = f"Editorial opinion on budget {uuid4().hex[:8]}"
+    body_non_news = "Columnists debate fiscal priorities and education spending."
+    non_news_art = NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet.id,
+        url=f"https://example.com/{uuid4().hex}",
+        title=title_non_news,
+        title_norm=title_non_news.lower(),
+        body=body_non_news,
+        body_norm=body_non_news.lower(),
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(title_non_news.lower(), body_non_news.lower()),
+        pipeline_status="ingested",
+    )
+
+    art_fail_title = f"Dhaka traffic bridge repair {uuid4().hex[:8]}"
+    art_ok_title = f"Chattogram port cargo update {uuid4().hex[:8]}"
+    body_news = "Officials reported steady progress in district operations today."
+    art_fail = NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet.id,
+        url=f"https://example.com/{uuid4().hex}",
+        title=art_fail_title,
+        title_norm=art_fail_title.lower(),
+        body=body_news,
+        body_norm=body_news.lower(),
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now - timedelta(minutes=5),
+        minhash_sig=compute_minhash_bytes(art_fail_title.lower(), body_news.lower()),
+        pipeline_status="ingested",
+    )
+    art_ok = NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet.id,
+        url=f"https://example.com/{uuid4().hex}",
+        title=art_ok_title,
+        title_norm=art_ok_title.lower(),
+        body=body_news,
+        body_norm=body_news.lower(),
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(art_ok_title.lower(), body_news.lower()),
+        pipeline_status="ingested",
+    )
+
+    created_cluster_ids: list[UUID] = []
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add(outlet)
+            await session.flush()
+            session.add(non_news_art)
+            await session.commit()
+
+        # 1) Standalone non-news article flushes cluster before setting article.cluster_id.
+        async with AsyncSessionLocal() as session:
+            db_art = await session.get(NewsArticle, non_news_art.id)
+            assert db_art is not None
+            await worker._process_single_article(
+                session,
+                db_art,
+                gazetteer,
+                embedder,  # type: ignore[arg-type]
+                precomputed_cls=ClassificationResult(
+                    category="transport",
+                    is_travel_alert=True,
+                    content_type="feature",
+                    confidence=0.9,
+                ),
+                ner=NullLocationNer(),
+                outlet=outlet,
+                allow_llm_summary=False,
+            )
+            await session.commit()
+            assert db_art.pipeline_status == "completed"
+            assert db_art.cluster_id is not None
+            created_cluster_ids.append(db_art.cluster_id)
+            standalone_cl = await session.get(NewsCluster, db_art.cluster_id)
+            assert standalone_cl is not None
+            assert standalone_cl.content_type == "feature"
+
+        # 2) Savepoint failure does NOT leave phantom cluster IDs in ClusterVectorIndex.
+        idx = ClusterVectorIndex()
+        staged_ops: list[tuple[str, object]] = []
+        phantom_art = NewsArticle(
+            id=uuid4(),
+            outlet_id=outlet.id,
+            url=f"https://example.com/{uuid4().hex}",
+            title=f"Sylhet flood preparedness {uuid4().hex[:8]}",
+            title_norm="sylhet flood preparedness",
+            body="Officials inspected flood shelters in Sylhet.",
+            body_norm="officials inspected flood shelters in sylhet.",
+            body_quality="full",
+            rss_categories=[],
+            language="en",
+            published_time=now,
+            minhash_sig=b"\x01" * 16,
+            pipeline_status="ingested",
+        )
+        async with AsyncSessionLocal() as session:
+            session.add(phantom_art)
+            await session.flush()
+            with pytest.raises(RuntimeError, match="boom inside savepoint"):
+                async with session.begin_nested():
+                    await worker._process_single_article(
+                        session,
+                        phantom_art,
+                        gazetteer,
+                        embedder,  # type: ignore[arg-type]
+                        precomputed_vec=_unit_vec(1024, 30),
+                        precomputed_title_vec=_unit_vec(1024, 30),
+                        precomputed_cls=ClassificationResult(
+                            category="weather_disaster",
+                            is_travel_alert=False,
+                            content_type="news",
+                            confidence=0.9,
+                        ),
+                        skip_dup_check=True,
+                        ner=NullLocationNer(),
+                        outlet=outlet,
+                        allow_llm_summary=False,
+                        cluster_index=idx,
+                        staged_cluster_ops=staged_ops,
+                    )
+                    raise RuntimeError("boom inside savepoint")
+            # Savepoint rolled back before worker loop could flush staged_ops into idx.
+            assert len(staged_ops) >= 1
+            phantom_cid = staged_ops[0][1].id  # type: ignore[union-attr]
+            assert len(idx) == 0
+            assert await session.get(NewsCluster, phantom_cid) is None
+            await session.rollback()
+
+        # 3) Chunk commit failure rolls back session, invalidates cluster_index, and
+        # detached outlet_by_id survives rollback for the next article without MissingGreenlet.
+        async with AsyncSessionLocal() as session:
+            session.add_all([art_fail, art_ok])
+            await session.commit()
+
+        async def _no_poll(*_a, **_kw):
+            return []
+
+        async def _no_prune(_sess):
+            return {}
+
+        async def _fake_from_db(_sess):
+            return gazetteer
+
+        orig_commit = AsyncSessionLocal().commit  # unbound class attr below
+        del orig_commit
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        real_session_commit = AsyncSession.commit
+        commit_calls = 0
+
+        async def _fail_first_process_commit(self):
+            nonlocal commit_calls
+            commit_calls += 1
+            # Call 1 is poll_due_outlets commit; call 2 is first chunk commit (art_fail).
+            if commit_calls == 2:
+                raise RuntimeError("simulated chunk commit failure")
+            return await real_session_commit(self)
+
+        monkeypatch.setattr(worker, "poll_due_outlets", _no_poll)
+        monkeypatch.setattr(worker, "prune_stale_storage", _no_prune)
+        monkeypatch.setattr(
+            worker.GeoGazetteer, "from_db", classmethod(lambda _c, s: _fake_from_db(s))
+        )
+        monkeypatch.setattr(worker, "_PROCESS_COMMIT_BATCH_SIZE", 1)
+        monkeypatch.setattr(worker, "_VECTOR_INDEX_MIN_PENDING", 1)
+        monkeypatch.setattr(AsyncSession, "commit", _fail_first_process_commit)
+
+        # Restrict pending query to our two test articles by marking any others irrelevant?
+        # Instead, verify art_fail and art_ok outcomes regardless of seeded pending count.
+        stats = await worker.run_pipeline_once(
+            embedder=embedder,  # type: ignore[arg-type]
+            ner=NullLocationNer(),
+            run_alerts=False,
+        )
+        assert stats["failed"] >= 1
+        assert stats["processed"] >= 1
+
+        async with AsyncSessionLocal() as session:
+            db_fail = await session.get(NewsArticle, art_fail.id)
+            db_ok = await session.get(NewsArticle, art_ok.id)
+            assert db_fail is not None and db_fail.pipeline_status == "failed"
+            assert db_ok is not None and db_ok.pipeline_status == "completed"
+            if db_ok.cluster_id is not None:
+                created_cluster_ids.append(db_ok.cluster_id)
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(NewsArticle).where(
+                    NewsArticle.id.in_([non_news_art.id, art_fail.id, art_ok.id])
+                )
+            )
+            if created_cluster_ids:
+                await cleanup.execute(
+                    delete(ClusterRevision).where(
+                        ClusterRevision.cluster_id.in_(created_cluster_ids)
+                    )
+                )
+                await cleanup.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(created_cluster_ids))
+                )
+            await cleanup.execute(delete(Outlet).where(Outlet.id == outlet.id))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_run_coalesced_llm_summaries_rollback_clears_bulk_caches(
+    seeded_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    outlet_a = _make_outlet("Coalesce A")
+    outlet_b = _make_outlet("Coalesce B")
+    c1 = _make_cluster(now=now, embedding=_unit_vec(1024, 40), headline_en="Cluster One")
+    c2 = _make_cluster(now=now, embedding=_unit_vec(1024, 41), headline_en="Cluster Two")
+    arts = [
+        _make_article(
+            outlet_id=outlet_a.id, cluster_id=c1.id, embedding=_unit_vec(1024, 40), now=now
+        ),
+        _make_article(
+            outlet_id=outlet_b.id, cluster_id=c1.id, embedding=_unit_vec(1024, 40), now=now
+        ),
+        _make_article(
+            outlet_id=outlet_a.id, cluster_id=c2.id, embedding=_unit_vec(1024, 41), now=now
+        ),
+        _make_article(
+            outlet_id=outlet_b.id, cluster_id=c2.id, embedding=_unit_vec(1024, 41), now=now
+        ),
+    ]
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all([outlet_a, outlet_b])
+            await session.flush()
+            session.add_all([c1, c2])
+            await session.flush()
+            session.add_all(arts)
+            await session.commit()
+
+        async def _fake_batch_llm(batch, **_kwargs):
+            res_map = {
+                item.cluster_id: SummarySynthesisResult(
+                    headline_en=f"Synth {item.cluster_id}",
+                    headline_bn="সারাংশ শিরোনাম",
+                    summary_en="Synthesized English summary.",
+                    summary_bn="সমন্বিত বাংলা সারাংশ।",
+                    what_changed_en="Initial report",
+                    what_changed_bn="প্রাথমিক প্রতিবেদন",
+                    fact_attributions=[],
+                    used_llm=True,
+                )
+                for item in batch
+            }
+            return res_map, [], []
+
+        monkeypatch.setattr(worker.settings, "LLM_API_KEY", "test-key")
+        monkeypatch.setattr(
+            type(worker.settings), "effective_summary_concurrency", lambda _self, _p: 1
+        )
+        monkeypatch.setattr(
+            type(worker.settings),
+            "effective_summary_batch_limits",
+            lambda _self, _s: (2, 10),
+        )
+        monkeypatch.setattr(
+            worker, "get_today_llm_spend_usd", lambda _sess: asyncio.sleep(0, result=0.0)
+        )
+        monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+        monkeypatch.setattr(
+            worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None
+        )
+
+        dirty = {
+            c1.id: {"trigger_article_ids": [arts[0].id], "language": "en"},
+            c2.id: {"trigger_article_ids": [arts[2].id], "language": "en"},
+        }
+        async with AsyncSessionLocal() as session:
+            orig_commit = session.commit
+            commits = 0
+
+            async def _fail_first_batch_commit():
+                nonlocal commits
+                commits += 1
+                if commits == 1:
+                    raise RuntimeError("simulated summary batch commit failure")
+                await orig_commit()
+
+            monkeypatch.setattr(session, "commit", _fail_first_batch_commit)
+            summarized = await worker._run_coalesced_llm_summaries(
+                session,
+                dirty,
+                {},
+                GeoGazetteer.from_json(),
+            )
+            assert summarized == 1
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(ClusterRevision).where(ClusterRevision.cluster_id.in_([c1.id, c2.id]))
+            )
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([a.id for a in arts]))
+            )
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1.id, c2.id])))
+            await cleanup.execute(
+                delete(Outlet).where(Outlet.id.in_([outlet_a.id, outlet_b.id]))
+            )
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_shared_gazetteer_and_empty_db_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def execute(self, _stmt):
+            return SimpleNamespace(all=lambda: [])
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    async def _no_poll(*_a, **_kw):
+        return []
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    async def _no_prune(_sess):
+        return {}
+
+    async def _zero_spend(_sess):
+        return 0.0
+
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "poll_due_outlets", _no_poll)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _no_hydrate)
+    monkeypatch.setattr(worker, "reset_pair_verifier_tick_counters", lambda: None)
+    monkeypatch.setattr(worker, "prune_stale_storage", _no_prune)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _zero_spend)
+
+    # 1) Empty DB (districts == {}): alert pass receives gazetteer=None -> JSON fallback.
+    empty_gaz = GeoGazetteer([], [], [], [], [], [])
+    seen_alert_gaz: list[object] = []
+
+    async def _fake_run_alert_pipeline_once(*, force_all: bool = False, gazetteer=None):
+        del force_all
+        seen_alert_gaz.append(gazetteer)
+        return dict(worker._EMPTY_ALERT_STATS)
+
+    monkeypatch.setattr(worker, "run_alert_pipeline_once", _fake_run_alert_pipeline_once)
+    monkeypatch.setattr(
+        worker.GeoGazetteer,
+        "from_db",
+        classmethod(lambda _cls, _s: asyncio.sleep(0, result=empty_gaz)),
+    )
+    await worker.run_pipeline_once(
+        run_alerts=True,
+        alerts_only=False,
+        embedder=SimpleNamespace(),  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert seen_alert_gaz == [None]
+
+    # 2) Populated DB: GeoGazetteer.from_db is loaded once and shared with alert & news passes.
+    populated_gaz = GeoGazetteer(
+        [],
+        [
+            DistrictEntry(
+                id="BD3026",
+                division_id="BD30",
+                name_en="Dhaka",
+                name_bn="ঢাকা",
+                name_bn_norm="ঢাকা",
+                dc_coordinates=(90.4125, 23.8103),
+            )
+        ],
+        [],
+        [],
+        [],
+        [],
+    )
+    from_db_calls = 0
+
+    async def _counted_from_db(_cls, _s):
+        nonlocal from_db_calls
+        from_db_calls += 1
+        return populated_gaz
+
+    seen_alert_gaz.clear()
+    monkeypatch.setattr(worker.GeoGazetteer, "from_db", classmethod(_counted_from_db))
+    await worker.run_pipeline_once(
+        run_alerts=True,
+        alerts_only=False,
+        embedder=SimpleNamespace(),  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert from_db_calls == 1
+    assert seen_alert_gaz == [populated_gaz]

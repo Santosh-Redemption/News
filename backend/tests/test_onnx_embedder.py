@@ -211,7 +211,7 @@ def test_onnx_int8_backend_batches_and_preserves_order(
     vecs = embedder.encode(texts)
 
     assert embedder.active_backend == "onnx_int8"
-    assert recorded_batches == [16, 4]
+    assert recorded_batches == [8, 8, 4]
     assert len(vecs) == 20
     for idx, vec in enumerate(vecs):
         arr = np.asarray(vec, dtype=np.float32)
@@ -219,6 +219,54 @@ def test_onnx_int8_backend_batches_and_preserves_order(
         assert np.isclose(np.linalg.norm(arr), 1.0, atol=1e-5)
         assert np.isclose(arr[idx], 0.6, atol=1e-5)
         assert np.isclose(arr[idx + 1], 0.8, atol=1e-5)
+
+
+def test_onnx_int8_sets_graph_optimization_level_when_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_ensure_model sets ORT_ENABLE_ALL on SessionOptions when GraphOptimizationLevel exists."""
+    (tmp_path / ONNX_INT8_MODEL_FILENAME).write_bytes(b"fake-int8-onnx")
+    captured_sess_options: list[Any] = []
+
+    class _FakeTokenizer:
+        @classmethod
+        def from_pretrained(cls, path: str, *, local_files_only: bool = False) -> _FakeTokenizer:
+            assert path == str(tmp_path)
+            assert local_files_only is True
+            return cls()
+
+    class _FakeOrtSession:
+        def __init__(
+            self,
+            model_path: str,
+            *,
+            sess_options: Any = None,
+            providers: list[str] | None = None,
+        ) -> None:
+            _ = (model_path, providers)
+            captured_sess_options.append(sess_options)
+
+    fake_ort = SimpleNamespace(
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL="ORT_ENABLE_ALL_TOKEN"),
+        SessionOptions=lambda: SimpleNamespace(),
+        InferenceSession=_FakeOrtSession,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(AutoTokenizer=_FakeTokenizer),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    embedder = BgeM3Embedder(backend="onnx_int8", onnx_dir=tmp_path)
+    embedder._ensure_model()
+
+    assert len(captured_sess_options) == 1
+    assert (
+        captured_sess_options[0].graph_optimization_level
+        == fake_ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    )
 
 
 _LIVE_ONNX_MODEL = settings.EMBEDDER_ONNX_DIR.expanduser() / ONNX_INT8_MODEL_FILENAME

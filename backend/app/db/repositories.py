@@ -1,5 +1,6 @@
 """Core database repository helpers for geo lookups, outlets, clusters, and ledger."""
 
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -7,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.db.models import (
     Alert,
@@ -26,6 +28,8 @@ from app.db.models import (
     UnionArea,
     Upazila,
 )
+
+_UNSET = object()
 
 
 async def list_divisions(session: AsyncSession) -> list[Division]:
@@ -189,37 +193,44 @@ async def get_alert_by_id(
 
 
 async def upsert_alert(
-    session: AsyncSession, payload: dict[str, Any]
+    session: AsyncSession,
+    payload: dict[str, Any],
+    *,
+    existing: Alert | None | object = _UNSET,
 ) -> tuple[Alert, bool]:
     """Insert or idempotently update an alert keyed on (source_id, external_id)."""
-    source_id = payload["source_id"]
-    external_id = payload["external_id"]
-    result = await session.execute(
-        select(Alert).where(
-            Alert.source_id == source_id,
-            Alert.external_id == external_id,
+    if existing is _UNSET:
+        source_id = payload["source_id"]
+        external_id = payload["external_id"]
+        result = await session.execute(
+            select(Alert).where(
+                Alert.source_id == source_id,
+                Alert.external_id == external_id,
+            )
         )
-    )
-    existing = result.scalar_one_or_none()
-    if existing is None:
+        resolved_existing = result.scalar_one_or_none()
+    else:
+        resolved_existing = existing  # type: ignore[assignment]
+
+    if resolved_existing is None:
         alert = Alert(**payload)
         session.add(alert)
         await session.flush()
         return (alert, True)
 
     changed = any(
-        field in payload and _alert_field_changed(getattr(existing, field), payload[field])
+        field in payload and _alert_field_changed(getattr(resolved_existing, field), payload[field])
         for field in _ALERT_CHANGE_FIELDS
     )
     if not changed:
-        return (existing, False)
+        return (resolved_existing, False)
 
     for key, value in payload.items():
         if key not in ("id", "source_id", "external_id", "created_at"):
-            setattr(existing, key, value)
-    existing.updated_at = datetime.now(UTC)
+            setattr(resolved_existing, key, value)
+    resolved_existing.updated_at = datetime.now(UTC)
     await session.flush()
-    return (existing, True)
+    return (resolved_existing, True)
 
 
 async def expire_stale_alerts(
@@ -254,7 +265,11 @@ async def get_cluster_by_id(
 
 
 async def list_cluster_articles(
-    session: AsyncSession, cluster_id: UUID, *, include_wire_duplicates: bool = True
+    session: AsyncSession,
+    cluster_id: UUID,
+    *,
+    include_wire_duplicates: bool = True,
+    include_embeddings: bool = True,
 ) -> list[tuple[NewsArticle, Outlet]]:
     """Fetch articles belonging to a cluster joined with outlet metadata."""
     stmt = (
@@ -262,11 +277,55 @@ async def list_cluster_articles(
         .join(Outlet, NewsArticle.outlet_id == Outlet.id)
         .where(NewsArticle.cluster_id == cluster_id)
     )
+    if not include_embeddings:
+        stmt = stmt.options(
+            defer(NewsArticle.dense_embedding),
+            defer(NewsArticle.title_embedding),
+            defer(NewsArticle.raw_html_zstd),
+        )
     if not include_wire_duplicates:
         stmt = stmt.where(NewsArticle.is_wire_duplicate.is_(False))
     stmt = stmt.order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
     result = await session.execute(stmt)
     return list(result.all())
+
+
+async def list_clusters_articles_bulk(
+    session: AsyncSession,
+    cluster_ids: Sequence[UUID],
+    *,
+    include_wire_duplicates: bool = True,
+    include_embeddings: bool = False,
+    chunk_size: int = 500,
+) -> dict[UUID, list[tuple[NewsArticle, Outlet]]]:
+    """Fetch articles joined with outlets for many clusters in chunked IN queries."""
+    unique_ids = list(dict.fromkeys(cluster_ids))
+    grouped: dict[UUID, list[tuple[NewsArticle, Outlet]]] = {cid: [] for cid in unique_ids}
+    if not unique_ids:
+        return grouped
+
+    step = max(1, int(chunk_size))
+    for start in range(0, len(unique_ids), step):
+        chunk = unique_ids[start : start + step]
+        stmt = (
+            select(NewsArticle, Outlet)
+            .join(Outlet, NewsArticle.outlet_id == Outlet.id)
+            .where(NewsArticle.cluster_id.in_(chunk))
+        )
+        if not include_embeddings:
+            stmt = stmt.options(
+                defer(NewsArticle.dense_embedding),
+                defer(NewsArticle.title_embedding),
+                defer(NewsArticle.raw_html_zstd),
+            )
+        if not include_wire_duplicates:
+            stmt = stmt.where(NewsArticle.is_wire_duplicate.is_(False))
+        stmt = stmt.order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
+        rows = (await session.execute(stmt)).all()
+        for art, outlet in rows:
+            if art.cluster_id is not None and art.cluster_id in grouped:
+                grouped[art.cluster_id].append((art, outlet))
+    return grouped
 
 
 async def list_cluster_revisions(
@@ -279,6 +338,35 @@ async def list_cluster_revisions(
         .order_by(ClusterRevision.revision_no.asc())
     )
     return list(result.scalars().all())
+
+
+async def list_clusters_revisions_bulk(
+    session: AsyncSession,
+    cluster_ids: Sequence[UUID],
+    *,
+    chunk_size: int = 500,
+) -> dict[UUID, list[ClusterRevision]]:
+    """Fetch revisions for many clusters in chunked IN queries."""
+    unique_ids = list(dict.fromkeys(cluster_ids))
+    grouped: dict[UUID, list[ClusterRevision]] = {cid: [] for cid in unique_ids}
+    if not unique_ids:
+        return grouped
+
+    step = max(1, int(chunk_size))
+    for start in range(0, len(unique_ids), step):
+        chunk = unique_ids[start : start + step]
+        result = await session.execute(
+            select(ClusterRevision)
+            .where(ClusterRevision.cluster_id.in_(chunk))
+            .order_by(
+                ClusterRevision.cluster_id.asc(),
+                ClusterRevision.revision_no.asc(),
+            )
+        )
+        for rev in result.scalars().all():
+            if rev.cluster_id in grouped:
+                grouped[rev.cluster_id].append(rev)
+    return grouped
 
 
 async def insert_outbox_event(
