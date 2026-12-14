@@ -615,7 +615,7 @@ async def synthesize_event_dossier_batch_llm(
     messages = [
         {
             "role": "system",
-            "content": "You are a precise bilingual Bangladeshi crisis & news intelligence editor.",
+            "content": "You are a precise bilingual Bangladeshi crisis & news Intelligence editor.",
         },
         {"role": "user", "content": prompt},
     ]
@@ -815,7 +815,7 @@ async def synthesize_event_dossier_llm(
     messages = [
         {
             "role": "system",
-            "content": "You are a precise bilingual Bangladeshi crisis & news intelligence editor.",
+            "content": "You are a precise bilingual Bangladeshi crisis & news Intelligence editor.",
         },
         {"role": "user", "content": prompt},
     ]

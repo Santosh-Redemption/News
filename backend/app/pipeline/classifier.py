@@ -696,7 +696,7 @@ _RAW_SUBCATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "smartphone",
         "software",
         "cybersecurity",
-        "artificial intelligence",
+        "artificial Intelligence",
         "startup",
         "semiconductor",
     ),

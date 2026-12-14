@@ -1030,7 +1030,7 @@ async def synthesize_cluster_batch_llm(
     messages = [
         {
             "role": "system",
-            "content": "You are a precise bilingual Bangladeshi news intelligence editor.",
+            "content": "You are a precise bilingual Bangladeshi news Intelligence editor.",
         },
         {"role": "user", "content": prompt},
     ]
@@ -1269,7 +1269,7 @@ async def _call_llm_summarizer(
             "role": "system",
             "content": (
                 "You are a precise bilingual Bangladeshi news "
-                "intelligence editor."
+                "Intelligence editor."
             ),
         },
         {"role": "user", "content": prompt},

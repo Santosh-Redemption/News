@@ -1,4 +1,4 @@
-"""Background ingestion and news intelligence worker (--once or APScheduler daemon)."""
+"""Background ingestion and news Intelligence worker (--once or APScheduler daemon)."""
 
 from __future__ import annotations
 

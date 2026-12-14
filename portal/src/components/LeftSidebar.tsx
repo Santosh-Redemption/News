@@ -137,7 +137,7 @@ export function LeftSidebar({
               APARAJEYO
             </Link>
             <span className="mt-0.5 block text-[11px] font-medium text-[var(--rail-ink-secondary)] truncate">
-              {dict.intelligence}
+              {dict.Intelligence}
             </span>
           </div>
 
@@ -151,8 +151,8 @@ export function LeftSidebar({
                 href={switchHrefBn}
                 onClick={onCloseMobile}
                 className={`rounded-[var(--radius-xs)] px-2 py-0.5 transition-colors ${locale === "bn"
-                    ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
-                    : "text-[var(--rail-ink-secondary)] hover:text-white"
+                  ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
+                  : "text-[var(--rail-ink-secondary)] hover:text-white"
                   }`}
               >
                 BN
@@ -161,8 +161,8 @@ export function LeftSidebar({
                 href={switchHrefEn}
                 onClick={onCloseMobile}
                 className={`rounded-[var(--radius-xs)] px-2 py-0.5 transition-colors ${locale === "en"
-                    ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
-                    : "text-[var(--rail-ink-secondary)] hover:text-white"
+                  ? "bg-[var(--bg-canvas)] text-[var(--brand-forest)]"
+                  : "text-[var(--rail-ink-secondary)] hover:text-white"
                   }`}
               >
                 EN
@@ -293,8 +293,8 @@ export function LeftSidebar({
                       onClick={onCloseMobile}
                       aria-current={active ? "page" : undefined}
                       className={`flex items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[13px] transition-colors ${active
-                          ? "bg-[var(--bg-rail-elevated)] text-[var(--rail-ink-primary)] font-semibold ring-1 ring-inset ring-[var(--rail-ink-secondary)]/30"
-                          : "text-[var(--rail-ink-secondary)] hover:bg-[var(--bg-rail-hover)] hover:text-[var(--rail-ink-primary)]"
+                        ? "bg-[var(--bg-rail-elevated)] text-[var(--rail-ink-primary)] font-semibold ring-1 ring-inset ring-[var(--rail-ink-secondary)]/30"
+                        : "text-[var(--rail-ink-secondary)] hover:bg-[var(--bg-rail-hover)] hover:text-[var(--rail-ink-primary)]"
                         }`}
                     >
                       <Hash className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />

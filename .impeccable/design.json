@@ -8,31 +8,76 @@
         "role": "primary",
         "displayName": "Bengal Forest Ink",
         "canonical": "#0e2b23",
-        "tonalRamp": ["#061410", "#0e2b23", "#145340", "#1f6e56", "#3b8f75", "#76b8a2", "#b7cec6", "#e6f0ec"]
+        "tonalRamp": [
+          "#061410",
+          "#0e2b23",
+          "#145340",
+          "#1f6e56",
+          "#3b8f75",
+          "#76b8a2",
+          "#b7cec6",
+          "#e6f0ec"
+        ]
       },
       "newsprint-canvas": {
         "role": "neutral",
         "displayName": "Warm Newsprint Canvas",
         "canonical": "#f5f2eb",
-        "tonalRamp": ["#141816", "#3b4440", "#5c655f", "#8e897c", "#b8b1a1", "#d6cfc0", "#ede8dc", "#fcfbf8"]
+        "tonalRamp": [
+          "#141816",
+          "#3b4440",
+          "#5c655f",
+          "#8e897c",
+          "#b8b1a1",
+          "#d6cfc0",
+          "#ede8dc",
+          "#fcfbf8"
+        ]
       },
       "tier-1": {
         "role": "secondary",
         "displayName": "Tier 1 Record Cobalt",
         "canonical": "#165b9e",
-        "tonalRamp": ["#092746", "#0f4377", "#165b9e", "#2b74bc", "#5496d6", "#8ab9e6", "#c4ddf5", "#e8f1fa"]
+        "tonalRamp": [
+          "#092746",
+          "#0f4377",
+          "#165b9e",
+          "#2b74bc",
+          "#5496d6",
+          "#8ab9e6",
+          "#c4ddf5",
+          "#e8f1fa"
+        ]
       },
       "tier-3": {
         "role": "tertiary",
         "displayName": "Press Vermilion",
         "canonical": "#b93224",
-        "tonalRamp": ["#4c100a", "#8e2116", "#b93224", "#d2493b", "#e17064", "#eda097", "#f7cdc8", "#fcece9"]
+        "tonalRamp": [
+          "#4c100a",
+          "#8e2116",
+          "#b93224",
+          "#d2493b",
+          "#e17064",
+          "#eda097",
+          "#f7cdc8",
+          "#fcece9"
+        ]
       },
       "status-verified": {
         "role": "secondary",
         "displayName": "Original Reporting Emerald",
         "canonical": "#0e6648",
-        "tonalRamp": ["#052b1e", "#0a4d36", "#0e6648", "#1a8460", "#40a583", "#7bc4ab", "#b8e1d3", "#e6f4ee"]
+        "tonalRamp": [
+          "#052b1e",
+          "#0a4d36",
+          "#0e6648",
+          "#1a8460",
+          "#40a583",
+          "#7bc4ab",
+          "#b8e1d3",
+          "#e6f4ee"
+        ]
       }
     },
     "typographyMeta": {
@@ -72,10 +117,22 @@
       }
     ],
     "breakpoints": [
-      { "name": "sm", "value": "640px" },
-      { "name": "md", "value": "768px" },
-      { "name": "lg", "value": "1024px" },
-      { "name": "xl", "value": "1280px" }
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      },
+      {
+        "name": "xl",
+        "value": "1280px"
+      }
     ]
   },
   "components": [
@@ -136,7 +193,7 @@
   ],
   "narrative": {
     "northStar": "Dhaka Press Dossier & Archival Broadsheet",
-    "overview": "Aparajeyo frames bilingual (Bangla / English) Bangladesh news intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, source-tier ratios, and verbatim provenance carry the visual weight.\n\nEvery surface separates the authoritative frame (forest-ink rail, sticky BST edition bar, double-rule section openers, inked stamps) from the calm reading column (65–68ch prose measure, generous line height, clear hairline dividers). Readers can scan 30+ clustered incidents quickly on the homepage broadsheet, then step into a forensic Event Traceback workspace where clicking any [Outlet] citation isolates its verbatim source quote and revision trail.",
+    "overview": "Aparajeyo frames bilingual (Bangla / English) Bangladesh news Intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, source-tier ratios, and verbatim provenance carry the visual weight.\n\nEvery surface separates the authoritative frame (forest-ink rail, sticky BST edition bar, double-rule section openers, inked stamps) from the calm reading column (65–68ch prose measure, generous line height, clear hairline dividers). Readers can scan 30+ clustered incidents quickly on the homepage broadsheet, then step into a forensic Event Traceback workspace where clicking any [Outlet] citation isolates its verbatim source quote and revision trail.",
     "keyCharacteristics": [
       "Deep Bengal forest-ink persistent rail (244px) paired with warm stone newsprint ground and crisp archival paper surfaces.",
       "Bilingual typographic pairing matching Tiro Bangla + Bitter editorial serifs with Anek Bangla + Public Sans UI/reading sans and JetBrains Mono BST datelines.",

@@ -211,7 +211,7 @@ Add async tests (using fixture `client: httpx.AsyncClient` and creating/cleaning
    - `category=transport,weather_disaster` returns clusters in either category and rejects invalid CSV token (`category=transport,bogus` → `400 INVALID_PARAMETER`).
    - `from=2026-11-20&to=2026-11-26` returns clusters within inclusive BST range; inverted range (`from=2026-11-27&to=2026-11-26`) returns `400 INVALID_PARAMETER`; bad date format returns `400 INVALID_DATE`.
    - Map National Banner backwards compatibility: `GET /api/v1/news/clusters?precision=National` (no date/from/to/all_dates) still filters to `today_bst()` and `content_type="news"`; `precision=National&all_dates=true` returns National clusters from older dates too.
-2. `test_clusters_intelligence_facets_and_mentioned_districts`:
+2. `test_clusters_Intelligence_facets_and_mentioned_districts`:
    - `include_mentioned_districts=true&district_id=BD6091` matches a cluster whose `district_id` is `BD3026` but `mentioned_district_ids=["BD6091"]`, while `include_mentioned_districts=false` excludes it.
    - `exclude_national=true` excludes `location_precision="National"` server-side with accurate `total_count`.
    - `language=bilingual` matches clusters where `cluster_languages` contains both `"bn"` and `"en"`; `language=bn` / `language=en` match clusters containing that code.

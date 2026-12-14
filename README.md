@@ -2,7 +2,7 @@
 
 # Aparajeyo News Intelligence Engine & Portal
 
-**Bilingual (`Bangla / English`) Bangladesh news intelligence backend, cross-lingual event-clustering pipeline, Contract v2.5 Map, Search & Developing Events API, and `Next.js 16` editorial portal.**
+**Bilingual (`Bangla / English`) Bangladesh news Intelligence backend, cross-lingual event-clustering pipeline, Contract v2.5 Map, Search & Developing Events API, and `Next.js 16` editorial portal.**
 
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Contract_v2.5-009688?style=flat-square&logo=fastapi&logoColor=white)
@@ -15,7 +15,7 @@
   <a href="#features">Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#intelligence-pipeline">Pipeline</a> ·
+  <a href="#Intelligence-pipeline">Pipeline</a> ·
   <a href="#api-reference">API Reference</a> ·
   <a href="#news--official-alert-sources">Sources</a> ·
   <a href="#testing--evaluation">Testing</a> ·

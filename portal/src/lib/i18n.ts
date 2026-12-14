@@ -263,7 +263,7 @@ export interface Dictionary {
   navLocal: string;
   navTravelAlerts: string;
   trendingTopics: string;
-  intelligence: string;
+  Intelligence: string;
   dailyBriefing: string;
   topNewsStories: string;
   blindspotTitle: string;
@@ -590,7 +590,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     navLocal: "স্থানীয়",
     navTravelAlerts: "যাতায়াত সতর্কতা",
     trendingTopics: "ট্রেন্ডিং বিষয়",
-    intelligence: "intelligence",
+    Intelligence: "Intelligence",
     dailyBriefing: "দৈনিক ব্রিফিং",
     topNewsStories: "শীর্ষ সংবাদ",
     blindspotTitle: "স্থানীয় ব্লাইন্ডস্পট",
@@ -898,7 +898,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     navLocal: "Local",
     navTravelAlerts: "Travel Alerts",
     trendingTopics: "Trending Topics",
-    intelligence: "Intelligence",
+    Intelligence: "Intelligence",
     dailyBriefing: "Daily Briefing",
     topNewsStories: "Top News Stories",
     blindspotTitle: "Local-Only Blindspot",

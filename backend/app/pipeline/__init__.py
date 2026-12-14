@@ -1,1 +1,1 @@
-"""News ingestion, normalization, clustering, and intelligence pipeline."""
+"""News ingestion, normalization, clustering, and Intelligence pipeline."""

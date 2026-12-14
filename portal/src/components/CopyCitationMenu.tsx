@@ -59,8 +59,8 @@ export function CopyCitationMenu({ cluster, locale }: CopyCitationMenuProps) {
     const sourceCount =
       cluster.sources.length ||
       cluster.coverage_breakdown.international_count +
-        cluster.coverage_breakdown.national_count +
-        cluster.coverage_breakdown.local_count;
+      cluster.coverage_breakdown.national_count +
+      cluster.coverage_breakdown.local_count;
     const canonicalUrl =
       typeof window !== "undefined" ? window.location.href : cluster.portal_url;
 
@@ -71,11 +71,11 @@ export function CopyCitationMenu({ cluster, locale }: CopyCitationMenuProps) {
     const apaDate = Number.isNaN(parsedDate.getTime())
       ? "n.d."
       : new Intl.DateTimeFormat("en-US", {
-          timeZone: "Asia/Dhaka",
-          year: "numeric",
-          month: "long",
-          day: "numeric",
-        }).format(parsedDate);
+        timeZone: "Asia/Dhaka",
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+      }).format(parsedDate);
 
     if (format === "markdown") {
       return `[${headline}](${canonicalUrl}) — Aparajeyo News Intelligence (Corroboration: ${cluster.corroboration_index.toFixed(1)}/100, ${sourceCount} sources, ${eventTimeStr})`;

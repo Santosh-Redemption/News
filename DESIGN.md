@@ -1,6 +1,6 @@
 ---
 name: Aparajeyo News Intelligence Portal
-description: Bilingual Bangladesh news intelligence portal designed as an archival broadsheet and press dossier with deep Bengal forest-ink navigation and warm newsprint reading columns.
+description: Bilingual Bangladesh news Intelligence portal designed as an archival broadsheet and press dossier with deep Bengal forest-ink navigation and warm newsprint reading columns.
 colors:
   brand-forest: "#0e2b23"
   brand-forest-accent: "#145340"
