@@ -73,7 +73,7 @@ logs/
 .qoder/
 .rovodev/
 .vibe/
-
+.superpowers/
 # Impeccable local & runtime artifacts (keep PRODUCT.md, DESIGN.md, surfaces/, design.json)
 .impeccable/config.local.json
 .impeccable/questions/

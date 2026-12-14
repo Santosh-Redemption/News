@@ -1,0 +1,30 @@
+﻿id,name_en,name_bn,scope,division_id,division_name_en,district_id,district_name_en,domain,feed_url,feed_type,tier,language,poll_interval_minutes,rate_limit_rpm,is_active,has_section_map
+bbc-bangla,BBC Bangla,বিবিসি বাংলা,national,,,,,www.bbc.com,https://feeds.bbci.co.uk/bengali/rss.xml,rss,1,bn,15,10,True,True
+bonik-barta,Bonik Barta,বণিক বার্তা,national,,,,,bonikbarta.com,https://bonikbarta.com/sitemap.xml,sitemap,1,bn,20,8,True,False
+daily-ittefaq,Daily Ittefaq,দৈনিক ইত্তেফাক,national,,,,,www.ittefaq.com.bd,https://www.ittefaq.com.bd/feed/,rss,1,bn,15,10,True,False
+dhaka-tribune,Dhaka Tribune,ঢাকা ট্রিবিউন,national,,,,,www.dhakatribune.com,https://www.dhakatribune.com/sitemap.xml,sitemap,1,en,15,10,True,True
+dw-bengali,DW Bengali,ডয়চে ভেলে বাংলা,national,,,,,www.dw.com,https://rss.dw.com/xml/rss-ben-all,rss,1,bn,20,8,True,False
+jugantor,Jugantor,যুগান্তর,national,,,,,www.jugantor.com,https://www.jugantor.com/news_sitemap.xml,sitemap,1,bn,15,10,True,False
+kaler-kantho,Kaler Kantho,কালের কণ্ঠ,national,,,,,www.kalerkantho.com,https://news.google.com/rss/search?q=site:kalerkantho.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,1,bn,15,10,True,False
+prothom-alo,Prothom Alo,প্রথম আলো,national,,,,,www.prothomalo.com,https://www.prothomalo.com/stories.rss,rss,1,bn,10,10,True,True
+samakal,Samakal,সমকাল,national,,,,,samakal.com,https://samakal.com/rss,rss,1,bn,15,10,True,True
+tbs,TBS,টিবিএস,national,,,,,www.tbsnews.net,https://www.tbsnews.net/bangladesh/rss.xml,rss,1,en,10,10,True,True
+the-daily-star,The Daily Star,দ্য ডেইলি স্টার,national,,,,,www.thedailystar.net,https://www.thedailystar.net/googlenews.xml,sitemap,1,en,10,10,True,True
+the-financial-express,The Financial Express,দ্য ফিন্যান্সিয়াল এক্সপ্রেস,national,,,,,thefinancialexpress.com.bd,https://thefinancialexpress.com.bd/sitemap.xml,sitemap,1,en,15,10,True,False
+bangla-tribune,Bangla Tribune,বাংলা ট্রিবিউন,national,,,,,www.banglatribune.com,https://www.banglatribune.com/feed/,rss,2,bn,15,10,True,True
+daily-amader-shomoy,Daily Amader Shomoy,দৈনিক আমাদের সময়,national,,,,,dainikamadershomoy.com,https://news.google.com/rss/search?q=site:dainikamadershomoy.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,2,bn,15,10,True,False
+daily-amar-desh,Daily Amar Desh,দৈনিক আমার দেশ,national,,,,,www.dailyamardesh.com,https://www.dailyamardesh.com/feed,rss,2,bn,15,10,True,False
+daily-inqilab,Daily Inqilab,দৈনিক ইনকিলাব,national,,,,,dailyinqilab.com,https://dailyinqilab.com/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-janakantha,Daily Janakantha,দৈনিক জনকণ্ঠ,national,,,,,www.dailyjanakantha.com,https://www.dailyjanakantha.com/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-share-biz,Daily Share Biz,শেয়ার বিজ,national,,,,,www.sharebiz.net,https://www.sharebiz.net/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-sun,Daily Sun,ডেইলি সান,national,,,,,www.daily-sun.com,https://news.google.com/rss/search?q=site:daily-sun.com+when:3d&hl=en-US&gl=BD&ceid=BD:en,gnews_rss,2,en,20,10,True,False
+desh-rupantor,Desh Rupantor,দেশ রূপান্তর,national,,,,,www.deshrupantor.com,https://www.deshrupantor.com/feed/,rss,2,bn,20,10,True,False
+dhaka-post,Dhaka Post,ঢাকা পোস্ট,national,,,,,www.dhakapost.com,https://www.dhakapost.com/rss/rss.xml,rss,2,bn,15,10,True,True
+naya-diganta,Naya Diganta,নয়া দিগন্ত,national,,,,,dailynayadiganta.com,https://dailynayadiganta.com/sitemap.xml,sitemap,2,bn,20,10,True,False
+protidiner-bangladesh,Protidiner Bangladesh,প্রতিদিনের বাংলাদেশ,national,,,,,protidinerbangladesh.com,https://protidinerbangladesh.com/news_sitemap.xml,sitemap,2,bn,15,10,True,False
+the-daily-observer,The Daily Observer,The Daily Observer,national,,,,,observerbd.com,https://observerbd.com/rss,rss,2,en,15,10,True,False
+bangladesh-post,Bangladesh Post,Bangladesh Post,national,,,,,bangladeshpost.net,https://news.google.com/rss/search?q=site:bangladeshpost.net+when:3d&hl=en-US&gl=BD&ceid=BD:en,gnews_rss,3,en,20,8,True,False
+daily-bhorer-kagoj,Daily Bhorer Kagoj,ভোরের কাগজ,national,,,,,www.bhorerkagoj.net,https://www.bhorerkagoj.net/news_sitemap.xml,sitemap,3,bn,20,8,True,False
+daily-manobkantha,Daily Manobkantha,দৈনিক মানবকণ্ঠ,national,,,,,manobkantha.com.bd,https://manobkantha.com.bd/sitemap.xml,sitemap,3,bn,20,8,True,FaFalse
+manabzamin,ManabZamin,মানবজমিন,national,,,,,mzamin.com,https://www.mzamin.com/sitemap.php,sitemap,3,bn,20,8,True,False
+the-bangladesh-today,The Bangladesh Today,The Bangladesh Today,national,,,,,thebangladeshtoday.com,https://thebangladeshtoday.com/feed,rss,3,en,20,8,True,False

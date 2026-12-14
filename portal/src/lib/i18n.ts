@@ -590,7 +590,7 @@ const DICTIONARIES: Record<LanguageCode, Dictionary> = {
     navLocal: "স্থানীয়",
     navTravelAlerts: "যাতায়াত সতর্কতা",
     trendingTopics: "ট্রেন্ডিং বিষয়",
-    intelligence: "বিডি সংস্করণ",
+    intelligence: "intelligence",
     dailyBriefing: "দৈনিক ব্রিফিং",
     topNewsStories: "শীর্ষ সংবাদ",
     blindspotTitle: "স্থানীয় ব্লাইন্ডস্পট",

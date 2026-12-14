@@ -1,0 +1,136 @@
+﻿id,name_en,name_bn,scope,division_id,division_name_en,district_id,district_name_en,domain,feed_url,feed_type,tier,language,poll_interval_minutes,rate_limit_rpm,is_active,has_section_map
+bbc-bangla,BBC Bangla,বিবিসি বাংলা,national,,,,,www.bbc.com,https://feeds.bbci.co.uk/bengali/rss.xml,rss,1,bn,15,10,True,True
+bdnews24-bn,bdnews24 Bangla,বিডিনিউজ২৪ বাংলা,national,,,,,bangla.bdnews24.com,https://bangla.bdnews24.com/sitemap.xml,sitemap,1,bn,10,10,True,True
+bdnews24-en,bdnews24.com,বিডিনিউজ২৪,national,,,,,bdnews24.com,https://bdnews24.com/sitemap.xml,sitemap,1,en,10,10,True,True
+bonik-barta,Bonik Barta,বণিক বার্তা,national,,,,,bonikbarta.com,https://bonikbarta.com/sitemap.xml,sitemap,1,bn,20,8,True,False
+bss-news,BSS News,বাসস,national,,,,,www.bssnews.net,https://www.bssnews.net/rss/rss.xml,rss,1,en,15,10,True,True
+daily-ittefaq,Daily Ittefaq,দৈনিক ইত্তেফাক,national,,,,,www.ittefaq.com.bd,https://www.ittefaq.com.bd/feed/,rss,1,bn,15,10,True,False
+dhaka-tribune,Dhaka Tribune,ঢাকা ট্রিবিউন,national,,,,,www.dhakatribune.com,https://www.dhakatribune.com/sitemap.xml,sitemap,1,en,15,10,True,True
+dw-bengali,DW Bengali,ডয়চে ভেলে বাংলা,national,,,,,www.dw.com,https://rss.dw.com/xml/rss-ben-all,rss,1,bn,20,8,True,False
+jugantor,Jugantor,যুগান্তর,national,,,,,www.jugantor.com,https://www.jugantor.com/news_sitemap.xml,sitemap,1,bn,15,10,True,False
+kaler-kantho,Kaler Kantho,কালের কণ্ঠ,national,,,,,www.kalerkantho.com,https://news.google.com/rss/search?q=site:kalerkantho.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,1,bn,15,10,True,False
+prothom-alo,Prothom Alo,প্রথম আলো,national,,,,,www.prothomalo.com,https://www.prothomalo.com/stories.rss,rss,1,bn,10,10,True,True
+samakal,Samakal,সমকাল,national,,,,,samakal.com,https://samakal.com/rss,rss,1,bn,15,10,True,True
+tbs,TBS,টিবিএস,national,,,,,www.tbsnews.net,https://www.tbsnews.net/bangladesh/rss.xml,rss,1,en,10,10,True,True
+the-daily-star,The Daily Star,দ্য ডেইলি স্টার,national,,,,,www.thedailystar.net,https://www.thedailystar.net/googlenews.xml,sitemap,1,en,10,10,True,True
+the-financial-express,The Financial Express,দ্য ফিন্যান্সিয়াল এক্সপ্রেস,national,,,,,thefinancialexpress.com.bd,https://thefinancialexpress.com.bd/sitemap.xml,sitemap,1,en,15,10,True,False
+unb,UNB,ইউএনবি,national,,,,,unb.com.bd,https://news.google.com/rss/search?q=site:unb.com.bd+when:3d&hl=en-US&gl=BD&ceid=BD:en,gnews_rss,1,en,15,10,True,False
+ajker-patrika,Ajker Patrika,আজকের পত্রিকা,national,,,,,www.ajkerpatrika.com,https://www.ajkerpatrika.com/feed,rss,2,bn,15,10,True,False
+bangla-tribune,Bangla Tribune,বাংলা ট্রিবিউন,national,,,,,www.banglatribune.com,https://www.banglatribune.com/feed/,rss,2,bn,15,10,True,True
+bd-pratidin,Bangladesh Pratidin,বাংলাদেশ প্রতিদিন,national,,,,,www.bd-pratidin.com,https://news.google.com/rss/search?q=site:bd-pratidin.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,2,bn,20,10,True,False
+banglanews24,Banglanews24,Banglanews24,national,,,,,banglanews24.com,https://banglanews24.com/rss.xml,rss,2,bn,15,10,True,False
+barta-24,Barta 24,বার্তা২৪,national,,,,,barta24.com,https://barta24.com/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-amader-shomoy,Daily Amader Shomoy,দৈনিক আমাদের সময়,national,,,,,dainikamadershomoy.com,https://news.google.com/rss/search?q=site:dainikamadershomoy.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,2,bn,15,10,True,False
+daily-amar-desh,Daily Amar Desh,দৈনিক আমার দেশ,national,,,,,www.dailyamardesh.com,https://www.dailyamardesh.com/feed,rss,2,bn,15,10,True,False
+daily-inqilab,Daily Inqilab,দৈনিক ইনকিলাব,national,,,,,dailyinqilab.com,https://dailyinqilab.com/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-janakantha,Daily Janakantha,দৈনিক জনকণ্ঠ,national,,,,,www.dailyjanakantha.com,https://www.dailyjanakantha.com/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-share-biz,Daily Share Biz,শেয়ার বিজ,national,,,,,www.sharebiz.net,https://www.sharebiz.net/rss/rss.xml,rss,2,bn,15,10,True,False
+daily-sun,Daily Sun,ডেইলি সান,national,,,,,www.daily-sun.com,https://news.google.com/rss/search?q=site:daily-sun.com+when:3d&hl=en-US&gl=BD&ceid=BD:en,gnews_rss,2,en,20,10,True,False
+desh-rupantor,Desh Rupantor,দেশ রূপান্তর,national,,,,,www.deshrupantor.com,https://www.deshrupantor.com/feed/,rss,2,bn,20,10,True,False
+dhaka-mail,Dhaka Mail,ঢাকা মেইল,national,,,,,dhakamail.com,https://dhakamail.com/rss/rss.xml,rss,2,bn,15,10,True,False
+dhaka-post,Dhaka Post,ঢাকা পোস্ট,national,,,,,www.dhakapost.com,https://www.dhakapost.com/rss/rss.xml,rss,2,bn,15,10,True,True
+jagonews24,Jago News 24,জাগো নিউজ ২৪,national,,,,,www.jagonews24.com,https://www.jagonews24.com/rss/rss.xml,rss,2,bn,20,10,True,True
+naya-diganta,Naya Diganta,নয়া দিগন্ত,national,,,,,dailynayadiganta.com,https://dailynayadiganta.com/sitemap.xml,sitemap,2,bn,20,10,True,False
+new-age,New Age,নিউ এজ,national,,,,,www.newagebd.net,https://www.newagebd.net/sitemap.xml,sitemap,2,en,20,8,True,True
+protidiner-bangladesh,Protidiner Bangladesh,প্রতিদিনের বাংলাদেশ,national,,,,,protidinerbangladesh.com,https://protidinerbangladesh.com/news_sitemap.xml,sitemap,2,bn,15,10,True,False
+sara-bangla,Sara Bangla,Sara Bangla,national,,,,,sarabangla.net,https://sarabangla.net/feed/,rss,2,bn,15,10,True,False
+the-daily-observer,The Daily Observer,The Daily Observer,national,,,,,observerbd.com,https://observerbd.com/rss,rss,2,en,15,10,True,False
+alokito-bangladesh,Alokito Bangladesh,আলোকিত বাংলাদেশ,national,,,,,alokitobangladesh.com,https://alokitobangladesh.com/rss/rss.xml,rss,3,bn,20,8,True,False
+bangladesh-post,Bangladesh Post,Bangladesh Post,national,,,,,bangladeshpost.net,https://news.google.com/rss/search?q=site:bangladeshpost.net+when:3d&hl=en-US&gl=BD&ceid=BD:en,gnews_rss,3,en,20,8,True,False
+daily-bhorer-kagoj,Daily Bhorer Kagoj,ভোরের কাগজ,national,,,,,www.bhorerkagoj.net,https://www.bhorerkagoj.net/news_sitemap.xml,sitemap,3,bn,20,8,True,False
+daily-dinkal,Daily Dinkal,দৈনিক দিনকাল,national,,,,,dinkaldigital.com,https://news.google.com/rss/search?q=site:dinkaldigital.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,20,8,True,False
+daily-manobkantha,Daily Manobkantha,দৈনিক মানবকণ্ঠ,national,,,,,manobkantha.com.bd,https://manobkantha.com.bd/sitemap.xml,sitemap,3,bn,20,8,True,False
+daily-shomoyer-alo,Daily Shomoyer Alo,দৈনিক সময়ের আলো,national,,,,,shomoyeralo.com,https://shomoyeralo.com/rss,rss,3,bn,20,8,True,False
+dainik-bangla,Dainik Bangla,দৈনিক বাংলা,national,,,,,dainikbangla.com.bd,https://dainikbangla.com.bd/news-sitemap.xml,sitemap,3,bn,20,8,True,False
+dhaka-times-24,Dhaka Times 24,Dhaka Times 24,national,,,,,dhakatimes24.com,https://dhakatimes24.com/sitemap.xml,sitemap,3,bn,20,8,True,False
+kalbela,Kalbela,কালবেলা,national,,,,,www.kalbela.com,https://news.google.com/rss/search?q=site:kalbela.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,20,8,True,False
+khaborer-kagoj,Khaborer Kagoj,খবরের কাগজ,national,,,,,khaborerkagoj.com,https://khaborerkagoj.com/sitemap.xml,sitemap,3,bn,20,8,True,False
+manabzamin,ManabZamin,মানবজমিন,national,,,,,mzamin.com,https://www.mzamin.com/sitemap.php,sitemap,3,bn,20,8,True,False
+newsg24,Newsg24,Newsg24,national,,,,,newsg24.com,https://news.google.com/rss/search?q=site:newsg24.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,20,8,True,False
+protidiner-sangbad,Protidiner Sangbad,প্রতিদিনের সংবাদ,national,,,,,www.protidinersangbad.com,https://www.protidinersangbad.com/sitemap.xml,sitemap,3,bn,20,8,True,False
+rupali-bangladesh,Rupali Bangladesh,রূপালী বাংলাদেশ,national,,,,,www.rupalibangladesh.com,https://www.rupalibangladesh.com/rss/rss.xml,rss,3,bn,20,8,True,False
+the-asian-age,The Asian Age,The Asian Age,national,,,,,dailyasianage.com,https://dailyasianage.com/sitemap.xml,sitemap,3,en,20,8,True,False
+the-bangladesh-today,The Bangladesh Today,The Bangladesh Today,national,,,,,thebangladeshtoday.com,https://thebangladeshtoday.com/feed,rss,3,en,20,8,True,False
+the-new-nation,The New Nation,The New Nation,national,,,,,dailynewnation.com,https://dailynewnation.com/news-sitemap.xml,sitemap,3,en,20,8,True,False
+the-sangbad,The Sangbad,দৈনিক সংবাদ,national,,,,,sangbad.net,https://sangbad.net/rss.xml,rss,3,bn,20,8,True,False
+barguna-news-24,Barguna News 24,Barguna News 24,local,BD10,Barishal,BD1004,Barguna,bargunanews24.com,https://news.google.com/rss/search?q=site:bargunanews24.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+amader-barisal,Amader Barisal,Amader Barisal,local,BD10,Barishal,BD1006,Barishal,amaderbarisal.com,https://news.google.com/rss/search?q=site:amaderbarisal.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+barisal-news,Barisal News,Barisal News,local,BD10,Barishal,BD1006,Barishal,barisalnews.com,https://news.google.com/rss/search?q=site:barisalnews.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+barishal-times,Barishal Times,Barishal Times,local,BD10,Barishal,BD1006,Barishal,barishaltimes.com,https://news.google.com/rss/search?q=site:barishaltimes.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-ajker-barishal,Dainik Ajker Barishal,Dainik Ajker Barishal,local,BD10,Barishal,BD1006,Barishal,ajkerbarisal.com,https://news.google.com/rss/search?q=site:ajkerbarisal.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-barishal-protidin,Dainik Barishal Protidin,Dainik Barishal Protidin,local,BD10,Barishal,BD1006,Barishal,barisalprotidin.com,https://barisalprotidin.com/feed,rss,3,bn,45,6,True,False
+dainik-matobad,Dainik Matobad,Dainik Matobad,local,BD10,Barishal,BD1006,Barishal,dailymatobad.com,https://news.google.com/rss/search?q=site:dailymatobad.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-pirojpurer-kotha,Dainik Pirojpurer Kotha,Dainik Pirojpurer Kotha,local,BD10,Barishal,BD1079,Pirojpur,pirojpurerkatha.com,https://pirojpurerkatha.com/sitemap.xml,sitemap,3,bn,45,6,True,False
+patrika71,Patrika71,Patrika71,local,BD10,Barishal,BD1079,Pirojpur,patrika71.com,https://patrika71.com/feed,rss,3,bn,45,6,True,False
+chandpur-times,Chandpur Times,Chandpur Times,local,BD20,Chattogram,BD2013,Chandpur,chandpurtimes.com,https://chandpurtimes.com/feed/,rss,3,bn,45,6,True,False
+beer-chattagram-mancha,Beer Chattagram Mancha,Beer Chattagram Mancha,local,BD20,Chattogram,BD2015,Chattogram,ctgmancha.com,https://news.google.com/rss/search?q=site:ctgmancha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+ctg-times,Ctg Times,Ctg Times,local,BD20,Chattogram,BD2015,Chattogram,ctgtimes.com,https://ctgtimes.com/feed,rss,3,bn,45,6,True,False
+dainik-azadi,Dainik Azadi,Dainik Azadi,local,BD20,Chattogram,BD2015,Chattogram,dainikazadi.net,https://dainikazadi.net/feed/,rss,3,bn,45,6,True,False
+dainik-purbodesh,Dainik Purbodesh,Dainik Purbodesh,local,BD20,Chattogram,BD2015,Chattogram,dainikpurbodesh.com,https://news.google.com/rss/search?q=site:dainikpurbodesh.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-purbokone,Dainik Purbokone,Dainik Purbokone,local,BD20,Chattogram,BD2015,Chattogram,dainikpurbokone.net,https://dainikpurbokone.net/feed/,rss,3,bn,45,6,True,False
+ekushey-patrika,Ekushey Patrika,Ekushey Patrika,local,BD20,Chattogram,BD2015,Chattogram,www.ekusheypatrika.com,https://www.ekusheypatrika.com/feed,rss,3,bn,45,6,True,False
+suprobhat-bangladesh,Suprobhat Bangladesh,Suprobhat Bangladesh,local,BD20,Chattogram,BD2015,Chattogram,suprobhat.com,https://suprobhat.com/feed/,rss,3,bn,45,6,True,False
+dainandin,Dainandin,Dainandin,local,BD20,Chattogram,BD2022,Cox's Bazar,dainandincox.com,https://news.google.com/rss/search?q=site:dainandincox.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-cox-s-bazar,Dainik Cox's Bazar,Dainik Cox's Bazar,local,BD20,Chattogram,BD2022,Cox's Bazar,dainikcoxsbazar.com,https://dainikcoxsbazar.com/sitemap.xml,sitemap,3,bn,45,6,True,False
+daily-amader-comilla,Daily Amader Comilla,Daily Amader Comilla,local,BD20,Chattogram,BD2019,Cumilla,dailyamadercomilla.com,https://news.google.com/rss/search?q=site:dailyamadercomilla.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-comillar-kagoj,Dainik Comillar Kagoj,Dainik Comillar Kagoj,local,BD20,Chattogram,BD2019,Cumilla,comillarkagoj.com,https://news.google.com/rss/search?q=site:comillarkagoj.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+daily-star-line,Daily Star Line,Daily Star Line,local,BD20,Chattogram,BD2030,Feni,dailystarline.com,https://news.google.com/rss/search?q=site:dailystarline.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+chaloman-noakhali,Chaloman Noakhali,Chaloman Noakhali,local,BD20,Chattogram,BD2075,Noakhali,chalomannoakhali.com,https://chalomannoakhali.com/sitemap.xml,sitemap,3,bn,45,6,True,False
+noakhali-web,Noakhali Web,Noakhali Web,local,BD20,Chattogram,BD2075,Noakhali,noakhaliweb.com.bd,https://news.google.com/rss/search?q=site:noakhaliweb.com.bd+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-rangamati,Dainik Rangamati,Dainik Rangamati,local,BD20,Chattogram,BD2084,Rangamati,dailyrangamati.com,https://dailyrangamati.com/feed/,rss,3,bn,45,6,True,False
+pahar-barta,Pahar Barta,Pahar Barta,local,BD20,Chattogram,BD2084,Rangamati,paharbarta.com,https://news.google.com/rss/search?q=site:paharbarta.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+parbatta-news,Parbatta News,Parbatta News,local,BD20,Chattogram,BD2084,Rangamati,parbattanews.com,https://news.google.com/rss/search?q=site:parbattanews.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-kumar,Dainik Kumar,Dainik Kumar,local,BD30,Dhaka,BD3029,Faridpur,doinikkumar.com,https://news.google.com/rss/search?q=site:doinikkumar.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-somoyer-protyasha,Dainik Somoyer Protyasha,Dainik Somoyer Protyasha,local,BD30,Dhaka,BD3029,Faridpur,somoyerprotyasha.com,https://somoyerprotyasha.com/feed/,rss,3,bn,45,6,True,False
+faridpur-protidin,Faridpur Protidin,Faridpur Protidin,local,BD30,Dhaka,BD3029,Faridpur,faridpurprotidin.com,https://faridpurprotidin.com/sitemap_index.xml,sitemap,3,bn,45,6,True,False
+dainik-shatabdir-kantha,Dainik Shatabdir Kantha,Dainik Shatabdir Kantha,local,BD30,Dhaka,BD3048,Kishoreganj,shatabdirkantha.com,https://news.google.com/rss/search?q=site:shatabdirkantha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-juger-chinta,Dainik Juger Chinta,Dainik Juger Chinta,local,BD30,Dhaka,BD3067,Narayanganj,www.jugerchinta.news,https://www.jugerchinta.news/news_sitemap.xml,sitemap,3,bn,45,6,True,False
+shariatpur-times,Shariatpur Times,Shariatpur Times,local,BD30,Dhaka,BD3086,Shariatpur,shariatpurtimes.com,https://news.google.com/rss/search?q=site:shariatpurtimes.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-majlumer-kantha,Dainik Majlumer Kantha,Dainik Majlumer Kantha,local,BD30,Dhaka,BD3093,Tangail,www.mozlumerkontha.com,https://www.mozlumerkontha.com/feed,rss,3,bn,45,6,True,False
+dainik-tangail-pratidin,Dainik Tangail Pratidin,Dainik Tangail Pratidin,local,BD30,Dhaka,BD3093,Tangail,tangailpratidin.com,https://tangailpratidin.com/feed/,rss,3,bn,45,6,True,False
+dainik-tangail-somoy,Dainik Tangail Somoy,Dainik Tangail Somoy,local,BD30,Dhaka,BD3093,Tangail,tangailsomoy.com,https://tangailsomoy.com/feed/,rss,3,bn,45,6,True,False
+dainik-mathabhanga,Dainik Mathabhanga,Dainik Mathabhanga,local,BD40,Khulna,BD4018,Chuadanga,mathabhanga.com,https://mathabhanga.com/rss.xml,rss,3,bn,45,6,True,False
+dainik-gramer-kagoj,Dainik Gramer Kagoj,Dainik Gramer Kagoj,local,BD40,Khulna,BD4041,Jashore,www.gramerkagoj.com,https://www.gramerkagoj.com/sitemap.xml,sitemap,3,bn,45,6,True,False
+dainik-anirvan,Dainik Anirvan,Dainik Anirvan,local,BD40,Khulna,BD4047,Khulna,dailyanirvan.com,https://news.google.com/rss/search?q=site:dailyanirvan.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-khulna-gazette,Dainik Khulna Gazette,Dainik Khulna Gazette,local,BD40,Khulna,BD4047,Khulna,khulnagazette.com,https://khulnagazette.com/feed/,rss,3,bn,45,6,True,False
+dainik-khulnanchal,Dainik Khulnanchal,Dainik Khulnanchal,local,BD40,Khulna,BD4047,Khulna,khulnanchal.com,https://news.google.com/rss/search?q=site:khulnanchal.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-probaha,Dainik Probaha,Dainik Probaha,local,BD40,Khulna,BD4047,Khulna,dailyprobaha.com.bd,https://dailyprobaha.com.bd/feed/,rss,3,bn,45,6,True,False
+dainik-purbanchal,Dainik Purbanchal,Dainik Purbanchal,local,BD40,Khulna,BD4047,Khulna,purbanchal.com,https://purbanchal.com/feed/,rss,3,bn,45,6,True,False
+khulna-news,Khulna News,Khulna News,local,BD40,Khulna,BD4047,Khulna,khulnanews.com,https://khulnanews.com/feed/,rss,3,bn,45,6,True,False
+dainik-desh-tathya,Dainik Desh Tathya,Dainik Desh Tathya,local,BD40,Khulna,BD4050,Kushtia,dailydeshtottoh.com,https://dailydeshtottoh.com/feed/,rss,3,bn,45,6,True,False
+narail-kantho,Narail Kantho,Narail Kantho,local,BD40,Khulna,BD4065,Narail,narailkantho.com,https://narailkantho.com/feed/,rss,3,bn,45,6,True,False
+daily-patradoot,Daily Patradoot,Daily Patradoot,local,BD40,Khulna,BD4087,Satkhira,patradoot.net,https://patradoot.net/feed/,rss,3,bn,45,6,True,False
+dainik-ajker-jamalpur,Dainik Ajker Jamalpur,Dainik Ajker Jamalpur,local,BD45,Mymensingh,BD4539,Jamalpur,ajkerjamalpur.com,https://ajkerjamalpur.com/feed/,rss,3,bn,45,6,True,False
+daily-mymensingh,Daily Mymensingh,Daily Mymensingh,local,BD45,Mymensingh,BD4561,Mymensingh,dailymymensingh.com,https://dailymymensingh.com/feed/,rss,3,bn,45,6,True,False
+mymensingh-pratidin,Mymensingh Pratidin,Mymensingh Pratidin,local,BD45,Mymensingh,BD4561,Mymensingh,mymensinghpratidin.com,https://mymensinghpratidin.com/feed/,rss,3,bn,45,6,True,False
+sherpur-pratidin,Sherpur Pratidin,Sherpur Pratidin,local,BD45,Mymensingh,BD4589,Sherpur,sherpurpratidin.com,https://sherpurpratidin.com/sitemap_index.xml,sitemap,3,bn,45,6,True,False
+sherpur-times,Sherpur Times,Sherpur Times,local,BD45,Mymensingh,BD4589,Sherpur,sherpurtimes.com,https://news.google.com/rss/search?q=site:sherpurtimes.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+bogra-sangbad,Bogra Sangbad,Bogra Sangbad,local,BD50,Rajshahi,BD5010,Bogura,bograsangbad.com,https://bograsangbad.com/feed,rss,3,bn,45,6,True,False
+daily-karatoa,Daily Karatoa,Daily Karatoa,local,BD50,Rajshahi,BD5010,Bogura,karatoa.com.bd,https://karatoa.com.bd/sitemap.xml,sitemap,3,bn,45,6,True,False
+sangbad-konika,Sangbad Konika,Sangbad Konika,local,BD50,Rajshahi,BD5010,Bogura,www.sangbadkonika.com,https://www.sangbadkonika.com/feed/,rss,3,bn,45,6,True,False
+chapainawabganj-news,Chapainawabganj News,Chapainawabganj News,local,BD50,Rajshahi,BD5070,Chapainababganj,chapainawabganjnews.com,https://news.google.com/rss/search?q=site:chapainawabganjnews.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-ichhamoti,Dainik Ichhamoti,Dainik Ichhamoti,local,BD50,Rajshahi,BD5076,Pabna,ichhamoti.com,https://news.google.com/rss/search?q=site:ichhamoti.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-sinsha,Dainik Sinsha,Dainik Sinsha,local,BD50,Rajshahi,BD5076,Pabna,thedailysinsha.com,https://news.google.com/rss/search?q=site:thedailysinsha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+onabil-songbad,Onabil Songbad,Onabil Songbad,local,BD50,Rajshahi,BD5076,Pabna,onabil.net,https://onabil.net/sitemap.xml,sitemap,3,bn,45,6,True,False
+dainik-sonali-sangbad,Dainik Sonali Sangbad,Dainik Sonali Sangbad,local,BD50,Rajshahi,BD5081,Rajshahi,sonalisangbad.com,https://sonalisangbad.com/feed/,rss,3,bn,45,6,True,False
+rajshahi-news-24,Rajshahi News 24,Rajshahi News 24,local,BD50,Rajshahi,BD5081,Rajshahi,rajshahinews24.com,https://news.google.com/rss/search?q=site:rajshahinews24.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+rajshahir-somoy,Rajshahir Somoy,Rajshahir Somoy,local,BD50,Rajshahi,BD5081,Rajshahi,rajshahirsomoy.com,https://news.google.com/rss/search?q=site:rajshahirsomoy.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+silkcity-news,Silkcity News,Silkcity News,local,BD50,Rajshahi,BD5081,Rajshahi,silkcitynews.com,https://silkcitynews.com/feed/,rss,3,bn,45,6,True,False
+dainik-juger-kotha,Dainik Juger Kotha,Dainik Juger Kotha,local,BD50,Rajshahi,BD5088,Sirajganj,dailyjugerkatha.com,https://news.google.com/rss/search?q=site:dailyjugerkatha.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-charidike-pratidin,Dainik Charidike Pratidin,Dainik Charidike Pratidin,local,BD55,Rangpur,BD5549,Kurigram,edainikcharidikeprotidin.com,https://news.google.com/rss/search?q=site:edainikcharidikeprotidin.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+saptahik-lalmonirhat-barta,Saptahik Lalmonirhat Barta,Saptahik Lalmonirhat Barta,local,BD55,Rangpur,BD5552,Lalmonirhat,lalmonibarta.com,https://lalmonibarta.com/sitemap.xml,sitemap,3,bn,45,6,True,False
+daily-juger-alo,Daily Juger Alo,Daily Juger Alo,local,BD55,Rangpur,BD5585,Rangpur,jugeralo.com,https://jugeralo.com/feed/,rss,3,bn,45,6,True,False
+uttor-bangla,Uttor Bangla,Uttor Bangla,local,BD55,Rangpur,BD5585,Rangpur,uttorbangla.com,https://news.google.com/rss/search?q=site:uttorbangla.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+dainik-banglar-alo,Dainik Banglar Alo,Dainik Banglar Alo,local,BD55,Rangpur,BD5594,Thakurgaon,banglaralobd.com,https://news.google.com/rss/search?q=site:banglaralobd.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+daily-khowai,Daily Khowai,Daily Khowai,local,BD60,Sylhet,BD6036,Habiganj,dailykhowai.com,https://dailykhowai.com/feed/,rss,3,bn,45,6,True,False
+habiganjnews24,Habiganjnews24,Habiganjnews24,local,BD60,Sylhet,BD6036,Habiganj,habiganjnews24.com,https://habiganjnews24.com/feed/,rss,3,bn,45,6,True,False
+dainik-moumachi-kantha,Dainik Moumachi Kantha,Dainik Moumachi Kantha,local,BD60,Sylhet,BD6058,Moulvibazar,mkantho.com,https://mkantho.com/feed/,rss,3,bn,45,6,True,False
+sunamganj-journal,Sunamganj Journal,Sunamganj Journal,local,BD60,Sylhet,BD6090,Sunamganj,sunamganjjournal.com,https://sunamganjjournal.com/feed/,rss,3,bn,45,6,True,False
+daily-jalalabad,Daily Jalalabad,Daily Jalalabad,local,BD60,Sylhet,BD6091,Sylhet,dailyjalalabad.com,https://dailyjalalabad.com/feed/,rss,3,bn,45,6,True,False
+dainik-sobuj-sylhet,Dainik Sobuj Sylhet,Dainik Sobuj Sylhet,local,BD60,Sylhet,BD6091,Sylhet,sobujsylhet.com,https://sobujsylhet.com/feed/,rss,3,bn,45,6,True,False
+dainik-sylhet,Dainik Sylhet,Dainik Sylhet,local,BD60,Sylhet,BD6091,Sylhet,dailysylhet.com,https://dailysylhet.com/feed/,rss,3,bn,45,6,True,False
+dainik-sylheter-dak,Dainik Sylheter Dak,Dainik Sylheter Dak,local,BD60,Sylhet,BD6091,Sylhet,sylheterdak.com.bd,https://sylheterdak.com.bd/feed/,rss,3,bn,45,6,True,False
+surma-times,Surma Times,Surma Times,local,BD60,Sylhet,BD6091,Sylhet,surmatimes.com,https://surmatimes.com/feed,rss,3,bn,45,6,True,False
+sylhet-express,Sylhet Express,Sylhet Express,local,BD60,Sylhet,BD6091,Sylhet,sylhetexpress.com,https://news.google.com/rss/search?q=site:sylhetexpress.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
+sylhet-mirror,Sylhet Mirror,Sylhet Mirror,local,BD60,Sylhet,BD6091,Sylhet,sylhetmirror.com,https://sylhetmirror.com/feed/,rss,3,bn,45,6,True,False
+sylhetview24,SylhetView24,সিলেটভিউ২৪,local,BD60,Sylhet,BD6091,Sylhet,www.sylhetview24.news,https://www.sylhetview24.news/sitemap.xml,sitemap,3,bn,45,6,True,False
