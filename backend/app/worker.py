@@ -27,6 +27,7 @@ from apscheduler.events import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -401,6 +402,21 @@ def _maybe_fuse_embedding_cls(
         emb_probs,
         min_emb_conf=emb_classifier.min_emb_conf,
         override_high_lex_conf=emb_classifier.override_high_lex_conf,
+    )
+
+
+def _snapshot_detached_outlet(outlet: Outlet) -> Outlet:
+    """Return a transient in-memory copy of a session-bound Outlet immune to rollback."""
+    if not isinstance(outlet, Outlet):
+        return outlet
+    state = sa_inspect(outlet, raiseerr=False)
+    if state is None or state.session is None:
+        return outlet
+    return Outlet(
+        **{
+            attr.key: getattr(outlet, attr.key)
+            for attr in sa_inspect(Outlet).mapper.column_attrs
+        }
     )
 
 
@@ -3009,29 +3025,13 @@ async def run_pipeline_once(
             )
             pending_rows = list((await session.execute(pending_stmt)).all())
             pending_ids = [art.id for art, _ in pending_rows]
-            outlet_by_id = {art.id: outlet for art, outlet in pending_rows}
-            if pending_rows and isinstance(session, AsyncSession):
-                outlet_ids = sorted({art.outlet_id for art, _ in pending_rows if art.outlet_id})
-                if outlet_ids:
-                    try:
-                        async with AsyncSessionLocal() as out_session:
-                            out_rows = (
-                                (
-                                    await out_session.execute(
-                                        select(Outlet).where(Outlet.id.in_(outlet_ids))
-                                    )
-                                )
-                                .scalars()
-                                .all()
-                            )
-                        detached_outlets = {o.id: o for o in out_rows}
-                        outlet_by_id = {
-                            art.id: detached_outlets[art.outlet_id]
-                            for art, _ in pending_rows
-                            if art.outlet_id in detached_outlets
-                        }
-                    except Exception:
-                        pass
+            detached_outlets: dict[Any, Outlet] = {}
+            outlet_by_id: dict[UUID, Outlet] = {}
+            for art, outlet in pending_rows:
+                outlet_key = getattr(outlet, "id", None) or art.outlet_id
+                if outlet_key not in detached_outlets:
+                    detached_outlets[outlet_key] = _snapshot_detached_outlet(outlet)
+                outlet_by_id[art.id] = detached_outlets[outlet_key]
 
             # §6: Build one outlet-aware MinHashLSH index over the prior 48h and run wire-dedup +
             # classification BEFORE dual-vector batch encoding so wire dups & non-news skip ML.
