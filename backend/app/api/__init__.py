@@ -124,11 +124,20 @@ def etag_matches(if_none_match: str | None, etag: str) -> bool:
 
 
 def build_etag_json_response(
-    model: BaseModel, request: Request, *, status_code: int = 200
+    model: BaseModel,
+    request: Request,
+    *,
+    status_code: int = 200,
+    extra_headers: dict[str, str] | None = None,
 ) -> Response:
     """Serialize a Pydantic model to UTF-8 JSON bytes and apply per-route ETag/304."""
     body_bytes = model.model_dump_json().encode("utf-8")
-    return etag_response_from_bytes(body_bytes, request, status_code=status_code)
+    return etag_response_from_bytes(
+        body_bytes,
+        request,
+        status_code=status_code,
+        extra_headers=extra_headers,
+    )
 
 
 def etag_response_from_bytes(

@@ -14,8 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import (
     ApiException,
-    build_etag_json_response,
     cluster_detail_select,
+    compute_etag,
+    etag_response_from_bytes,
     hydrate_pin_details,
     parse_uuid,
     to_bst_iso,
@@ -54,6 +55,9 @@ from app.schemas.portal_api import (
 )
 
 router = APIRouter(prefix="/api/v1/news/clusters", tags=["clusters"])
+_CLUSTER_CACHE_HEADERS = {
+    "Cache-Control": "public, max-age=30, stale-while-revalidate=60"
+}
 
 
 def _encode_cursor(payload: dict[str, Any]) -> str:
@@ -393,6 +397,20 @@ async def list_news_clusters(
     )
     today = today_bst()
     start_dt, end_dt, response_date = resolve_date_bounds(parsed, today=today)
+
+    clusters_cache = getattr(request.app.state, "clusters_cache", None)
+    cache_key = (parsed, today.isoformat(), limit, cursor)
+    if clusters_cache is not None:
+        cached = clusters_cache.get(cache_key)
+        if cached is not None:
+            body_bytes, etag = cached
+            return etag_response_from_bytes(
+                body_bytes,
+                request,
+                etag=etag,
+                extra_headers=_CLUSTER_CACHE_HEADERS,
+            )
+
     conditions = build_sqlalchemy_conditions(parsed, start_dt=start_dt, end_dt=end_dt)
 
     if parsed.q is not None:
@@ -406,7 +424,16 @@ async def list_news_clusters(
                 next_cursor=None,
                 items=[],
             )
-            return build_etag_json_response(payload, request)
+            body_bytes = payload.model_dump_json().encode("utf-8")
+            etag = compute_etag(body_bytes)
+            if clusters_cache is not None:
+                clusters_cache[cache_key] = (body_bytes, etag)
+            return etag_response_from_bytes(
+                body_bytes,
+                request,
+                etag=etag,
+                extra_headers=_CLUSTER_CACHE_HEADERS,
+            )
 
         conditions.append(NewsCluster.id.in_(list(rrf_scores.keys())))
         stmt = cluster_detail_select().where(*conditions)
@@ -478,7 +505,16 @@ async def list_news_clusters(
         next_cursor=next_cursor,
         items=items,
     )
-    return build_etag_json_response(payload, request)
+    body_bytes = payload.model_dump_json().encode("utf-8")
+    etag = compute_etag(body_bytes)
+    if clusters_cache is not None:
+        clusters_cache[cache_key] = (body_bytes, etag)
+    return etag_response_from_bytes(
+        body_bytes,
+        request,
+        etag=etag,
+        extra_headers=_CLUSTER_CACHE_HEADERS,
+    )
 
 
 def _to_related_summary(
@@ -511,6 +547,19 @@ async def get_cluster_trace(
 ) -> Response:
     """Return full Event Traceback payload (ClusterTraceResponse) for the Portal."""
     cid = parse_uuid(cluster_id)
+    requested_key = str(cid)
+    trace_cache = getattr(request.app.state, "cluster_trace_cache", None)
+    if trace_cache is not None:
+        cached = trace_cache.get(requested_key)
+        if cached is not None:
+            body_bytes, etag = cached
+            return etag_response_from_bytes(
+                body_bytes,
+                request,
+                etag=etag,
+                extra_headers=_CLUSTER_CACHE_HEADERS,
+            )
+
     row = (
         await session.execute(cluster_detail_select().where(NewsCluster.id == cid))
     ).first()
@@ -662,4 +711,16 @@ async def get_cluster_trace(
         followup_clusters=followup_clusters,
         developing_event=developing_event,
     )
-    return build_etag_json_response(trace_payload, request)
+    body_bytes = trace_payload.model_dump_json().encode("utf-8")
+    etag = compute_etag(body_bytes)
+    if trace_cache is not None:
+        trace_cache[requested_key] = (body_bytes, etag)
+        resolved_key = str(cid)
+        if resolved_key != requested_key:
+            trace_cache[resolved_key] = (body_bytes, etag)
+    return etag_response_from_bytes(
+        body_bytes,
+        request,
+        etag=etag,
+        extra_headers=_CLUSTER_CACHE_HEADERS,
+    )

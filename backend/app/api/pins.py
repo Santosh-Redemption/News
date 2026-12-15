@@ -85,7 +85,12 @@ async def get_pins_day_slice(
     cache_key = (date_str, norm_district, bool(travel_alerts_only))
     if cache is not None and cache_key in cache:
         cached_bytes, cached_etag = cache[cache_key]
-        return etag_response_from_bytes(cached_bytes, request, etag=cached_etag)
+        return etag_response_from_bytes(
+            cached_bytes,
+            request,
+            etag=cached_etag,
+            extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+        )
 
     day_start = datetime(
         target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=BST
@@ -161,7 +166,12 @@ async def get_pins_day_slice(
     etag = compute_etag(body_bytes)
     if cache is not None:
         cache[cache_key] = (body_bytes, etag)
-    return etag_response_from_bytes(body_bytes, request, etag=etag)
+    return etag_response_from_bytes(
+        body_bytes,
+        request,
+        etag=etag,
+        extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+    )
 
 
 @router.get("/news/{cluster_id}")
@@ -196,4 +206,8 @@ async def get_news_pin_detail(
         )
 
     details = await hydrate_pin_details(session, [row])
-    return build_etag_json_response(details[0], request)
+    return build_etag_json_response(
+        details[0],
+        request,
+        extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+    )

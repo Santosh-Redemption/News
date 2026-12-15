@@ -123,7 +123,12 @@ async def build_alerts_overlay_response(
     cache_key = (bool(high_priority_only), norm_district, norm_category, norm_severity)
     if cache is not None and cache_key in cache:
         cached_bytes, cached_etag = cache[cache_key]
-        return etag_response_from_bytes(cached_bytes, request, etag=cached_etag)
+        return etag_response_from_bytes(
+            cached_bytes,
+            request,
+            etag=cached_etag,
+            extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+        )
 
     rows = await list_active_alerts(
         session,
@@ -188,7 +193,12 @@ async def build_alerts_overlay_response(
     etag = compute_etag(body_bytes)
     if cache is not None:
         cache[cache_key] = (body_bytes, etag)
-    return etag_response_from_bytes(body_bytes, request, etag=etag)
+    return etag_response_from_bytes(
+        body_bytes,
+        request,
+        etag=etag,
+        extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+    )
 
 
 @router.get("")
@@ -219,7 +229,11 @@ async def list_alerts(
         total_count=len(items),
         items=items,
     )
-    return build_etag_json_response(payload, request)
+    return build_etag_json_response(
+        payload,
+        request,
+        extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+    )
 
 
 @router.get("/{alert_id}")
@@ -237,4 +251,8 @@ async def get_alert_detail(
             code="ALERT_NOT_FOUND",
             message="No alert found for the given ID.",
         )
-    return build_etag_json_response(alert_row_to_detail(row), request)
+    return build_etag_json_response(
+        alert_row_to_detail(row),
+        request,
+        extra_headers={"Cache-Control": "public, max-age=30, stale-while-revalidate=60"},
+    )

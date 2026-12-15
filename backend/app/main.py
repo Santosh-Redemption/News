@@ -118,6 +118,12 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
                         dev_cache = getattr(app.state, "developing_events_cache", None)
                         if dev_cache is not None:
                             dev_cache.clear()
+                        clusters_cache = getattr(app.state, "clusters_cache", None)
+                        if clusters_cache is not None:
+                            clusters_cache.clear()
+                        trace_cache = getattr(app.state, "cluster_trace_cache", None)
+                        if trace_cache is not None:
+                            trace_cache.clear()
                     else:
                         _evict_day_slice_cache(app.state.day_slice_cache, affected_dates)
                         search_cache = getattr(app.state, "search_cache", None)
@@ -126,6 +132,12 @@ async def _outbox_listener_loop(app: FastAPI) -> None:
                         facets_cache = getattr(app.state, "facets_cache", None)
                         if facets_cache is not None:
                             facets_cache.clear()
+                        clusters_cache = getattr(app.state, "clusters_cache", None)
+                        if clusters_cache is not None:
+                            clusters_cache.clear()
+                        trace_cache = getattr(app.state, "cluster_trace_cache", None)
+                        if trace_cache is not None:
+                            trace_cache.clear()
                     app.state.sse_hub.publish(
                         SseOutboxEvent(
                             seq=seq,
@@ -155,6 +167,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.search_cache = TTLCache(maxsize=256, ttl=60)
     app.state.facets_cache = TTLCache(maxsize=256, ttl=30)
     app.state.developing_events_cache = TTLCache(maxsize=64, ttl=30)
+    app.state.clusters_cache = TTLCache(maxsize=256, ttl=60)
+    app.state.cluster_trace_cache = TTLCache(maxsize=256, ttl=60)
     app.state.sse_hub = SseHub()
     listener_task = asyncio.create_task(_outbox_listener_loop(app))
     try:

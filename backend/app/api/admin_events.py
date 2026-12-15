@@ -235,9 +235,10 @@ async def _recompute_event_aggregates_sql(
 
 
 def _invalidate_events_cache(request: Request) -> None:
-    cache = getattr(request.app.state, "developing_events_cache", None)
-    if cache is not None:
-        cache.clear()
+    for attr in ("developing_events_cache", "clusters_cache", "cluster_trace_cache"):
+        cache = getattr(request.app.state, attr, None)
+        if cache is not None:
+            cache.clear()
 
 
 async def _load_clusters_or_404(

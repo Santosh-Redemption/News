@@ -818,6 +818,86 @@ async def test_news_facets_cache_evicted_on_cluster_outbox_event(
                     )
 
 
+async def test_clusters_and_trace_cache_and_outbox_eviction(
+    client: httpx.AsyncClient,
+) -> None:
+    """Verify clusters/trace TTLCaches, Cache-Control/ETag, and LISTEN/NOTIFY eviction."""
+    clusters_cache = getattr(app.state, "clusters_cache", None)
+    trace_cache = getattr(app.state, "cluster_trace_cache", None)
+    assert clusters_cache is not None
+    assert trace_cache is not None
+    clusters_cache.clear()
+    trace_cache.clear()
+
+    r_list = await client.get(
+        "/api/v1/news/clusters", params={"all_dates": "true", "limit": 5}
+    )
+    assert r_list.status_code == 200
+    assert (
+        r_list.headers.get("Cache-Control")
+        == "public, max-age=30, stale-while-revalidate=60"
+    )
+    list_etag = r_list.headers.get("ETag")
+    assert list_etag is not None
+    assert len(clusters_cache) == 1
+
+    r_list_304 = await client.get(
+        "/api/v1/news/clusters",
+        params={"all_dates": "true", "limit": 5},
+        headers={"If-None-Match": list_etag},
+    )
+    assert r_list_304.status_code == 304
+    assert r_list_304.headers.get("ETag") == list_etag
+
+    items = r_list.json().get("items", [])
+    assert items, "Expected at least one seeded cluster for trace cache test"
+    cluster_id = items[0]["id"]
+
+    r_trace = await client.get(f"/api/v1/news/clusters/{cluster_id}/trace")
+    assert r_trace.status_code == 200
+    assert (
+        r_trace.headers.get("Cache-Control")
+        == "public, max-age=30, stale-while-revalidate=60"
+    )
+    trace_etag = r_trace.headers.get("ETag")
+    assert trace_etag is not None
+    assert cluster_id in trace_cache
+
+    r_trace_304 = await client.get(
+        f"/api/v1/news/clusters/{cluster_id}/trace",
+        headers={"If-None-Match": trace_etag},
+    )
+    assert r_trace_304.status_code == 304
+
+    inserted_seq: int | None = None
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                outbox = await insert_outbox_event(
+                    session,
+                    event_type="cluster_upserted",
+                    district_id="BD3093",
+                    affected_dates=["2026-11-26"],
+                    payload={"id": str(uuid.uuid4())},
+                )
+                inserted_seq = outbox.seq
+
+        for _ in range(30):
+            if len(clusters_cache) == 0 and len(trace_cache) == 0:
+                break
+            await asyncio.sleep(0.05)
+        assert len(clusters_cache) == 0
+        assert len(trace_cache) == 0
+    finally:
+        if inserted_seq is not None:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await session.execute(
+                        text("DELETE FROM realtime_outbox WHERE seq = :s"),
+                        {"s": inserted_seq},
+                    )
+
+
 async def test_news_filter_options_outlets_and_upazilas(
     client: httpx.AsyncClient,
 ) -> None:

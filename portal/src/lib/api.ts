@@ -124,13 +124,24 @@ export function buildClustersQueryString(
   return qs ? `?${qs}` : "";
 }
 
-async function safeFetchJson<T>(url: string): Promise<ApiResult<T>> {
+type FetchJsonOptions = {
+  revalidate?: number;
+};
+
+async function safeFetchJson<T>(
+  url: string,
+  opts: FetchJsonOptions = {},
+): Promise<ApiResult<T>> {
   try {
-    const response = await fetch(url, {
-      cache: "no-store",
+    const revalidate = opts.revalidate ?? 30;
+    const init: RequestInit & { next?: { revalidate: number } } = {
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(4500),
-    });
+    };
+    if (typeof window === "undefined") {
+      init.next = { revalidate };
+    }
+    const response = await fetch(url, init);
 
     if (response.status === 404) {
       return {
@@ -213,6 +224,7 @@ export async function fetchFilterOptions(
   const qs = params.toString();
   return safeFetchJson<NewsFilterOptionsResponse>(
     `${getNewsApiBaseUrl()}/api/v1/news/filter-options${qs ? `?${qs}` : ""}`,
+    { revalidate: 300 },
   );
 }
 
