@@ -70,3 +70,12 @@ Local worker (app.worker) ─────────TLS :5432──────
 5. **Migrate data:** dump Railway, restore to `vm-db`, verify Alembic `0012` and row counts.
 6. **Launch API:** start `api` + `caddy` on `vm-api`; user adds the Name.com `A` record; verify HTTPS, search, SSE.
 7. **Cutover:** create local `.env.azure` (`?ssl=require`), run `app.worker --once` against Azure, then give the user the Vercel env updates (`NEXT_PUBLIC_NEWS_API_URL`, `NEXT_PUBLIC_NEWS_API_BASE_URL`). Railway stays up until the user confirms.
+
+---
+
+## 6. Post-Cutover Hardening & Cloudflare CDN (2026-12-15)
+
+- **Swapfile expansion:** Resized `/swapfile` from `1 GiB` to `2 GiB` on both `vm-db` and `vm-api` (`vm.swappiness=10`, persisted in `/etc/fstab`) and updated `deploy/azure/bootstrap-vm.sh` to match.
+- **Caddy compression & proxy trust:** Updated `deploy/azure/api/Caddyfile` with `encode @compressible zstd gzip` (explicitly excluding `/api/v1/events/stream` SSE) and `trusted_proxies static` for Cloudflare IPv4/IPv6 ranges with `client_ip_headers CF-Connecting-IP X-Forwarded-For`.
+- **Origin & Portal caching:** Added `clusters_cache` and `cluster_trace_cache` (`TTLCache(maxsize=256, ttl=60)`, evicted via Postgres `LISTEN 'news_events'` and admin event mutations) plus `Cache-Control: public, max-age=30, stale-while-revalidate=60` on `/api/v1/news/clusters`, `/{id}/trace`, `/api/v1/pins`, and `/api/v1/alerts`; replaced `cache: "no-store"` in `portal/src/lib/api.ts` with `next: { revalidate: 30 }` (`300` for `filter-options`) on server reads.
+- **Cloudflare CDN & DNS:** Migrated `aparajeyobangla.live` authoritative DNS from Name.com to Cloudflare Free (`kellen.ns.cloudflare.com`, `piper.ns.cloudflare.com`), keeping Vercel records (`aparajeyobangla.live`, `www`, `news`, `_vercel` TXT) DNS-only and proxying `api.aparajeyobangla.live` with **Full (strict)** SSL, HTTP/3, Brotli, Cache Rules (caching `GET /api/v1/{news,pins,alerts}*` respecting origin `Cache-Control`, bypassing `/api/v1/events/stream`, `/api/v1/admin*`, and `/health`), and a post-cache Response Header Transform Rule setting per-request CORS headers for allowed origins.

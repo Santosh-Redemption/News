@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Bootstrap: 1 GiB swap + Docker Engine + compose plugin. Idempotent.
+# Bootstrap: 2 GiB swap + Docker Engine + compose plugin. Idempotent.
 set -euo pipefail
 if ! swapon --show | grep -q /swapfile; then
-  sudo fallocate -l 1G /swapfile
+  sudo fallocate -l 2G /swapfile
   sudo chmod 600 /swapfile
   sudo mkswap /swapfile >/dev/null
   sudo swapon /swapfile

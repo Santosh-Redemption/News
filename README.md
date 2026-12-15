@@ -55,7 +55,7 @@ flowchart LR
 | Layer | Technology | Notes |
 | :--- | :--- | :--- |
 | **Database** | `paradedb/paradedb:0.21.5-pg17` | PostgreSQL 17 with `postgis`, `vector`, `pg_trgm`, `pg_search` on port `5433:5432` |
-| **API Server** | Python 3.12, `FastAPI`, `uvicorn`, `SQLAlchemy 2.0 (asyncpg)`, `GeoAlchemy2`, `cachetools` | Zero `torch` / `transformers` / `onnxruntime` / `onnx` imports in `app.main` (`< 1s` boot, `TTLCache` + `LISTEN/NOTIFY`) |
+| **API Server** | Python 3.12, `FastAPI`, `uvicorn`, `SQLAlchemy 2.0 (asyncpg)`, `GeoAlchemy2`, `cachetools` | Zero `torch` / `transformers` / `onnxruntime` / `onnx` imports in `app.main` (`< 1s` boot, 7 `TTLCache` stores + `LISTEN/NOTIFY`, `ETag`/`304`, `Cache-Control` with `stale-while-revalidate`) |
 | **Worker & NLP** | `APScheduler`, `httpx`, `feedparser`, `trafilatura`, `newspaper4k`, `zstandard`, `datasketch`, `BAAI/bge-m3` (ONNX-INT8 / CPU `torch`), `dateparser`, `textual`, `rich` | Blocking extraction/inference run inside `asyncio.to_thread()`; interactive Textual TUI (`Summ` pipeline stage, `profile=<name>` meta bar, LLM summary row & conditional `Quota` row) + rotating `logs/worker.log` with automatic non-TTY fallback (zero `textual`/ML imports in `app.main`) |
 | **Cloud LLM** | `instructor`, `litellm` | `LLM_PROFILE=free\|paid` (`--llm-profile`) routing across a 8-model free-tier catalog (Gemini 3.5/3.1 Flash-Lite, Gemma 4 31B/26B with safe params, 4 reserve Gemini models) & task-matched lanes; sliding-window RPM/TPM pacing with tier interleaving, midnight-PT daily-429 parking in `llm_model_daily_usage` (`America/Los_Angeles`), `100`-RPD summary reserve floor, `4`/tick Gemma 4 verifier cap, model-adaptive alert batching, coalesced end-of-tick summarization, `paid` USD cap in `llm_usage_ledger`, and deterministic offline fallback |
 | **Portal Web** | `Next.js 16`, `React 19`, `TypeScript`, `Tailwind CSS v4`, `lucide-react` | `force-dynamic` bilingual App Router on port `3001` |
@@ -105,14 +105,14 @@ News/
 │   │   └── gold_clustering_pairs.jsonl     # 205 stratified real pairs for clustering & threading eval
 │   ├── app/
 │   │   ├── config.py                       # Pydantic Settings (LLM_PROFILE, ADMIN_API_KEY, EVENT_MONITORING_AFTER_HOURS/ARCHIVE_AFTER_DAYS, ASYNC_DATABASE_URL/PG_DSN)
-│   │   ├── main.py                         # FastAPI app, CORS (expose ETag, X-Query-Time), 400/404 handlers, LISTEN hub (day_slice + alerts + search + developing_events cache eviction)
+│   │   ├── main.py                         # FastAPI app, CORS (expose ETag, X-Query-Time), 400/404 handlers, LISTEN hub (7 TTLCache stores incl. clusters & cluster_trace eviction)
 │   │   ├── worker.py                       # CLI (--once / --date / --alerts-only / --skip-alerts / --llm-profile / --tui / --no-tui / --hold / --log-file / --verbose / daemon), coalesced summarize stage & alert_pipeline_tick
 │   │   ├── worker_telemetry.py             # Zero-ML telemetry event bus, free-tier quota formatter, third-party log noise filter & rotating logs/worker.log
 │   │   ├── worker_tui.py                   # Interactive Textual TUI (4 tabs, pipeline stepper incl. Summ, profile=<name> meta bar, / filter, q quit) & Rich summary (LLM + conditional Quota row)
 │   │   ├── api/
 │   │   │   ├── pins.py                     # GET /api/v1/pins (overlay=news | overlay=alerts), GET /api/v1/pins/news/{id} (+ merge redirect)
 │   │   │   ├── alerts.py                   # GET /api/v1/alerts, GET /api/v1/alerts/{alert_id}, alerts overlay builder
-│   │   │   ├── clusters.py                 # GET /api/v1/news/clusters (content_type filter, pre-filtered RRF), /{id}/trace (+ cluster_merges redirect & developing_event)
+│   │   │   ├── clusters.py                 # GET /api/v1/news/clusters (TTLCache + Cache-Control, content_type filter, pre-filtered RRF), /{id}/trace (TTLCache + cluster_merges redirect & developing_event)
 │   │   │   ├── events.py                   # GET /api/v1/news/events & /{event_id} (Contract v2.5 multi-day Developing Events + ETag)
 │   │   │   ├── admin_events.py             # POST/PATCH /api/v1/admin/news/events* (fail-closed ADMIN_API_KEY overrides)
 │   │   │   ├── search_engine.py            # Shared pre-filtered 3-way SQL RRF engine (ParadeDB BM25 + pg_trgm + Gazetteer/Outlet)
@@ -151,7 +151,7 @@ News/
 │   │   │   ├── recluster_backfill.py       # Idempotent live DB cleaner, dual-vector backfill & consolidation CLI (--dry-run / --apply)
 │   │   │   ├── backfill_corroboration.py   # Idempotent v2.6 coverage_breakdown & corroboration_index backfill CLI
 │   │   │   └── cleanup_out_of_scope.py     # Out-of-scope DB purge/tombstone CLI (--dry-run / --apply)
-│   └── tests/                              # conftest.py + 38 test modules (426 tests)
+│   └── tests/                              # conftest.py + 38 test modules (427 tests)
 └── portal/
     ├── package.json
     ├── tests/mapLink.test.mjs              # Deep-link builder unit tests (news + alerts + developing events)
@@ -290,16 +290,17 @@ Open **`http://localhost:3001/en`** (or **`http://localhost:3001/bn`**) for the 
 
 ---
 
-## Production Deployment (Azure + Vercel + Local Worker)
+## Production Deployment (Azure + Cloudflare CDN + Vercel + Local Worker)
 
-The live deployment uses a hybrid topology so heavy ML inference (`BAAI/bge-m3`, `GLiNER`) runs on local hardware while serving stays fast and lightweight in Azure `eastasia`:
+The live deployment uses a hybrid topology so heavy ML inference (`BAAI/bge-m3`, `GLiNER`) runs on local hardware while serving stays fast and lightweight behind Cloudflare CDN and Azure `eastasia`:
 
 | Component | Host | Details |
 | :--- | :--- | :--- |
-| **ParadeDB PG 17** | Azure VM `vm-db` (`Standard_B2pts_v2` ARM64, 1 GiB RAM + 1 GiB swap, 64 GiB P6 SSD) | [`deploy/azure/db/docker-compose.yml`](./deploy/azure/db/docker-compose.yml) — `paradedb/paradedb:0.21.5-pg17` with persistent `pgdata` volume, TLS (`ssl=on`, `hostssl ... scram-sha-256`) over private VNet (`10.10.1.4:5432`) and external TCP `5432` for local worker writes |
-| **FastAPI + SSE API** | Azure VM `vm-api` (`Standard_B2ats_v2` x64, 1 GiB RAM + 1 GiB swap, 64 GiB P6 SSD) | `https://api.aparajeyobangla.live` — [`deploy/azure/api/docker-compose.yml`](./deploy/azure/api/docker-compose.yml) running [`backend/Dockerfile.api`](./backend/Dockerfile.api) (`ghcr.io/santosh-redemption/news-api:latest`, `--workers 1`, `PORT=8000`) behind `caddy:2-alpine` auto-HTTPS with unbuffered SSE (`flush_interval -1`) |
-| **News Portal** | Vercel (`aparajeyo-news-portal`) | `https://news.aparajeyobangla.live` — `portal/` root directory wired via `NEXT_PUBLIC_NEWS_API_URL=https://api.aparajeyobangla.live` and `NEXT_PUBLIC_MAP_BASE_URL=https://aparajeyobangla.live` |
-| **Interactive Map** | Vercel (`aparajeyo-bangla`) | `https://aparajeyobangla.live` — Contract v2.3 live News & Official Alerts overlays, SSE streams, and bidirectional deep links |
+| **Cloudflare CDN & DNS** | Cloudflare Free (`aparajeyobangla.live`) | Authoritative DNS (`kellen.ns.cloudflare.com`, `piper.ns.cloudflare.com`) with `api.aparajeyobangla.live` proxied (**Full Strict** TLS, HTTP/3, Brotli). Cache Rules cache `GET /api/v1/{news,pins,alerts}*` respecting origin `Cache-Control` (with stale-while-revalidate) while bypassing `/api/v1/events/stream`, `/api/v1/admin*`, and `/health`; a post-cache Response Header Transform Rule sets per-request CORS headers for allowed origins. `aparajeyobangla.live`, `www`, `news`, and `_vercel` TXT stay DNS-only for Vercel TLS. |
+| **ParadeDB PG 17** | Azure VM `vm-db` (`Standard_B2pts_v2` ARM64, 1 GiB RAM + 2 GiB swap, 64 GiB P6 SSD) | [`deploy/azure/db/docker-compose.yml`](./deploy/azure/db/docker-compose.yml) — `paradedb/paradedb:0.21.5-pg17` with persistent `pgdata` volume, TLS (`ssl=on`, `hostssl ... scram-sha-256`) over private VNet (`10.10.1.4:5432`) and external TCP `5432` for local worker writes |
+| **FastAPI + SSE API** | Azure VM `vm-api` (`Standard_B2ats_v2` x64, 1 GiB RAM + 2 GiB swap, 64 GiB P6 SSD) | `https://api.aparajeyobangla.live` — [`deploy/azure/api/docker-compose.yml`](./deploy/azure/api/docker-compose.yml) running [`backend/Dockerfile.api`](./backend/Dockerfile.api) (`ghcr.io/santosh-redemption/news-api:latest`, `--workers 1`, `PORT=8000`, 7 `TTLCache` stores evicted via Postgres `LISTEN`) behind `caddy:2-alpine` (`zstd`/`gzip` compression excluding SSE, `flush_interval -1`, Cloudflare `trusted_proxies` with `CF-Connecting-IP`) |
+| **News Portal** | Vercel (`aparajeyo-news-portal`) | `https://news.aparajeyobangla.live` — `portal/` root directory wired via `NEXT_PUBLIC_NEWS_API_URL=https://api.aparajeyobangla.live` and `NEXT_PUBLIC_MAP_BASE_URL=https://aparajeyobangla.live` (`portal/src/lib/api.ts` uses `next: { revalidate: 30 }` on server reads, `300s` on `filter-options`, and browser HTTP caching on client fetches) |
+| **Interactive Map** | Vercel (`aparajeyo-bangla`) | `https://aparajeyobangla.live` — Contract v2.6 live News & Official Alerts overlays, SSE streams, and bidirectional deep links |
 
 To run the local ingestion/ML worker directly against Azure ParadeDB (create `.env.azure` from [`.env.azure.example`](./.env.azure.example); `.env.azure` is gitignored):
 
@@ -329,7 +330,7 @@ $$S = \min\left(98.0,\ \text{round}\left(100 \cdot \left(1 - e^{-0.36 N}\right) 
 
 ## API Reference
 
-All endpoints speak Contract v2.6 `snake_case` JSON with `Asia/Dhaka` (`+06:00`) timestamps, SHA-256 `ETag` (`If-None-Match` → `304`, `Access-Control-Expose-Headers: ETag, X-Query-Time`), and HTTP `400` `ApiErrorResponse` validation envelopes (`INVALID_DATE`, `INVALID_ID`, `INVALID_PARAMETER` with structured `details`). Map and search endpoints (`/api/v1/pins`, `/api/v1/news/search`, `/api/v1/news/clusters?precision=National` by default, and SSE upserts) strictly scope to `content_type = 'news'`.
+All endpoints speak Contract v2.6 `snake_case` JSON with `Asia/Dhaka` (`+06:00`) timestamps, SHA-256 `ETag` (`If-None-Match` → `304`, `Access-Control-Expose-Headers: ETag, X-Query-Time`), `Cache-Control` headers (`public, max-age=30, stale-while-revalidate=60` on `/pins`, `/alerts`, `/news/clusters`, and `/trace`; `max-age=30` on `/facets` and `/events`; `max-age=60` on `/search`; `max-age=300` on `/filter-options`; `no-cache` on SSE), and HTTP `400` `ApiErrorResponse` validation envelopes (`INVALID_DATE`, `INVALID_ID`, `INVALID_PARAMETER` with structured `details`). Map and search endpoints (`/api/v1/pins`, `/api/v1/news/search`, `/api/v1/news/clusters?precision=National` by default, and SSE upserts) strictly scope to `content_type = 'news'`.
 
 | Method & Path | Purpose |
 | :--- | :--- |
