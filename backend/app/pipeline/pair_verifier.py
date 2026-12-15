@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol
 
 import instructor
 import litellm
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -542,6 +542,15 @@ class ClusterPairVerifierProtocol(Protocol):
 
 class _LlmPairDecisionOutput(BaseModel):
     decision: PairDecision
+
+    @field_validator("decision", mode="before")
+    @classmethod
+    def _coerce_decision(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
 
 def extract_significant_numbers(text: str) -> set[str]:

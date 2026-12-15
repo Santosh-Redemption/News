@@ -989,3 +989,18 @@ async def test_poller_existing_mirrored_row_upgrades_to_deterministic_bangla_out
     llm_upserted = next(p for p in upserted_payloads if p["external_id"] == "generic-1")
     assert llm_upserted["headline_bn"] == "নদী ভাঙন সতর্কতা"
     assert llm_upserted["summary_bn"] == "নদী ভাঙনের খবর পাওয়া গেছে।"
+
+
+def test_llm_pair_decision_output_coerces_single_item_list_and_whitespace() -> None:
+    """_LlmPairDecisionOutput unwraps single-element lists and rejects invalid values."""
+    from pydantic import ValidationError
+
+    assert pair_verifier._LlmPairDecisionOutput(decision=["different"]).decision == "different"
+    assert pair_verifier._LlmPairDecisionOutput(decision=["same_event"]).decision == "same_event"
+    assert pair_verifier._LlmPairDecisionOutput(decision=("followup",)).decision == "followup"
+    assert pair_verifier._LlmPairDecisionOutput(decision="  Different ").decision == "different"
+
+    for bad in ([], ["different", "followup"], "unknown", 123):
+        with pytest.raises(ValidationError):
+            pair_verifier._LlmPairDecisionOutput(decision=bad)
+

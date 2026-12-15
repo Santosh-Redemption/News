@@ -2603,7 +2603,7 @@
     "division_id": "BD60",
     "poll_interval_minutes": 45,
     "rate_limit_rpm": 6,
-    "is_active": true
+    "is_active": false
   },
   {
     "id": "habiganjnews24",
