@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import os
 import re
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 from uuid import UUID
 
 import numpy as np
@@ -64,6 +70,10 @@ DHAKA_DISTRICT_ID = "BD3026"
 _VALID_EMBEDDER_BACKENDS = frozenset({"auto", "onnx_int8", "pytorch"})
 ONNX_INT8_MODEL_FILENAME = "model_int8.onnx"
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u0980-\u09FF]+", re.UNICODE)
+_VECTOR_INDEX_CACHE_VERSION = 1
+_SYNC_FETCH_CHUNK_SIZE = 200
+
+logger = logging.getLogger(__name__)
 
 
 class EmbedderProtocol(Protocol):
@@ -640,6 +650,20 @@ def _to_utc_dt(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    """Normalize optional naive or tz-aware datetime to UTC."""
+    return None if dt is None else _to_utc_dt(dt)
+
+
+def vector_index_cache_path(pg_dsn: str, cache_dir: Path | None = None) -> Path:
+    """Derive a per-database cache stem from PG_DSN while ignoring credentials."""
+    parsed = urlparse(pg_dsn)
+    key = f"{parsed.hostname or ''}:{parsed.port or 5432}/{parsed.path.lstrip('/')}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    base_dir = (cache_dir or settings.VECTOR_INDEX_CACHE_DIR).expanduser()
+    return base_dir / f"clusters_{digest}"
+
+
 def _to_unit_f32(vec: Sequence[float] | np.ndarray | object) -> np.ndarray:
     """Convert dense vector to 1D L2-normalized float32 numpy array."""
     arr = np.asarray(vec, dtype=np.float32)
@@ -649,6 +673,27 @@ def _to_unit_f32(vec: Sequence[float] | np.ndarray | object) -> np.ndarray:
     if not np.isfinite(norm) or norm <= 0.0:
         return np.zeros_like(arr)
     return (arr / norm).astype(np.float32, copy=False)
+
+
+_CLUSTER_INDEX_PROJECTION = (
+    NewsCluster.id,
+    NewsCluster.published_time,
+    NewsCluster.last_article_time,
+    NewsCluster.created_at,
+    NewsCluster.updated_at,
+    NewsCluster.current_revision_no,
+    NewsCluster.district_id,
+    NewsCluster.upazila_id,
+    NewsCluster.location_precision,
+    NewsCluster.mentioned_district_ids,
+    NewsCluster.cluster_languages,
+    NewsCluster.headline_en,
+    NewsCluster.headline_bn,
+    NewsCluster.summary_en,
+    NewsCluster.summary_bn,
+    NewsCluster.centroid_embedding,
+    NewsCluster.title_centroid_embedding,
+)
 
 
 @dataclass(slots=True)
@@ -671,6 +716,8 @@ class _ClusterIndexEntry:
     body_vec: np.ndarray
     title_vec: np.ndarray
     has_title_vec: bool
+    updated_at: datetime | None = None
+    current_revision_no: int = 1
 
 
 class ClusterVectorIndex:
@@ -728,6 +775,8 @@ class ClusterVectorIndex:
             body_vec=body_vec,
             title_vec=title_vec,
             has_title_vec=has_title_vec,
+            updated_at=getattr(cluster, "updated_at", None),
+            current_revision_no=int(getattr(cluster, "current_revision_no", 1) or 1),
         )
         self._dirty = True
 
@@ -762,46 +811,15 @@ class ClusterVectorIndex:
         self._has_title_mask = np.asarray(has_title_flags, dtype=bool)
         self._dirty = False
 
-    @classmethod
-    async def load_recent(
-        cls,
-        session: AsyncSession,
-        *,
-        cutoff: datetime,
-    ) -> ClusterVectorIndex:
-        """Load active non-mock news clusters within cutoff using column projection."""
-        stmt = select(
-            NewsCluster.id,
-            NewsCluster.published_time,
-            NewsCluster.last_article_time,
-            NewsCluster.created_at,
-            NewsCluster.district_id,
-            NewsCluster.upazila_id,
-            NewsCluster.location_precision,
-            NewsCluster.mentioned_district_ids,
-            NewsCluster.cluster_languages,
-            NewsCluster.headline_en,
-            NewsCluster.headline_bn,
-            NewsCluster.summary_en,
-            NewsCluster.summary_bn,
-            NewsCluster.centroid_embedding,
-            NewsCluster.title_centroid_embedding,
-        ).where(
-            NewsCluster.is_seeded_mock.is_(False),
-            NewsCluster.content_type == "news",
-            NewsCluster.centroid_embedding.is_not(None),
-            or_(
-                NewsCluster.published_time >= cutoff,
-                NewsCluster.last_article_time >= cutoff,
-            ),
-        )
-        rows = (await session.execute(stmt)).all()
-        index = cls()
+    def _ingest_projected_rows(self, rows: Sequence[Any]) -> None:
+        """Populate or refresh entries from 17-column NewsCluster projection rows."""
         for (
             cid,
             pub_ts,
             last_ts,
             created_ts,
+            updated_ts,
+            rev_no,
             dist_id,
             upz_id,
             loc_prec,
@@ -815,11 +833,12 @@ class ClusterVectorIndex:
             title_emb,
         ) in rows:
             if body_emb is None:
+                self.remove(cid)
                 continue
             b_vec = _to_unit_f32(body_emb)
             has_title_vec = title_emb is not None
             t_vec = _to_unit_f32(title_emb) if has_title_vec else b_vec
-            index._entries[cid] = _ClusterIndexEntry(
+            self._entries[cid] = _ClusterIndexEntry(
                 id=cid,
                 published_time=pub_ts,
                 last_article_time=last_ts,
@@ -836,9 +855,304 @@ class ClusterVectorIndex:
                 body_vec=b_vec,
                 title_vec=t_vec,
                 has_title_vec=has_title_vec,
+                updated_at=updated_ts,
+                current_revision_no=int(rev_no or 1),
             )
+            self._dirty = True
+
+    def save_cache(self, cache_stem: Path) -> None:
+        """Atomically persist index matrices (.npz) and metadata (.meta.json) to disk."""
+        self._ensure_matrices()
+        cache_stem.parent.mkdir(parents=True, exist_ok=True)
+        npz_path = Path(f"{cache_stem}.npz")
+        meta_path = Path(f"{cache_stem}.meta.json")
+
+        fd_npz, tmp_npz = tempfile.mkstemp(
+            dir=cache_stem.parent,
+            prefix=f".{cache_stem.name}.",
+            suffix=".npz.tmp",
+        )
+        try:
+            with os.fdopen(fd_npz, "wb") as f:
+                np.savez(
+                    f,
+                    body_mat=self._body_mat.astype(np.float32, copy=False),
+                    title_mat=self._title_mat.astype(np.float32, copy=False),
+                )
+            os.replace(tmp_npz, npz_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_npz)
+            except OSError:
+                pass
+            raise
+
+        entries_payload: list[dict[str, Any]] = []
+        for cid in self._ids:
+            entry = self._entries[cid]
+            entries_payload.append(
+                {
+                    "id": str(entry.id),
+                    "published_time": entry.published_time.isoformat(),
+                    "last_article_time": (
+                        entry.last_article_time.isoformat()
+                        if entry.last_article_time is not None
+                        else None
+                    ),
+                    "created_at": (
+                        entry.created_at.isoformat() if entry.created_at is not None else None
+                    ),
+                    "updated_at": (
+                        entry.updated_at.isoformat() if entry.updated_at is not None else None
+                    ),
+                    "current_revision_no": int(entry.current_revision_no),
+                    "district_id": entry.district_id,
+                    "upazila_id": entry.upazila_id,
+                    "location_precision": entry.location_precision,
+                    "mentioned_district_ids": list(entry.mentioned_district_ids),
+                    "cluster_languages": list(entry.cluster_languages),
+                    "headline_en": entry.headline_en,
+                    "headline_bn": entry.headline_bn,
+                    "summary_en": entry.summary_en,
+                    "summary_bn": entry.summary_bn,
+                    "has_title_vec": bool(entry.has_title_vec),
+                }
+            )
+
+        meta_payload = {"version": _VECTOR_INDEX_CACHE_VERSION, "entries": entries_payload}
+        fd_meta, tmp_meta = tempfile.mkstemp(
+            dir=cache_stem.parent,
+            prefix=f".{cache_stem.name}.",
+            suffix=".meta.tmp",
+        )
+        try:
+            with os.fdopen(fd_meta, "w", encoding="utf-8") as f:
+                json.dump(meta_payload, f)
+            os.replace(tmp_meta, meta_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_meta)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def load_cache(cls, cache_stem: Path) -> ClusterVectorIndex | None:
+        """Load cached ClusterVectorIndex from disk, returning None if missing or corrupt."""
+        meta_path = Path(f"{cache_stem}.meta.json")
+        npz_path = Path(f"{cache_stem}.npz")
+        if not meta_path.is_file() or not npz_path.is_file():
+            logger.warning("ClusterVectorIndex cache missing at %s", cache_stem)
+            return None
+
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                payload = json.load(f)
+            if (
+                not isinstance(payload, dict)
+                or payload.get("version") != _VECTOR_INDEX_CACHE_VERSION
+            ):
+                logger.warning("ClusterVectorIndex cache version mismatch at %s", cache_stem)
+                return None
+            entries_raw = payload.get("entries")
+            if not isinstance(entries_raw, list):
+                logger.warning("ClusterVectorIndex cache entries malformed at %s", cache_stem)
+                return None
+
+            with np.load(npz_path, allow_pickle=False) as data:
+                if "body_mat" not in data or "title_mat" not in data:
+                    logger.warning("ClusterVectorIndex npz arrays missing at %s", cache_stem)
+                    return None
+                body_mat = np.asarray(data["body_mat"], dtype=np.float32)
+                title_mat = np.asarray(data["title_mat"], dtype=np.float32)
+        except Exception as exc:
+            logger.warning("Failed reading ClusterVectorIndex cache at %s: %s", cache_stem, exc)
+            return None
+
+        if body_mat.ndim != 2 or title_mat.ndim != 2:
+            logger.warning("ClusterVectorIndex cache matrix ndim invalid at %s", cache_stem)
+            return None
+        n_entries = len(entries_raw)
+        if body_mat.shape[0] != n_entries or title_mat.shape[0] != n_entries:
+            logger.warning(
+                "ClusterVectorIndex cache row mismatch at %s (meta=%d body=%d title=%d)",
+                cache_stem,
+                n_entries,
+                body_mat.shape[0],
+                title_mat.shape[0],
+            )
+            return None
+        if n_entries > 0 and (
+            body_mat.shape[1] == 0
+            or body_mat.shape[1] != title_mat.shape[1]
+            or not np.all(np.isfinite(body_mat))
+            or not np.all(np.isfinite(title_mat))
+        ):
+            logger.warning("ClusterVectorIndex cache matrix shape/values invalid at %s", cache_stem)
+            return None
+
+        index = cls()
+        try:
+            for row_idx, item in enumerate(entries_raw):
+                if not isinstance(item, dict):
+                    raise TypeError("Cache entry is not a dict")
+                cid = UUID(item["id"])
+                index._entries[cid] = _ClusterIndexEntry(
+                    id=cid,
+                    published_time=datetime.fromisoformat(item["published_time"]),
+                    last_article_time=(
+                        datetime.fromisoformat(item["last_article_time"])
+                        if item.get("last_article_time")
+                        else None
+                    ),
+                    created_at=(
+                        datetime.fromisoformat(item["created_at"])
+                        if item.get("created_at")
+                        else None
+                    ),
+                    district_id=item.get("district_id"),
+                    upazila_id=item.get("upazila_id"),
+                    location_precision=str(item.get("location_precision") or "National"),
+                    mentioned_district_ids=list(item.get("mentioned_district_ids") or []),
+                    cluster_languages=list(item.get("cluster_languages") or []),
+                    headline_en=str(item.get("headline_en") or ""),
+                    headline_bn=str(item.get("headline_bn") or ""),
+                    summary_en=str(item.get("summary_en") or ""),
+                    summary_bn=str(item.get("summary_bn") or ""),
+                    body_vec=np.array(body_mat[row_idx], dtype=np.float32, copy=True),
+                    title_vec=np.array(title_mat[row_idx], dtype=np.float32, copy=True),
+                    has_title_vec=bool(item.get("has_title_vec", False)),
+                    updated_at=(
+                        datetime.fromisoformat(item["updated_at"])
+                        if item.get("updated_at")
+                        else None
+                    ),
+                    current_revision_no=int(item.get("current_revision_no", 1) or 1),
+                )
+        except Exception as exc:
+            logger.warning("Corrupt ClusterVectorIndex cache entry at %s: %s", cache_stem, exc)
+            return None
+
         index._dirty = bool(index._entries)
         return index
+
+    @classmethod
+    async def load_recent(
+        cls,
+        session: AsyncSession,
+        *,
+        cutoff: datetime,
+    ) -> ClusterVectorIndex:
+        """Load active non-mock news clusters within cutoff using column projection."""
+        stmt = select(*_CLUSTER_INDEX_PROJECTION).where(
+            NewsCluster.is_seeded_mock.is_(False),
+            NewsCluster.content_type == "news",
+            NewsCluster.centroid_embedding.is_not(None),
+            or_(
+                NewsCluster.published_time >= cutoff,
+                NewsCluster.last_article_time >= cutoff,
+            ),
+        )
+        rows = (await session.execute(stmt)).all()
+        index = cls()
+        index._ingest_projected_rows(rows)
+        index._dirty = bool(index._entries)
+        return index
+
+    @classmethod
+    async def sync_recent(
+        cls,
+        session: AsyncSession,
+        *,
+        cutoff: datetime,
+        existing: ClusterVectorIndex | None = None,
+        cache_stem: Path | None = None,
+    ) -> tuple[ClusterVectorIndex, dict[str, int]]:
+        """Incrementally sync eligible clusters from DB against existing/cached index."""
+        if existing is not None:
+            index = existing
+            if not index._entries and cache_stem is not None:
+                cached = cls.load_cache(cache_stem)
+                if cached is not None:
+                    index._entries = cached._entries
+                    index._dirty = bool(index._entries)
+        elif cache_stem is not None:
+            index = cls.load_cache(cache_stem) or cls()
+        else:
+            index = cls()
+
+        manifest_stmt = select(
+            NewsCluster.id,
+            NewsCluster.updated_at,
+            NewsCluster.last_article_time,
+            NewsCluster.current_revision_no,
+            NewsCluster.district_id,
+            NewsCluster.upazila_id,
+            NewsCluster.location_precision,
+            NewsCluster.headline_en,
+            NewsCluster.headline_bn,
+            NewsCluster.title_centroid_embedding.is_not(None),
+        ).where(
+            NewsCluster.is_seeded_mock.is_(False),
+            NewsCluster.content_type == "news",
+            NewsCluster.centroid_embedding.is_not(None),
+            or_(
+                NewsCluster.published_time >= cutoff,
+                NewsCluster.last_article_time >= cutoff,
+            ),
+        )
+        manifest_rows = (await session.execute(manifest_stmt)).all()
+        manifest_ids = {row[0] for row in manifest_rows}
+
+        stale_ids = [cid for cid in list(index._entries) if cid not in manifest_ids]
+        for cid in stale_ids:
+            index.remove(cid)
+        removed_count = len(stale_ids)
+
+        ids_to_fetch: list[UUID] = []
+        for (
+            cid,
+            updated_at,
+            last_article_time,
+            current_revision_no,
+            district_id,
+            upazila_id,
+            location_precision,
+            headline_en,
+            headline_bn,
+            has_title_vec,
+        ) in manifest_rows:
+            entry = index._entries.get(cid)
+            if entry is None:
+                ids_to_fetch.append(cid)
+                continue
+            matches = (
+                _as_utc(entry.updated_at) == _as_utc(updated_at)
+                and _as_utc(entry.last_article_time) == _as_utc(last_article_time)
+                and int(entry.current_revision_no or 1) == int(current_revision_no or 1)
+                and entry.district_id == district_id
+                and entry.upazila_id == upazila_id
+                and entry.location_precision == str(location_precision or "National")
+                and entry.headline_en == str(headline_en or "")
+                and entry.headline_bn == str(headline_bn or "")
+                and bool(entry.has_title_vec) == bool(has_title_vec)
+            )
+            if not matches:
+                ids_to_fetch.append(cid)
+
+        for start in range(0, len(ids_to_fetch), _SYNC_FETCH_CHUNK_SIZE):
+            chunk = ids_to_fetch[start : start + _SYNC_FETCH_CHUNK_SIZE]
+            chunk_stmt = select(*_CLUSTER_INDEX_PROJECTION).where(NewsCluster.id.in_(chunk))
+            chunk_rows = (await session.execute(chunk_stmt)).all()
+            index._ingest_projected_rows(chunk_rows)
+
+        sync_stats = {
+            "total": len(index),
+            "fetched": len(ids_to_fetch),
+            "reused": len(manifest_rows) - len(ids_to_fetch),
+            "removed": removed_count,
+        }
+        return index, sync_stats
 
     def _compute_dual_scores(
         self,

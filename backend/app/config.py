@@ -21,6 +21,9 @@ _DEFAULT_CONTRACT_DIR = _resolve_default_contract_dir()
 _DEFAULT_EMBEDDER_ONNX_DIR = (
     Path.home() / ".cache" / "news-pipeline" / "bge-m3-onnx-int8"
 )
+_DEFAULT_VECTOR_INDEX_CACHE_DIR = (
+    Path.home() / ".cache" / "news-pipeline" / "cluster_vector_index"
+)
 
 
 class Settings(BaseSettings):
@@ -46,6 +49,8 @@ class Settings(BaseSettings):
     CONTRACT_DIR: Path = _DEFAULT_CONTRACT_DIR
     EMBEDDER_BACKEND: str = "auto"
     EMBEDDER_ONNX_DIR: Path = _DEFAULT_EMBEDDER_ONNX_DIR
+    VECTOR_INDEX_CACHE_DIR: Path = _DEFAULT_VECTOR_INDEX_CACHE_DIR
+    VECTOR_INDEX_CACHE_ENABLED: bool = True
     GREY_ZONE_VERIFIER: str = "hybrid"
     GREY_ZONE_LLM_ENABLED: bool = True
     STORE_RAW_HTML: bool = False

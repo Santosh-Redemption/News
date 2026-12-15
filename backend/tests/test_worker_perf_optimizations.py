@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -33,6 +35,7 @@ from app.pipeline.dedup_cluster import (
     ClusterVectorIndex,
     find_matching_cluster_detailed,
     find_parent_cluster,
+    vector_index_cache_path,
 )
 from app.pipeline.developing_events import (
     _aggregate_cluster_source_stats,
@@ -1865,3 +1868,583 @@ async def test_run_pipeline_once_shared_gazetteer_and_empty_db_fallback(
     )
     assert from_db_calls == 1
     assert seen_alert_gaz == [populated_gaz]
+
+
+def test_vector_index_cache_path_isolation(tmp_path: Path) -> None:
+    p_default_port = vector_index_cache_path(
+        "postgresql://user1:secret1@db.example.com/newsmap", cache_dir=tmp_path
+    )
+    p_explicit_port_diff_creds = vector_index_cache_path(
+        "postgresql://other:different_pw@db.example.com:5432/newsmap", cache_dir=tmp_path
+    )
+    p_diff_port = vector_index_cache_path(
+        "postgresql://user1:secret1@db.example.com:5433/newsmap", cache_dir=tmp_path
+    )
+    p_diff_host = vector_index_cache_path(
+        "postgresql://user1:secret1@other.example.com:5432/newsmap", cache_dir=tmp_path
+    )
+    p_diff_db = vector_index_cache_path(
+        "postgresql://user1:secret1@db.example.com:5432/staging", cache_dir=tmp_path
+    )
+
+    assert p_default_port == p_explicit_port_diff_creds
+    assert p_default_port.parent == tmp_path
+    assert p_default_port.name.startswith("clusters_")
+    assert len(p_default_port.name.removeprefix("clusters_")) == 16
+    assert len({p_default_port, p_diff_port, p_diff_host, p_diff_db}) == 4
+
+
+def test_cluster_vector_index_save_and_load_cache_round_trip(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    c1 = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=_unit_vec(16, 1),
+        title_centroid_embedding=_unit_vec(16, 2),
+        published_time=now - timedelta(hours=3),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=3),
+        updated_at=now - timedelta(minutes=20),
+        current_revision_no=3,
+        district_id="BD3026",
+        upazila_id="BD302601",
+        location_precision="Upazila",
+        mentioned_district_ids=["BD3026", "BD3093"],
+        cluster_languages=["en", "bn"],
+        headline_en="Bridge repair closes lane",
+        headline_bn="সেতু মেরামতে লেন বন্ধ",
+        summary_en="Traffic slowed across bridge.",
+        summary_bn="সেতুতে যানজট।",
+        content_type="news",
+        is_seeded_mock=False,
+    )
+    c2 = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=_unit_vec(16, 4),
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=5),
+        last_article_time=now - timedelta(hours=4),
+        created_at=now - timedelta(hours=5),
+        updated_at=now - timedelta(hours=4),
+        current_revision_no=1,
+        district_id=None,
+        upazila_id=None,
+        location_precision="National",
+        mentioned_district_ids=[],
+        cluster_languages=["en"],
+        headline_en="National energy plan",
+        headline_bn="",
+        summary_en="Grid upgrade announced.",
+        summary_bn="",
+        content_type="news",
+        is_seeded_mock=False,
+    )
+
+    idx = ClusterVectorIndex()
+    idx.upsert(c1)
+    idx.upsert(c2)
+
+    stem = tmp_path / "clusters_roundtrip"
+    idx.save_cache(stem)
+    assert Path(f"{stem}.meta.json").is_file()
+    assert Path(f"{stem}.npz").is_file()
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+    loaded = ClusterVectorIndex.load_cache(stem)
+    assert loaded is not None
+    assert len(loaded) == 2
+    assert loaded._dirty is True
+
+    e1 = loaded.get_entry(c1.id)
+    e2 = loaded.get_entry(c2.id)
+    assert e1 is not None and e2 is not None
+    assert e1.has_title_vec is True
+    assert e2.has_title_vec is False
+    assert e1.updated_at == c1.updated_at
+    assert e1.current_revision_no == 3
+    assert e1.district_id == "BD3026"
+    assert e1.upazila_id == "BD302601"
+    assert e1.location_precision == "Upazila"
+    assert e1.mentioned_district_ids == ["BD3026", "BD3093"]
+    assert e1.cluster_languages == ["en", "bn"]
+    assert e1.headline_en == c1.headline_en
+    assert e1.headline_bn == c1.headline_bn
+    assert e1.summary_en == c1.summary_en
+    assert e1.summary_bn == c1.summary_bn
+    assert np.allclose(e1.body_vec, np.asarray(c1.centroid_embedding, dtype=np.float32), atol=1e-6)
+    assert np.allclose(
+        e1.title_vec, np.asarray(c1.title_centroid_embedding, dtype=np.float32), atol=1e-6
+    )
+    assert np.allclose(e2.body_vec, e2.title_vec, atol=1e-6)
+
+    orig_matches = idx.search_matching_candidates(
+        c1.centroid_embedding,
+        c1.title_centroid_embedding,
+        now - timedelta(days=1),
+        now,
+        max_dist=0.5,
+    )
+    loaded_matches = loaded.search_matching_candidates(
+        c1.centroid_embedding,
+        c1.title_centroid_embedding,
+        now - timedelta(days=1),
+        now,
+        max_dist=0.5,
+    )
+    assert [m[0].id for m in orig_matches] == [m[0].id for m in loaded_matches]
+    assert orig_matches[0][1:] == pytest.approx(loaded_matches[0][1:], abs=1e-6)
+
+    # Empty index round-trip.
+    empty_stem = tmp_path / "clusters_empty"
+    ClusterVectorIndex().save_cache(empty_stem)
+    loaded_empty = ClusterVectorIndex.load_cache(empty_stem)
+    assert loaded_empty is not None
+    assert len(loaded_empty) == 0
+    assert loaded_empty._dirty is False
+    assert loaded_empty.search_matching_candidates(
+        c1.centroid_embedding, None, now - timedelta(days=1), now
+    ) == []
+
+    # Recovery -> None for missing, corrupt JSON, bad version, corrupt NPZ, and row mismatch.
+    assert ClusterVectorIndex.load_cache(tmp_path / "does_not_exist") is None
+
+    only_meta = tmp_path / "only_meta"
+    Path(f"{only_meta}.meta.json").write_text('{"version": 1, "entries": []}', encoding="utf-8")
+    assert ClusterVectorIndex.load_cache(only_meta) is None
+
+    corrupt_json_stem = tmp_path / "corrupt_json"
+    idx.save_cache(corrupt_json_stem)
+    Path(f"{corrupt_json_stem}.meta.json").write_text("{bad json", encoding="utf-8")
+    assert ClusterVectorIndex.load_cache(corrupt_json_stem) is None
+
+    bad_ver_stem = tmp_path / "bad_version"
+    idx.save_cache(bad_ver_stem)
+    meta_data = json.loads(Path(f"{bad_ver_stem}.meta.json").read_text(encoding="utf-8"))
+    meta_data["version"] = 99
+    Path(f"{bad_ver_stem}.meta.json").write_text(json.dumps(meta_data), encoding="utf-8")
+    assert ClusterVectorIndex.load_cache(bad_ver_stem) is None
+
+    corrupt_npz_stem = tmp_path / "corrupt_npz"
+    idx.save_cache(corrupt_npz_stem)
+    Path(f"{corrupt_npz_stem}.npz").write_bytes(b"not a valid npz archive")
+    assert ClusterVectorIndex.load_cache(corrupt_npz_stem) is None
+
+    mismatch_stem = tmp_path / "row_mismatch"
+    idx.save_cache(mismatch_stem)
+    with open(f"{mismatch_stem}.npz", "wb") as f:
+        np.savez(
+            f,
+            body_mat=np.zeros((1, 16), dtype=np.float32),
+            title_mat=np.zeros((1, 16), dtype=np.float32),
+        )
+    assert ClusterVectorIndex.load_cache(mismatch_stem) is None
+
+
+@pytest.mark.asyncio
+async def test_cluster_vector_index_sync_recent_incremental_and_parity(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    cutoff = now - timedelta(days=30)
+
+    def _row(
+        *,
+        idx_dim: int,
+        pub_offset_h: int = 2,
+        last_offset_h: int = 1,
+        updated_offset_m: int = 10,
+        rev: int = 1,
+        headline_en: str = "Cluster headline",
+        has_title: bool = True,
+        district_id: str | None = "BD3026",
+        location_precision: str = "District-wide",
+        is_seeded_mock: bool = False,
+        content_type: str = "news",
+        has_body: bool = True,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=uuid4(),
+            published_time=now - timedelta(hours=pub_offset_h),
+            last_article_time=now - timedelta(hours=last_offset_h),
+            created_at=now - timedelta(hours=pub_offset_h),
+            updated_at=now - timedelta(minutes=updated_offset_m),
+            current_revision_no=rev,
+            district_id=district_id,
+            upazila_id=None,
+            location_precision=location_precision,
+            mentioned_district_ids=[district_id] if district_id else [],
+            cluster_languages=["en"],
+            headline_en=headline_en,
+            headline_bn="শিরোনাম",
+            summary_en=f"Summary {headline_en}",
+            summary_bn="সারাংশ",
+            centroid_embedding=_unit_vec(16, idx_dim) if has_body else None,
+            title_centroid_embedding=_unit_vec(16, (idx_dim + 1) % 16) if has_title else None,
+            is_seeded_mock=is_seeded_mock,
+            content_type=content_type,
+        )
+
+    class _FakeClusterStoreSession:
+        def __init__(self, store: dict[UUID, SimpleNamespace]) -> None:
+            self.store = store
+            self.queries: list[tuple[int, list[str], list[UUID] | None]] = []
+
+        def _eligible(self) -> list[SimpleNamespace]:
+            return [
+                c
+                for c in self.store.values()
+                if not c.is_seeded_mock
+                and c.content_type == "news"
+                and c.centroid_embedding is not None
+                and (
+                    c.published_time >= cutoff
+                    or (c.last_article_time or c.published_time) >= cutoff
+                )
+            ]
+
+        async def execute(self, stmt):
+            cols = [c.key or str(c) for c in stmt.selected_columns]
+            compiled = stmt.compile()
+            in_ids: list[UUID] | None = None
+            for val in compiled.params.values():
+                if isinstance(val, (list, tuple)) and all(isinstance(x, UUID) for x in val):
+                    in_ids = list(val)
+                    break
+            self.queries.append((len(cols), cols, in_ids))
+
+            if len(cols) == 10:
+                rows = [
+                    (
+                        c.id,
+                        c.updated_at,
+                        c.last_article_time,
+                        c.current_revision_no,
+                        c.district_id,
+                        c.upazila_id,
+                        c.location_precision,
+                        c.headline_en,
+                        c.headline_bn,
+                        c.title_centroid_embedding is not None,
+                    )
+                    for c in self._eligible()
+                ]
+                return SimpleNamespace(all=lambda: rows)
+
+            assert len(cols) == 17
+            if in_ids is not None:
+                id_set = set(in_ids)
+                targets = [c for c in self.store.values() if c.id in id_set]
+            else:
+                targets = self._eligible()
+            rows = [
+                (
+                    c.id,
+                    c.published_time,
+                    c.last_article_time,
+                    c.created_at,
+                    c.updated_at,
+                    c.current_revision_no,
+                    c.district_id,
+                    c.upazila_id,
+                    c.location_precision,
+                    c.mentioned_district_ids,
+                    c.cluster_languages,
+                    c.headline_en,
+                    c.headline_bn,
+                    c.summary_en,
+                    c.summary_bn,
+                    c.centroid_embedding,
+                    c.title_centroid_embedding,
+                )
+                for c in targets
+            ]
+            return SimpleNamespace(all=lambda: rows)
+
+    c1 = _row(idx_dim=0, headline_en="Alpha", has_title=True)
+    c2 = _row(idx_dim=2, headline_en="Beta", has_title=False)
+    c3 = _row(idx_dim=4, headline_en="Gamma", has_title=True)
+    c_mock = _row(idx_dim=6, headline_en="Mock", is_seeded_mock=True)
+    c_old = _row(idx_dim=8, pub_offset_h=40 * 24, last_offset_h=40 * 24, headline_en="Old")
+    store: dict[UUID, SimpleNamespace] = {c.id: c for c in (c1, c2, c3, c_mock, c_old)}
+    session = _FakeClusterStoreSession(store)
+    cache_stem = tmp_path / "sync_cache"
+
+    # 1. Cold load fetches all 3 eligible clusters; manifest query is vector-free.
+    idx, stats = await ClusterVectorIndex.sync_recent(
+        session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+        cache_stem=cache_stem,
+    )
+    assert stats == {"total": 3, "fetched": 3, "reused": 0, "removed": 0}
+    assert session.queries[0][0] == 10
+    assert "centroid_embedding" not in session.queries[0][1]
+    assert "title_centroid_embedding" not in session.queries[0][1]
+    assert session.queries[1][0] == 17
+    idx.save_cache(cache_stem)
+
+    # 2. Warm no-op from in-memory existing AND from disk cache: 0 vector fetches.
+    session.queries.clear()
+    idx, stats_mem = await ClusterVectorIndex.sync_recent(
+        session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+        existing=idx,
+        cache_stem=cache_stem,
+    )
+    assert stats_mem == {"total": 3, "fetched": 0, "reused": 3, "removed": 0}
+    assert len(session.queries) == 1
+
+    session.queries.clear()
+    idx_disk, stats_disk = await ClusterVectorIndex.sync_recent(
+        session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+        cache_stem=cache_stem,
+    )
+    assert stats_disk == {"total": 3, "fetched": 0, "reused": 3, "removed": 0}
+    assert len(session.queries) == 1
+    assert set(idx_disk._entries) == {c1.id, c2.id, c3.id}
+
+    # 3. Added cluster -> 1 fetched, 3 reused.
+    c4 = _row(idx_dim=10, headline_en="Delta")
+    store[c4.id] = c4
+    session.queries.clear()
+    idx, stats_add = await ClusterVectorIndex.sync_recent(
+        session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+        existing=idx,
+    )
+    assert stats_add == {"total": 4, "fetched": 1, "reused": 3, "removed": 0}
+    assert session.queries[1][2] == [c4.id]
+
+    # 4. Updated cluster centroid + metadata -> 1 fetched, 3 reused.
+    c2.centroid_embedding = _unit_vec(16, 12)
+    c2.title_centroid_embedding = _unit_vec(16, 13)
+    c2.headline_en = "Beta Revised"
+    c2.current_revision_no = 2
+    c2.updated_at = now
+    session.queries.clear()
+    idx, stats_upd = await ClusterVectorIndex.sync_recent(
+        session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+        existing=idx,
+    )
+    assert stats_upd == {"total": 4, "fetched": 1, "reused": 3, "removed": 0}
+    assert session.queries[1][2] == [c2.id]
+    updated_entry = idx.get_entry(c2.id)
+    assert updated_entry is not None
+    assert updated_entry.headline_en == "Beta Revised"
+    assert updated_entry.has_title_vec is True
+    assert updated_entry.current_revision_no == 2
+    assert np.allclose(
+        updated_entry.body_vec, np.asarray(c2.centroid_embedding, dtype=np.float32), atol=1e-6
+    )
+
+    # 5. Deleted / aged-out cluster -> 1 removed, 0 fetched.
+    store.pop(c3.id)
+    session.queries.clear()
+    idx, stats_del = await ClusterVectorIndex.sync_recent(
+        session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+        existing=idx,
+    )
+    assert stats_del == {"total": 3, "fetched": 0, "reused": 3, "removed": 1}
+    assert len(session.queries) == 1
+    assert idx.get_entry(c3.id) is None
+
+    # 6. Full parity with load_recent.
+    full_idx = await ClusterVectorIndex.load_recent(session, cutoff=cutoff)  # type: ignore[arg-type]
+    assert set(idx._entries) == set(full_idx._entries)
+    for cid in full_idx._entries:
+        e_sync = idx.get_entry(cid)
+        e_full = full_idx.get_entry(cid)
+        assert e_sync is not None and e_full is not None
+        assert e_sync.headline_en == e_full.headline_en
+        assert e_sync.current_revision_no == e_full.current_revision_no
+        assert e_sync.has_title_vec == e_full.has_title_vec
+        assert np.allclose(e_sync.body_vec, e_full.body_vec, atol=1e-6)
+        assert np.allclose(e_sync.title_vec, e_full.title_vec, atol=1e-6)
+
+    # 7. Chunked fetch (>200 IDs) batches into 200-item chunks.
+    big_store = {c.id: c for c in (_row(idx_dim=i % 16, headline_en=f"C{i}") for i in range(205))}
+    big_session = _FakeClusterStoreSession(big_store)
+    big_idx, big_stats = await ClusterVectorIndex.sync_recent(
+        big_session,  # type: ignore[arg-type]
+        cutoff=cutoff,
+    )
+    assert big_stats == {"total": 205, "fetched": 205, "reused": 0, "removed": 0}
+    chunk_queries = [q for q in big_session.queries if q[0] == 17]
+    assert [len(q[2] or []) for q in chunk_queries] == [200, 5]
+
+
+@pytest.mark.asyncio
+async def test_worker_run_pipeline_once_sync_cache_and_rollback_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    art_id = uuid4()
+    pending_art = SimpleNamespace(
+        id=art_id,
+        outlet_id="test-outlet",
+        url="https://example.com/a1",
+        title="Dhaka traffic update",
+        title_norm="dhaka traffic update",
+        title_clean_norm="dhaka traffic update",
+        body="Traffic slowed across central Dhaka today.",
+        body_norm="traffic slowed across central dhaka today.",
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(
+            "dhaka traffic update", "traffic slowed across central dhaka today."
+        ),
+        pipeline_status="ingested",
+        cluster_id=None,
+        update_count=0,
+        dense_embedding=None,
+        title_embedding=None,
+        content_type="news",
+        is_wire_duplicate=False,
+    )
+    outlet_obj = _make_outlet("Sync Cache Outlet")
+
+    class _FakeNested:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.is_active = True
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "JOIN outlets" in sql:
+                return SimpleNamespace(all=lambda: [(pending_art, outlet_obj)])
+            return SimpleNamespace(all=lambda: [])
+
+        async def get(self, model, key):
+            if model is NewsArticle and key == art_id:
+                return pending_art
+            return None
+
+        def begin_nested(self):
+            return _FakeNested()
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    async def _no_poll(*_a, **_kw):
+        return []
+
+    async def _no_hydrate(*_a, **_kw):
+        return None
+
+    async def _no_prune(_sess):
+        return {}
+
+    async def _zero_spend(_sess):
+        return 0.0
+
+    async def _no_dev_events(*_a, **_kw):
+        return {"promoted_events": 0, "updated_events": 0, "retired_events": 0}
+
+    sample_entry_cluster = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=_unit_vec(1024, 1),
+        title_centroid_embedding=None,
+        published_time=now - timedelta(hours=1),
+        last_article_time=now - timedelta(hours=1),
+        created_at=now - timedelta(hours=1),
+        updated_at=now - timedelta(hours=1),
+        current_revision_no=1,
+        content_type="news",
+        is_seeded_mock=False,
+    )
+
+    async def _fake_sync_recent(_cls, _session, *, cutoff, existing=None, cache_stem=None):
+        del cutoff, cache_stem
+        idx = existing if existing is not None else ClusterVectorIndex()
+        idx.upsert(sample_entry_cluster)
+        return idx, {"total": len(idx), "fetched": 1, "reused": 0, "removed": 0}
+
+    async def _fake_process_article(*_a, **_kw):
+        pending_art.pipeline_status = "filtered"
+
+    empty_gaz = GeoGazetteer([], [], [], [], [], [])
+    events: list[object] = []
+
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "poll_due_outlets", _no_poll)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _no_hydrate)
+    monkeypatch.setattr(worker, "reset_pair_verifier_tick_counters", lambda: None)
+    monkeypatch.setattr(worker, "prune_stale_storage", _no_prune)
+    monkeypatch.setattr(
+        worker,
+        "prune_archived_event_vectors",
+        lambda *_a, **_kw: asyncio.sleep(0, result=0),
+    )
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _zero_spend)
+    monkeypatch.setattr(worker, "sync_developing_events", _no_dev_events)
+    monkeypatch.setattr(worker, "_process_single_article", _fake_process_article)
+    monkeypatch.setattr(worker, "_VECTOR_INDEX_MIN_PENDING", 1)
+    monkeypatch.setattr(worker.settings, "VECTOR_INDEX_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(worker.settings, "VECTOR_INDEX_CACHE_ENABLED", True)
+    monkeypatch.setattr(
+        worker.GeoGazetteer,
+        "from_db",
+        classmethod(lambda _cls, _s: asyncio.sleep(0, result=empty_gaz)),
+    )
+    monkeypatch.setattr(ClusterVectorIndex, "sync_recent", classmethod(_fake_sync_recent))
+    monkeypatch.setattr(worker, "emit", events.append)
+
+    shared_idx = ClusterVectorIndex()
+    embedder = SimpleNamespace(encode=lambda texts: [_unit_vec(1024, 0) for _ in texts])
+    await worker.run_pipeline_once(
+        embedder=embedder,  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+        cluster_index=shared_idx,
+        run_alerts=False,
+    )
+
+    stem = vector_index_cache_path(worker.settings.PG_DSN, tmp_path)
+    assert Path(f"{stem}.meta.json").is_file()
+    assert Path(f"{stem}.npz").is_file()
+    assert len(shared_idx) == 1
+    sync_done = [
+        ev
+        for ev in events
+        if getattr(ev, "job_id", None) == "init:cluster_index"
+        and getattr(ev, "status", None) == "done"
+    ]
+    assert len(sync_done) == 1
+    assert "fetched=1 reused=0 removed=0" in (getattr(sync_done[0], "detail", "") or "")
+
+    # Now simulate rollback invalidation: disk cache must not be updated and shared_idx cleared.
+    Path(f"{stem}.meta.json").unlink()
+    Path(f"{stem}.npz").unlink()
+    pending_art.pipeline_status = "ingested"
+
+    async def _failing_commit_chunk(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(worker, "_commit_article_chunk", _failing_commit_chunk)
+    await worker.run_pipeline_once(
+        embedder=embedder,  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+        cluster_index=shared_idx,
+        run_alerts=False,
+    )
+    assert not Path(f"{stem}.meta.json").exists()
+    assert not Path(f"{stem}.npz").exists()
+    assert len(shared_idx) == 0
+    assert shared_idx._dirty is True

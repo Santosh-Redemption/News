@@ -24,6 +24,7 @@ dependencies = [
     "onnx>=1.23.2",
     "onnxruntime>=1.32.0",
     "pgvector>=0.3.6",
+    "pyahocorasick>=2.3.1",
     "pydantic-settings>=2.7.0",
     "pypdf>=7.3.1",
     "rich>=14.0.0",

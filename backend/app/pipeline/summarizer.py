@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -1686,6 +1686,7 @@ async def apply_cluster_summary_and_emit(
 
     cluster.coverage_breakdown = breakdown
     cluster.corroboration_index = Decimal(str(corroboration_index))
+    cluster.updated_at = datetime.now(UTC)
 
     if diff_detected and synth is not None:
         cluster.headline_en = synth.headline_en

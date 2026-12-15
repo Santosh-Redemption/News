@@ -74,6 +74,7 @@ from app.pipeline.dedup_cluster import (
     find_matching_cluster_detailed,
     find_parent_cluster,
     update_centroid,
+    vector_index_cache_path,
 )
 from app.pipeline.developing_events import sync_developing_events
 from app.pipeline.event_time import (
@@ -1115,6 +1116,7 @@ async def _process_single_article(
             existing_cluster.last_article_time = max(
                 current_last, article.content_updated_at or article.published_time
             )
+            existing_cluster.updated_at = datetime.now(UTC)
 
             max_cls_conf = await _recompute_cluster_consensus(
                 existing_cluster,
@@ -1250,6 +1252,7 @@ async def _process_single_article(
 
         current_last = matched_cluster.last_article_time or matched_cluster.published_time
         matched_cluster.last_article_time = max(current_last, article.published_time)
+        matched_cluster.updated_at = datetime.now(UTC)
 
         article.cluster_id = matched_cluster.id
         article.pipeline_status = "completed"
@@ -2393,6 +2396,7 @@ async def consolidate_recent_clusters(
                 older.last_article_time = max(
                     (art.content_updated_at or art.published_time) for art, _ in originals
                 )
+            older.updated_at = datetime.now(UTC)
 
             await _ensure_parent_link_causal(session, older)
             max_cls_conf = await _recompute_cluster_consensus(
@@ -2789,11 +2793,17 @@ async def run_pipeline_once(
     emb_classifier: EmbeddingCategoryClassifier | None = None,
     verifier: ClusterPairVerifierProtocol | None = None,
     gazetteer: GeoGazetteer | None = None,
+    cluster_index: ClusterVectorIndex | None = None,
     run_alerts: bool = False,
     alerts_only: bool = False,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
     pass_t0 = time.monotonic()
+    caller_cluster_index = cluster_index
+    cluster_index = None
+    index_invalidated = False
+    cache_stem: Path | None = None
+    prune_summary: dict[str, int] = {}
     stats: dict[str, int] = {
         "ingested": 0,
         "processed": 0,
@@ -3296,7 +3306,12 @@ async def run_pipeline_once(
                 emit(StageEvent("embed", "done", current=0, total=0, detail="0 pending"))
 
             total_pending = len(pending_ids)
-            cluster_index: ClusterVectorIndex | None = None
+            cluster_index = None
+            cache_stem = (
+                vector_index_cache_path(settings.PG_DSN, settings.VECTOR_INDEX_CACHE_DIR)
+                if settings.VECTOR_INDEX_CACHE_ENABLED
+                else None
+            )
             if total_pending >= _VECTOR_INDEX_MIN_PENDING:
                 earliest_pub = min(art.published_time for art, _ in pending_rows)
                 vec_cutoff = earliest_pub - timedelta(days=PARENT_CLUSTER_LOOKBACK_DAYS)
@@ -3305,22 +3320,30 @@ async def run_pipeline_once(
                     JobEvent(
                         job_id="init:cluster_index",
                         kind="model_load",
-                        name="ClusterVectorIndex.load_recent",
+                        name="ClusterVectorIndex.sync_recent",
                         status="running",
                         parent="tick:news",
                     )
                 )
                 try:
-                    cluster_index = await ClusterVectorIndex.load_recent(
-                        session, cutoff=vec_cutoff
+                    cluster_index, sync_stats = await ClusterVectorIndex.sync_recent(
+                        session,
+                        cutoff=vec_cutoff,
+                        existing=caller_cluster_index,
+                        cache_stem=cache_stem,
                     )
                     emit(
                         JobEvent(
                             job_id="init:cluster_index",
                             kind="model_load",
-                            name="ClusterVectorIndex.load_recent",
+                            name="ClusterVectorIndex.sync_recent",
                             status="done",
-                            detail=f"{len(cluster_index)} clusters",
+                            detail=(
+                                f"{len(cluster_index)} clusters "
+                                f"(fetched={sync_stats['fetched']} "
+                                f"reused={sync_stats['reused']} "
+                                f"removed={sync_stats['removed']})"
+                            ),
                             elapsed_s=time.monotonic() - idx_t0,
                             parent="tick:news",
                         )
@@ -3330,7 +3353,7 @@ async def run_pipeline_once(
                         JobEvent(
                             job_id="init:cluster_index",
                             kind="model_load",
-                            name="ClusterVectorIndex.load_recent",
+                            name="ClusterVectorIndex.sync_recent",
                             status="error",
                             detail=str(exc) or type(exc).__name__,
                             elapsed_s=time.monotonic() - idx_t0,
@@ -3338,10 +3361,11 @@ async def run_pipeline_once(
                         )
                     )
                     logger.warning(
-                        "ClusterVectorIndex preload failed; falling back to SQL: %s",
+                        "ClusterVectorIndex sync failed; falling back to SQL: %s",
                         exc,
                     )
                     cluster_index = None
+                    index_invalidated = True
 
             touched_cluster_ids: list[UUID] = []
             seen_touched: set[UUID] = set()
@@ -3423,6 +3447,7 @@ async def run_pipeline_once(
                     if idx % 50 == 0 or idx == total_pending:
                         logger.info("Processed %d/%d pending articles...", idx, total_pending)
                     if len(chunk_article_ids) >= _PROCESS_COMMIT_BATCH_SIZE:
+                        prev_had_index = cluster_index is not None
                         cluster_index = await _commit_article_chunk(
                             session,
                             chunk_article_ids=chunk_article_ids,
@@ -3438,6 +3463,8 @@ async def run_pipeline_once(
                             lsh_index=lsh_index,
                             cluster_index=cluster_index,
                         )
+                        if prev_had_index and cluster_index is None:
+                            index_invalidated = True
                         chunk_article_ids = []
                         chunk_processed = 0
                         chunk_filtered = 0
@@ -3451,12 +3478,15 @@ async def run_pipeline_once(
                             await session.rollback()
                         except Exception:
                             pass
+                        if cluster_index is not None:
+                            index_invalidated = True
                         cluster_index = None
                         failed_ids = [*chunk_article_ids, article_id]
                         await _mark_articles_failed_safe(failed_ids)
                         stats["failed"] += len(failed_ids)
                     else:
                         if chunk_article_ids:
+                            prev_had_index = cluster_index is not None
                             cluster_index = await _commit_article_chunk(
                                 session,
                                 chunk_article_ids=chunk_article_ids,
@@ -3472,6 +3502,8 @@ async def run_pipeline_once(
                                 lsh_index=lsh_index,
                                 cluster_index=cluster_index,
                             )
+                            if prev_had_index and cluster_index is None:
+                                index_invalidated = True
                         await _mark_articles_failed_safe([article_id])
                         stats["failed"] += 1
                     chunk_article_ids = []
@@ -3492,6 +3524,7 @@ async def run_pipeline_once(
                     )
 
             if chunk_article_ids:
+                prev_had_index = cluster_index is not None
                 cluster_index = await _commit_article_chunk(
                     session,
                     chunk_article_ids=chunk_article_ids,
@@ -3507,6 +3540,8 @@ async def run_pipeline_once(
                     lsh_index=lsh_index,
                     cluster_index=cluster_index,
                 )
+                if prev_had_index and cluster_index is None:
+                    index_invalidated = True
 
             if total_pending:
                 emit(
@@ -3558,6 +3593,8 @@ async def run_pipeline_once(
                     )
                 except Exception as exc:
                     await session.rollback()
+                    if cluster_index is not None:
+                        index_invalidated = True
                     cluster_index = None
                     emit(
                         StageEvent(
@@ -3662,6 +3699,8 @@ async def run_pipeline_once(
                     )
                 except Exception as exc:
                     await session.rollback()
+                    if cluster_index is not None:
+                        index_invalidated = True
                     cluster_index = None
                     emit(
                         StageEvent(
@@ -3683,8 +3722,41 @@ async def run_pipeline_once(
                     )
                 )
 
+            if index_invalidated and caller_cluster_index is not None:
+                caller_cluster_index._entries.clear()
+                caller_cluster_index._dirty = True
+            elif cluster_index is not None and not index_invalidated:
+                if target_date is None and prune_summary.get("pruned_cluster_vectors", 0) > 0:
+                    prune_cutoff = datetime.now(UTC) - timedelta(
+                        days=max(1, settings.PRUNE_CLUSTER_VECTOR_RETENTION_DAYS)
+                    )
+                    stale_pruned_ids = [
+                        cid
+                        for cid, entry in list(cluster_index._entries.items())
+                        if (
+                            entry.published_time.replace(tzinfo=UTC)
+                            if entry.published_time.tzinfo is None
+                            else entry.published_time.astimezone(UTC)
+                        )
+                        < prune_cutoff
+                    ]
+                    for cid in stale_pruned_ids:
+                        cluster_index.remove(cid)
+                if cache_stem is not None:
+                    try:
+                        cluster_index.save_cache(cache_stem)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed saving ClusterVectorIndex cache to %s: %s",
+                            cache_stem,
+                            exc,
+                        )
+
             daily_spend = await get_today_llm_spend_usd(session)
     except Exception as exc:
+        if caller_cluster_index is not None:
+            caller_cluster_index._entries.clear()
+            caller_cluster_index._dirty = True
         emit(
             JobEvent(
                 job_id="tick:news",
@@ -3755,6 +3827,7 @@ async def run_daemon(
     scheduler = AsyncIOScheduler()
     shared_embedder: BgeM3Embedder | None = None
     shared_ner: LazyTransformerLocationNer | None = None
+    shared_cluster_index = ClusterVectorIndex()
     active_sched_jobs: set[str] = set()
     active_stop = stop_event if stop_event is not None else asyncio.Event()
 
@@ -3805,6 +3878,7 @@ async def run_daemon(
                 "max_articles_per_outlet": 10,
                 "embedder": shared_embedder,
                 "ner": shared_ner,
+                "cluster_index": shared_cluster_index,
                 "run_alerts": False,
             },
         )
@@ -3914,6 +3988,7 @@ async def run_daemon(
             max_articles_per_outlet=10,
             embedder=shared_embedder,
             ner=shared_ner,
+            cluster_index=shared_cluster_index,
             run_alerts=False,
         )
 
@@ -3952,6 +4027,7 @@ async def run_daemon(
                         max_articles_per_outlet=10,
                         embedder=shared_embedder,
                         ner=shared_ner,
+                        cluster_index=shared_cluster_index,
                         run_alerts=False,
                     )
     finally:

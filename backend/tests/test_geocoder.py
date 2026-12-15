@@ -13,10 +13,13 @@ from uuid import UUID
 import pytest
 from shapely.geometry import Point
 
+import app.pipeline.geocoder as geocoder_mod
 from app.pipeline.geocoder import (
     GeoGazetteer,
     LazyTransformerLocationNer,
     NullLocationNer,
+    _AhoCorasickAutomaton,
+    _PurePythonAhoCorasickAutomaton,
     strip_institutional_phrases,
 )
 
@@ -943,3 +946,121 @@ def test_lazy_transformer_ner_en_falls_back_online_on_oserror(
         call("urchade/gliner_small-v2.1", local_files_only=True),
         call("urchade/gliner_small-v2.1"),
     ]
+
+
+def test_aho_corasick_uses_pyahocorasick_backend() -> None:
+    """_AhoCorasickAutomaton uses the compiled pyahocorasick C backend when installed."""
+    assert geocoder_mod._pyahocorasick is not None
+    ac: _AhoCorasickAutomaton[str] = _AhoCorasickAutomaton()
+    ac.add("dhaka", "district")
+    ac.add("sylhet", "district")
+    ac.build()
+    assert ac._fallback is None
+    assert isinstance(ac._auto, geocoder_mod._pyahocorasick.Automaton)
+
+
+def test_aho_corasick_empty_automaton_yields_empty() -> None:
+    """Empty _AhoCorasickAutomaton.iter_matches yields [] without raising."""
+    ac_lazy: _AhoCorasickAutomaton[str] = _AhoCorasickAutomaton()
+    assert list(ac_lazy.iter_matches("Dhaka")) == []
+
+    ac_built: _AhoCorasickAutomaton[str] = _AhoCorasickAutomaton()
+    ac_built.add("", "ignored-empty-pattern")
+    ac_built.build()
+    assert ac_built._auto is None
+    assert list(ac_built.iter_matches("Dhaka")) == []
+
+
+def test_aho_corasick_duplicate_key_multi_payload_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Duplicate patterns keep all payloads in insertion order and match pure-Python."""
+    entries: list[tuple[str, tuple[str, int]]] = [
+        ("dhaka", ("division", 1)),
+        ("dhaka", ("district", 2)),
+        ("dhaka", ("upazila", 3)),
+        ("dhaka", ("union", 4)),
+        ("sylhet", ("division", 10)),
+        ("sylhet", ("district", 11)),
+        ("mirpur", ("upazila", 20)),
+        ("mirpur", ("thana", 21)),
+        ("aka", ("suffix", 99)),
+    ]
+
+    c_ac: _AhoCorasickAutomaton[tuple[str, int]] = _AhoCorasickAutomaton()
+    py_ac: _PurePythonAhoCorasickAutomaton[tuple[str, int]] = _PurePythonAhoCorasickAutomaton()
+    for pat, payload in entries:
+        c_ac.add(pat, payload)
+        py_ac.add(pat, payload)
+
+    sample = "🔥 dhaka 🚨 mirpur sylhet dhaka"
+    c_matches = list(c_ac.iter_matches(sample))
+    py_matches = list(py_ac.iter_matches(sample))
+    assert c_matches == py_matches
+    for start, end, pat, _payload in c_matches:
+        assert sample[start:end] == pat
+
+    # Verify fallback path when _pyahocorasick is unavailable
+    monkeypatch.setattr(geocoder_mod, "_pyahocorasick", None)
+    fb_ac: _AhoCorasickAutomaton[tuple[str, int]] = _AhoCorasickAutomaton()
+    for pat, payload in entries:
+        fb_ac.add(pat, payload)
+    assert fb_ac._fallback is not None
+    assert list(fb_ac.iter_matches(sample)) == py_matches
+
+
+def test_gazetteer_c_vs_pure_python_full_parity(
+    gazetteer: GeoGazetteer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full GeoGazetteer.from_json() parity between C and pure-Python Aho-Corasick."""
+    assert gazetteer._ac._fallback is None
+    assert geocoder_mod._pyahocorasick is not None
+    assert isinstance(gazetteer._ac._auto, geocoder_mod._pyahocorasick.Automaton)
+
+    monkeypatch.setattr(geocoder_mod, "_pyahocorasick", None)
+    pure_gazetteer = GeoGazetteer.from_json()
+    assert pure_gazetteer._ac._fallback is not None
+
+    cases: list[tuple[str, str, str]] = [
+        (
+            "ঢাকা, সিলেট, মিরপুর ও চট্টগ্রামে ভারী বর্ষণ",
+            "সিলেটের কোম্পানীগঞ্জ ও ঢাকার মিরপুর এলাকায় জলাবদ্ধতা এবং চট্টগ্রামে যানজট।",
+            "bn",
+        ),
+        (
+            "Heavy traffic across Dhaka, Mirpur, Sylhet and Chattogram",
+            "Commuters in Dhaka and Chattogram faced delays while rain hit Sylhet.",
+            "en",
+        ),
+        (
+            "Dhaka থেকে Sylhet ও Mirpur হয়ে Chattogram",
+            "ঢাকা Dhaka সিলেট Sylhet মিরপুর Mirpur চট্টগ্রাম Chattogram অঞ্চলে সড়ক সংস্কার।",
+            "bn",
+        ),
+        (
+            "🔥 ঢাকা 🚨 🚆 Farmgate",
+            "🔥 ঢাকা 🚨 🚆 Farmgate এলাকায় সকালে যানজট এবং মিরপুরে বৃষ্টি।",
+            "bn",
+        ),
+    ]
+
+    for title, body, language in cases:
+        norm = geocoder_mod._bn_relaxed_key(
+            geocoder_mod.normalize_bangla(f"{title}\n{body}").lower()
+        )
+        c_matches = list(gazetteer._ac.iter_matches(norm))
+        py_matches = list(pure_gazetteer._ac.iter_matches(norm))
+
+        def _sort_key(
+            item: tuple[int, int, str, geocoder_mod._AcPayload],
+        ) -> tuple[int, int, str, str, str]:
+            return (item[0], item[1], item[2], item[3].kind, repr(item[3].value))
+
+        assert sorted(c_matches, key=_sort_key) == sorted(py_matches, key=_sort_key)
+        for start, end, pat, _payload in c_matches:
+            assert norm[start:end] == pat
+
+        res_c = gazetteer.geocode(title, body, language=language, ner=NullLocationNer())
+        res_py = pure_gazetteer.geocode(title, body, language=language, ner=NullLocationNer())
+        assert res_c == res_py

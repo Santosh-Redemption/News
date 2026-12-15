@@ -14,6 +14,11 @@ from uuid import UUID
 from geoalchemy2.shape import to_shape
 from sqlalchemy.ext.asyncio import AsyncSession
 
+try:
+    import ahocorasick as _pyahocorasick
+except ImportError:  # pragma: no cover - optional C accelerator fallback
+    _pyahocorasick = None
+
 from app.config import settings
 from app.db.repositories import (
     list_districts,
@@ -350,7 +355,7 @@ _SUBADMIN_CUE_TOKENS: frozenset[str] = frozenset(
     )
 )
 
-class _AhoCorasickAutomaton[T]:
+class _PurePythonAhoCorasickAutomaton[T]:
     """Pure-Python single-pass Aho-Corasick automaton (O(|text| + |matches|))."""
 
     __slots__ = ("_next", "_fail", "_out", "_built")
@@ -412,6 +417,70 @@ class _AhoCorasickAutomaton[T]:
                 end = idx + 1
                 for pattern, payload in outputs[state]:
                     yield end - len(pattern), end, pattern, payload
+
+
+class _AhoCorasickAutomaton[T]:
+    """Single-pass Aho-Corasick automaton using C pyahocorasick when available."""
+
+    __slots__ = ("_fallback", "_patterns", "_auto", "_built")
+
+    def __init__(self) -> None:
+        if _pyahocorasick is None:
+            self._fallback: _PurePythonAhoCorasickAutomaton[T] | None = (
+                _PurePythonAhoCorasickAutomaton()
+            )
+            self._patterns: dict[str, list[tuple[str, T]]] = {}
+            self._auto: Any = None
+            self._built: bool = False
+        else:
+            self._fallback = None
+            self._patterns = {}
+            self._auto = None
+            self._built = False
+
+    def add(self, pattern: str, payload: T) -> None:
+        """Register a non-empty pattern and its payload."""
+        if self._fallback is not None:
+            self._fallback.add(pattern, payload)
+            return
+        if not pattern:
+            return
+        bucket = self._patterns.get(pattern)
+        if bucket is None:
+            self._patterns[pattern] = [(pattern, payload)]
+        else:
+            bucket.append((pattern, payload))
+        self._built = False
+
+    def build(self) -> None:
+        """Compile registered patterns into the underlying Aho-Corasick automaton."""
+        if self._fallback is not None:
+            self._fallback.build()
+            return
+        if not self._patterns:
+            self._auto = None
+            self._built = True
+            return
+        auto = _pyahocorasick.Automaton()
+        for pat, entries in self._patterns.items():
+            auto.add_word(pat, tuple(entries))
+        auto.make_automaton()
+        self._auto = auto
+        self._built = True
+
+    def iter_matches(self, text: str) -> Iterator[tuple[int, int, str, T]]:
+        """Yield (start, end, pattern, payload) for all occurrences in text."""
+        if self._fallback is not None:
+            yield from self._fallback.iter_matches(text)
+            return
+        if not self._built:
+            self.build()
+        if self._auto is None:
+            return
+        for end_idx, entries in self._auto.iter(text):
+            end = end_idx + 1
+            for pattern, payload in entries:
+                yield end - len(pattern), end, pattern, payload
 
 
 def _is_word_char(ch: str) -> bool:
