@@ -15,9 +15,33 @@ const BOILERPLATE_PATTERNS: RegExp[] = [
   /:\s*Daily Naya Diganta\s*\([^)]+\)/gi,
 ];
 
+const HTML_ENTITY_MAP: Record<string, string> = {
+  "&nbsp;": " ",
+  "&#160;": " ",
+  "&amp;": "&",
+  "&quot;": '"',
+  "&#39;": "'",
+  "&apos;": "'",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&ndash;": "–",
+  "&#8211;": "–",
+  "&mdash;": "—",
+  "&#8212;": "—",
+  "&lsquo;": "'",
+  "&rsquo;": "'",
+  "&ldquo;": '"',
+  "&rdquo;": '"',
+};
+
+const HTML_ENTITY_RE =
+  /&(?:nbsp|#160|amp|quot|#39|apos|lt|gt|ndash|#8211|mdash|#8212|lsquo|rsquo|ldquo|rdquo);/gi;
+
 export function cleanDisplayText(raw: string): string {
   if (!raw) return "";
-  let text = raw;
+  let text = raw
+    .replace(/\u00a0/g, " ")
+    .replace(HTML_ENTITY_RE, (entity) => HTML_ENTITY_MAP[entity.toLowerCase()] ?? entity);
   for (const pattern of BOILERPLATE_PATTERNS) {
     text = text.replace(pattern, " ");
   }

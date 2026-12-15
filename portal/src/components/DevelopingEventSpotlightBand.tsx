@@ -27,6 +27,7 @@ import {
 } from "@/lib/mapLink";
 import { AttributedSummary } from "./AttributedSummary";
 import { CorroborationBadge } from "./CorroborationBadge";
+import { CoverageScopeBar } from "./CoverageScopeBar";
 import type {
   DevelopingEventSummary,
   LanguageCode,
@@ -197,17 +198,12 @@ export function DevelopingEventSpotlightBand({
             {fmtNum(activeEvent.cluster_count)} {dict.updatesCountSuffix}
           </span>
 
-          <span aria-hidden="true">·</span>
-
-          <span className="font-mono text-[11.5px] tabular-nums">
-            {fmtNum(activeEvent.unique_original_sources_count)}{" "}
-            {dict.sourcesWord} ({dict.scopeIntlShort}:{" "}
-            {fmtNum(activeEvent.coverage_breakdown.international_count)} ·{" "}
-            {dict.scopeNationalShort}:{" "}
-            {fmtNum(activeEvent.coverage_breakdown.national_count)} ·{" "}
-            {dict.scopeLocalShort}:{" "}
-            {fmtNum(activeEvent.coverage_breakdown.local_count)})
-          </span>
+          <CoverageScopeBar
+            breakdown={activeEvent.coverage_breakdown}
+            locale={locale}
+            variant="mini"
+            sourceCount={activeEvent.unique_original_sources_count}
+          />
 
           <CorroborationBadge
             score={activeEvent.max_corroboration_index}
@@ -238,93 +234,111 @@ export function DevelopingEventSpotlightBand({
         </div>
       </div>
 
-      {/* 3) Situation So Far Prose (max-w-[68ch] with clickable [Outlet] citations) */}
-      <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
-        <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--ink-secondary)]">
-          {dict.situationSoFarTitle}
-        </div>
-        <AttributedSummary
-          summary={situationSummary}
-          sources={activeEvent.sources}
-          locale={locale}
-          activeOutletId={activeOutletId}
-          onSelectOutlet={(outletId) =>
-            setActiveOutletId((prev) => (prev === outletId ? null : outletId))
+      {/* 3) 2-Column Broadsheet Body: Situation So Far (Left) + Vertical Timeline Rail (Right) */}
+      <div className="border-t border-[var(--border-subtle)] pt-4">
+        <div
+          className={
+            activeEvent.recent_steps.length > 0
+              ? "grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(300px,380px)] gap-5 lg:gap-0"
+              : ""
           }
-        />
-
-        {activeSource && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="font-bold text-[var(--brand-forest-accent)]">
-                {locale === "bn"
-                  ? activeSource.outlet_name_bn
-                  : activeSource.outlet_name_en}
-              </span>
-              <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
-                ({SCOPE_LABELS[activeSource.outlet_scope][locale]})
-              </span>
-              <span className="truncate text-[var(--ink-primary)]">
-                — {cleanDisplayText(activeSource.title)}
-              </span>
+        >
+          <div
+            className={`space-y-2 ${
+              activeEvent.recent_steps.length > 0 ? "lg:pr-6" : ""
+            }`}
+          >
+            <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--ink-secondary)]">
+              {dict.situationSoFarTitle}
             </div>
-            <a
-              href={activeSource.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-bold text-[var(--brand-forest-accent)] hover:underline shrink-0"
-            >
-              <span>{dict.openOriginalArticle}</span>
-              <ExternalLink className="h-3 w-3" aria-hidden="true" />
-            </a>
-          </div>
-        )}
-      </div>
+            <AttributedSummary
+              summary={situationSummary}
+              sources={activeEvent.sources}
+              locale={locale}
+              activeOutletId={activeOutletId}
+              onSelectOutlet={(outletId) =>
+                setActiveOutletId((prev) => (prev === outletId ? null : outletId))
+              }
+            />
 
-      {/* 4) 3-Step Progression Strip (hairline-divided, Heading-First inside each cell) */}
-      {activeEvent.recent_steps.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--border-rule)] border-y border-[var(--border-rule)]">
-          {activeEvent.recent_steps.slice(0, 3).map((step) => {
-            const stepHeadline = cleanDisplayText(
-              locale === "bn" ? step.headline_bn : step.headline_en,
-            );
-            const stepLoc =
-              step.location_precision === "National"
-                ? dict.nationalScope
-                : (locale === "bn"
-                    ? step.district_name_bn
-                    : step.district_name_en) ||
-                  PRECISION_LABELS[step.location_precision][locale];
-
-            return (
-              <Link
-                key={`${activeEvent.id}-step-${step.cluster_id}`}
-                href={`/${locale}/cluster/${step.cluster_id}`}
-                className="flex flex-col justify-between gap-2 py-3.5 md:px-4 first:md:pl-0 last:md:pr-0 group hover:bg-[var(--bg-surface-hover)]/45 transition-colors"
-              >
-                <h3 className="font-editorial text-[15px] font-bold leading-snug text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline line-clamp-2">
-                  {stepHeadline}
-                </h3>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
-                  <span className="font-mono tabular-nums font-semibold text-[var(--ink-primary)]">
-                    {dict.dayPrefix} {fmtNum(step.day_number)} · {step.bst_date}
+            {activeSource && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-bold text-[var(--brand-forest-accent)]">
+                    {locale === "bn"
+                      ? activeSource.outlet_name_bn
+                      : activeSource.outlet_name_en}
                   </span>
-                  <span className="truncate">
-                    {stepLoc} · {fmtNum(step.original_sources_count)}{" "}
-                    {dict.sourcesWord} ·{" "}
-                    <strong className="font-mono tabular-nums text-[var(--ink-primary)]">
-                      {Math.round(step.corroboration_index)}
-                    </strong>
+                  <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
+                    ({SCOPE_LABELS[activeSource.outlet_scope][locale]})
+                  </span>
+                  <span className="truncate text-[var(--ink-primary)]">
+                    — {cleanDisplayText(activeSource.title)}
                   </span>
                 </div>
-              </Link>
-            );
-          })}
-        </div>
-      )}
+                <a
+                  href={activeSource.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-[var(--brand-forest-accent)] hover:underline shrink-0"
+                >
+                  <span>{dict.openOriginalArticle}</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              </div>
+            )}
+          </div>
 
-      {/* 5) Action Bar & Accessible Other Developing Events Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+          {activeEvent.recent_steps.length > 0 && (
+            <div className="border-t border-[var(--border-rule)] pt-4 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
+              <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--ink-secondary)] mb-2.5">
+                {dict.chronologicalTimelineTitle}
+              </div>
+              <div className="divide-y divide-[var(--border-rule)]">
+                {activeEvent.recent_steps.slice(0, 3).map((step) => {
+                  const stepHeadline = cleanDisplayText(
+                    locale === "bn" ? step.headline_bn : step.headline_en,
+                  );
+                  const stepLoc =
+                    step.location_precision === "National"
+                      ? dict.nationalScope
+                      : (locale === "bn"
+                          ? step.district_name_bn
+                          : step.district_name_en) ||
+                        PRECISION_LABELS[step.location_precision][locale];
+
+                  return (
+                    <Link
+                      key={`${activeEvent.id}-step-${step.cluster_id}`}
+                      href={`/${locale}/cluster/${step.cluster_id}`}
+                      className="block py-3 first:pt-0 last:pb-0 -mx-2 px-2 group hover:bg-[var(--bg-surface-hover)]/45 transition-colors"
+                    >
+                      <h3 className="font-editorial text-[14.5px] font-bold leading-snug text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline line-clamp-2">
+                        {stepHeadline}
+                      </h3>
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-[var(--ink-secondary)]">
+                        <span className="font-mono tabular-nums font-semibold text-[var(--ink-primary)]">
+                          {dict.dayPrefix} {fmtNum(step.day_number)} · {step.bst_date}
+                        </span>
+                        <span className="truncate">
+                          {stepLoc} · {fmtNum(step.original_sources_count)}{" "}
+                          {dict.sourcesWord} ·{" "}
+                          <strong className="font-mono tabular-nums text-[var(--ink-primary)]">
+                            {Math.round(step.corroboration_index)}
+                          </strong>
+                        </span>
+                      </div>
+                    </Link>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 4) Action Bar & Accessible Other Developing Events Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-rule)] pt-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <Link
             href={`/${locale}/events/${activeEvent.id}`}

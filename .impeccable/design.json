@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-07T19:25:00+06:00",
+  "generatedAt": "2026-12-15T17:12:00+06:00",
   "title": "Design System: Aparajeyo News Intelligence Portal",
   "extensions": {
     "colorMeta": {
@@ -16,23 +16,41 @@
         "canonical": "#f5f2eb",
         "tonalRamp": ["#141816", "#3b4440", "#5c655f", "#8e897c", "#b8b1a1", "#d6cfc0", "#ede8dc", "#fcfbf8"]
       },
-      "tier-1": {
+      "scope-intl": {
         "role": "secondary",
-        "displayName": "Tier 1 Record Cobalt",
+        "displayName": "International Scope Indigo",
+        "canonical": "#434d8a",
+        "tonalRamp": ["#1b2042", "#2c3466", "#434d8a", "#5c67a8", "#7d87c2", "#a5add6", "#cfd4eb", "#eceef8"]
+      },
+      "scope-national": {
+        "role": "secondary",
+        "displayName": "National Scope Cobalt",
         "canonical": "#165b9e",
         "tonalRamp": ["#092746", "#0f4377", "#165b9e", "#2b74bc", "#5496d6", "#8ab9e6", "#c4ddf5", "#e8f1fa"]
       },
-      "tier-3": {
-        "role": "tertiary",
-        "displayName": "Press Vermilion",
-        "canonical": "#b93224",
-        "tonalRamp": ["#4c100a", "#8e2116", "#b93224", "#d2493b", "#e17064", "#eda097", "#f7cdc8", "#fcece9"]
+      "scope-local": {
+        "role": "secondary",
+        "displayName": "Local District Ochre",
+        "canonical": "#9a6523",
+        "tonalRamp": ["#3f2608", "#6e4512", "#9a6523", "#b87f37", "#d19d5a", "#e4be8b", "#f1dbb9", "#f8f0e4"]
+      },
+      "corr-single": {
+        "role": "neutral",
+        "displayName": "Single-Source Slate",
+        "canonical": "#4a524d",
+        "tonalRamp": ["#1d211e", "#333a36", "#4a524d", "#636c66", "#808983", "#a3aba6", "#cbd0cd", "#eceee9"]
       },
       "status-verified": {
         "role": "secondary",
-        "displayName": "Original Reporting Emerald",
+        "displayName": "Corroborated Emerald",
         "canonical": "#0e6648",
         "tonalRamp": ["#052b1e", "#0a4d36", "#0e6648", "#1a8460", "#40a583", "#7bc4ab", "#b8e1d3", "#e6f4ee"]
+      },
+      "alert-hazard": {
+        "role": "tertiary",
+        "displayName": "Crisis & Alert Vermilion",
+        "canonical": "#b93224",
+        "tonalRamp": ["#4c100a", "#8e2116", "#b93224", "#d2493b", "#e17064", "#eda097", "#f7cdc8", "#fcece9"]
       }
     },
     "typographyMeta": {
@@ -100,8 +118,8 @@
       "kind": "chip",
       "refersTo": "chip-citation",
       "description": "Interactive inline [Outlet] provenance chip inside AttributedSummary prose.",
-      "html": "<div style=\"display:flex;gap:8px;flex-wrap:wrap;\"><button type=\"button\" class=\"ds-chip-cite\" aria-pressed=\"false\"><span>bdnews24.com</span><span class=\"ds-chip-tier\">T1</span></button><button type=\"button\" class=\"ds-chip-cite ds-chip-cite-active\" aria-pressed=\"true\"><span>TBS</span><span class=\"ds-chip-tier\">T1</span></button></div>",
-      "css": ".ds-chip-cite { display: inline-flex; align-items: center; gap: 5px; background: var(--tier-1-tint, #e8f1fa); color: var(--tier-1-ink, #0f4377); border: 1px solid rgba(22, 91, 158, 0.4); border-radius: var(--radius-xs, 2px); padding: 2px 7px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease; } .ds-chip-cite:hover { background: var(--brand-forest-tint, #e6f0ec); color: var(--brand-forest, #0e2b23); border-color: var(--brand-forest, #0e2b23); } .ds-chip-tier { background: var(--tier-1, #165b9e); color: #ffffff; border-radius: 1px; padding: 0 4px; font-family: var(--font-mono, monospace); font-size: 10px; font-weight: 700; } .ds-chip-cite-active { background: var(--brand-forest, #0e2b23); color: var(--rail-ink-primary, #f5f2eb); border-color: var(--brand-forest, #0e2b23); } .ds-chip-cite-active .ds-chip-tier { background: var(--bg-canvas, #f5f2eb); color: var(--brand-forest, #0e2b23); }"
+      "html": "<div style=\"display:flex;gap:8px;flex-wrap:wrap;\"><button type=\"button\" class=\"ds-chip-cite\" aria-pressed=\"false\"><span>Prothom Alo</span><span class=\"ds-chip-scope\">National</span></button><button type=\"button\" class=\"ds-chip-cite ds-chip-cite-active\" aria-pressed=\"true\"><span>TBS</span><span class=\"ds-chip-scope\">National</span></button></div>",
+      "css": ".ds-chip-cite { display: inline-flex; align-items: center; gap: 5px; background: var(--scope-national-tint, #e8f1fa); color: var(--scope-national-ink, #0f4377); border: 1px solid rgba(22, 91, 158, 0.4); border-radius: var(--radius-xs, 2px); padding: 2px 7px; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease; } .ds-chip-cite:hover { background: var(--brand-forest-tint, #e6f0ec); color: var(--brand-forest, #0e2b23); border-color: var(--brand-forest, #0e2b23); } .ds-chip-scope { background: var(--scope-national, #165b9e); color: #ffffff; border-radius: 1px; padding: 0 4px; font-family: var(--font-mono, monospace); font-size: 10px; font-weight: 700; } .ds-chip-cite-active { background: var(--brand-forest, #0e2b23); color: var(--rail-ink-primary, #f5f2eb); border-color: var(--brand-forest, #0e2b23); } .ds-chip-cite-active .ds-chip-scope { background: var(--bg-canvas, #f5f2eb); color: var(--brand-forest, #0e2b23); }"
     },
     {
       "name": "Archival Dossier Plate",
@@ -127,27 +145,27 @@
       "css": ".ds-rail-nav { display: flex; flex-direction: column; gap: 4px; background: var(--bg-rail, #0e2b23); padding: 12px; border-radius: var(--radius-sm, 4px); max-width: 220px; } .ds-rail-link { display: block; padding: 8px 10px; border-radius: var(--radius-sm, 4px); font-size: 13.5px; font-weight: 500; color: var(--rail-ink-secondary, #b7cec6); text-decoration: none; transition: background-color 150ms ease, color 150ms ease; } .ds-rail-link:hover { background: var(--bg-rail-hover, #13332a); color: var(--rail-ink-primary, #f5f2eb); } .ds-rail-link-active { background: var(--bg-rail-elevated, #163b31); color: var(--rail-ink-primary, #f5f2eb); font-weight: 600; box-shadow: inset 0 0 0 1px rgba(183, 206, 198, 0.3); }"
     },
     {
-      "name": "Source-Tier Spectrum Bar",
+      "name": "Coverage Scope Spectrum Bar",
       "kind": "custom",
-      "description": "Three-segment proportional coverage bar distinguishing Tier 3, Tier 2, and Tier 1 reporting.",
-      "html": "<div class=\"ds-tier-bar\" role=\"img\" aria-label=\"Tier 3: 20%, Tier 2: 30%, Tier 1: 50%\"><div class=\"ds-t3\" style=\"width:20%\">T3 20%</div><div class=\"ds-t2\" style=\"width:30%\">T2 30%</div><div class=\"ds-t1\" style=\"width:50%\">T1 50%</div></div>",
-      "css": ".ds-tier-bar { display: flex; height: 28px; width: 100%; overflow: hidden; border-radius: var(--radius-xs, 2px); background: var(--tier-track, #e3ddd0); box-shadow: inset 0 0 0 1px var(--border-rule, #d6cfc0); font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 600; color: #ffffff; } .ds-t3, .ds-t2, .ds-t1 { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; } .ds-t3 { background: var(--tier-3, #b93224); } .ds-t2 { background: var(--tier-2, #57615d); } .ds-t1 { background: var(--tier-1, #165b9e); }"
+      "description": "Three-segment proportional coverage bar distinguishing Local, National, and International reporting.",
+      "html": "<div class=\"ds-scope-bar\" role=\"img\" aria-label=\"Local: 33%, National: 62%, Intl: 5%\"><div class=\"ds-scope-local\" style=\"width:33%\">Local 33%</div><div class=\"ds-scope-national\" style=\"width:62%\">National 62%</div><div class=\"ds-scope-intl\" style=\"width:5%\"></div></div>",
+      "css": ".ds-scope-bar { display: flex; height: 28px; width: 100%; overflow: hidden; border-radius: var(--radius-xs, 2px); background: var(--scope-track, #e3ddd0); box-shadow: inset 0 0 0 1px var(--border-rule, #d6cfc0); font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 600; color: #ffffff; } .ds-scope-local, .ds-scope-national, .ds-scope-intl { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; } .ds-scope-local { background: var(--scope-local, #9a6523); } .ds-scope-national { background: var(--scope-national, #165b9e); } .ds-scope-intl { background: var(--scope-intl, #434d8a); }"
     }
   ],
   "narrative": {
     "northStar": "Dhaka Press Dossier & Archival Broadsheet",
-    "overview": "Aparajeyo frames bilingual (Bangla / English) Bangladesh news intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, source-tier ratios, and verbatim provenance carry the visual weight.\n\nEvery surface separates the authoritative frame (forest-ink rail, sticky BST edition bar, double-rule section openers, inked stamps) from the calm reading column (65–68ch prose measure, generous line height, clear hairline dividers). Readers can scan 30+ clustered incidents quickly on the homepage broadsheet, then step into a forensic Event Traceback workspace where clicking any [Outlet] citation isolates its verbatim source quote and revision trail.",
+    "overview": "Aparajeyo frames bilingual (Bangla / English) Bangladesh news intelligence in the material grammar of an investigative press dossier: a deep Bengal forest-ink navigation rail anchoring a sunlit warm newsprint canvas and crisp archival paper plates. Instead of treating clustered news as dark-mode SaaS cards or synthetic SVG thumbnails, the system lets real typography, outlet-scope ratios, corroboration scores, and verbatim provenance carry the visual weight.\n\nEvery surface separates the authoritative frame (forest-ink rail, sticky BST edition bar, double-rule section openers, inked stamps) from the calm reading column (65–68ch prose measure, generous line height, clear hairline dividers). Readers can scan clustered incidents quickly on the homepage broadsheet, then step into a forensic Event Traceback workspace where clicking any [Outlet] citation isolates its verbatim source quote and revision trail.",
     "keyCharacteristics": [
       "Deep Bengal forest-ink persistent rail (244px) paired with warm stone newsprint ground and crisp archival paper surfaces.",
       "Bilingual typographic pairing matching Tiro Bangla + Bitter editorial serifs with Anek Bangla + Public Sans UI/reading sans and JetBrains Mono BST datelines.",
       "Broadsheet double-rule section openers (2px strong ink top rule + inner 1px hairline) establishing clear editorial rhythm without card clutter.",
-      "Semantic three-tier source spectrum (Tier 1 Cobalt, Tier 2 Slate, Tier 3 Press Vermilion) paired with Emerald verification stamps and non-color labels.",
+      "Semantic outlet-scope spectrum (International Indigo, National Cobalt, Local Ochre) paired with Corroborated Emerald stamps, Single-Source Slate, and Press Vermilion strictly for official alerts and crisis events.",
       "Heading-first hierarchy across every story row, blindspot card, and claim inspector, with zero decorative kickers or eyebrows above headings."
     ],
     "rules": [
       {
         "name": "The Data-Carries-Color Rule",
-        "body": "Saturated cobalt, emerald, and vermilion appear strictly on source-tier data, verification scores, Blindspot indicators, and Travel Alerts; structural chrome stays strictly forest-ink and warm newsprint.",
+        "body": "Saturated indigo, cobalt, ochre, and emerald appear strictly on outlet-scope bars, corroboration levels, and Local-Only Blindspot indicators, with vermilion reserved exclusively for official safety/travel alerts and crisis events (never local outlets or single-source badges); structural chrome stays strictly forest-ink and warm newsprint.",
         "section": "colors"
       },
       {
@@ -174,7 +192,7 @@
     "dos": [
       "Do place the headline or claim first inside every card, row, and inspector panel, keeping category, district, and BST timestamps underneath.",
       "Do preserve max-w-[68ch] measure and 1.75 line-height on attributed summaries and narrative prose for bilingual (bn / en) comfort.",
-      "Do pair every color-encoded trust score, tier badge, and travel alert with explicit text or icons and tabular-nums.",
+      "Do pair every color-encoded Corroboration Index, outlet-scope badge, and travel alert with explicit text or icons and tabular-nums.",
       "Do use sharp 0px corners whenever a container carries a 2px top accent rule (border-t-2)."
     ],
     "donts": [
