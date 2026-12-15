@@ -860,3 +860,143 @@ async def test_collect_outlet_candidates_retries_once_on_transport_error_and_log
         and not rec.message.rstrip().endswith(":")
         for rec in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_domain_rate_limiter_serializes_and_paces_google_news(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_DomainRateLimiter serializes news.google.com concurrency=1 and paces at gnews_rpm."""
+    sleep_delays: list[float] = []
+    fake_now = 100.0
+
+    async def _fake_sleep(delay: float) -> None:
+        nonlocal fake_now
+        sleep_delays.append(delay)
+        fake_now += delay
+
+    monkeypatch.setattr(ingest.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: fake_now)
+
+    limiter = _DomainRateLimiter(
+        max_concurrency=4,
+        max_global_concurrency=20,
+        gnews_rpm=30,
+        gnews_max_concurrency=1,
+        gnews_jitter_max_s=0.0,
+    )
+    in_flight = 0
+    max_observed = 0
+
+    async def _worker(idx: int) -> None:
+        nonlocal in_flight, max_observed
+        url = f"https://news.google.com/rss/search?q=site:outlet-{idx}.com"
+        permit = await limiter.acquire(url, rate_limit_rpm=6)
+        try:
+            in_flight += 1
+            max_observed = max(max_observed, in_flight)
+            await asyncio.sleep(0.0)
+            in_flight -= 1
+        finally:
+            permit.release()
+
+    await asyncio.gather(*(_worker(i) for i in range(3)))
+
+    assert max_observed == 1
+    assert limiter._semaphores["news.google.com"]._value == 1
+    pacing_sleeps = [d for d in sleep_delays if d > 0.0]
+    assert len(pacing_sleeps) == 2
+    assert all(pytest.approx(2.0, abs=1e-6) == d for d in pacing_sleeps)
+
+
+@pytest.mark.asyncio
+async def test_collect_outlet_candidates_retries_429_with_retry_after_and_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_collect_outlet_candidates honors Retry-After on 429 and escalates backoff on exhaustion."""
+    sleep_delays: list[float] = []
+    fake_now = 1000.0
+
+    async def _fake_sleep(delay: float) -> None:
+        nonlocal fake_now
+        sleep_delays.append(delay)
+        fake_now += delay
+
+    monkeypatch.setattr(ingest.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: fake_now)
+    monkeypatch.setattr(ingest.random, "uniform", lambda _a, _b: 0.0)
+
+    gnews_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Google News</title>
+        <item>
+          <title>Dhaka traffic advisory issued - Outlet</title>
+          <link>https://news.google.com/rss/articles/CBMiTest429Retry</link>
+          <description>Advisory details for commuters.</description>
+        </item>
+      </channel>
+    </rss>
+    """
+    outlet = _make_outlet(
+        outlet_id="gnews-retry-outlet",
+        feed_type="gnews_rss",
+        feed_url="https://news.google.com/rss/search?q=site:example.com+when:3d",
+    )
+
+    # Case 1: 429 with Retry-After: 5 on attempt 1, 200 on attempt 2 -> succeeds cleanly.
+    calls_recover = 0
+
+    def _handler_recover(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_recover
+        calls_recover += 1
+        if calls_recover == 1:
+            return httpx.Response(429, headers={"Retry-After": "5"}, request=req)
+        return httpx.Response(200, content=gnews_xml, request=req)
+
+    limiter = _DomainRateLimiter(max_concurrency=4, max_global_concurrency=20)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=ingest.__name__):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler_recover)
+        ) as client:
+            ok, _etag, _lastmod, cands = await _collect_outlet_candidates(
+                client, limiter, outlet, max_candidates=10
+            )
+
+    assert ok is True
+    assert calls_recover == 2
+    assert len(cands) == 1
+    assert any(pytest.approx(5.0, abs=1e-6) == d for d in sleep_delays)
+    assert not any("Feed HTTP 429" in rec.message for rec in caplog.records)
+
+    # Case 2: All 3 attempts return 429 without Retry-After -> escalates 4s then 8s and warns.
+    calls_exhaust = 0
+    sleep_delays.clear()
+    limiter_exhaust = _DomainRateLimiter(max_concurrency=4, max_global_concurrency=20)
+
+    def _handler_exhaust(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_exhaust
+        calls_exhaust += 1
+        return httpx.Response(429, request=req)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=ingest.__name__):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler_exhaust)
+        ) as client:
+            ok2, _etag2, _lastmod2, cands2 = await _collect_outlet_candidates(
+                client, limiter_exhaust, outlet, max_candidates=10
+            )
+
+    assert ok2 is False
+    assert calls_exhaust == 3
+    assert cands2 == []
+    assert [round(d, 2) for d in sleep_delays] == [4.0, 8.0]
+    warnings_429 = [
+        rec
+        for rec in caplog.records
+        if "Feed HTTP 429 for outlet gnews-retry-outlet" in rec.message
+    ]
+    assert len(warnings_429) == 1

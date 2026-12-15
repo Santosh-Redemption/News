@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import html
 import logging
+import random
 import re
 import time
 from collections import defaultdict
@@ -73,6 +74,13 @@ _DEFAULT_HEADERS = {
 
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
 _BLOCKED_STATUS_CODES = {401, 403, 406, 429, 451}
+_GNEWS_DOMAIN = "news.google.com"
+_GNEWS_RPM = 30
+_GNEWS_MAX_CONCURRENCY = 1
+_GNEWS_JITTER_MAX_S = 0.35
+_FEED_429_MAX_RETRIES = 2
+_FEED_429_BASE_BACKOFF_S = 4.0
+_FEED_429_MAX_BACKOFF_S = 30.0
 _JS_GATE_MARKERS = (
     "just a moment",
     "attention required",
@@ -204,44 +212,82 @@ class _DomainRateLimiter:
     """Per-domain and global concurrency semaphore and slot-reserved rate limiter."""
 
     def __init__(
-        self, max_concurrency: int = 4, max_global_concurrency: int = 20
+        self,
+        max_concurrency: int = 4,
+        max_global_concurrency: int = 20,
+        *,
+        gnews_rpm: int = _GNEWS_RPM,
+        gnews_max_concurrency: int = _GNEWS_MAX_CONCURRENCY,
+        gnews_jitter_max_s: float = _GNEWS_JITTER_MAX_S,
     ) -> None:
         self._max_concurrency = max_concurrency
         self._max_global_concurrency = max_global_concurrency
+        self._gnews_rpm = gnews_rpm
+        self._gnews_max_concurrency = max(1, gnews_max_concurrency)
+        self._gnews_jitter_max_s = max(0.0, float(gnews_jitter_max_s))
         self._global_semaphore = asyncio.Semaphore(max_global_concurrency)
         self._semaphores: dict[str, asyncio.Semaphore] = {}
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._next_allowed: dict[str, float] = {}
+        self._cooldown_until: dict[str, float] = {}
 
     def _get_semaphore(self, domain: str) -> asyncio.Semaphore:
         sem = self._semaphores.get(domain)
         if sem is None:
-            sem = asyncio.Semaphore(self._max_concurrency)
+            cap = (
+                self._gnews_max_concurrency
+                if domain == _GNEWS_DOMAIN
+                else self._max_concurrency
+            )
+            sem = asyncio.Semaphore(cap)
             self._semaphores[domain] = sem
         return sem
 
+    async def record_backoff(self, url: str, delay_s: float) -> float:
+        """Push back the domain's next allowed slot and cooldown deadline."""
+        domain = urlparse(url).netloc.lower() or "default"
+        clamped = max(0.0, float(delay_s))
+        async with self._locks[domain]:
+            target = time.monotonic() + clamped
+            self._cooldown_until[domain] = max(
+                self._cooldown_until.get(domain, 0.0), target
+            )
+            self._next_allowed[domain] = max(
+                self._next_allowed.get(domain, 0.0), target
+            )
+        return clamped
+
     async def acquire(self, url: str, rate_limit_rpm: int) -> _RateLimitPermit:
-        """Reserve next rate-limit slot under lock, sleep outside lock, then acquire sems."""
+        """Serialize domain slot reservation, honor cooldowns, then acquire global sem."""
         domain = urlparse(url).netloc.lower() or "default"
         effective_rpm = (
-            max(rate_limit_rpm, 120)
-            if domain == "news.google.com"
+            max(1, self._gnews_rpm)
+            if domain == _GNEWS_DOMAIN
             else max(1, rate_limit_rpm)
         )
         interval = 60.0 / float(effective_rpm)
-
-        async with self._locks[domain]:
-            now = time.monotonic()
-            slot = max(now, self._next_allowed.get(domain, now))
-            self._next_allowed[domain] = slot + interval
-            wait_seconds = max(0.0, slot - now)
-
-        if wait_seconds > 0.0:
-            await asyncio.sleep(wait_seconds)
+        if domain == _GNEWS_DOMAIN and self._gnews_jitter_max_s > 0.0:
+            interval += random.uniform(0.0, self._gnews_jitter_max_s)
 
         sem = self._get_semaphore(domain)
         await sem.acquire()
         try:
+            async with self._locks[domain]:
+                now = time.monotonic()
+                seen_cooldown = self._cooldown_until.get(domain, 0.0)
+                slot = max(now, self._next_allowed.get(domain, now), seen_cooldown)
+                self._next_allowed[domain] = slot + interval
+                wait_seconds = max(0.0, slot - now)
+
+            if wait_seconds > 0.0:
+                await asyncio.sleep(wait_seconds)
+
+            latest_cooldown = self._cooldown_until.get(domain, 0.0)
+            if latest_cooldown > seen_cooldown:
+                extra_wait = latest_cooldown - time.monotonic()
+                if extra_wait > 0.0:
+                    await asyncio.sleep(extra_wait)
+
             await self._global_semaphore.acquire()
         except BaseException:
             sem.release()
@@ -646,6 +692,27 @@ def _format_exc(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}" if str(exc) else repr(exc)
 
 
+def _parse_retry_after_seconds(resp: httpx.Response, *, default_s: float) -> float:
+    """Parse HTTP Retry-After (seconds or HTTP-date), clamped to [1.0, _FEED_429_MAX_BACKOFF_S]."""
+    raw = resp.headers.get("retry-after")
+    parsed: float | None = None
+    if raw:
+        text = raw.strip()
+        try:
+            parsed = float(text)
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(text)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                parsed = (dt.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+            except (TypeError, ValueError):
+                parsed = None
+    if parsed is None:
+        parsed = default_s
+    return max(1.0, min(parsed, _FEED_429_MAX_BACKOFF_S))
+
+
 async def _rate_limited_get(
     client: httpx.AsyncClient,
     limiter: _DomainRateLimiter,
@@ -657,7 +724,13 @@ async def _rate_limited_get(
     """Perform a polite per-domain rate-limited GET request."""
     permit = await limiter.acquire(url, rate_limit_rpm)
     try:
-        return await client.get(url, headers=headers)
+        resp = await client.get(url, headers=headers)
+        if resp.status_code == 429:
+            backoff_s = _parse_retry_after_seconds(
+                resp, default_s=_FEED_429_BASE_BACKOFF_S
+            )
+            await limiter.record_backoff(url, backoff_s)
+        return resp
     finally:
         permit.release()
 
@@ -679,7 +752,9 @@ async def _collect_outlet_candidates(
             req_headers["If-Modified-Since"] = outlet.last_modified
 
     resp: httpx.Response | None = None
-    for attempt in range(2):
+    transport_retries = 0
+    rate_limit_retries = 0
+    while True:
         try:
             resp = await _rate_limited_get(
                 client,
@@ -688,9 +763,32 @@ async def _collect_outlet_candidates(
                 rate_limit_rpm=outlet.rate_limit_rpm,
                 headers=req_headers or None,
             )
+            if resp.status_code == 429 and rate_limit_retries < _FEED_429_MAX_RETRIES:
+                default_backoff = min(
+                    _FEED_429_BASE_BACKOFF_S * (2**rate_limit_retries),
+                    _FEED_429_MAX_BACKOFF_S,
+                )
+                has_retry_after = bool(resp.headers.get("retry-after"))
+                backoff_s = _parse_retry_after_seconds(resp, default_s=default_backoff)
+                if not has_retry_after:
+                    backoff_s = min(
+                        backoff_s + random.uniform(0.0, 1.0),
+                        _FEED_429_MAX_BACKOFF_S,
+                    )
+                await limiter.record_backoff(outlet.feed_url, backoff_s)
+                rate_limit_retries += 1
+                logger.debug(
+                    "Feed HTTP 429 for outlet %s; backing off %.1fs (retry %d/%d)",
+                    outlet.id,
+                    backoff_s,
+                    rate_limit_retries,
+                    _FEED_429_MAX_RETRIES,
+                )
+                continue
             break
         except httpx.TransportError as exc:
-            if attempt == 0:
+            if transport_retries == 0:
+                transport_retries += 1
                 await asyncio.sleep(0.5)
                 continue
             logger.warning(
