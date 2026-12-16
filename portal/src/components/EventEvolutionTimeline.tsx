@@ -12,9 +12,10 @@ import { cleanDisplayText } from "@/lib/editorialText";
 import { getDictionary, SCOPE_SHORT_LABELS } from "@/lib/i18n";
 import { formatDhakaDateTime } from "@/lib/mapLink";
 import { scopeChipSolidClass, scopeOutlineHoverClass } from "@/lib/scopeUi";
+import { AttributedSummary } from "./AttributedSummary";
 import { CorroborationBadge } from "./CorroborationBadge";
 import { CoverageScopeBar } from "./CoverageScopeBar";
-import type { LanguageCode } from "@/types/contract";
+import type { ArticleSource, LanguageCode } from "@/types/contract";
 import type { ClusterRevisionItem, TraceArticleItem } from "@/types/trace";
 
 interface EventEvolutionTimelineProps {
@@ -60,6 +61,27 @@ export function EventEvolutionTimeline({
     [articles],
   );
 
+  const summarySources = useMemo<ArticleSource[]>(() => {
+    const byOutlet = new Map<string, TraceArticleItem>();
+    for (const art of articles) {
+      const existing = byOutlet.get(art.outlet_id);
+      if (!existing || (existing.is_wire_duplicate && !art.is_wire_duplicate)) {
+        byOutlet.set(art.outlet_id, art);
+      }
+    }
+    return Array.from(byOutlet.values()).map((art) => ({
+      outlet_id: art.outlet_id,
+      outlet_name_en: art.outlet_name_en,
+      outlet_name_bn: art.outlet_name_bn,
+      outlet_scope: art.outlet_scope,
+      language: art.language,
+      is_wire_duplicate: art.is_wire_duplicate,
+      title: art.title,
+      url: art.url,
+      published_time: art.published_time,
+    }));
+  }, [articles]);
+
   const reverseChronological = useMemo(
     () => [...chronological].reverse(),
     [chronological],
@@ -83,12 +105,12 @@ export function EventEvolutionTimeline({
   };
 
   const getTriggerOutlets = (triggerIds: string[]): TraceArticleItem[] => {
-    const seenOutlets = new Set<string>();
+    const seenArticles = new Set<string>();
     const out: TraceArticleItem[] = [];
     for (const tid of triggerIds) {
       const art = articleById.get(tid);
-      if (art && !seenOutlets.has(art.outlet_id)) {
-        seenOutlets.add(art.outlet_id);
+      if (art && !seenArticles.has(art.id)) {
+        seenArticles.add(art.id);
         out.push(art);
       }
     }
@@ -308,9 +330,12 @@ export function EventEvolutionTimeline({
                     <h3 className="font-editorial text-sm font-bold text-[var(--ink-primary)] leading-snug">
                       {headline}
                     </h3>
-                    <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-                      {summary}
-                    </p>
+                    <AttributedSummary
+                      summary={summary}
+                      sources={summarySources}
+                      locale={locale}
+                      className="text-xs leading-relaxed text-[var(--ink-secondary)]"
+                    />
                   </div>
                 )}
               </div>
@@ -408,9 +433,12 @@ export function EventEvolutionTimeline({
                   <h3 className="font-editorial text-base font-bold text-[var(--ink-primary)]">
                     {headline}
                   </h3>
-                  <p className="max-w-[68ch] text-sm leading-relaxed text-[var(--ink-secondary)]">
-                    {summary}
-                  </p>
+                  <AttributedSummary
+                    summary={summary}
+                    sources={summarySources}
+                    locale={locale}
+                    className="max-w-[68ch] text-sm leading-relaxed text-[var(--ink-secondary)]"
+                  />
                 </div>
               )}
             </div>

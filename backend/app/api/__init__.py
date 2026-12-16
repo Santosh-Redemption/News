@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import District, NewsArticle, NewsCluster, Outlet, Upazila
+from app.db.models import DevelopingEvent, District, NewsArticle, NewsCluster, Outlet, Upazila
 from app.schemas.map_contract import (
     ArticleSource,
     CoverageBreakdown,
@@ -223,6 +223,23 @@ async def hydrate_pin_details(
             )
         )
 
+    event_ids = {
+        row[0].developing_event_id
+        for row in cluster_rows
+        if row[0].developing_event_id is not None
+    }
+    events_by_id: dict[UUID, tuple[str, str]] = {}
+    if event_ids:
+        ev_res = await session.execute(
+            select(
+                DevelopingEvent.id,
+                DevelopingEvent.title_en,
+                DevelopingEvent.title_bn,
+            ).where(DevelopingEvent.id.in_(event_ids))
+        )
+        for eid, title_en, title_bn in ev_res.all():
+            events_by_id[eid] = (title_en, title_bn)
+
     details: list[NewsPinDetail] = []
     for cluster, dist_en, dist_bn, upz_en, upz_bn, lon, lat in cluster_rows:
         coords = (
@@ -230,6 +247,8 @@ async def hydrate_pin_details(
             if lon is not None and lat is not None and cluster.location_precision != "National"
             else None
         )
+        dev_event_id = cluster.developing_event_id
+        dev_titles = events_by_id.get(dev_event_id) if dev_event_id is not None else None
         details.append(
             NewsPinDetail(
                 id=str(cluster.id),
@@ -262,6 +281,13 @@ async def hydrate_pin_details(
                 fact_attributions=strip_fact_attributions(cluster.fact_attributions),
                 sources=sources_by_cluster.get(cluster.id, []),
                 portal_url=build_portal_url(cluster.id),
+                developing_event_id=(
+                    str(dev_event_id)
+                    if dev_event_id is not None and dev_titles is not None
+                    else None
+                ),
+                developing_event_title_en=dev_titles[0] if dev_titles is not None else None,
+                developing_event_title_bn=dev_titles[1] if dev_titles is not None else None,
             )
         )
     return details

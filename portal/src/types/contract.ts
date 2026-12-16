@@ -149,6 +149,9 @@ export interface NewsPinDetail {
   sources: ArticleSource[];
   /** Canonical link to this cluster on Product A's Standalone News Portal. */
   portal_url: string;
+  developing_event_id?: string | null;
+  developing_event_title_en?: string | null;
+  developing_event_title_bn?: string | null;
 }
 
 /* -------------------------------------------------------------------------- */

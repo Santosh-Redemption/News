@@ -6,6 +6,7 @@ import type {
 import type {
   DevelopingEventDetail,
   DevelopingEventListResponse,
+  DevelopingEventTier,
   NewsClusterListResponse,
 } from "@/types/contract";
 import type {
@@ -271,7 +272,11 @@ export async function fetchClusterTrace(
 }
 
 export async function fetchDevelopingEvents(
-  opts: { includeRecent?: boolean; limit?: number } = {},
+  opts: {
+    includeRecent?: boolean;
+    limit?: number;
+    tier?: DevelopingEventTier;
+  } = {},
 ): Promise<ApiResult<DevelopingEventListResponse>> {
   const params = new URLSearchParams();
   if (opts.includeRecent === true) {
@@ -279,6 +284,9 @@ export async function fetchDevelopingEvents(
   }
   if (typeof opts.limit === "number" && opts.limit > 0) {
     params.set("limit", String(opts.limit));
+  }
+  if (opts.tier) {
+    params.set("tier", opts.tier);
   }
   const qs = params.toString();
   return safeFetchJson<DevelopingEventListResponse>(

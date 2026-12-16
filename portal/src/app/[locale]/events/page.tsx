@@ -9,6 +9,7 @@ import {
   Pin,
   ServerOff,
 } from "lucide-react";
+import { AttributedSummary } from "@/components/AttributedSummary";
 import { CorroborationBadge } from "@/components/CorroborationBadge";
 import { PortalShell } from "@/components/PortalShell";
 import { fetchDevelopingEvents } from "@/lib/api";
@@ -186,9 +187,12 @@ function EventLedgerCard({
       </div>
 
       {summary && (
-        <p className="max-w-[68ch] text-[15px] leading-[1.75] text-[var(--ink-secondary)]">
-          {summary}
-        </p>
+        <AttributedSummary
+          summary={summary}
+          sources={event.sources}
+          locale={locale}
+          className="max-w-[68ch] text-[15px] leading-[1.75] text-[var(--ink-secondary)]"
+        />
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3 text-xs">
@@ -235,6 +239,7 @@ export default async function DevelopingEventsLedgerPage({
   const result = await fetchDevelopingEvents({
     includeRecent: true,
     limit: 50,
+    tier: tierFilter,
   });
   const referenceNowMs = Date.now();
   const mapEventsUrl = `${getMapBaseUrl()}/?overlay=news`;

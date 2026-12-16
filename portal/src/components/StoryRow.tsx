@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { AlertTriangle, MapPin } from "lucide-react";
+import { Activity, AlertTriangle, MapPin } from "lucide-react";
 import { cleanDisplayText, detectTextScript } from "@/lib/editorialText";
 import { CATEGORY_LABELS, getDictionary, PRECISION_LABELS } from "@/lib/i18n";
 import {
@@ -140,6 +140,22 @@ export function StoryRow({
                 <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
                 <span>{dict.travelAlertBadge}</span>
               </span>
+            )}
+            {item.developing_event_id && (
+              <Link
+                href={`/${locale}/events/${item.developing_event_id}`}
+                className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--scope-national)]/35 bg-[var(--scope-national-tint)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest-tint)] hover:text-[var(--brand-forest)] transition-colors max-w-full"
+              >
+                <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate max-w-[24ch] sm:max-w-[36ch]">
+                  {cleanDisplayText(
+                    (locale === "bn"
+                      ? item.developing_event_title_bn
+                      : item.developing_event_title_en) ||
+                      (locale === "bn" ? "চলমান ঘটনা" : "Developing Event"),
+                  )}
+                </span>
+              </Link>
             )}
           </div>
 

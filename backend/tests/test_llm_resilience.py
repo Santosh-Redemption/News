@@ -23,10 +23,6 @@ from app.pipeline.geocoder import GeocodeResult
 def _reset_cooldowns_and_globals(monkeypatch: pytest.MonkeyPatch) -> None:
     llm_utils.reset_model_cooldowns()
     monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "paid")
-    monkeypatch.setattr(summarizer, "_llm_consecutive_failures", 0)
-    monkeypatch.setattr(summarizer, "_llm_cooldown_until", 0.0)
-    monkeypatch.setattr(pair_verifier, "_verifier_consecutive_failures", 0)
-    monkeypatch.setattr(pair_verifier, "_verifier_cooldown_until", 0.0)
 
 
 def _dummy_usage_response(content: str = "{}") -> SimpleNamespace:

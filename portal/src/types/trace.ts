@@ -85,6 +85,7 @@ export interface ClusterTraceResponse {
   all_articles: TraceArticleItem[];
   parent_cluster: RelatedClusterSummary | null;
   followup_clusters: RelatedClusterSummary[];
+  thread_clusters?: RelatedClusterSummary[];
   developing_event?: RelatedDevelopingEventSummary | null;
 }
 

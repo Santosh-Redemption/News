@@ -19,24 +19,28 @@ import type {
 } from "@/types/trace";
 
 interface StoryDossierWorkbenchProps {
+  currentClusterId?: string;
   summary: string;
   sources: ArticleSource[];
   claims: TraceFactAttribution[];
   articles: TraceArticleItem[];
   parentCluster: RelatedClusterSummary | null;
   followupClusters: RelatedClusterSummary[];
+  threadClusters?: RelatedClusterSummary[];
   locale: LanguageCode;
 }
 
 type WorkbenchTab = "coverage" | "evidence" | "thread";
 
 export function StoryDossierWorkbench({
+  currentClusterId,
   summary,
   sources,
   claims,
   articles,
   parentCluster,
   followupClusters,
+  threadClusters,
   locale,
 }: StoryDossierWorkbenchProps) {
   const dict = getDictionary(locale);
@@ -78,7 +82,10 @@ export function StoryDossierWorkbench({
   const fmtNum = (n: number) =>
     locale === "bn" ? new Intl.NumberFormat("bn-BD").format(n) : String(n);
 
-  const threadCount = (parentCluster ? 1 : 0) + followupClusters.length;
+  const hasFullThread = Boolean(threadClusters && threadClusters.length > 0);
+  const threadCount = hasFullThread
+    ? threadClusters!.length
+    : (parentCluster ? 1 : 0) + followupClusters.length;
 
   const tabs: { id: WorkbenchTab; label: string; count: number }[] = [
     { id: "evidence", label: dict.tabEvidence, count: claims.length },
@@ -324,6 +331,118 @@ export function StoryDossierWorkbench({
                     {dict.noRelatedClusters}
                   </p>
                 </div>
+              ) : hasFullThread ? (
+                <ol className="relative space-y-3 border-l border-[var(--border-rule)] ml-2.5 pl-6">
+                  {threadClusters!.map((item, idx) => {
+                    const isCurrent = Boolean(
+                      currentClusterId && item.id === currentClusterId,
+                    );
+                    const isParent = Boolean(
+                      parentCluster && item.id === parentCluster.id,
+                    );
+                    const isFollowup = followupClusters.some(
+                      (f) => f.id === item.id,
+                    );
+                    const roleBadge = isCurrent
+                      ? locale === "bn"
+                        ? "বর্তমান সংবাদ"
+                        : "Current Story"
+                      : isParent
+                        ? dict.parentClusterLabel
+                        : isFollowup
+                          ? dict.followupClustersLabel
+                          : locale === "bn"
+                            ? "ধারাবাহিক ধাপ"
+                            : "Timeline Step";
+
+                    const relHeadline = cleanDisplayText(
+                      locale === "bn" ? item.headline_bn : item.headline_en,
+                    );
+                    const district =
+                      item.location_precision === "National"
+                        ? dict.nationalScope
+                        : (locale === "bn"
+                            ? item.district_name_bn
+                            : item.district_name_en) ||
+                          PRECISION_LABELS[item.location_precision][locale];
+
+                    const cardInner = (
+                      <>
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono font-bold tabular-nums text-[var(--ink-primary)]">
+                                #{fmtNum(idx + 1)}
+                              </span>
+                              <span
+                                className={`rounded-[var(--radius-xs)] border px-1.5 py-0.5 font-bold uppercase tracking-wider ${
+                                  isCurrent
+                                    ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
+                                    : "border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] text-[var(--ink-primary)]"
+                                }`}
+                              >
+                                {roleBadge}
+                              </span>
+                            </div>
+                            <CorroborationBadge
+                              score={item.corroboration_index}
+                              locale={locale}
+                              size="sm"
+                              showLabel={false}
+                            />
+                          </div>
+                          <h3
+                            className={`font-editorial text-[15px] font-bold leading-snug line-clamp-3 ${
+                              isCurrent
+                                ? "text-[var(--brand-forest)]"
+                                : "text-[var(--ink-primary)] group-hover:text-[var(--brand-forest-accent)] group-hover:underline"
+                            }`}
+                          >
+                            {relHeadline}
+                          </h3>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--ink-secondary)]">
+                          <span>{district}</span>
+                          <span className="font-mono tabular-nums">
+                            {formatDhakaDateTime(item.event_time, locale)}
+                          </span>
+                        </div>
+                      </>
+                    );
+
+                    return (
+                      <li key={item.id} className="relative">
+                        <span
+                          aria-hidden="true"
+                          className={`absolute -left-[31px] top-4 flex h-3.5 w-3.5 items-center justify-center rounded-full border-2 border-[var(--brand-forest)] ${
+                            isCurrent
+                              ? "bg-[var(--brand-forest)]"
+                              : "bg-[var(--bg-canvas)]"
+                          }`}
+                        >
+                          {!isCurrent && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--brand-forest)]" />
+                          )}
+                        </span>
+                        {isCurrent ? (
+                          <article
+                            aria-current="step"
+                            className="flex flex-col justify-between gap-3 rounded-[var(--radius-sm)] border-2 border-[var(--brand-forest)] bg-[var(--brand-forest-tint)]/35 p-4"
+                          >
+                            {cardInner}
+                          </article>
+                        ) : (
+                          <Link
+                            href={`/${locale}/cluster/${item.id}`}
+                            className="flex flex-col justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-4 group hover:border-[var(--brand-forest)] hover:bg-[var(--bg-surface-hover)]/40 transition-colors"
+                          >
+                            {cardInner}
+                          </Link>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ol>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {[

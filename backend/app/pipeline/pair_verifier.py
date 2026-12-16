@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -41,10 +40,6 @@ PairDecision = Literal["same_event", "followup", "different"]
 
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
-_VERIFIER_FAILURE_THRESHOLD = 3
-_VERIFIER_COOLDOWN_SECONDS = 60.0
-_verifier_consecutive_failures = 0
-_verifier_cooldown_until = 0.0
 _pair_verifier_gemma_calls_this_tick: int = 0
 
 
@@ -877,19 +872,7 @@ class HybridLlmPairVerifier:
         ):
             return rule_decision
 
-        global _verifier_consecutive_failures, _verifier_cooldown_until
         global _pair_verifier_gemma_calls_this_tick
-        if time.monotonic() < _verifier_cooldown_until:
-            emit(
-                LlmCallEvent(
-                    caller="pair_verifier",
-                    model=settings.CLOUD_LLM_MODEL,
-                    status="cooldown",
-                    items=1,
-                    detail="verifier_cooldown",
-                )
-            )
-            return rule_decision
 
         prompt = (
             "Classify the relationship between two Bangladeshi news reports.\n"

@@ -749,8 +749,8 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
     ev_overlap = DevelopingEvent(
         id=uuid.uuid4(),
         status="developing",
-        sensitivity_tier="routine",
-        primary_category="accident",
+        sensitivity_tier="crisis",
+        primary_category="transport",
         title_en="Chattogram blast",
         title_bn="চট্টগ্রাম বিস্ফোরণ",
         situation_summary_en="Summary",
@@ -765,7 +765,7 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
     ev_national = DevelopingEvent(
         id=uuid.uuid4(),
         status="developing",
-        sensitivity_tier="routine",
+        sensitivity_tier="trending",
         primary_category="economy",
         title_en="BB rate",
         title_bn="ব্যাংক হার",
@@ -1362,7 +1362,7 @@ async def test_bangla_entity_anchors_preserved_alongside_over_64_ascii_tokens() 
     ev = DevelopingEvent(
         id=uuid.uuid4(),
         status="developing",
-        sensitivity_tier="routine",
+        sensitivity_tier="trending",
         primary_category="economy",
         title_en="",
         title_bn="",

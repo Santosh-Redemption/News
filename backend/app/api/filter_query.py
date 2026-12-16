@@ -9,7 +9,7 @@ from sqlalchemy import Integer, any_, cast, exists, func, or_, select
 
 from app.api import BST, ApiException, parse_bst_date
 from app.api.search_engine import SearchPreFilter
-from app.db.models import District, NewsArticle, NewsCluster
+from app.db.models import DevelopingEvent, District, NewsArticle, NewsCluster
 from app.schemas.map_contract import LocationPrecision, NewsCategory
 from app.schemas.portal_api import (
     ClusterSortMode,
@@ -421,7 +421,14 @@ def build_sqlalchemy_conditions(
         conditions.append(NewsCluster.is_travel_alert.is_(True))
 
     if parsed.developing_only:
-        conditions.append(NewsCluster.developing_event_id.is_not(None))
+        conditions.append(
+            NewsCluster.developing_event_id.in_(
+                select(DevelopingEvent.id).where(
+                    DevelopingEvent.status.in_(("developing", "monitoring")),
+                    DevelopingEvent.is_force_retired.is_(False),
+                )
+            )
+        )
 
     if skip_dimension != "language" and parsed.language is not None:
         if parsed.language == "bilingual":

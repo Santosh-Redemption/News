@@ -636,9 +636,13 @@ async def test_clusters_intelligence_facets_and_mentioned_districts(
                 params={**date_range, **q_extra, "developing_only": "true", "limit": "50"},
             )
             assert r_dev.status_code == 200
-            dev_ids = {it["id"] for it in r_dev.json()["items"]}
+            dev_items = r_dev.json()["items"]
+            dev_ids = {it["id"] for it in dev_items}
             assert str(ids["corridor_intl"]) in dev_ids
             assert str(ids["local_only_bn"]) not in dev_ids
+            corridor_item = next(it for it in dev_items if it["id"] == str(ids["corridor_intl"]))
+            assert corridor_item["developing_event_title_en"] == "Filterprobe Highway Crisis"
+            assert corridor_item["developing_event_title_bn"] == "ফিল্টারপ্রোব মহাসড়ক সংকট"
 
         # Contradictory precision=National + district_id returns 200 empty
         r_conflict = await client.get(
@@ -648,6 +652,166 @@ async def test_clusters_intelligence_facets_and_mentioned_districts(
         assert r_conflict.status_code == 200
         assert r_conflict.json()["total_count"] == 0
         assert r_conflict.json()["items"] == []
+
+
+async def test_developing_only_excludes_inactive_and_retired_events(
+    client: httpx.AsyncClient,
+) -> None:
+    """Verify developing_only=true keeps active events and excludes inactive/retired ones."""
+    probe_dt = datetime(2026, 9, 15, 11, 0, 0, tzinfo=BST).astimezone(UTC)
+    date_params = {"from": "2026-09-15", "to": "2026-09-15"}
+
+    ev_developing_id = uuid.uuid4()
+    ev_monitoring_id = uuid.uuid4()
+    ev_resolved_id = uuid.uuid4()
+    ev_archived_id = uuid.uuid4()
+    ev_retired_id = uuid.uuid4()
+
+    c_dev_id = uuid.uuid4()
+    c_mon_id = uuid.uuid4()
+    c_res_id = uuid.uuid4()
+    c_arc_id = uuid.uuid4()
+    c_ret_id = uuid.uuid4()
+    c_none_id = uuid.uuid4()
+    all_cids = [c_dev_id, c_mon_id, c_res_id, c_arc_id, c_ret_id, c_none_id]
+    all_ev_ids = [
+        ev_developing_id,
+        ev_monitoring_id,
+        ev_resolved_id,
+        ev_archived_id,
+        ev_retired_id,
+    ]
+
+    def _mk_event(
+        ev_id: uuid.UUID,
+        status: str,
+        title: str,
+        *,
+        force_retired: bool = False,
+    ) -> DevelopingEvent:
+        return DevelopingEvent(
+            id=ev_id,
+            status=status,
+            sensitivity_tier="crisis",
+            primary_category="transport",
+            title_en=title,
+            title_bn=f"{title} বাংলা",
+            situation_summary_en="Summary",
+            situation_summary_bn="সারাংশ",
+            primary_district_id="BD3026",
+            affected_district_ids=["BD3026"],
+            cluster_count=1,
+            distinct_bst_days=1,
+            unique_original_sources_count=2,
+            coverage_breakdown={
+                "international_count": 0,
+                "national_count": 2,
+                "local_count": 0,
+                "unique_original_count": 2,
+                "syndicated_duplicate_count": 0,
+            },
+            max_corroboration_index=Decimal("75.00"),
+            spotlight_score=Decimal("80.00"),
+            started_at=probe_dt,
+            last_development_at=probe_dt,
+            is_force_retired=force_retired,
+        )
+
+    def _mk_cluster(cid: uuid.UUID, dev_id: uuid.UUID | None, label: str) -> NewsCluster:
+        return NewsCluster(
+            id=cid,
+            developing_event_id=dev_id,
+            district_id="BD3026",
+            upazila_id=None,
+            location_precision="District-wide",
+            resolved_landmark=None,
+            geom="SRID=4326;POINT(90.4125 23.8103)",
+            category="transport",
+            content_type="news",
+            is_travel_alert=False,
+            event_time=probe_dt,
+            event_time_confidence="high",
+            published_time=probe_dt,
+            headline_en=f"Devactiveprobe {label} transit update",
+            headline_bn=f"ডেভপ্রোব {label} পরিবহন আপডেট",
+            summary_en=f"Devactiveprobe summary for {label}.",
+            summary_bn=f"ডেভপ্রোব সারাংশ {label}।",
+            corroboration_index=Decimal("75.00"),
+            coverage_breakdown={
+                "international_count": 0,
+                "national_count": 2,
+                "local_count": 0,
+                "unique_original_count": 2,
+                "syndicated_duplicate_count": 0,
+            },
+            fact_attributions=[],
+            cluster_languages=["en"],
+            mentioned_district_ids=["BD3026"],
+        )
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    _mk_event(ev_developing_id, "developing", "Active Developing"),
+                    _mk_event(ev_monitoring_id, "monitoring", "Active Monitoring"),
+                    _mk_event(ev_resolved_id, "resolved", "Resolved Event"),
+                    _mk_event(ev_archived_id, "archived", "Archived Event"),
+                    _mk_event(
+                        ev_retired_id,
+                        "developing",
+                        "Retired Event",
+                        force_retired=True,
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    _mk_cluster(c_dev_id, ev_developing_id, "dev"),
+                    _mk_cluster(c_mon_id, ev_monitoring_id, "mon"),
+                    _mk_cluster(c_res_id, ev_resolved_id, "res"),
+                    _mk_cluster(c_arc_id, ev_archived_id, "arc"),
+                    _mk_cluster(c_ret_id, ev_retired_id, "ret"),
+                    _mk_cluster(c_none_id, None, "none"),
+                ]
+            )
+
+    try:
+        for q_extra in ({}, {"q": "Devactiveprobe"}):
+            resp = await client.get(
+                "/api/v1/news/clusters",
+                params={**date_params, **q_extra, "developing_only": "true", "limit": "50"},
+            )
+            assert resp.status_code == 200, resp.text
+            items = resp.json()["items"]
+            returned_ids = {it["id"] for it in items}
+            assert returned_ids == {str(c_dev_id), str(c_mon_id)}
+            for it in items:
+                assert it["developing_event_id"] in {
+                    str(ev_developing_id),
+                    str(ev_monitoring_id),
+                }
+                assert it["developing_event_title_en"]
+                assert it["developing_event_title_bn"]
+
+        # Without developing_only, unlinked cluster omits developing_event_* keys
+        resp_all = await client.get(
+            "/api/v1/news/clusters",
+            params={**date_params, "limit": "50"},
+        )
+        assert resp_all.status_code == 200
+        none_item = next(it for it in resp_all.json()["items"] if it["id"] == str(c_none_id))
+        assert "developing_event_id" not in none_item
+        assert "developing_event_title_en" not in none_item
+        assert "developing_event_title_bn" not in none_item
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_cids)))
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(all_ev_ids))
+                )
 
 
 async def test_clusters_sort_modes_and_keyset_pagination(

@@ -2,7 +2,13 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 NewsCategory = Literal[
     "transport",
@@ -180,6 +186,20 @@ class NewsPinDetail(BaseModel):
     fact_attributions: list[FactAttribution]
     sources: list[ArticleSource]
     portal_url: str
+    developing_event_id: str | None = None
+    developing_event_title_en: str | None = None
+    developing_event_title_bn: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_news_pin_detail(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        if self.developing_event_id is None:
+            data.pop("developing_event_id", None)
+            data.pop("developing_event_title_en", None)
+            data.pop("developing_event_title_bn", None)
+        return data
 
 
 class NewsClusterListResponse(BaseModel):

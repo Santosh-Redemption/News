@@ -311,3 +311,14 @@ All Map UI uses the existing Map HUD v2 primitives (`HudSurface`, `useMapStore`,
 - Exact selection heuristic for the 3-item `recent_steps` preview when `cluster_count > 3` (e.g., `root` + highest-trust midpoint + `latest`).
 - Responsive Tailwind breakpoints, mobile bottom-sheet detents in `aparajeyo-bangla`, and exact Lucide icon choices.
 - Unit, integration, contract-parity, and Playwright E2E test scaffolding across `News/backend`, `News/portal`, and `aparajeyo-bangla`.
+
+---
+
+## 7. v2.6 Implementation Alignment Addendum
+
+The shipped v2.6 implementation aligns this design spec with `PRODUCT.md`, `DESIGN.md`, and cross-repo contract parity as follows:
+
+1. **Equal-Weight Scope Model Replacing Outlet-Tier Gates:** All outlet-tier fields (`tier1_count`, `tier2_count`, `tier3_count`, `source_tier_breakdown`, `max_trust_score`, `trust_score`) were replaced across schemas, APIs, pipeline thresholds, and UI by the equal-weight scope model: `coverage_breakdown` (`international_count`, `national_count`, `local_count`, `unique_original_count`, `syndicated_duplicate_count`) and breadth-aware `corroboration_index` / `max_corroboration_index`. Qualification and `spotlight_score` rely on `unique_original_count`, `corroboration_index`, and multi-day persistence rather than outlet tier weights.
+2. **2-Column Spotlight Band Layout (`DevelopingEventSpotlightBand`):** On `/[locale]`, the Spotlight Band renders a 2-column broadsheet body below the Heading-First masthead and metadata strip: `Situation So Far` prose with inline `[Outlet]` citation peek on the left, paired with a vertical `recent_steps` milestone timeline rail on the right (instead of a 3-column horizontal step strip).
+3. **Multi-Hop `thread_clusters` on `ClusterTraceResponse`:** `GET /api/v1/news/clusters/{cluster_id}/trace` returns `thread_clusters: RelatedClusterSummary[]` (chronologically ordered connected story thread traversed across `parent_cluster_id` lineage and `developing_event_id` siblings, empty `[]` for standalone clusters) alongside `parent_cluster` and `followup_clusters`. `StoryDossierWorkbench` renders the full chronological thread with the current cluster highlighted in place, falling back to 1-hop `parent_cluster` + `followup_clusters` when `thread_clusters` is empty.
+4. **Deferred Event-Level Verbatim Quote Drawer on `DevelopingEventDetail`:** `DevelopingEventSituationPlate` on `/[locale]/events/[id]` links `[Outlet]` citation chips to the active outlet's original article metadata and filters `fact_attributions` claims inline; full verbatim `ClaimEvidenceDrawer` quote inspection remains scoped to each step's cluster traceback dossier (`/[locale]/cluster/[id]`).

@@ -116,6 +116,7 @@ export default async function ClusterDetailPage({
               all_articles,
               parent_cluster,
               followup_clusters,
+              thread_clusters,
               developing_event,
             } = result.data;
 
@@ -299,12 +300,14 @@ export default async function ClusterDetailPage({
 
                     {/* Key Takeaways + Inline Citation Peek + Tabbed Research Workbench */}
                     <StoryDossierWorkbench
+                      currentClusterId={cluster.id}
                       summary={summary}
                       sources={cluster.sources}
                       claims={fact_attributions_detailed}
                       articles={all_articles}
                       parentCluster={parent_cluster}
                       followupClusters={followup_clusters}
+                      threadClusters={thread_clusters}
                       locale={locale}
                     />
                   </div>

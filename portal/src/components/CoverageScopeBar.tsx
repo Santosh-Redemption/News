@@ -36,6 +36,8 @@ export function CoverageScopeBar({
   const wLoc = totalScopes > 0 ? (loc / totalScopes) * 100 : 0;
   const wNat = totalScopes > 0 ? (nat / totalScopes) * 100 : 0;
   const wIntl = totalScopes > 0 ? (intl / totalScopes) * 100 : 0;
+  const fmtNum = (n: number) =>
+    locale === "bn" ? new Intl.NumberFormat("bn-BD").format(n) : String(n);
 
   if (variant === "mini") {
     const resolvedSources = sourceCount ?? totalScopes;
@@ -46,8 +48,8 @@ export function CoverageScopeBar({
         <div
           className="flex h-2 w-[80px] shrink-0 overflow-hidden rounded-[var(--radius-xs)] bg-[var(--scope-track)] ring-1 ring-inset ring-[var(--border-rule)]"
           role="img"
-          aria-label={`${dict.scopeLocalShort}: ${loc}, ${dict.scopeNationalShort}: ${nat}, ${dict.scopeIntlShort}: ${intl}`}
-          title={`${dict.scopeLocalShort}: ${loc} · ${dict.scopeNationalShort}: ${nat} · ${dict.scopeIntlShort}: ${intl}`}
+          aria-label={`${dict.scopeLocalShort}: ${fmtNum(loc)}, ${dict.scopeNationalShort}: ${fmtNum(nat)}, ${dict.scopeIntlShort}: ${fmtNum(intl)}`}
+          title={`${dict.scopeLocalShort}: ${fmtNum(loc)} · ${dict.scopeNationalShort}: ${fmtNum(nat)} · ${dict.scopeIntlShort}: ${fmtNum(intl)}`}
         >
           {wLoc > 0 && (
             <div style={{ width: `${wLoc}%` }} className="bg-[var(--scope-local)]" />
@@ -64,7 +66,7 @@ export function CoverageScopeBar({
           {typeof corroborationIndex === "number" && (
             <>
               <span className="font-semibold text-[var(--ink-primary)]">
-                {Math.round(corroborationIndex)} {dict.corroborationWord}
+                {fmtNum(Math.round(corroborationIndex))} {dict.corroborationWord}
               </span>
               <span className="mx-1.5 text-[var(--border-rule)]" aria-hidden="true">
                 ·
@@ -72,7 +74,7 @@ export function CoverageScopeBar({
             </>
           )}
           <span>
-            {resolvedSources} {dict.sourcesWord}
+            {fmtNum(resolvedSources)} {dict.sourcesWord}
           </span>
           {wireCount > 0 && (
             <>
@@ -80,7 +82,7 @@ export function CoverageScopeBar({
                 ·
               </span>
               <span>
-                {wireCount} {dict.wireShort}
+                {fmtNum(wireCount)} {dict.wireShort}
               </span>
             </>
           )}
@@ -95,18 +97,18 @@ export function CoverageScopeBar({
         <div
           className="flex h-7 w-full overflow-hidden rounded-[var(--radius-xs)] bg-[var(--scope-track)] ring-1 ring-inset ring-[var(--border-rule)] font-mono text-[11px] font-semibold tracking-tight"
           role="img"
-          aria-label={`${dict.scopeLocalShort}: ${pctLoc}%, ${dict.scopeNationalShort}: ${pctNat}%, ${dict.scopeIntlShort}: ${pctIntl}%`}
+          aria-label={`${dict.scopeLocalShort}: ${fmtNum(pctLoc)}%, ${dict.scopeNationalShort}: ${fmtNum(pctNat)}%, ${dict.scopeIntlShort}: ${fmtNum(pctIntl)}%`}
         >
           {wLoc > 0 && (
             <div
               style={{ width: `${wLoc}%` }}
               className="flex items-center justify-center bg-[var(--scope-local)] px-2 text-white whitespace-nowrap overflow-hidden"
-              title={`${dict.scopeLocalShort}: ${loc} (${pctLoc}%)`}
+              title={`${dict.scopeLocalShort}: ${fmtNum(loc)} (${fmtNum(pctLoc)}%)`}
             >
               {wLoc >= 18
-                ? `${dict.scopeLocalShort} ${pctLoc}%`
+                ? `${dict.scopeLocalShort} ${fmtNum(pctLoc)}%`
                 : wLoc >= 9
-                  ? `${pctLoc}%`
+                  ? `${fmtNum(pctLoc)}%`
                   : null}
             </div>
           )}
@@ -114,12 +116,12 @@ export function CoverageScopeBar({
             <div
               style={{ width: `${wNat}%` }}
               className="flex items-center justify-center bg-[var(--scope-national)] px-2 text-white whitespace-nowrap overflow-hidden"
-              title={`${dict.scopeNationalShort}: ${nat} (${pctNat}%)`}
+              title={`${dict.scopeNationalShort}: ${fmtNum(nat)} (${fmtNum(pctNat)}%)`}
             >
               {wNat >= 18
-                ? `${dict.scopeNationalShort} ${pctNat}%`
+                ? `${dict.scopeNationalShort} ${fmtNum(pctNat)}%`
                 : wNat >= 9
-                  ? `${pctNat}%`
+                  ? `${fmtNum(pctNat)}%`
                   : null}
             </div>
           )}
@@ -127,12 +129,12 @@ export function CoverageScopeBar({
             <div
               style={{ width: `${wIntl}%` }}
               className="flex items-center justify-center bg-[var(--scope-intl)] px-2 text-white whitespace-nowrap overflow-hidden"
-              title={`${dict.scopeIntlShort}: ${intl} (${pctIntl}%)`}
+              title={`${dict.scopeIntlShort}: ${fmtNum(intl)} (${fmtNum(pctIntl)}%)`}
             >
               {wIntl >= 18
-                ? `${dict.scopeIntlShort} ${pctIntl}%`
+                ? `${dict.scopeIntlShort} ${fmtNum(pctIntl)}%`
                 : wIntl >= 9
-                  ? `${pctIntl}%`
+                  ? `${fmtNum(pctIntl)}%`
                   : null}
             </div>
           )}
@@ -143,26 +145,26 @@ export function CoverageScopeBar({
             <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--scope-intl)]" aria-hidden="true" />
             <span>
               {dict.scopeIntlShort}:{" "}
-              <strong className="tabular-nums text-[var(--ink-primary)]">{intl}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{fmtNum(intl)}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--scope-national)]" aria-hidden="true" />
             <span>
               {dict.scopeNationalShort}:{" "}
-              <strong className="tabular-nums text-[var(--ink-primary)]">{nat}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{fmtNum(nat)}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--scope-local)]" aria-hidden="true" />
             <span>
               {dict.scopeLocalShort}:{" "}
-              <strong className="tabular-nums text-[var(--ink-primary)]">{loc}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{fmtNum(loc)}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-verified-ink)] sm:ml-auto">
             <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="tabular-nums">{breakdown.unique_original_count}</span>
+            <span className="tabular-nums">{fmtNum(breakdown.unique_original_count)}</span>
             <span>{dict.originalSources}</span>
           </span>
         </div>
@@ -176,27 +178,27 @@ export function CoverageScopeBar({
       <div
         className="flex h-2.5 w-full overflow-hidden rounded-[var(--radius-xs)] bg-[var(--scope-track)] ring-1 ring-inset ring-[var(--border-rule)]"
         role="img"
-        aria-label={`${dict.scopeLocalShort}: ${loc}, ${dict.scopeNationalShort}: ${nat}, ${dict.scopeIntlShort}: ${intl}`}
+        aria-label={`${dict.scopeLocalShort}: ${fmtNum(loc)}, ${dict.scopeNationalShort}: ${fmtNum(nat)}, ${dict.scopeIntlShort}: ${fmtNum(intl)}`}
       >
         {wLoc > 0 && (
           <div
             style={{ width: `${wLoc}%` }}
             className="bg-[var(--scope-local)] transition-all"
-            title={`${dict.scopeLocalShort}: ${loc}`}
+            title={`${dict.scopeLocalShort}: ${fmtNum(loc)}`}
           />
         )}
         {wNat > 0 && (
           <div
             style={{ width: `${wNat}%` }}
             className="bg-[var(--scope-national)] transition-all"
-            title={`${dict.scopeNationalShort}: ${nat}`}
+            title={`${dict.scopeNationalShort}: ${fmtNum(nat)}`}
           />
         )}
         {wIntl > 0 && (
           <div
             style={{ width: `${wIntl}%` }}
             className="bg-[var(--scope-intl)] transition-all"
-            title={`${dict.scopeIntlShort}: ${intl}`}
+            title={`${dict.scopeIntlShort}: ${fmtNum(intl)}`}
           />
         )}
       </div>
@@ -207,21 +209,21 @@ export function CoverageScopeBar({
             <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--scope-local)]" aria-hidden="true" />
             <span>
               {dict.scopeLocalShort}:{" "}
-              <strong className="tabular-nums text-[var(--ink-primary)]">{loc}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{fmtNum(loc)}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--scope-national)]" aria-hidden="true" />
             <span>
               {dict.scopeNationalShort}:{" "}
-              <strong className="tabular-nums text-[var(--ink-primary)]">{nat}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{fmtNum(nat)}</strong>
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-[1px] bg-[var(--scope-intl)]" aria-hidden="true" />
             <span>
               {dict.scopeIntlShort}:{" "}
-              <strong className="tabular-nums text-[var(--ink-primary)]">{intl}</strong>
+              <strong className="tabular-nums text-[var(--ink-primary)]">{fmtNum(intl)}</strong>
             </span>
           </span>
         </div>
@@ -230,14 +232,14 @@ export function CoverageScopeBar({
           <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-verified-ink)]">
             <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="tabular-nums">
-              {breakdown.unique_original_count}
+              {fmtNum(breakdown.unique_original_count)}
             </span>{" "}
             <span>{dict.originalSources}</span>
           </span>
           <span className="inline-flex items-center gap-1 text-[var(--ink-secondary)]">
             <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="tabular-nums">
-              {breakdown.syndicated_duplicate_count}
+              {fmtNum(breakdown.syndicated_duplicate_count)}
             </span>{" "}
             <span>{dict.syndicatedDuplicates}</span>
           </span>

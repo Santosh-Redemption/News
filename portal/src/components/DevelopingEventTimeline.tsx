@@ -242,37 +242,56 @@ export function DevelopingEventTimeline({
           {dict.chronologicalTimelineTitle}
         </h2>
 
-        <div className="inline-flex items-center rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-0.5 text-xs font-bold">
-          <button
-            type="button"
-            aria-pressed={sortOrder === "asc"}
-            onClick={() => setSortOrder("asc")}
-            className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-2.5 py-1 transition-colors cursor-pointer ${
-              sortOrder === "asc"
-                ? "bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
-                : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            }`}
-          >
-            <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
-            <span>{dict.oldestFirstLabel}</span>
-          </button>
-          <button
-            type="button"
-            aria-pressed={sortOrder === "desc"}
-            onClick={() => setSortOrder("desc")}
-            className={`rounded-[var(--radius-xs)] px-2.5 py-1 transition-colors cursor-pointer ${
-              sortOrder === "desc"
-                ? "bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
-                : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            }`}
-          >
-            {dict.latestFirstLabel}
-          </button>
-        </div>
+        {developments.length > 0 && (
+          <div className="inline-flex items-center rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] p-0.5 text-xs font-bold">
+            <button
+              type="button"
+              aria-pressed={sortOrder === "asc"}
+              onClick={() => setSortOrder("asc")}
+              className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-2.5 py-1 transition-colors cursor-pointer ${
+                sortOrder === "asc"
+                  ? "bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              }`}
+            >
+              <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
+              <span>{dict.oldestFirstLabel}</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={sortOrder === "desc"}
+              onClick={() => setSortOrder("desc")}
+              className={`rounded-[var(--radius-xs)] px-2.5 py-1 transition-colors cursor-pointer ${
+                sortOrder === "desc"
+                  ? "bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              }`}
+            >
+              {dict.latestFirstLabel}
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="space-y-8">
-        {dayGroups.map((group) => (
+      {developments.length === 0 ? (
+        <div
+          role="status"
+          className="rounded-[var(--radius-sm)] border border-dashed border-[var(--border-rule)] bg-[var(--bg-surface)] p-8 text-center space-y-1.5"
+        >
+          <p className="font-editorial text-base font-bold text-[var(--ink-primary)]">
+            {locale === "bn"
+              ? "এখনও কোনো কালানুক্রমিক ধাপ নথিভুক্ত হয়নি"
+              : "No chronological developments recorded yet"}
+          </p>
+          <p className="text-xs text-[var(--ink-secondary)]">
+            {locale === "bn"
+              ? "সম্পর্কিত সংবাদ ক্লাস্টার যুক্ত হলে এই ঘটনার দিনভিত্তিক অগ্রগতি এখানে দেখা যাবে।"
+              : "Day-by-day developments will appear here as related story clusters are linked to this event."}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-8">
+          {dayGroups.map((group) => (
           <div key={group.bst_date} className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-rule)] pb-2">
               <div className="flex items-baseline gap-2.5">
@@ -458,7 +477,8 @@ export function DevelopingEventTimeline({
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
     </section>
   );
 }

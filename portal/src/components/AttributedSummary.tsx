@@ -13,6 +13,7 @@ interface AttributedSummaryProps {
   activeOutletId?: string | null;
   onSelectOutlet?: (outletId: string) => void;
   asTakeaways?: boolean;
+  className?: string;
 }
 
 /**
@@ -26,6 +27,7 @@ export function AttributedSummary({
   activeOutletId = null,
   onSelectOutlet,
   asTakeaways = false,
+  className,
 }: AttributedSummaryProps) {
   const outletByLabel = new Map<string, ArticleSource>();
   for (const src of sources) {
@@ -80,7 +82,7 @@ export function AttributedSummary({
               : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest-tint)] hover:text-[var(--brand-forest)]"
           }`}
         >
-          <span>{inner}</span>
+          <span>{displayName}</span>
           <span
             className={`rounded-[1px] px-1 font-mono text-[10px] font-bold ${
               isActive
@@ -114,7 +116,12 @@ export function AttributedSummary({
 
   const cleaned = cleanDisplayText(summary);
   return (
-    <div className="max-w-[68ch] text-[16px] leading-[1.75] text-[var(--ink-primary)]">
+    <div
+      className={
+        className ??
+        "max-w-[68ch] text-[16px] leading-[1.75] text-[var(--ink-primary)]"
+      }
+    >
       {renderInlineTokens(cleaned)}
     </div>
   );

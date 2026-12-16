@@ -135,7 +135,12 @@ def _build_cluster_where(
     if filters.travel_alerts_only:
         clauses.append(f"{alias}.is_travel_alert IS TRUE")
     if filters.developing_only:
-        clauses.append(f"{alias}.developing_event_id IS NOT NULL")
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM developing_events de_f "
+            f"WHERE de_f.id = {alias}.developing_event_id "
+            f"AND de_f.status IN ('developing', 'monitoring') "
+            f"AND de_f.is_force_retired IS FALSE)"
+        )
     if filters.language is not None:
         if filters.language == "bilingual":
             clauses.append(f"{alias}.cluster_languages @> ARRAY['bn','en']::text[]")

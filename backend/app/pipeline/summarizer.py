@@ -6,7 +6,6 @@ import asyncio  # noqa: F401  # retained for test monkeypatch compatibility
 import inspect
 import logging
 import re
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -66,11 +65,6 @@ _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
 _BRACKET_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[।.!?])\s+")
-
-_LLM_FAILURE_THRESHOLD = 3
-_LLM_COOLDOWN_SECONDS = 60.0
-_llm_consecutive_failures = 0
-_llm_cooldown_until = 0.0
 
 
 class _LlmClaimItem(BaseModel):
@@ -990,9 +984,6 @@ async def synthesize_cluster_batch_llm(
     if not resolved_key or not items:
         return {}, [], []
 
-    if time.monotonic() < _llm_cooldown_until:
-        return {}, [], []
-
     prepared: list[
         tuple[
             ClusterSummaryInput,
@@ -1261,10 +1252,6 @@ async def _call_llm_summarizer(
     """Call Instructor + LiteLLM with explicit api_key, budget guard, and cost logging."""
     api_key = settings.LLM_API_KEY.strip()
     if not api_key:
-        return None
-
-    global _llm_consecutive_failures, _llm_cooldown_until
-    if time.monotonic() < _llm_cooldown_until:
         return None
 
     snapshots = snapshot_cluster_sources(articles_with_outlets)
