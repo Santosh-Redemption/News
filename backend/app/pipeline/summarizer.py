@@ -1644,10 +1644,16 @@ async def apply_cluster_summary_and_emit(
     preloaded_articles: Sequence[tuple[Any, Any]] | None = None,
     preloaded_revisions: Sequence[ClusterRevision] | None = None,
     precomputed_coords: tuple[float, float] | None = None,
+    replace_initial_revision: bool = False,
+    emit_outbox: bool = True,
 ) -> bool:
     """Recompute corroboration index, synthesize summary on fact-diff, append revision, emit outbox.
 
-    Returns True if a new revision was appended.
+    When ``replace_initial_revision`` is True and the cluster currently has only
+    ``revision_no == 1``, updates that initial revision in place instead of
+    appending revision 2 (keeping ``cluster.current_revision_no == 1``).
+
+    Returns True if a revision was appended or updated.
     """
     articles_with_outlets = (
         list(preloaded_articles)
@@ -1671,6 +1677,12 @@ async def apply_cluster_summary_and_emit(
         else await list_cluster_revisions(session, cluster.id)
     )
     is_new_cluster = len(existing_revs) == 0
+    should_replace_initial = (
+        replace_initial_revision
+        and len(existing_revs) == 1
+        and int(existing_revs[0].revision_no) == 1
+    )
+    treat_as_initial = is_new_cluster or should_replace_initial
 
     diff_detected = (
         precomputed_synthesis is not None
@@ -1693,8 +1705,8 @@ async def apply_cluster_summary_and_emit(
             synth = await synthesize_cluster_summary(
                 session,
                 articles_with_outlets,
-                is_update=not is_new_cluster,
-                existing_summary_en=cluster.summary_en if not is_new_cluster else None,
+                is_update=not treat_as_initial,
+                existing_summary_en=None if treat_as_initial else cluster.summary_en,
                 allow_llm=allow_llm,
             )
         if require_llm and not synth.used_llm:
@@ -1735,39 +1747,63 @@ async def apply_cluster_summary_and_emit(
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
 
-        if preloaded_revisions is not None and precomputed_synthesis is not None and isinstance(session, AsyncSession):
-            db_max_rev = (
-                await session.execute(
-                    select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(
-                        ClusterRevision.cluster_id == cluster.id
-                    )
-                )
-            ).scalar_one()
-            base_rev = max(
-                int(db_max_rev or 0),
-                existing_revs[-1].revision_no if existing_revs else 0,
-            )
-            next_rev_no = base_rev + 1
+        if should_replace_initial:
+            initial_rev = existing_revs[0]
+            merged_triggers: list[UUID] = []
+            seen_triggers: set[UUID] = set()
+            for tid in (*(initial_rev.trigger_article_ids or ()), *trigger_article_ids):
+                if tid not in seen_triggers:
+                    seen_triggers.add(tid)
+                    merged_triggers.append(tid)
+            initial_rev.trigger_article_ids = merged_triggers
+            initial_rev.what_changed_en = synth.what_changed_en
+            initial_rev.what_changed_bn = synth.what_changed_bn
+            initial_rev.headline_en = synth.headline_en
+            initial_rev.headline_bn = synth.headline_bn
+            initial_rev.summary_en = synth.summary_en
+            initial_rev.summary_bn = synth.summary_bn
+            initial_rev.corroboration_index = Decimal(str(corroboration_index))
+            initial_rev.coverage_breakdown = breakdown
+            initial_rev.fact_attributions = synth.fact_attributions
+            cluster.current_revision_no = 1
         else:
-            next_rev_no = (existing_revs[-1].revision_no + 1) if existing_revs else 1
-        cluster.current_revision_no = next_rev_no
+            if (
+                preloaded_revisions is not None
+                and precomputed_synthesis is not None
+                and isinstance(session, AsyncSession)
+            ):
+                db_max_rev = (
+                    await session.execute(
+                        select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(
+                            ClusterRevision.cluster_id == cluster.id
+                        )
+                    )
+                ).scalar_one()
+                base_rev = max(
+                    int(db_max_rev or 0),
+                    existing_revs[-1].revision_no if existing_revs else 0,
+                )
+                next_rev_no = base_rev + 1
+            else:
+                next_rev_no = (existing_revs[-1].revision_no + 1) if existing_revs else 1
+            cluster.current_revision_no = next_rev_no
 
-        rev = ClusterRevision(
-            id=uuid4(),
-            cluster_id=cluster.id,
-            revision_no=next_rev_no,
-            trigger_article_ids=trigger_article_ids,
-            what_changed_en=synth.what_changed_en,
-            what_changed_bn=synth.what_changed_bn,
-            headline_en=synth.headline_en,
-            headline_bn=synth.headline_bn,
-            summary_en=synth.summary_en,
-            summary_bn=synth.summary_bn,
-            corroboration_index=Decimal(str(corroboration_index)),
-            coverage_breakdown=breakdown,
-            fact_attributions=synth.fact_attributions,
-        )
-        session.add(rev)
+            rev = ClusterRevision(
+                id=uuid4(),
+                cluster_id=cluster.id,
+                revision_no=next_rev_no,
+                trigger_article_ids=trigger_article_ids,
+                what_changed_en=synth.what_changed_en,
+                what_changed_bn=synth.what_changed_bn,
+                headline_en=synth.headline_en,
+                headline_bn=synth.headline_bn,
+                summary_en=synth.summary_en,
+                summary_bn=synth.summary_bn,
+                corroboration_index=Decimal(str(corroboration_index)),
+                coverage_breakdown=breakdown,
+                fact_attributions=synth.fact_attributions,
+            )
+            session.add(rev)
 
     await session.flush()
 
@@ -1815,7 +1851,7 @@ async def apply_cluster_summary_and_emit(
         )
 
     # Contract v2.1 §2: Map SSE emits factual news only (opinion/editorial stay portal-only).
-    if not is_news_event:
+    if not is_news_event or not emit_outbox:
         return diff_detected
 
     event_type, payload = await _build_outbox_payload(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -679,4 +680,601 @@ async def test_apply_cluster_summary_queries_db_max_revision_when_preloaded_revs
     revs = [obj for obj in added_objs if isinstance(obj, ClusterRevision)]
     assert len(revs) == 1
     assert revs[0].revision_no == 6
+
+
+@pytest.mark.asyncio
+async def test_apply_cluster_summary_replace_initial_revision_updates_rev1_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """replace_initial_revision=True updates rev 1 in place with is_update=False."""
+    from decimal import Decimal
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.models import ClusterRevision
+    from app.pipeline import summarizer
+    from app.pipeline.summarizer import apply_cluster_summary_and_emit
+
+    cid = uuid4()
+    art1, outlet1 = _make_original("prothom-alo")
+    art2, outlet2 = _make_original("thedailystar")
+    cluster = SimpleNamespace(
+        id=cid,
+        event_time=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+        published_time=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+        location_precision="District-wide",
+        district_id="BD3026",
+        upazila_id=None,
+        category="national",
+        is_travel_alert=False,
+        content_type="news",
+        headline_en="Extractive lead",
+        headline_bn="প্রাথমিক শিরোনাম",
+        summary_en="Extractive summary [Prothom Alo].",
+        summary_bn="প্রাথমিক সারাংশ [প্রথম আলো]।",
+        fact_attributions=[],
+        corroboration_index=Decimal("0.5"),
+        coverage_breakdown={"unique_original_count": 1},
+        current_revision_no=1,
+        updated_at=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+    )
+    rev1 = SimpleNamespace(
+        id=uuid4(),
+        cluster_id=cid,
+        revision_no=1,
+        trigger_article_ids=[art1.id],
+        what_changed_en="Initial report captured from Prothom Alo.",
+        what_changed_bn="প্রথম আলো-এর প্রাথমিক প্রতিবেদন।",
+        headline_en="Extractive lead",
+        headline_bn="প্রাথমিক শিরোনাম",
+        summary_en="Extractive summary [Prothom Alo].",
+        summary_bn="প্রাথমিক সারাংশ [প্রথম আলো]।",
+        corroboration_index=Decimal("0.5"),
+        coverage_breakdown={"unique_original_count": 1},
+        fact_attributions=[],
+    )
+
+    synth_calls: list[dict[str, Any]] = []
+
+    async def _fake_synthesize(
+        _sess: Any,
+        _articles: Any,
+        *,
+        is_update: bool = False,
+        existing_summary_en: str | None = None,
+        allow_llm: bool = True,
+    ) -> SummarySynthesisResult:
+        synth_calls.append(
+            {
+                "is_update": is_update,
+                "existing_summary_en": existing_summary_en,
+                "allow_llm": allow_llm,
+            }
+        )
+        return SummarySynthesisResult(
+            headline_en="LLM Initial Headline",
+            headline_bn="এলএলএম শিরোনাম",
+            summary_en="Clean LLM initial summary [Prothom Alo, The Daily Star].",
+            summary_bn="পরিচ্ছন্ন এলএলএম সারাংশ [প্রথম আলো, দ্য ডেইলি স্টার]।",
+            what_changed_en="Initial corroborated report from two outlets.",
+            what_changed_bn="দুইটি সংবাদমাধ্যমের সমন্বিত প্রাথমিক প্রতিবেদন।",
+            fact_attributions=[
+                {
+                    "claim_en": "fact",
+                    "claim_bn": "তথ্য",
+                    "outlet_ids": ["prothom-alo", "thedailystar"],
+                    "evidence": [],
+                }
+            ],
+            used_llm=True,
+        )
+
+    outbox_calls: list[dict[str, Any]] = []
+
+    async def _fake_outbox(_sess: Any, **kwargs: Any) -> None:
+        outbox_calls.append(kwargs)
+
+    monkeypatch.setattr(summarizer, "synthesize_cluster_summary", _fake_synthesize)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _fake_outbox)
+
+    added_objs: list[Any] = []
+    fake_session = AsyncMock(spec=AsyncSession)
+    fake_session.add = MagicMock(side_effect=added_objs.append)
+    fake_session.flush = AsyncMock()
+
+    updated = await apply_cluster_summary_and_emit(
+        fake_session,
+        cluster,  # type: ignore[arg-type]
+        trigger_article_ids=[art1.id, art2.id],
+        force_revision=True,
+        allow_llm=True,
+        require_llm=True,
+        replace_initial_revision=True,
+        emit_outbox=False,
+        preloaded_articles=[(art1, outlet1), (art2, outlet2)],
+        preloaded_revisions=[rev1],  # type: ignore[list-item]
+        precomputed_coords=(90.41, 23.81),
+    )
+
+    assert updated is True
+    assert synth_calls == [
+        {"is_update": False, "existing_summary_en": None, "allow_llm": True}
+    ]
+    assert cluster.current_revision_no == 1
+    assert [obj for obj in added_objs if isinstance(obj, ClusterRevision)] == []
+    assert rev1.revision_no == 1
+    assert rev1.trigger_article_ids == [art1.id, art2.id]
+    assert rev1.headline_en == "LLM Initial Headline"
+    assert rev1.summary_en == "Clean LLM initial summary [Prothom Alo, The Daily Star]."
+    assert rev1.what_changed_en == "Initial corroborated report from two outlets."
+    assert outbox_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_name", ["proxy", "free"])
+async def test_coalesced_new_multi_outlet_cluster_finishes_with_single_revision_and_upserts_index(
+    monkeypatch: pytest.MonkeyPatch,
+    profile_name: str,
+) -> None:
+    """New multi-outlet cluster coalesced under free/proxy ends with 1 LLM rev & fresh index."""
+    from decimal import Decimal
+
+    from app.pipeline import summarizer
+    from app.pipeline.dedup_cluster import ClusterVectorIndex
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", profile_name)
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    if profile_name == "proxy":
+        monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+        monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 2)
+        monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+        monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+    else:
+        monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+        monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 1)
+        monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 1)
+
+    cid = uuid4()
+    now = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+    outlet_a = SimpleNamespace(
+        id="prothom-alo", tier=1, name_en="Prothom Alo", name_bn="প্রথম আলো", scope="national"
+    )
+    outlet_b = SimpleNamespace(
+        id="thedailystar",
+        tier=1,
+        name_en="The Daily Star",
+        name_bn="দ্য ডেইলি স্টার",
+        scope="national",
+    )
+    art1 = SimpleNamespace(
+        id=uuid4(),
+        outlet_id=outlet_a.id,
+        language="en",
+        title="Bridge repairs begin",
+        body="Repair work began at dawn.",
+        url="https://prothomalo.com/1",
+        published_time=now,
+        content_updated_at=None,
+        update_count=0,
+        is_wire_duplicate=False,
+        body_quality="full",
+    )
+    art2 = SimpleNamespace(
+        id=uuid4(),
+        outlet_id=outlet_b.id,
+        language="en",
+        title="Traffic diverted for bridge work",
+        body="Commuters used alternate routes.",
+        url="https://thedailystar.net/2",
+        published_time=now,
+        content_updated_at=None,
+        update_count=0,
+        is_wire_duplicate=False,
+        body_quality="full",
+    )
+    cluster = SimpleNamespace(
+        id=cid,
+        event_time=now,
+        published_time=now,
+        last_article_time=now,
+        created_at=now,
+        updated_at=now,
+        location_precision="District-wide",
+        district_id="BD3026",
+        upazila_id=None,
+        category="transport",
+        subcategory=None,
+        is_travel_alert=False,
+        content_type="news",
+        headline_en="Bridge repairs begin",
+        headline_bn="সেতু সংস্কার শুরু",
+        summary_en="Extractive placeholder [Prothom Alo].",
+        summary_bn="প্রাথমিক সারাংশ [প্রথম আলো]।",
+        fact_attributions=[],
+        corroboration_index=Decimal("1.0"),
+        coverage_breakdown={"unique_original_count": 2},
+        current_revision_no=1,
+        cluster_languages=["en"],
+        mentioned_district_ids=["BD3026"],
+        is_seeded_mock=False,
+        centroid_embedding=[1.0, 0.0],
+        title_centroid_embedding=[1.0, 0.0],
+    )
+    rev1 = SimpleNamespace(
+        id=uuid4(),
+        cluster_id=cid,
+        revision_no=1,
+        trigger_article_ids=[art1.id, art2.id],
+        what_changed_en="Initial report captured from Prothom Alo.",
+        what_changed_bn="প্রথম আলো-এর প্রাথমিক প্রতিবেদন।",
+        headline_en=cluster.headline_en,
+        headline_bn=cluster.headline_bn,
+        summary_en=cluster.summary_en,
+        summary_bn=cluster.summary_bn,
+        corroboration_index=Decimal("1.0"),
+        coverage_breakdown={"unique_original_count": 2},
+        fact_attributions=[],
+    )
+
+    cluster_index = ClusterVectorIndex()
+    cluster_index.upsert(cluster)
+    assert cluster_index.get_entry(cid) is not None
+    assert cluster_index.get_entry(cid).summary_en == "Extractive placeholder [Prothom Alo]."  # type: ignore[union-attr]
+
+    revisions_in_db = [rev1]
+    fake_session = _FakeAsyncSession({cid: cluster})
+    fake_session.add = lambda obj: revisions_in_db.append(obj)  # type: ignore[attr-defined]
+    fake_session.flush = lambda: asyncio.sleep(0)  # type: ignore[attr-defined]
+
+    async def _fake_list_articles(_sess: Any, target_cid: UUID, **_kwargs: Any) -> list[Any]:
+        return [(art1, outlet_a), (art2, outlet_b)] if target_cid == cid else []
+
+    async def _fake_list_revs(_sess: Any, target_cid: UUID) -> list[Any]:
+        return list(revisions_in_db) if target_cid == cid else []
+
+    llm_inputs_seen: list[dict[str, Any]] = []
+
+    async def _fake_batch_llm(
+        batch: Any, **_kwargs: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        out = {}
+        for item in batch:
+            llm_inputs_seen.append(
+                {
+                    "is_update": item.is_update,
+                    "existing_summary_en": item.existing_summary_en,
+                }
+            )
+            out[item.cluster_id] = SummarySynthesisResult(
+                headline_en="LLM Bridge Repairs Headline",
+                headline_bn="এলএলএম সেতু সংস্কার শিরোনাম",
+                summary_en="LLM summary covering both reports [Prothom Alo, The Daily Star].",
+                summary_bn="উভয় প্রতিবেদনের সমন্বিত এলএলএম সারাংশ [প্রথম আলো, দ্য ডেইলি স্টার]।",
+                what_changed_en="Initial corroborated report.",
+                what_changed_bn="প্রাথমিক সমন্বিত প্রতিবেদন।",
+                fact_attributions=[],
+                used_llm=True,
+            )
+        return out, [], []
+
+    async def _fake_seq_synth(
+        _sess: Any,
+        _articles: Any,
+        *,
+        is_update: bool = False,
+        existing_summary_en: str | None = None,
+        allow_llm: bool = True,
+    ) -> SummarySynthesisResult:
+        llm_inputs_seen.append(
+            {
+                "is_update": is_update,
+                "existing_summary_en": existing_summary_en,
+                "allow_llm": allow_llm,
+            }
+        )
+        return SummarySynthesisResult(
+            headline_en="LLM Bridge Repairs Headline",
+            headline_bn="এলএলএম সেতু সংস্কার শিরোনাম",
+            summary_en="LLM summary covering both reports [Prothom Alo, The Daily Star].",
+            summary_bn="উভয় প্রতিবেদনের সমন্বিত এলএলএম সারাংশ [প্রথম আলো, দ্য ডেইলি স্টার]।",
+            what_changed_en="Initial corroborated report.",
+            what_changed_bn="প্রাথমিক সমন্বিত প্রতিবেদন।",
+            fact_attributions=[],
+            used_llm=True,
+        )
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fake_build_payload(
+        _sess: Any, cl: Any, *_args: Any, **_kwargs: Any
+    ) -> tuple[str, dict[str, Any]]:
+        return "cluster_upserted", {"id": str(cl.id)}
+
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_articles)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "list_cluster_articles", _fake_list_articles)
+    monkeypatch.setattr(summarizer, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "synthesize_cluster_summary", _fake_seq_synth)
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_build_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _noop)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+
+    dirty_clusters = {
+        cid: {
+            "trigger_article_ids": [art1.id, art2.id],
+            "language": "en",
+            "is_update": True,
+            "initial_extractive_rev": True,
+        }
+    }
+    summarized = await worker._run_coalesced_llm_summaries(
+        fake_session,  # type: ignore[arg-type]
+        dirty_clusters,
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+        cluster_index=cluster_index,
+    )
+
+    assert summarized == 1
+    assert len(llm_inputs_seen) == 1
+    assert llm_inputs_seen[0]["is_update"] is False
+    assert llm_inputs_seen[0]["existing_summary_en"] is None
+    assert len(revisions_in_db) == 1
+    assert revisions_in_db[0].revision_no == 1
+    assert revisions_in_db[0].headline_en == "LLM Bridge Repairs Headline"
+    assert revisions_in_db[0].summary_en == (
+        "LLM summary covering both reports [Prothom Alo, The Daily Star]."
+    )
+    assert cluster.current_revision_no == 1
+
+    entry = cluster_index.get_entry(cid)
+    assert entry is not None
+    assert entry.headline_en == "LLM Bridge Repairs Headline"
+    assert entry.summary_en == "LLM summary covering both reports [Prothom Alo, The Daily Star]."
+    assert entry.current_revision_no == 1
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_new_multi_outlet_cluster_ends_with_one_rev_and_fresh_cache(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """End-to-end tick under proxy profile yields 1 LLM revision and fresh ClusterVectorIndex."""
+    from datetime import timedelta
+
+    from sqlalchemy import delete, func, select
+
+    from app.db.models import ClusterRevision, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+    from app.db.session import AsyncSessionLocal
+    from app.pipeline.dedup_cluster import ClusterVectorIndex, vector_index_cache_path
+    from app.pipeline.geocoder import GeoGazetteer, NullLocationNer
+    from app.pipeline.ingest import compute_minhash_bytes
+    from app.pipeline.pair_verifier import RuleBasedPairVerifier
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-proxy-key")
+    monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 2)
+    monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+    monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+    monkeypatch.setattr(settings, "VECTOR_INDEX_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "VECTOR_INDEX_CACHE_ENABLED", True)
+    monkeypatch.setattr(worker, "_VECTOR_INDEX_MIN_PENDING", 1)
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    tag = uuid4().hex[:8]
+    outlet_a = Outlet(
+        id=f"coal-a-{tag}",
+        name_en=f"Coalition A {tag}",
+        name_bn=f"জোট ক {tag}",
+        domain=f"coala-{tag}.example.com",
+        feed_url=f"https://coala-{tag}.example.com/rss",
+        feed_type="rss",
+        language="en",
+        scope="national",
+    )
+    outlet_b = Outlet(
+        id=f"coal-b-{tag}",
+        name_en=f"Coalition B {tag}",
+        name_bn=f"জোট খ {tag}",
+        domain=f"coalb-{tag}.example.com",
+        feed_url=f"https://coalb-{tag}.example.com/rss",
+        feed_type="rss",
+        language="en",
+        scope="national",
+    )
+    shared_title = f"Dhaka metro line signal upgrade completed {tag}"
+    art1 = NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet_a.id,
+        url=f"https://coala-{tag}.example.com/1",
+        title=shared_title,
+        title_norm=shared_title.lower(),
+        title_clean_norm=shared_title.lower(),
+        body="Engineers completed the Dhaka metro signal upgrade overnight.",
+        body_norm="engineers completed the dhaka metro signal upgrade overnight.",
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(
+            shared_title.lower(),
+            "engineers completed the dhaka metro signal upgrade overnight.",
+        ),
+        pipeline_status="ingested",
+    )
+    art2 = NewsArticle(
+        id=uuid4(),
+        outlet_id=outlet_b.id,
+        url=f"https://coalb-{tag}.example.com/2",
+        title=shared_title,
+        title_norm=shared_title.lower(),
+        title_clean_norm=shared_title.lower(),
+        body="Commuters saw smoother trains after the Dhaka metro signal upgrade.",
+        body_norm="commuters saw smoother trains after the dhaka metro signal upgrade.",
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now + timedelta(minutes=2),
+        minhash_sig=compute_minhash_bytes(
+            shared_title.lower(),
+            "commuters saw smoother trains after the dhaka metro signal upgrade.",
+        ),
+        pipeline_status="ingested",
+    )
+
+    class _ConstEmbedder:
+        def encode(self, texts: list[str], **_kw: Any) -> list[list[float]]:
+            vec = [0.0] * 1024
+            vec[12] = 1.0
+            return [list(vec) for _ in texts]
+
+    llm_inputs: list[dict[str, Any]] = []
+
+    async def _fake_batch_llm(
+        batch: Any, **_kwargs: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        res_map = {}
+        for item in batch:
+            llm_inputs.append(
+                {
+                    "cluster_id": item.cluster_id,
+                    "is_update": item.is_update,
+                    "existing_summary_en": item.existing_summary_en,
+                }
+            )
+            res_map[item.cluster_id] = SummarySynthesisResult(
+                headline_en=f"LLM Signal Upgrade {tag}",
+                headline_bn=f"এলএলএম সিগন্যাল উন্নয়ন {tag}",
+                summary_en=(
+                    f"Metro signal upgrade completed [{outlet_a.name_en}, {outlet_b.name_en}]."
+                ),
+                summary_bn=(
+                    f"মেট্রো সিগন্যাল উন্নয়ন সম্পন্ন [{outlet_a.name_bn}, {outlet_b.name_bn}]।"
+                ),
+                what_changed_en="Initial corroborated metro report.",
+                what_changed_bn="প্রাথমিক সমন্বিত মেট্রো প্রতিবেদন।",
+                fact_attributions=[],
+                used_llm=True,
+            )
+        return res_map, [], []
+
+    async def _no_poll(*_a: Any, **_kw: Any) -> list[UUID]:
+        return []
+
+    async def _no_hydrate(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def _no_prune(*_a: Any, **_kw: Any) -> dict[str, int]:
+        return {}
+
+    async def _no_dev_events(*_a: Any, **_kw: Any) -> dict[str, int]:
+        return {}
+
+    async def _zero_spend(*_a: Any, **_kw: Any) -> float:
+        return 0.0
+
+    async def _zero_int(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(worker, "poll_due_outlets", _no_poll)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _no_hydrate)
+    monkeypatch.setattr(worker, "prune_stale_storage", _no_prune)
+    monkeypatch.setattr(worker, "prune_archived_event_vectors", _zero_int)
+    monkeypatch.setattr(worker, "sync_developing_events", _no_dev_events)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _zero_spend)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker.GeoGazetteer,
+        "from_db",
+        classmethod(lambda _cls, _s: asyncio.sleep(0, result=GeoGazetteer.from_json())),
+    )
+
+    max_outbox_seq = 0
+    created_cid: UUID | None = None
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all([outlet_a, outlet_b])
+            await session.flush()
+            session.add_all([art1, art2])
+            await session.commit()
+
+        shared_index = ClusterVectorIndex()
+        stats = await worker.run_pipeline_once(
+            embedder=_ConstEmbedder(),  # type: ignore[arg-type]
+            ner=NullLocationNer(),
+            verifier=RuleBasedPairVerifier(),
+            cluster_index=shared_index,
+            run_alerts=False,
+        )
+        assert stats["processed"] >= 2
+        assert stats["summarized"] >= 1
+
+        async with AsyncSessionLocal() as session:
+            db_a1 = await session.get(NewsArticle, art1.id)
+            db_a2 = await session.get(NewsArticle, art2.id)
+            assert db_a1 is not None and db_a2 is not None
+            assert db_a1.cluster_id is not None
+            assert db_a1.cluster_id == db_a2.cluster_id
+            created_cid = db_a1.cluster_id
+
+            cluster_row = await session.get(NewsCluster, created_cid)
+            assert cluster_row is not None
+            assert cluster_row.current_revision_no == 1
+            assert cluster_row.headline_en == f"LLM Signal Upgrade {tag}"
+
+            revs = (
+                await session.execute(
+                    select(ClusterRevision)
+                    .where(ClusterRevision.cluster_id == created_cid)
+                    .order_by(ClusterRevision.revision_no.asc())
+                )
+            ).scalars().all()
+            assert len(revs) == 1
+            assert revs[0].revision_no == 1
+            assert revs[0].headline_en == f"LLM Signal Upgrade {tag}"
+            assert set(revs[0].trigger_article_ids) == {art1.id, art2.id}
+
+        matching_inputs = [x for x in llm_inputs if x["cluster_id"] == created_cid]
+        assert len(matching_inputs) == 1
+        assert matching_inputs[0]["is_update"] is False
+        assert matching_inputs[0]["existing_summary_en"] is None
+
+        cached_entry = shared_index.get_entry(created_cid)
+        assert cached_entry is not None
+        assert cached_entry.headline_en == f"LLM Signal Upgrade {tag}"
+        assert cached_entry.current_revision_no == 1
+
+        stem = vector_index_cache_path(settings.PG_DSN, tmp_path)
+        reloaded = ClusterVectorIndex.load_cache(stem)
+        assert reloaded is not None
+        reloaded_entry = reloaded.get_entry(created_cid)
+        assert reloaded_entry is not None
+        assert reloaded_entry.headline_en == f"LLM Signal Upgrade {tag}"
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([art1.id, art2.id]))
+            )
+            if created_cid is not None:
+                await cleanup.execute(
+                    delete(ClusterRevision).where(ClusterRevision.cluster_id == created_cid)
+                )
+                await cleanup.execute(
+                    delete(NewsCluster).where(NewsCluster.id == created_cid)
+                )
+            await cleanup.execute(
+                delete(Outlet).where(Outlet.id.in_([outlet_a.id, outlet_b.id]))
+            )
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
 
