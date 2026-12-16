@@ -1287,7 +1287,10 @@ async def test_eight_outlet_cluster_wire_duplicate_join_no_revision_loop(
             outlets = (
                 (
                     await session.execute(
-                        select(Outlet).where(Outlet.is_active.is_(True)).limit(8)
+                        select(Outlet)
+                        .where(Outlet.is_active.is_(True))
+                        .order_by(Outlet.id)
+                        .limit(8)
                     )
                 )
                 .scalars()

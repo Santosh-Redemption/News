@@ -2394,8 +2394,6 @@ async def sync_developing_events(
         )
         if not retired_now and not updated_now:
             continue
-        if not retired_now and (ev.status in ("resolved", "archived") or ev.is_force_retired):
-            continue
 
         _, _, sources = ev_source_stats or ({}, {}, [])
         await _emit_event_outbox(

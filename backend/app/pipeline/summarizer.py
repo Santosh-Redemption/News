@@ -613,7 +613,8 @@ def has_material_fact_diff(
     if len(cited_outlets) < min(len(original_outlets), 6):
         has_unrepresented_uncited = bool(uncited_outlets - prior_rev_outlets)
         trigger_introduces_uncited = trigger_article_ids is not None and any(
-            str(cand.outlet_id) not in cited_outlets for cand in candidates
+            str(cand.outlet_id) not in cited_outlets and cand.id not in recorded_trigger_ids
+            for cand in candidates
         )
         if has_unrepresented_uncited or trigger_introduces_uncited:
             return True
@@ -1734,11 +1735,7 @@ async def apply_cluster_summary_and_emit(
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
 
-        if (
-            preloaded_revisions is not None
-            and precomputed_synthesis is not None
-            and isinstance(session, AsyncSession)
-        ):
+        if preloaded_revisions is not None and precomputed_synthesis is not None and isinstance(session, AsyncSession):
             db_max_rev = (
                 await session.execute(
                     select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(

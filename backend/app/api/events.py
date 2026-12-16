@@ -59,7 +59,7 @@ def _safe_coverage_breakdown(raw: dict[str, Any] | None) -> CoverageBreakdown:
 
 
 def _select_recent_step_indices(count: int, clusters: list[NewsCluster]) -> list[int]:
-    """Select up to 3 milestone indices (root, peak-corroboration middle, latest)."""
+    """Select up to 3 chronological milestone indices (root, highest-corroboration middle, latest)."""
     if count <= 3:
         return list(range(count))
     middle_indices = range(1, count - 1)
