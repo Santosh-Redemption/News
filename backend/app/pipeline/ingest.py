@@ -9,6 +9,7 @@ import logging
 import random
 import re
 import time
+import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1476,11 +1477,26 @@ async def _poll_single_outlet(
     )
 
 
+def _align_polled_timestamp(
+    polled_ts: datetime,
+    outlet_id: str,
+    poll_interval_minutes: int,
+) -> datetime:
+    """Snap last_polled_at to a deterministic per-outlet phase slot <= polled_ts."""
+    interval_s = max(60, int(poll_interval_minutes or 15) * 60)
+    phase_s = zlib.crc32(outlet_id.encode("utf-8")) % interval_s
+    ts_utc = _as_utc(polled_ts)
+    epoch_s = int(ts_utc.timestamp())
+    offset_s = (epoch_s - phase_s) % interval_s
+    return datetime.fromtimestamp(epoch_s - offset_s, tz=UTC)
+
+
 async def poll_due_outlets(
     session: AsyncSession,
     force_all: bool = False,
     max_articles_per_outlet: int = 10,
     target_date: date | None = None,
+    stagger_polls: bool = False,
 ) -> list[UUID]:
     """Poll active due outlets, extract & archive HTML, and insert ingested articles."""
     now_utc = datetime.now(UTC)
@@ -1756,7 +1772,11 @@ async def poll_due_outlets(
             continue
 
         outlet = outlet_by_id[result.outlet_id]
-        outlet.last_polled_at = polled_ts
+        outlet.last_polled_at = (
+            _align_polled_timestamp(polled_ts, outlet.id, outlet.poll_interval_minutes)
+            if stagger_polls and target_date is None and not force_all
+            else polled_ts
+        )
         if result.succeeded:
             outlet.consecutive_failures = 0
             outlet.last_etag = result.new_etag

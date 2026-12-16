@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import instructor
 import litellm
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -94,6 +94,14 @@ class _LlmBatchClusterSummaryItem(_LlmClusterSummary):
 
 class _LlmClusterSummaryBatch(BaseModel):
     items: list[_LlmBatchClusterSummaryItem] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_bare_list(cls, value: Any) -> Any:
+        """Accept a bare JSON array by wrapping it into {'items': value}."""
+        if isinstance(value, list):
+            return {"items": value}
+        return value
 
 
 @dataclass(frozen=True, slots=True)

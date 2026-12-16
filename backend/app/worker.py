@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
@@ -1954,6 +1954,12 @@ async def _run_coalesced_llm_summaries(
                 completed_count += 1
                 meta = meta_by_id[item.cluster_id]
                 synth = res_map.get(item.cluster_id)
+                if synth is None:
+                    logger.warning(
+                        "Coalesced LLM summary missing for cluster %s; "
+                        "leaving existing summary unchanged.",
+                        item.cluster_id,
+                    )
                 if synth is not None:
                     try:
                         updated = False
@@ -3050,6 +3056,10 @@ async def run_pipeline_once(
     cluster_index: ClusterVectorIndex | None = None,
     run_alerts: bool = False,
     alerts_only: bool = False,
+    run_prune: bool = True,
+    event_sync_mode: Literal["full", "lifecycle", "skip"] = "full",
+    stagger_polls: bool = False,
+    daemon_state: dict[str, float] | None = None,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
     if not alerts_only:
@@ -3087,6 +3097,10 @@ async def run_pipeline_once(
                 cluster_index=cluster_index,
                 run_alerts=run_alerts,
                 alerts_only=alerts_only,
+                run_prune=run_prune,
+                event_sync_mode=event_sync_mode,
+                stagger_polls=stagger_polls,
+                daemon_state=daemon_state,
             )
 
     return await _run_pipeline_once_unlocked(
@@ -3101,6 +3115,10 @@ async def run_pipeline_once(
         cluster_index=cluster_index,
         run_alerts=run_alerts,
         alerts_only=alerts_only,
+        run_prune=run_prune,
+        event_sync_mode=event_sync_mode,
+        stagger_polls=stagger_polls,
+        daemon_state=daemon_state,
     )
 
 
@@ -3117,6 +3135,10 @@ async def _run_pipeline_once_unlocked(
     cluster_index: ClusterVectorIndex | None = None,
     run_alerts: bool = False,
     alerts_only: bool = False,
+    run_prune: bool = True,
+    event_sync_mode: Literal["full", "lifecycle", "skip"] = "full",
+    stagger_polls: bool = False,
+    daemon_state: dict[str, float] | None = None,
 ) -> dict[str, int]:
     """Internal implementation of run_pipeline_once (caller enforces single-flight)."""
     pass_t0 = time.monotonic()
@@ -3272,6 +3294,7 @@ async def _run_pipeline_once_unlocked(
                     force_all=force_all,
                     max_articles_per_outlet=max_articles_per_outlet,
                     target_date=target_date,
+                    stagger_polls=stagger_polls,
                 )
                 stats["ingested"] = len(new_ids)
                 await session.commit()
@@ -3972,49 +3995,93 @@ async def _run_pipeline_once_unlocked(
                     )
                 )
 
-            events_t0 = time.monotonic()
-            emit(StageEvent("developing_events", "started"))
-            try:
-                ev_stats = await sync_developing_events(session, allow_llm=True)
-                if hasattr(session, "commit"):
-                    await session.commit()
-                stats["events_synced"] = (
-                    ev_stats.get("promoted_events", 0)
-                    + ev_stats.get("updated_events", 0)
-                    + ev_stats.get("retired_events", 0)
-                )
+            effective_event_sync_mode: Literal["full", "lifecycle", "skip"] = event_sync_mode
+            if daemon_state is not None and event_sync_mode == "full":
+                if (
+                    touched_cluster_ids
+                    or stats["processed"] > 0
+                    or stats["consolidated"] > 0
+                    or force_all
+                ):
+                    effective_event_sync_mode = "full"
+                else:
+                    last_ev_sync = daemon_state.get("last_event_sync_mono")
+                    if last_ev_sync is None:
+                        effective_event_sync_mode = "full"
+                    elif (time.monotonic() - last_ev_sync) >= 3600.0:
+                        effective_event_sync_mode = "lifecycle"
+                    else:
+                        effective_event_sync_mode = "skip"
+
+            if effective_event_sync_mode == "skip":
                 emit(
                     StageEvent(
                         stage="developing_events",
                         status="done",
-                        detail=(
-                            f"attached={ev_stats.get('attached_clusters', 0)} "
-                            f"promoted={ev_stats.get('promoted_events', 0)} "
-                            f"updated={ev_stats.get('updated_events', 0)}"
-                        ),
-                        elapsed_s=time.monotonic() - events_t0,
+                        current=0,
+                        total=0,
+                        detail="skipped (idle)",
                     )
                 )
-            except Exception as exc:
-                if hasattr(session, "rollback"):
-                    await session.rollback()
-                emit(
-                    StageEvent(
-                        stage="developing_events",
-                        status="error",
-                        detail=str(exc) or type(exc).__name__,
-                        elapsed_s=time.monotonic() - events_t0,
+            else:
+                events_t0 = time.monotonic()
+                emit(StageEvent("developing_events", "started"))
+                try:
+                    ev_stats = await sync_developing_events(
+                        session,
+                        allow_llm=True,
+                        lifecycle_only=(effective_event_sync_mode == "lifecycle"),
                     )
-                )
-                logger.exception("End-of-tick developing events sync failed.")
+                    if hasattr(session, "commit"):
+                        await session.commit()
+                    if daemon_state is not None:
+                        daemon_state["last_event_sync_mono"] = time.monotonic()
+                    stats["events_synced"] = (
+                        ev_stats.get("promoted_events", 0)
+                        + ev_stats.get("updated_events", 0)
+                        + ev_stats.get("retired_events", 0)
+                    )
+                    emit(
+                        StageEvent(
+                            stage="developing_events",
+                            status="done",
+                            detail=(
+                                f"attached={ev_stats.get('attached_clusters', 0)} "
+                                f"promoted={ev_stats.get('promoted_events', 0)} "
+                                f"updated={ev_stats.get('updated_events', 0)}"
+                            ),
+                            elapsed_s=time.monotonic() - events_t0,
+                        )
+                    )
+                except Exception as exc:
+                    if hasattr(session, "rollback"):
+                        await session.rollback()
+                    emit(
+                        StageEvent(
+                            stage="developing_events",
+                            status="error",
+                            detail=str(exc) or type(exc).__name__,
+                            elapsed_s=time.monotonic() - events_t0,
+                        )
+                    )
+                    logger.exception("End-of-tick developing events sync failed.")
 
-            if target_date is None:
+            effective_run_prune = run_prune
+            if daemon_state is not None and run_prune and target_date is None:
+                last_prune = daemon_state.get("last_prune_mono")
+                effective_run_prune = (
+                    last_prune is None or (time.monotonic() - last_prune) >= 3600.0
+                )
+
+            if target_date is None and effective_run_prune:
                 prune_t0 = time.monotonic()
                 emit(StageEvent("prune", "started"))
                 try:
                     prune_summary = await prune_stale_storage(session)
                     archived_vectors = await prune_archived_event_vectors(session)
                     await session.commit()
+                    if daemon_state is not None:
+                        daemon_state["last_prune_mono"] = time.monotonic()
                     if archived_vectors:
                         logger.info(
                             "Pruned %d archived developing-event vectors.",
@@ -4056,7 +4123,11 @@ async def _run_pipeline_once_unlocked(
                         status="done",
                         current=0,
                         total=0,
-                        detail="skipped (--date)",
+                        detail=(
+                            "skipped (--date)"
+                            if target_date is not None
+                            else "skipped (hourly)"
+                        ),
                     )
                 )
 
@@ -4153,21 +4224,61 @@ def _emit_idle_countdown(scheduler: Any, fallback_minutes: int) -> None:
 
 
 async def run_daemon(
-    interval_minutes: int = 5,
+    interval_minutes: int = 30,
     *,
-    alert_interval_minutes: int = 5,
+    alert_interval_minutes: int = 10,
     run_alerts: bool = True,
     alerts_only: bool = False,
     stop_event: asyncio.Event | None = None,
     trigger_event: asyncio.Event | None = None,
 ) -> None:
-    """Run continuous APScheduler worker loop until SIGINT/SIGTERM or stop_event."""
+    """Run continuous APScheduler worker loop with post-completion cooldowns."""
     scheduler = AsyncIOScheduler()
     shared_embedder: BgeM3Embedder | None = None
     shared_ner: LazyTransformerLocationNer | None = None
+    shared_gazetteer: GeoGazetteer | None = None
     shared_cluster_index = ClusterVectorIndex()
+    daemon_state: dict[str, float] = {}
     active_sched_jobs: set[str] = set()
     active_stop = stop_event if stop_event is not None else asyncio.Event()
+
+    gaz_t0 = time.monotonic()
+    emit(
+        JobEvent(
+            job_id="init:gazetteer",
+            kind="model_load",
+            name="GeoGazetteer.from_db",
+            status="running",
+        )
+    )
+    try:
+        async with AsyncSessionLocal() as gaz_session:
+            loaded_gaz = await GeoGazetteer.from_db(gaz_session)
+        shared_gazetteer = (
+            loaded_gaz if getattr(loaded_gaz, "districts", None) else None
+        )
+        emit(
+            JobEvent(
+                job_id="init:gazetteer",
+                kind="model_load",
+                name="GeoGazetteer.from_db",
+                status="done",
+                detail=f"{len(getattr(loaded_gaz, 'districts', ()) or ())} districts",
+                elapsed_s=time.monotonic() - gaz_t0,
+            )
+        )
+    except Exception as exc:
+        emit(
+            JobEvent(
+                job_id="init:gazetteer",
+                kind="model_load",
+                name="GeoGazetteer.from_db",
+                status="error",
+                detail=str(exc) or type(exc).__name__,
+                elapsed_s=time.monotonic() - gaz_t0,
+            )
+        )
+        shared_gazetteer = None
 
     if not alerts_only:
         init_t0 = time.monotonic()
@@ -4204,35 +4315,20 @@ async def run_daemon(
                 elapsed_s=time.monotonic() - init_t0,
             )
         )
-        scheduler.add_job(
-            run_pipeline_once,
-            "interval",
-            minutes=interval_minutes,
-            id="news_pipeline_tick",
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=60,
-            kwargs={
-                "force_all": False,
-                "max_articles_per_outlet": 10,
-                "embedder": shared_embedder,
-                "ner": shared_ner,
-                "cluster_index": shared_cluster_index,
-                "run_alerts": False,
-            },
-        )
 
-    if run_alerts or alerts_only:
-        scheduler.add_job(
-            run_alert_pipeline_once,
-            "interval",
-            minutes=alert_interval_minutes,
-            id="alert_pipeline_tick",
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=60,
-            kwargs={"force_all": False},
+    def _reschedule_after_finish(target_job_id: str) -> None:
+        if active_stop.is_set() or not hasattr(scheduler, "modify_job"):
+            return
+        job_interval = (
+            alert_interval_minutes if target_job_id == "alert_pipeline_tick" else interval_minutes
         )
+        try:
+            scheduler.modify_job(
+                target_job_id,
+                next_run_time=datetime.now(UTC) + timedelta(minutes=job_interval),
+            )
+        except Exception:
+            pass
 
     if hasattr(scheduler, "add_listener"):
         def _on_scheduler_event(event: Any) -> None:
@@ -4252,6 +4348,7 @@ async def run_daemon(
                 )
             elif code == EVENT_JOB_EXECUTED:
                 active_sched_jobs.discard(job_id)
+                _reschedule_after_finish(job_id)
                 emit(
                     JobEvent(
                         job_id=sched_job_id,
@@ -4265,6 +4362,7 @@ async def run_daemon(
                     _emit_idle_countdown(scheduler, interval_minutes)
             elif code == EVENT_JOB_ERROR:
                 active_sched_jobs.discard(job_id)
+                _reschedule_after_finish(job_id)
                 exc = getattr(event, "exception", None)
                 emit(
                     JobEvent(
@@ -4318,18 +4416,55 @@ async def run_daemon(
             except NotImplementedError:
                 pass
 
-    # Run immediate initial pass(es) before starting the interval scheduler
-    # so a long initial pass cannot overlap the first scheduled tick.
+    # Run immediate initial pass(es) BEFORE registering interval jobs so next_run_time
+    # begins cooldown after boot finishes rather than anchoring to pre-boot startup time.
     if (run_alerts or alerts_only) and not active_stop.is_set():
-        await run_alert_pipeline_once(force_all=False)
+        await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
     if not alerts_only and not active_stop.is_set():
         await run_pipeline_once(
             force_all=False,
             max_articles_per_outlet=10,
             embedder=shared_embedder,
             ner=shared_ner,
+            gazetteer=shared_gazetteer,
             cluster_index=shared_cluster_index,
             run_alerts=False,
+            stagger_polls=True,
+            daemon_state=daemon_state,
+        )
+
+    if not alerts_only:
+        scheduler.add_job(
+            run_pipeline_once,
+            "interval",
+            minutes=interval_minutes,
+            id="news_pipeline_tick",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=60,
+            kwargs={
+                "force_all": False,
+                "max_articles_per_outlet": 10,
+                "embedder": shared_embedder,
+                "ner": shared_ner,
+                "gazetteer": shared_gazetteer,
+                "cluster_index": shared_cluster_index,
+                "run_alerts": False,
+                "stagger_polls": True,
+                "daemon_state": daemon_state,
+            },
+        )
+
+    if run_alerts or alerts_only:
+        scheduler.add_job(
+            run_alert_pipeline_once,
+            "interval",
+            minutes=alert_interval_minutes,
+            id="alert_pipeline_tick",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=60,
+            kwargs={"force_all": False, "gazetteer": shared_gazetteer},
         )
 
     scheduler_started = False
@@ -4337,7 +4472,8 @@ async def run_daemon(
         scheduler.start()
         scheduler_started = True
         logger.info(
-            "Worker scheduler started (news=%dm, alerts=%dm, run_alerts=%s, alerts_only=%s).",
+            "Worker scheduler started (news=%dm cooldown, alerts=%dm cooldown, "
+            "run_alerts=%s, alerts_only=%s).",
             interval_minutes,
             alert_interval_minutes,
             run_alerts,
@@ -4364,16 +4500,23 @@ async def run_daemon(
             if trig_waiter in done:
                 trigger_event.clear()
                 if run_alerts or alerts_only:
-                    await run_alert_pipeline_once(force_all=False)
+                    await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
+                    if scheduler_started:
+                        _reschedule_after_finish("alert_pipeline_tick")
                 if not alerts_only and not active_stop.is_set():
                     await run_pipeline_once(
                         force_all=False,
                         max_articles_per_outlet=10,
                         embedder=shared_embedder,
                         ner=shared_ner,
+                        gazetteer=shared_gazetteer,
                         cluster_index=shared_cluster_index,
                         run_alerts=False,
+                        stagger_polls=True,
+                        daemon_state=daemon_state,
                     )
+                    if scheduler_started:
+                        _reschedule_after_finish("news_pipeline_tick")
     finally:
         if scheduler_started:
             scheduler.shutdown(wait=False)
@@ -4432,8 +4575,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--interval-minutes",
         type=int,
-        default=5,
-        help="Daemon polling interval in minutes (default: 5).",
+        default=30,
+        help="News daemon post-completion cooldown in minutes (default: 30).",
+    )
+    parser.add_argument(
+        "--alert-interval-minutes",
+        type=int,
+        default=10,
+        help="Alert daemon post-completion cooldown in minutes (default: 10).",
     )
     parser.add_argument(
         "--max-articles",
@@ -4476,6 +4625,7 @@ async def _async_main(
         else:
             await run_daemon(
                 interval_minutes=args.interval_minutes,
+                alert_interval_minutes=args.alert_interval_minutes,
                 run_alerts=run_alerts,
                 alerts_only=args.alerts_only,
                 stop_event=stop_event,
@@ -4530,7 +4680,7 @@ def main(argv: list[str] | None = None) -> None:
             log_file=log_path,
             auto_exit_on_complete=bool(args.once and not args.hold),
             interval_minutes=None if args.once else args.interval_minutes,
-            alert_interval_minutes=None if args.once else args.interval_minutes,
+            alert_interval_minutes=None if args.once else args.alert_interval_minutes,
             llm_profile=settings.LLM_PROFILE,
             verbose=args.verbose,
         )
