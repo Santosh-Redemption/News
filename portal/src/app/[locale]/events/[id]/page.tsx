@@ -32,7 +32,7 @@ import {
   formatDhakaDateTime,
   formatRelativeDhakaTime,
 } from "@/lib/mapLink";
-import type { LanguageCode } from "@/types/contract";
+import type { ArticleSource, LanguageCode } from "@/types/contract";
 
 export const dynamic = "force-dynamic";
 
@@ -170,6 +170,18 @@ export default async function DevelopingEventDetailPage({
               };
             });
 
+            const seenOutletIds = new Set<string>();
+            const allEventSources: ArticleSource[] = [];
+            for (const src of [
+              ...event.sources,
+              ...event.developments.flatMap((dev) => dev.cluster.sources),
+            ]) {
+              if (!seenOutletIds.has(src.outlet_id)) {
+                seenOutletIds.add(src.outlet_id);
+                allEventSources.push(src);
+              }
+            }
+
             return (
               <div className="space-y-6">
                 {/* Top Breadcrumb + Map Action Bar */}
@@ -296,7 +308,7 @@ export default async function DevelopingEventDetailPage({
                     {/* Situation So Far + Verified Claims */}
                     <DevelopingEventSituationPlate
                       situationSummary={situationSummary}
-                      sources={event.sources}
+                      sources={allEventSources}
                       factAttributions={event.fact_attributions}
                       locale={locale}
                     />

@@ -522,3 +522,249 @@ async def test_sse_events_developing_channel_isolation(client: httpx.AsyncClient
                         text("DELETE FROM realtime_outbox WHERE seq = ANY(:seqs)"),
                         {"seqs": inserted_seqs},
                     )
+
+
+async def test_events_claim_preserves_14th_outlet_and_tier_filter_and_started_bst_date(
+    client: httpx.AsyncClient,
+    seeded_db: None,
+) -> None:
+    """Verify 14th outlet in claim stays in sources, ?tier filters SQL, min(event_time) Day 1."""
+    _ = seeded_db
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    ev_crisis_id = uuid.uuid4()
+    ev_trending_id = uuid.uuid4()
+    c1_id = uuid.uuid4()
+    c2_id = uuid.uuid4()
+    c3_id = uuid.uuid4()
+    article_ids: list[uuid.UUID] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                outlet_ids = list(
+                    (
+                        await session.execute(
+                            text(
+                                "SELECT id FROM outlets WHERE is_active IS TRUE "
+                                "ORDER BY id ASC LIMIT 14"
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(outlet_ids) == 14
+                fourteenth_outlet_id = outlet_ids[13]
+
+                ev_crisis = DevelopingEvent(
+                    id=ev_crisis_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="14-Outlet Crisis Event",
+                    title_bn="১৪-মাধ্যম সংকট ঘটনা",
+                    situation_summary_en="Initial report from early outlet.",
+                    situation_summary_bn="প্রাথমিক প্রতিবেদন।",
+                    fact_attributions=[
+                        {
+                            "claim_en": "14th outlet reported late update.",
+                            "claim_bn": "১৪তম মাধ্যম হালনাগাদ জানিয়েছে।",
+                            "outlet_ids": [fourteenth_outlet_id],
+                        }
+                    ],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=2,
+                    distinct_bst_days=2,
+                    unique_original_sources_count=14,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 14,
+                        "local_count": 0,
+                        "unique_original_count": 14,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("92.00"),
+                    spotlight_score=Decimal("99000.00"),
+                    # Intentionally set started_at to Day 2 while c1 is on Day 1
+                    started_at=now,
+                    last_development_at=now,
+                )
+                ev_trending = DevelopingEvent(
+                    id=ev_trending_id,
+                    status="developing",
+                    sensitivity_tier="trending",
+                    primary_category="economy",
+                    title_en="Top Trending Economic Event",
+                    title_bn="শীর্ষ ট্রেন্ডিং অর্থনৈতিক ঘটনা",
+                    situation_summary_en="Economy summary.",
+                    situation_summary_bn="অর্থনৈতিক সারাংশ।",
+                    fact_attributions=[],
+                    affected_district_ids=[],
+                    cluster_count=1,
+                    distinct_bst_days=2,
+                    unique_original_sources_count=8,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 8,
+                        "local_count": 0,
+                        "unique_original_count": 8,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("80.00"),
+                    spotlight_score=Decimal("98000.00"),
+                    started_at=now - timedelta(days=1),
+                    last_development_at=now,
+                )
+                session.add_all([ev_crisis, ev_trending])
+                await session.flush()
+
+                c1 = NewsCluster(
+                    id=c1_id,
+                    developing_event_id=ev_crisis_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now - timedelta(days=1),
+                    event_time_confidence="high",
+                    published_time=now - timedelta(days=1),
+                    headline_en="Day 1 Crisis Cluster",
+                    headline_bn="প্রথম দিন সংকট",
+                    summary_en="Day 1 summary.",
+                    summary_bn="প্রথম দিনের সারাংশ।",
+                    corroboration_index=Decimal("88.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 13,
+                        "local_count": 0,
+                        "unique_original_count": 13,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                )
+                c2 = NewsCluster(
+                    id=c2_id,
+                    developing_event_id=ev_crisis_id,
+                    parent_cluster_id=c1_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now,
+                    event_time_confidence="high",
+                    published_time=now,
+                    headline_en="Day 2 Crisis Cluster",
+                    headline_bn="দ্বিতীয় দিন সংকট",
+                    summary_en="Day 2 summary.",
+                    summary_bn="দ্বিতীয় দিনের সারাংশ।",
+                    corroboration_index=Decimal("92.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 1,
+                        "local_count": 0,
+                        "unique_original_count": 1,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                )
+                c3 = NewsCluster(
+                    id=c3_id,
+                    developing_event_id=ev_trending_id,
+                    location_precision="National",
+                    category="economy",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now,
+                    event_time_confidence="high",
+                    published_time=now,
+                    headline_en="Trending Cluster",
+                    headline_bn="ট্রেন্ডিং ক্লাস্টার",
+                    summary_en="Trending summary.",
+                    summary_bn="ট্রেন্ডিং সারাংশ।",
+                    corroboration_index=Decimal("80.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 8,
+                        "local_count": 0,
+                        "unique_original_count": 8,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                )
+                session.add_all([c1, c2, c3])
+                await session.flush()
+
+                for idx, oid in enumerate(outlet_ids):
+                    aid = uuid.uuid4()
+                    article_ids.append(aid)
+                    session.add(
+                        NewsArticle(
+                            id=aid,
+                            outlet_id=oid,
+                            url=f"https://example.com/14th-outlet/{aid}",
+                            title=f"Article {idx + 1}",
+                            title_norm=f"article {idx + 1}",
+                            body=f"Body {idx + 1}",
+                            body_norm=f"body {idx + 1}",
+                            language="en",
+                            published_time=(now - timedelta(days=1)) + timedelta(minutes=idx),
+                            minhash_sig=b"\x00" * 16,
+                            cluster_id=c1_id if idx < 13 else c2_id,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        )
+                    )
+
+        cache = getattr(app.state, "developing_events_cache", None)
+        if cache is not None:
+            cache.clear()
+
+        # 1. Detail verifies 14th outlet preserved in event.sources & Day 1 / Day 2 not clamped
+        detail_resp = await client.get(f"/api/v1/news/events/{ev_crisis_id}")
+        assert detail_resp.status_code == 200
+        detail = DevelopingEventDetail.model_validate(detail_resp.json())
+        assert fourteenth_outlet_id in {s.outlet_id for s in detail.sources}
+        assert len(detail.sources) == 12
+        assert [d.day_number for d in detail.developments] == [1, 2]
+
+        # 2. ?tier=trending with limit=1 filters server-side before LIMIT
+        trending_resp = await client.get("/api/v1/news/events?tier=trending&limit=1")
+        assert trending_resp.status_code == 200
+        trending_list = DevelopingEventListResponse.model_validate(trending_resp.json())
+        assert trending_list.spotlight_event is not None
+        assert trending_list.spotlight_event.id == str(ev_trending_id)
+        assert trending_list.spotlight_event.sensitivity_tier == "trending"
+        assert trending_list.other_active_events == []
+
+        # 3. ?tier=crisis with limit=1 returns crisis spotlight
+        crisis_resp = await client.get("/api/v1/news/events?tier=crisis&limit=1")
+        assert crisis_resp.status_code == 200
+        crisis_list = DevelopingEventListResponse.model_validate(crisis_resp.json())
+        assert crisis_list.spotlight_event is not None
+        assert crisis_list.spotlight_event.id == str(ev_crisis_id)
+        assert crisis_list.spotlight_event.sensitivity_tier == "crisis"
+        assert [s.day_number for s in crisis_list.spotlight_event.recent_steps] == [1, 2]
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                if article_ids:
+                    await session.execute(
+                        delete(NewsArticle).where(NewsArticle.id.in_(article_ids))
+                    )
+                await session.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id, c3_id]))
+                )
+                await session.execute(
+                    delete(DevelopingEvent).where(
+                        DevelopingEvent.id.in_([ev_crisis_id, ev_trending_id])
+                    )
+                )
+        cache = getattr(app.state, "developing_events_cache", None)
+        if cache is not None:
+            cache.clear()

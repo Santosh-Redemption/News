@@ -576,17 +576,22 @@ def has_material_fact_diff(
     originals = [
         art for art, _ in articles_with_outlets if not art.is_wire_duplicate
     ]
-    original_outlets = {art.outlet_id for art in originals}
-    if original_outlets - cited_outlets:
-        return True
+    original_outlets = {str(art.outlet_id) for art in originals}
+    originals_by_id = {art.id: art for art in originals}
 
     recorded_trigger_ids: set[UUID] = set()
+    prior_rev_outlets: set[str] = set()
     if existing_revs:
         for rev in existing_revs:
             for tid in rev.trigger_article_ids or ():
                 recorded_trigger_ids.add(tid)
+            for item in rev.fact_attributions or ():
+                for oid in item.get("outlet_ids", []):
+                    prior_rev_outlets.add(str(oid))
+    for tid in recorded_trigger_ids:
+        if tid in originals_by_id:
+            prior_rev_outlets.add(str(originals_by_id[tid].outlet_id))
 
-    originals_by_id = {art.id: art for art in originals}
     if trigger_article_ids is not None:
         candidates = [
             originals_by_id[tid]
@@ -600,6 +605,18 @@ def has_material_fact_diff(
             if art.id not in recorded_trigger_ids
             or int(getattr(art, "update_count", 0) or 0) > 0
         ]
+
+    # Synthesis caps prompts at 6 outlets (3 in fallback), so >=7-outlet clusters
+    # always have uncited outlets; only re-revise while <6 outlets are cited and
+    # an uncited outlet hasn't been covered by prior revisions or this trigger.
+    uncited_outlets = original_outlets - cited_outlets
+    if len(cited_outlets) < min(len(original_outlets), 6):
+        has_unrepresented_uncited = bool(uncited_outlets - prior_rev_outlets)
+        trigger_introduces_uncited = trigger_article_ids is not None and any(
+            str(cand.outlet_id) not in cited_outlets for cand in candidates
+        )
+        if has_unrepresented_uncited or trigger_introduces_uncited:
+            return True
 
     for cand in candidates:
         # (a) Same-URL in-place edit detected during ingest.
@@ -1684,9 +1701,26 @@ async def apply_cluster_summary_and_emit(
     elif require_llm:
         return False
 
+    old_breakdown = cluster.coverage_breakdown or {}
+    breakdown_changed = any(
+        int(old_breakdown.get(k, 0) or 0) != int(breakdown.get(k, 0) or 0)
+        for k in (
+            "international_count",
+            "national_count",
+            "local_count",
+            "unique_original_count",
+        )
+    )
+    new_corroboration = Decimal(str(corroboration_index))
+    corroboration_changed = (
+        cluster.corroboration_index is None
+        or Decimal(str(cluster.corroboration_index)) != new_corroboration
+    )
+
     cluster.coverage_breakdown = breakdown
-    cluster.corroboration_index = Decimal(str(corroboration_index))
-    cluster.updated_at = datetime.now(UTC)
+    cluster.corroboration_index = new_corroboration
+    if diff_detected or breakdown_changed or corroboration_changed:
+        cluster.updated_at = datetime.now(UTC)
 
     if diff_detected and synth is not None:
         cluster.headline_en = synth.headline_en
@@ -1700,7 +1734,11 @@ async def apply_cluster_summary_and_emit(
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
 
-        if preloaded_revisions is not None and precomputed_synthesis is not None and isinstance(session, AsyncSession):
+        if (
+            preloaded_revisions is not None
+            and precomputed_synthesis is not None
+            and isinstance(session, AsyncSession)
+        ):
             db_max_rev = (
                 await session.execute(
                     select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(

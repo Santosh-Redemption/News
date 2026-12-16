@@ -81,6 +81,7 @@ _BASE_SPOTLIGHT_WEIGHTS: dict[tuple[str, str], float] = {
 
 _EXCLUDED_TRENDING_SUBCATEGORIES = frozenset({"sports", "entertainment"})
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
+_BRACKET_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
 
@@ -431,9 +432,22 @@ def _build_event_dossier_snapshots(
     ordered: Sequence[NewsCluster],
     district_names: dict[str, str],
 ) -> list[EventTimelineStepSnapshot]:
+    if not ordered:
+        return []
+    if len(ordered) <= 12:
+        window = list(ordered)
+    else:
+        middle_indices = sorted(
+            range(1, len(ordered) - 6),
+            key=lambda i: (float(ordered[i].corroboration_index), i),
+            reverse=True,
+        )[:5]
+        chosen_indices = sorted({0, *middle_indices, *range(len(ordered) - 6, len(ordered))})
+        window = [ordered[i] for i in chosen_indices]
+
     root_date = _to_bst(ordered[0].event_time).date()
     steps: list[EventTimelineStepSnapshot] = []
-    for c in ordered[:12]:
+    for c in window:
         bst_dt = _to_bst(c.event_time)
         day_no = (bst_dt.date() - root_date).days + 1
         loc = district_names.get(c.district_id, "National") if c.district_id else "National"
@@ -464,14 +478,55 @@ def _format_event_timeline_lines(steps: Sequence[EventTimelineStepSnapshot]) -> 
     return "\n".join(lines)
 
 
+def _format_bilingual_outlets(sources: Sequence[dict[str, Any]]) -> str:
+    labels: list[str] = []
+    seen: set[str] = set()
+    for s in sources:
+        en = str(s.get("outlet_name_en") or "").strip()
+        bn = str(s.get("outlet_name_bn") or "").strip()
+        if not en and not bn:
+            continue
+        label = f"{en} ({bn})" if en and bn and bn != en else (en or bn)
+        if label not in seen:
+            seen.add(label)
+            labels.append(label)
+    return ", ".join(sorted(labels)) if labels else "Verified Outlets"
+
+
+def _localize_bn_citation_brackets(
+    text: str,
+    sources: Sequence[dict[str, Any]],
+) -> str:
+    """Map [outlet_name_en] or [outlet_id] tags in Bangla text to [outlet_name_bn]."""
+    if not text or not sources:
+        return text
+    tag_to_bn: dict[str, str] = {}
+    for s in sources:
+        bn = str(s.get("outlet_name_bn") or "").strip()
+        if not bn:
+            continue
+        tag_to_bn[bn.lower()] = bn
+        en = str(s.get("outlet_name_en") or "").strip()
+        if en:
+            tag_to_bn[en.lower()] = bn
+        oid = str(s.get("outlet_id") or "").strip()
+        if oid:
+            tag_to_bn[oid.lower()] = bn
+
+    def _replace(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        parts = [p.strip() for p in inner.split(",") if p.strip()]
+        mapped = [tag_to_bn.get(p.lower(), p) for p in parts]
+        return " ".join(f"[{m}]" for m in mapped) if mapped else ""
+
+    return _BRACKET_TAG_RE.sub(_replace, text)
+
+
 def _build_single_event_prompt(dossier_input: EventDossierInput) -> str:
     valid_outlet_ids = {
         str(s["outlet_id"]) for s in dossier_input.sources if s.get("outlet_id")
     }
-    valid_en = {
-        str(s["outlet_name_en"]) for s in dossier_input.sources if s.get("outlet_name_en")
-    }
-    outlet_names_text = ", ".join(sorted(valid_en)) if valid_en else "Verified Outlets"
+    outlet_names_text = _format_bilingual_outlets(dossier_input.sources)
     timeline_text = _format_event_timeline_lines(dossier_input.steps)
     return (
         "Synthesize an overarching bilingual (English & Bangla) Situation So Far dossier "
@@ -482,7 +537,8 @@ def _build_single_event_prompt(dossier_input: EventDossierInput) -> str:
         "2. situation_summary_en and situation_summary_bn must be 2-4 factual sentences "
         "tracing Day 1 through the latest development.\n"
         "3. Cite EVERY factual sentence using inline [Outlet] tags matching the verified "
-        f"outlets ({outlet_names_text}); separate multiple outlets as [A] [B].\n"
+        f"outlets ({outlet_names_text}); cite English outlet_name_en in situation_summary_en "
+        "and Bangla outlet_name_bn in situation_summary_bn; separate multiple outlets as [A] [B].\n"
         "4. Never fabricate facts, dates, casualties, or coordinates outside the steps below.\n"
         f"5. Return 3-5 top claims citing valid outlet_ids "
         f"({', '.join(sorted(valid_outlet_ids))}).\n\n"
@@ -494,8 +550,7 @@ def _build_batch_event_prompt(entries: Sequence[tuple[str, EventDossierInput]]) 
     sections: list[str] = []
     for short_id, item in entries:
         valid_outlet_ids = {str(s["outlet_id"]) for s in item.sources if s.get("outlet_id")}
-        valid_en = {str(s["outlet_name_en"]) for s in item.sources if s.get("outlet_name_en")}
-        outlet_names_text = ", ".join(sorted(valid_en)) if valid_en else "Verified Outlets"
+        outlet_names_text = _format_bilingual_outlets(item.sources)
         timeline_text = _format_event_timeline_lines(item.steps)
         sections.append(
             f"=== EVENT event_id={short_id} (tier={item.sensitivity_tier}, "
@@ -514,7 +569,8 @@ def _build_batch_event_prompt(entries: Sequence[tuple[str, EventDossierInput]]) 
         "and situation_summary_en / situation_summary_bn must be 2-4 factual sentences tracing "
         "Day 1 through the latest development.\n"
         "3. Cite EVERY factual sentence using inline [Outlet] tags matching ONLY that event's "
-        "verified outlets; separate multiple outlets as [A] [B].\n"
+        "verified outlets (English outlet_name_en in situation_summary_en, Bangla outlet_name_bn "
+        "in situation_summary_bn); separate multiple outlets as [A] [B].\n"
         "4. Never fabricate facts, dates, casualties, or coordinates outside that event's steps.\n"
         "5. Return 3-5 top claims per event citing ONLY that event's valid outlet_ids.\n\n"
         + "\n\n".join(sections)
@@ -536,8 +592,9 @@ def _parse_event_synthesis_output(
         parsed.situation_summary_en,
         valid_en or None,
     )
+    localized_bn = _localize_bn_citation_brackets(parsed.situation_summary_bn, sources)
     summary_bn = normalize_citation_brackets(
-        parsed.situation_summary_bn,
+        localized_bn,
         valid_bn or None,
     )
     if not extract_bracket_citations(summary_en) and sources:
@@ -1068,12 +1125,15 @@ def _aggregate_cluster_source_stats(
     seen_outlet_in_cluster: dict[UUID, set[str]] = {cid: set() for cid in cluster_ids}
     dedup_sources: list[dict[str, Any]] = []
     seen_source_outlets: set[str] = set()
+    outlet_cluster_ids: dict[str, set[UUID]] = {}
 
     for article, outlet in ordered_rows:
         if article.is_wire_duplicate:
             dup_count += 1
             continue
         unique_outlets[outlet.id] = str(outlet.scope)
+        if article.cluster_id is not None:
+            outlet_cluster_ids.setdefault(outlet.id, set()).add(article.cluster_id)
         if article.cluster_id is not None and article.cluster_id in seen_outlet_in_cluster:
             cid = article.cluster_id
             if outlet.id not in seen_outlet_in_cluster[cid]:
@@ -1095,6 +1155,60 @@ def _aggregate_cluster_source_stats(
                 }
             )
 
+    if len(dedup_sources) > 24:
+        ordered_clusters = sorted(clusters, key=_cluster_sort_key)
+        corr_by_cid = {c.id: float(c.corroboration_index) for c in ordered_clusters}
+        recency_by_cid = {c.id: idx for idx, c in enumerate(ordered_clusters)}
+        earliest_cid = ordered_clusters[0].id
+        latest_cid = ordered_clusters[-1].id
+        selected_indices: set[int] = set()
+
+        def _add_from_cids(target_cids: Sequence[UUID], cap: int) -> None:
+            added = 0
+            for cid in target_cids:
+                for idx, src in enumerate(dedup_sources):
+                    if idx in selected_indices:
+                        continue
+                    if cid in outlet_cluster_ids.get(src["outlet_id"], ()):
+                        selected_indices.add(idx)
+                        added += 1
+                        if len(selected_indices) >= 24 or added >= cap:
+                            return
+
+        _add_from_cids([latest_cid], 8)
+        _add_from_cids([earliest_cid], 8)
+        top_corr_cids = [
+            c.id
+            for c in sorted(
+                ordered_clusters,
+                key=lambda c: (float(c.corroboration_index), recency_by_cid[c.id]),
+                reverse=True,
+            )
+        ]
+        _add_from_cids(top_corr_cids, 8)
+        if len(selected_indices) < 24:
+            remaining = [
+                idx for idx in range(len(dedup_sources)) if idx not in selected_indices
+            ]
+            remaining.sort(
+                key=lambda idx: max(
+                    (
+                        (recency_by_cid.get(cid, -1), corr_by_cid.get(cid, 0.0))
+                        for cid in outlet_cluster_ids.get(
+                            dedup_sources[idx]["outlet_id"], ()
+                        )
+                    ),
+                    default=(-1, 0.0),
+                ),
+                reverse=True,
+            )
+            for idx in remaining[: 24 - len(selected_indices)]:
+                selected_indices.add(idx)
+
+        dedup_sources = [
+            src for idx, src in enumerate(dedup_sources) if idx in selected_indices
+        ]
+
     intl = sum(1 for sc in unique_outlets.values() if sc == "international")
     nat = sum(1 for sc in unique_outlets.values() if sc == "national")
     loc = sum(1 for sc in unique_outlets.values() if sc == "local")
@@ -1105,7 +1219,7 @@ def _aggregate_cluster_source_stats(
         "unique_original_count": len(unique_outlets),
         "syndicated_duplicate_count": dup_count,
     }
-    return (breakdown, outlet_names_by_cluster, dedup_sources[:12])
+    return (breakdown, outlet_names_by_cluster, dedup_sources)
 
 
 async def _collect_cluster_source_stats(
@@ -1223,9 +1337,45 @@ async def _build_event_outbox_summary(
         "last_development_at": _to_bst_iso(event.last_development_at),
         "last_development_at_epoch": _to_epoch(event.last_development_at),
         "recent_steps": recent_steps,
-        "sources": sources,
+        "sources": _cap_outbox_sources(event, sources),
         "portal_url": f"{portal_base}/events/{event.id}",
     }
+
+
+def _cap_outbox_sources(
+    event: DevelopingEvent,
+    sources: Sequence[dict[str, Any]],
+    *,
+    max_sources: int = 12,
+) -> list[dict[str, Any]]:
+    """Cap outbox payload sources while preserving outlets cited in summary/claims."""
+    if len(sources) <= max_sources:
+        return list(sources)
+    summary_text = (
+        f"{event.situation_summary_en or ''} {event.situation_summary_bn or ''}"
+    ).lower()
+    claim_oids = {
+        str(oid).lower()
+        for item in (event.fact_attributions or [])
+        for oid in (item.get("outlet_ids") or [])
+    }
+    cited: list[dict[str, Any]] = []
+    uncited: list[dict[str, Any]] = []
+    for src in sources:
+        oid = str(src.get("outlet_id") or "").lower()
+        name_en = str(src.get("outlet_name_en") or "").lower()
+        name_bn = str(src.get("outlet_name_bn") or "").lower()
+        is_cited = (
+            (oid and oid in claim_oids)
+            or (oid and f"[{oid}]" in summary_text)
+            or (name_en and f"[{name_en}]" in summary_text)
+            or (name_bn and f"[{name_bn}]" in summary_text)
+        )
+        if is_cited:
+            cited.append(src)
+        else:
+            uncited.append(src)
+    return (cited + uncited)[:max_sources]
 
 
 def _event_affected_dates(
@@ -1257,6 +1407,8 @@ async def _emit_event_outbox(
             payload={"id": str(event.id), "status": event.status},
         )
         return
+    if event.status in ("resolved", "archived") or bool(event.is_force_retired):
+        return
     summary_payload = await _build_event_outbox_summary(
         session,
         event,
@@ -1279,6 +1431,7 @@ async def recompute_event_aggregates(
     *,
     now_utc: datetime | None = None,
     allow_llm: bool = True,
+    batch_llm_attempted: bool = False,
     precomputed_synthesis: tuple[str, str, str, str, list[dict[str, Any]]] | None = None,
     preloaded_clusters: Sequence[NewsCluster] | None = None,
     preloaded_source_stats: (
@@ -1452,18 +1605,26 @@ async def recompute_event_aggregates(
         for c in ordered
         if getattr(c, "updated_at", None) is not None
     )
+    missing_title = not event.is_manual_title and (
+        not (event.title_en or "").strip() or not (event.title_bn or "").strip()
+    )
+    missing_summary = not event.is_manual_summary and (
+        not (event.situation_summary_en or "").strip()
+        or not (event.situation_summary_bn or "").strip()
+    )
     is_dirty = (
-        not (event.title_en or "").strip()
-        or not (event.situation_summary_en or "").strip()
+        missing_title
+        or missing_summary
         or old_cluster_count != len(ordered)
         or old_last_dev != _ensure_utc(last_dev)
         or cluster_updated_newer
     )
 
     synthesis_ran = False
+    used_llm_fallback = False
     if is_dirty and (not event.is_manual_title or not event.is_manual_summary):
         synth: tuple[str, str, str, str, list[dict[str, Any]]] | None = precomputed_synthesis
-        if synth is None and allow_llm:
+        if synth is None and allow_llm and not batch_llm_attempted:
             synth = await synthesize_event_dossier_llm(
                 session,
                 event,
@@ -1471,21 +1632,27 @@ async def recompute_event_aggregates(
                 sources=dedup_sources,
             )
         if synth is None:
+            used_llm_fallback = allow_llm
             synth = synthesize_event_dossier_fallback(
                 ordered,
                 outlet_names_by_cluster=outlet_names_by_cluster,
             )
         new_title_en, new_title_bn, new_sum_en, new_sum_bn, new_claims = synth
         if not event.is_manual_title:
-            event.title_en = new_title_en
-            event.title_bn = new_title_bn
+            if not used_llm_fallback or not (event.title_en or "").strip():
+                event.title_en = new_title_en
+            if not used_llm_fallback or not (event.title_bn or "").strip():
+                event.title_bn = new_title_bn
         if not event.is_manual_summary:
-            event.situation_summary_en = new_sum_en
-            event.situation_summary_bn = new_sum_bn
-            event.fact_attributions = new_claims
-        if old_cluster_count > 0:
+            if not used_llm_fallback or not (event.situation_summary_en or "").strip():
+                event.situation_summary_en = new_sum_en
+            if not used_llm_fallback or not (event.situation_summary_bn or "").strip():
+                event.situation_summary_bn = new_sum_bn
+            if not used_llm_fallback or not event.fact_attributions:
+                event.fact_attributions = new_claims
+        if old_cluster_count > 0 and not used_llm_fallback:
             event.current_revision_no = int(event.current_revision_no or 1) + 1
-        synthesis_ran = True
+        synthesis_ran = not used_llm_fallback
 
     materially_changed = (
         synthesis_ran
@@ -1493,7 +1660,21 @@ async def recompute_event_aggregates(
         or old_cluster_count != event.cluster_count
         or old_last_dev != _ensure_utc(last_dev)
     )
-    if materially_changed:
+    if used_llm_fallback:
+        max_cluster_updated = max(
+            (
+                _ensure_utc(c.updated_at)
+                for c in ordered
+                if getattr(c, "updated_at", None) is not None
+            ),
+            default=None,
+        )
+        if max_cluster_updated is not None:
+            event.updated_at = min(
+                _ensure_utc(old_updated_at),
+                max_cluster_updated - timedelta(seconds=1),
+            )
+    elif materially_changed:
         event.updated_at = now
     await session.flush()
     return materially_changed
@@ -1916,7 +2097,13 @@ async def sync_developing_events(
             stats["promoted_events"] += 1
 
     existing_events = (
-        (await session.execute(select(DevelopingEvent).where(DevelopingEvent.status != "archived")))
+        (
+            await session.execute(
+                select(DevelopingEvent).where(
+                    DevelopingEvent.status.in_(("developing", "monitoring"))
+                )
+            )
+        )
         .scalars()
         .all()
     )
@@ -1997,6 +2184,7 @@ async def sync_developing_events(
 
     precomputed_dossiers: dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]] = {}
     attempted_event_ids: set[UUID] = set()
+    batch_llm_skipped = False
 
     if use_batch_concurrent:
         budget_ok = True
@@ -2004,6 +2192,7 @@ async def sync_developing_events(
             today_spend = await get_today_llm_spend_usd(session)
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
                 budget_ok = False
+                batch_llm_skipped = True
                 emit(
                     LlmCallEvent(
                         caller="developing_events",
@@ -2042,9 +2231,16 @@ async def sync_developing_events(
                     for c in ordered
                     if getattr(c, "updated_at", None) is not None
                 )
+                missing_title = not ev.is_manual_title and (
+                    not (ev.title_en or "").strip() or not (ev.title_bn or "").strip()
+                )
+                missing_summary = not ev.is_manual_summary and (
+                    not (ev.situation_summary_en or "").strip()
+                    or not (ev.situation_summary_bn or "").strip()
+                )
                 is_dirty = (
-                    not (ev.title_en or "").strip()
-                    or not (ev.situation_summary_en or "").strip()
+                    missing_title
+                    or missing_summary
                     or old_cluster_count != len(ordered)
                     or old_last_dev != _ensure_utc(last_dev)
                     or cluster_updated_newer
@@ -2135,7 +2331,8 @@ async def sync_developing_events(
                 session,
                 ev,
                 now_utc=now,
-                allow_llm=allow_llm and ev.id not in attempted_event_ids,
+                allow_llm=allow_llm,
+                batch_llm_attempted=batch_llm_skipped or ev.id in attempted_event_ids,
                 precomputed_synthesis=precomputed_dossiers.get(ev.id),
                 preloaded_clusters=ordered_comp,
                 preloaded_source_stats=source_stats,
@@ -2177,7 +2374,8 @@ async def sync_developing_events(
             session,
             ev,
             now_utc=now,
-            allow_llm=allow_llm and ev.id not in attempted_event_ids,
+            allow_llm=allow_llm,
+            batch_llm_attempted=batch_llm_skipped or ev.id in attempted_event_ids,
             precomputed_synthesis=precomputed_dossiers.get(ev.id),
             preloaded_clusters=member_clusters,
             preloaded_source_stats=ev_source_stats,
@@ -2195,6 +2393,8 @@ async def sync_developing_events(
             or (prev_status != ev.status and ev.status in ("developing", "monitoring"))
         )
         if not retired_now and not updated_now:
+            continue
+        if not retired_now and (ev.status in ("resolved", "archived") or ev.is_force_retired):
             continue
 
         _, _, sources = ev_source_stats or ({}, {}, [])

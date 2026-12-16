@@ -1,7 +1,7 @@
 """Public Developing Events API endpoints (Contract v2.5)."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -59,7 +59,7 @@ def _safe_coverage_breakdown(raw: dict[str, Any] | None) -> CoverageBreakdown:
 
 
 def _select_recent_step_indices(count: int, clusters: list[NewsCluster]) -> list[int]:
-    """Select up to 3 chronological milestone indices (root, highest-corroboration middle, latest)."""
+    """Select up to 3 milestone indices (root, peak-corroboration middle, latest)."""
     if count <= 3:
         return list(range(count))
     middle_indices = range(1, count - 1)
@@ -76,8 +76,13 @@ def _pick_summary_sources(
     *,
     max_sources: int = 12,
 ) -> list[ArticleSource]:
-    """Deduplicate original member sources, prioritizing outlets cited in situation_summary_*."""
+    """Deduplicate original member sources, prioritizing outlets cited in summary/claims."""
     summary_text = f"{event.situation_summary_en} {event.situation_summary_bn}".lower()
+    claim_outlet_ids: set[str] = {
+        str(oid).lower()
+        for item in (event.fact_attributions or [])
+        for oid in (item.get("outlet_ids") or [])
+    }
     cited: list[ArticleSource] = []
     uncited: list[ArticleSource] = []
     seen_outlets: set[str] = set()
@@ -86,8 +91,11 @@ def _pick_summary_sources(
         if src.outlet_id in seen_outlets:
             continue
         seen_outlets.add(src.outlet_id)
+        oid_lower = src.outlet_id.lower()
         is_cited = (
-            f"[{src.outlet_name_en.lower()}]" in summary_text
+            oid_lower in claim_outlet_ids
+            or f"[{oid_lower}]" in summary_text
+            or f"[{src.outlet_name_en.lower()}]" in summary_text
             or f"[{src.outlet_name_bn.lower()}]" in summary_text
         )
         if is_cited:
@@ -183,7 +191,8 @@ async def build_developing_event_summaries(
     summaries: list[DevelopingEventSummary] = []
     for ev in events:
         ev_clusters = clusters_by_event.get(ev.id, [])
-        started_bst_date = ev.started_at.astimezone(BST).date()
+        earliest_time = min((cl.event_time for cl in ev_clusters), default=ev.started_at)
+        started_bst_date = earliest_time.astimezone(BST).date()
         selected_indices = _select_recent_step_indices(len(ev_clusters), ev_clusters)
         recent_steps: list[DevelopingEventStepPreview] = []
         for idx in selected_indices:
@@ -254,11 +263,12 @@ async def list_developing_events(
     request: Request,
     include_recent: bool = Query(default=False),
     limit: int = Query(default=20, ge=1, le=50),
+    tier: Literal["crisis", "trending"] | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
 ) -> Response:
     """List primary spotlight event, concurrent active events, and optional recent history."""
     cache = getattr(request.app.state, "developing_events_cache", None)
-    cache_key = ("list", bool(include_recent), int(limit))
+    cache_key = ("list", bool(include_recent), int(limit), tier)
     if cache is not None and cache_key in cache:
         cached_bytes, cached_etag = cache[cache_key]
         return etag_response_from_bytes(
@@ -266,7 +276,7 @@ async def list_developing_events(
         )
 
     active_events, recent_events = await list_active_developing_events(
-        session, include_recent=include_recent, limit=limit
+        session, include_recent=include_recent, limit=limit, tier=tier
     )
     all_summaries = await build_developing_event_summaries(
         session, [*active_events, *recent_events]
@@ -319,7 +329,11 @@ async def get_developing_event_detail(
     summary = (await build_developing_event_summaries(session, [event]))[0]
     pin_details = await hydrate_pin_details(session, cluster_rows)
 
-    started_bst_date = event.started_at.astimezone(BST).date()
+    earliest_time = min(
+        (row_tuple[0].event_time for row_tuple in cluster_rows),
+        default=event.started_at,
+    )
+    started_bst_date = earliest_time.astimezone(BST).date()
     developments: list[DevelopingEventDevelopmentItem] = []
     for idx, (row_tuple, pin_detail) in enumerate(zip(cluster_rows, pin_details, strict=True)):
         cluster_obj = row_tuple[0]

@@ -105,10 +105,16 @@ def fake_ner() -> FakeNer:
     return FakeNer()
 
 
+_DB_SEEDED_ONCE = False
+
+
 @pytest.fixture
 async def seeded_db() -> AsyncIterator[None]:
-    """Ensure mock contract fixtures are idempotently seeded before tests run."""
-    await seed_all()
+    """Seed mock contract fixtures once per pytest session; dispose engine after every test."""
+    global _DB_SEEDED_ONCE
+    if not _DB_SEEDED_ONCE:
+        await seed_all()
+        _DB_SEEDED_ONCE = True
     try:
         yield
     finally:

@@ -817,3 +817,380 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
     actual = _match_unattached_clusters_to_events_sync(cluster_snaps, event_snaps)
     assert expected == [(0, 0), (1, 1)]
     assert actual == expected
+
+
+def test_event_dossier_snapshot_15_steps_includes_origin_and_latest() -> None:
+    """15-step event snapshot keeps Step 1, Step 15, latest 6, and top-corr middle steps."""
+    from app.pipeline.developing_events import _build_event_dossier_snapshots
+
+    t0 = datetime(2026, 4, 1, 6, 0, tzinfo=UTC)
+    clusters = [
+        _make_memory_cluster(
+            event_time=t0 + timedelta(days=idx),
+            headline_en=f"Step {idx + 1} EN",
+            headline_bn=f"ধাপ {idx + 1} BN",
+            corroboration_index=95.0 if idx in (2, 5) else 40.0 + idx,
+        )
+        for idx in range(15)
+    ]
+
+    steps = _build_event_dossier_snapshots(clusters, {"BD2003": "Bandarban"})
+    assert len(steps) == 12
+    headlines = [s.headline_en for s in steps]
+    assert headlines[0] == "Step 1 EN"
+    assert headlines[-1] == "Step 15 EN"
+    assert "Step 3 EN" in headlines
+    assert "Step 6 EN" in headlines
+    # Latest 6 (steps 10..15) are all preserved in chronological order
+    assert headlines[-6:] == [f"Step {i} EN" for i in range(10, 16)]
+
+
+def test_parse_event_synthesis_output_localizes_bn_tags_instead_of_stripping() -> None:
+    """[English Outlet] and [outlet_id] in situation_summary_bn map to [Bangla Outlet]."""
+    from app.pipeline.developing_events import (
+        EventDossierInput,
+        EventTimelineStepSnapshot,
+        _build_batch_event_prompt,
+        _build_single_event_prompt,
+        _LlmEventSynthesis,
+        _parse_event_synthesis_output,
+    )
+
+    dossier = EventDossierInput(
+        event_id=uuid.uuid4(),
+        sensitivity_tier="crisis",
+        primary_category="weather_disaster",
+        steps=[
+            EventTimelineStepSnapshot(
+                day_no=1,
+                date_iso="2026-04-02",
+                loc_name="Sylhet",
+                headline_en="Sylhet flood rises",
+                headline_bn="সিলেটে বন্যা বৃদ্ধি",
+                summary_en="Rivers crossed danger mark [Prothom Alo].",
+                summary_bn="নদীর পানি বিপৎসীমা ছাড়িয়েছে [প্রথম আলো]।",
+            )
+        ],
+        sources=[
+            {
+                "outlet_id": "prothom-alo",
+                "outlet_name_en": "Prothom Alo",
+                "outlet_name_bn": "প্রথম আলো",
+            },
+            {
+                "outlet_id": "daily-star",
+                "outlet_name_en": "The Daily Star",
+                "outlet_name_bn": "ডেইলি স্টার",
+            },
+        ],
+        latest_headline_en="Sylhet flood rises",
+        latest_headline_bn="সিলেটে বন্যা বৃদ্ধি",
+    )
+
+    single_prompt = _build_single_event_prompt(dossier)
+    batch_prompt = _build_batch_event_prompt([("0", dossier)])
+    assert "Prothom Alo (প্রথম আলো)" in single_prompt
+    assert "Prothom Alo (প্রথম আলো)" in batch_prompt
+
+    parsed = _LlmEventSynthesis(
+        title_en="Sylhet Flood Crisis",
+        title_bn="সিলেট বন্যা সংকট",
+        situation_summary_en="Rivers overflowed [Prothom Alo] [The Daily Star].",
+        situation_summary_bn="নদীর পানি উপচে পড়েছে [Prothom Alo] [daily-star]।",
+        claims=[],
+    )
+    _, _, sum_en, sum_bn, _ = _parse_event_synthesis_output(parsed, dossier)
+    assert "[Prothom Alo]" in sum_en and "[The Daily Star]" in sum_en
+    assert "[প্রথম আলো]" in sum_bn
+    assert "[ডেইলি স্টার]" in sum_bn
+    assert "[Prothom Alo]" not in sum_bn
+
+
+async def test_resolved_event_skipped_and_llm_failure_allows_retry(seeded_db: None) -> None:
+    """Resolved events stay skipped; LLM failure allows retry without rev churn."""
+    _ = seeded_db
+    now = datetime.now(UTC).replace(microsecond=0)
+    ev_resolved_id = uuid.uuid4()
+    ev_retry_id = uuid.uuid4()
+    c_res_id = uuid.uuid4()
+    c_retry_id = uuid.uuid4()
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev_resolved = DevelopingEvent(
+                    id=ev_resolved_id,
+                    status="resolved",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Resolved Crisis",
+                    title_bn="সমাধানকৃত সংকট",
+                    situation_summary_en="Resolved summary [Prothom Alo].",
+                    situation_summary_bn="সমাধানকৃত সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("82.00"),
+                    spotlight_score=Decimal("0.00"),
+                    started_at=now - timedelta(hours=5),
+                    last_development_at=now - timedelta(hours=3),
+                    updated_at=now - timedelta(hours=4),
+                )
+                ev_retry = DevelopingEvent(
+                    id=ev_retry_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Existing EN Title",
+                    title_bn="",
+                    situation_summary_en="Existing EN Summary [Prothom Alo].",
+                    situation_summary_bn="",
+                    fact_attributions=[],
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("82.00"),
+                    spotlight_score=Decimal("1050.00"),
+                    started_at=now - timedelta(hours=4),
+                    last_development_at=now - timedelta(hours=2),
+                    updated_at=now - timedelta(hours=3),
+                    current_revision_no=1,
+                )
+                session.add_all([ev_resolved, ev_retry])
+                await session.flush()
+
+                c_res = NewsCluster(
+                    id=c_res_id,
+                    developing_event_id=ev_resolved_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now - timedelta(hours=3),
+                    event_time_confidence="high",
+                    published_time=now - timedelta(hours=3),
+                    headline_en="Updated resolved cluster",
+                    headline_bn="হালনাগাদ ক্লাস্টার",
+                    summary_en="Updated [Prothom Alo].",
+                    summary_bn="হালনাগাদ [প্রথম আলো]।",
+                    corroboration_index=Decimal("82.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    updated_at=now - timedelta(minutes=10),
+                )
+                c_retry = NewsCluster(
+                    id=c_retry_id,
+                    developing_event_id=ev_retry_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(92.2194 22.1953)",
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now - timedelta(hours=2),
+                    event_time_confidence="high",
+                    published_time=now - timedelta(hours=2),
+                    headline_en="Retry cluster EN",
+                    headline_bn="পুনঃচেষ্টা শিরোনাম",
+                    summary_en="Retry summary [Prothom Alo].",
+                    summary_bn="পুনঃচেষ্টা সারাংশ [প্রথম আলো]।",
+                    corroboration_index=Decimal("82.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    updated_at=now - timedelta(minutes=5),
+                )
+                session.add_all([c_res, c_retry])
+
+            # Tick 1: LLM fails (returns None) -> resolved untouched, retry stays dirty with rev=1
+            llm_mock_fail = AsyncMock(return_value=None)
+            async with session.begin():
+                with patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_llm",
+                    new=llm_mock_fail,
+                ):
+                    await sync_developing_events(session, now_utc=now, allow_llm=True)
+
+            # Resolved event must never trigger synthesis or upserted outbox
+            called_event_ids = {call.args[1].id for call in llm_mock_fail.call_args_list}
+            assert ev_resolved_id not in called_event_ids
+            assert ev_retry_id in called_event_ids
+
+            async with session.begin():
+                outbox_res = (
+                    await session.execute(
+                        select(RealtimeOutbox).where(
+                            RealtimeOutbox.event_type == "developing_event_upserted",
+                            RealtimeOutbox.payload["id"].astext == str(ev_resolved_id),
+                        )
+                    )
+                ).scalars().all()
+                assert outbox_res == []
+
+                ev_retry_after_fail = (
+                    await session.execute(
+                        select(DevelopingEvent).where(DevelopingEvent.id == ev_retry_id)
+                    )
+                ).scalar_one()
+                assert ev_retry_after_fail.current_revision_no == 1
+                assert ev_retry_after_fail.updated_at < c_retry.updated_at
+
+            # Tick 2: LLM recovers -> retries ev_retry, populates BN, and advances revision once
+            llm_mock_ok = AsyncMock(
+                return_value=(
+                    "LLM Retried Title",
+                    "এলএলএম শিরোনাম",
+                    "LLM Summary [Prothom Alo].",
+                    "এলএলএম সারাংশ [প্রথম আলো]।",
+                    [],
+                )
+            )
+            async with session.begin():
+                with patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_llm",
+                    new=llm_mock_ok,
+                ):
+                    await sync_developing_events(
+                        session,
+                        now_utc=now + timedelta(minutes=2),
+                        allow_llm=True,
+                    )
+
+            async with session.begin():
+                ev_retry_ok = (
+                    await session.execute(
+                        select(DevelopingEvent).where(DevelopingEvent.id == ev_retry_id)
+                    )
+                ).scalar_one()
+                assert ev_retry_ok.title_bn == "এলএলএম শিরোনাম"
+                assert ev_retry_ok.situation_summary_bn == "এলএলএম সারাংশ [প্রথম আলো]।"
+                assert ev_retry_ok.current_revision_no == 2
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_([c_res_id, c_retry_id]))
+                )
+                await session.execute(
+                    delete(DevelopingEvent).where(
+                        DevelopingEvent.id.in_([ev_resolved_id, ev_retry_id])
+                    )
+                )
+                await session.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(ev_resolved_id), str(ev_retry_id)]
+                        )
+                    )
+                )
+
+
+async def test_aggregate_sources_keeps_24_and_outbox_caps_12() -> None:
+    """_aggregate_cluster_source_stats keeps up to 24 prioritized sources; outbox caps at 12."""
+    from types import SimpleNamespace
+
+    from app.pipeline.developing_events import (
+        _aggregate_cluster_source_stats,
+        _build_event_outbox_summary,
+    )
+
+    t0 = datetime(2026, 4, 1, 6, 0, tzinfo=UTC)
+    clusters = [
+        _make_memory_cluster(
+            event_time=t0 + timedelta(hours=i),
+            headline_en=f"Cluster {i}",
+            corroboration_index=95.0 if i == 5 else 50.0 + i,
+        )
+        for i in range(15)
+    ]
+    rows: list[tuple[Any, Any]] = []
+    # 2 unique outlets per cluster -> 30 total unique outlets
+    for i, c in enumerate(clusters):
+        for j in range(2):
+            oid = f"outlet-{i:02d}-{j}"
+            art = SimpleNamespace(
+                id=uuid.uuid4(),
+                outlet_id=oid,
+                cluster_id=c.id,
+                language="en",
+                title=f"Title {oid}",
+                url=f"https://example.org/{oid}",
+                published_time=t0 + timedelta(hours=i, minutes=j),
+                is_wire_duplicate=False,
+            )
+            outlet = SimpleNamespace(
+                id=oid,
+                name_en=f"Outlet {i:02d}-{j}",
+                name_bn=f"আউটলেট {i:02d}-{j}",
+                scope="national",
+            )
+            rows.append((art, outlet))
+
+    breakdown, _, dedup_sources = _aggregate_cluster_source_stats(clusters, rows)  # type: ignore[arg-type]
+    assert breakdown["unique_original_count"] == 30
+    assert len(dedup_sources) == 24
+    kept_oids = {s["outlet_id"] for s in dedup_sources}
+    # Earliest, highest-corroboration (cluster 5), and latest (cluster 14) outlets are included
+    assert "outlet-00-0" in kept_oids
+    assert "outlet-05-0" in kept_oids
+    assert "outlet-14-1" in kept_oids
+
+    ev = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="crisis",
+        primary_category="crime",
+        title_en="Event",
+        title_bn="ঘটনা",
+        situation_summary_en="Latest [Outlet 14-1].",
+        situation_summary_bn="সর্বশেষ [আউটলেট 14-1]।",
+        fact_attributions=[],
+        affected_district_ids=[],
+        cluster_count=15,
+        distinct_bst_days=1,
+        unique_original_sources_count=30,
+        coverage_breakdown=breakdown,
+        max_corroboration_index=Decimal("95.00"),
+        spotlight_score=Decimal("1000.00"),
+        started_at=t0,
+        last_development_at=t0 + timedelta(hours=14),
+    )
+    outbox_summary = await _build_event_outbox_summary(
+        None,  # type: ignore[arg-type]
+        ev,
+        clusters,
+        dedup_sources,
+        districts_by_id={},
+    )
+    assert len(outbox_summary["sources"]) == 12
+    assert any(s["outlet_id"] == "outlet-14-1" for s in outbox_summary["sources"])

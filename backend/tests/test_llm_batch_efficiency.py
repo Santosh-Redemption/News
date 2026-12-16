@@ -640,3 +640,111 @@ async def test_synthesize_event_dossier_batch_llm_batches_and_bisects(
     assert "[Prothom Alo]" in results[ev0.event_id][2]
     assert results[ev0.event_id][4][0]["outlet_ids"] == ["prothomalo"]
     assert len(usages) == 2
+
+
+@pytest.mark.asyncio
+async def test_event_synthesis_batch_json_parsing_bilingual_outlet_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real JSON parsing of _LlmEventSynthesisBatch maps EN/ID tags in BN summary to BN names."""
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "freellmapi-test")
+    monkeypatch.setattr(developing_events.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    ev0 = developing_events.EventDossierInput(
+        event_id=uuid4(),
+        sensitivity_tier="crisis",
+        primary_category="weather_disaster",
+        steps=[
+            developing_events.EventTimelineStepSnapshot(
+                day_no=1,
+                date_iso="2026-12-12",
+                loc_name="Sylhet",
+                headline_en="Floods in Sylhet",
+                headline_bn="সিলেটে বন্যা",
+                summary_en="Water rising [Prothom Alo].",
+                summary_bn="পানি বাড়ছে [প্রথম আলো]।",
+            )
+        ],
+        sources=[
+            {
+                "outlet_id": "prothomalo",
+                "outlet_name_en": "Prothom Alo",
+                "outlet_name_bn": "প্রথম আলো",
+            },
+            {
+                "outlet_id": "jugantor",
+                "outlet_name_en": "Jugantor",
+                "outlet_name_bn": "যুগান্তর",
+            },
+        ],
+        latest_headline_en="Floods in Sylhet",
+        latest_headline_bn="সিলেটে বন্যা",
+    )
+    ev1 = developing_events.EventDossierInput(
+        event_id=uuid4(),
+        sensitivity_tier="trending",
+        primary_category="economy",
+        steps=[
+            developing_events.EventTimelineStepSnapshot(
+                day_no=1,
+                date_iso="2026-12-12",
+                loc_name="Dhaka",
+                headline_en="Port tariff update",
+                headline_bn="বন্দর শুল্ক হালনাগাদ",
+                summary_en="Tariff reviewed [The Daily Star].",
+                summary_bn="শুল্ক পর্যালোচনা [ডেইলি স্টার]।",
+            )
+        ],
+        sources=[
+            {
+                "outlet_id": "dailystar",
+                "outlet_name_en": "The Daily Star",
+                "outlet_name_bn": "ডেইলি স্টার",
+            }
+        ],
+        latest_headline_en="Port tariff update",
+        latest_headline_bn="বন্দর শুল্ক হালনাগাদ",
+    )
+
+    raw_batch_json = (
+        '{"items": ['
+        '{"event_id": "0", "title_en": "Sylhet Flood Situation", '
+        '"title_bn": "সিলেট বন্যা পরিস্থিতি", '
+        '"situation_summary_en": '
+        '"Water levels crossed danger mark [Prothom Alo] [Jugantor].", '
+        '"situation_summary_bn": '
+        '"পানি বিপৎসীমা অতিক্রম করেছে [Prothom Alo, jugantor] [The Daily Star]।", '
+        '"claims": [{"claim_en": "Surma crossed danger level.", '
+        '"claim_bn": "সুরমা বিপৎসীমা ছাড়িয়েছে।", '
+        '"outlet_ids": ["prothomalo", "jugantor"]}]}, '
+        '{"event_id": "1", "title_en": "Port Tariff Review", '
+        '"title_bn": "বন্দর শুল্ক পর্যালোচনা", '
+        '"situation_summary_en": "Authorities reviewed port tariffs [The Daily Star].", '
+        '"situation_summary_bn": "কর্তৃপক্ষ বন্দর শুল্ক পর্যালোচনা করেছে [dailystar]।", '
+        '"claims": []}'
+        "]}"
+    )
+
+    async def _fake_create(**kwargs: Any) -> tuple[Any, Any]:
+        assert kwargs["response_model"] is developing_events._LlmEventSynthesisBatch
+        prompt = kwargs["messages"][1]["content"]
+        assert "Prothom Alo (প্রথম আলো)" in prompt
+        assert "The Daily Star (ডেইলি স্টার)" in prompt
+        parsed = developing_events._LlmEventSynthesisBatch.model_validate_json(raw_batch_json)
+        return parsed, _dummy_usage_resp()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_fake_create))
+    )
+    monkeypatch.setattr(
+        developing_events.instructor, "from_litellm", lambda _fn, **_kw: fake_client
+    )
+
+    results, _, _ = await developing_events.synthesize_event_dossier_batch_llm([ev0, ev1])
+    assert set(results.keys()) == {ev0.event_id, ev1.event_id}
+    assert "[প্রথম আলো]" in results[ev0.event_id][3]
+    assert "[যুগান্তর]" in results[ev0.event_id][3]
+    assert "[The Daily Star]" not in results[ev0.event_id][3]
+    assert "[ডেইলি স্টার]" in results[ev1.event_id][3]

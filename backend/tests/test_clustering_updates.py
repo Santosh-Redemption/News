@@ -1269,3 +1269,127 @@ async def test_consolidate_recent_clusters_merges_splits_emits_order_and_redirec
             cluster_ids=[older.id, newer.id, child.id],
         )
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_eight_outlet_cluster_wire_duplicate_join_no_revision_loop(
+    seeded_db: None,
+) -> None:
+    """8-outlet cluster + wire-dup join: no diff, no rev, updated_at unchanged."""
+    _ = seeded_db
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+    tag = uuid4().hex[:8]
+    created_article_ids: list[UUID] = []
+    created_cluster_ids: list[UUID] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            outlets = (
+                (
+                    await session.execute(
+                        select(Outlet).where(Outlet.is_active.is_(True)).limit(8)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(outlets) >= 8
+
+            cluster = _make_cluster(
+                published_time=now,
+                headline_en=f"Port congestion update {tag}",
+                headline_bn=f"বন্দর জট পরিস্থিতি {tag}",
+                summary_en="",
+                summary_bn="",
+                district_id="BD2015",
+            )
+            cluster.current_revision_no = 0
+            session.add(cluster)
+            await session.flush()
+            created_cluster_ids.append(cluster.id)
+
+            originals: list[NewsArticle] = []
+            for idx, outlet in enumerate(outlets[:8]):
+                art = _make_article(
+                    outlet_id=outlet.id,
+                    url=f"https://example.org/8outlet-{tag}-{idx}",
+                    title=f"Port traffic slows at jetty {idx} {tag}",
+                    body=f"Containers waited outside jetty {idx} in Chattogram port.",
+                    language="en",
+                    published_time=now + timedelta(minutes=idx),
+                    cluster_id=cluster.id,
+                )
+                originals.append(art)
+                created_article_ids.append(art.id)
+            session.add_all(originals)
+            await session.flush()
+
+            rev1_created = await apply_cluster_summary_and_emit(
+                session,
+                cluster,
+                trigger_article_ids=[art.id for art in originals],
+                allow_llm=False,
+            )
+            await session.commit()
+            assert rev1_created is True
+            assert cluster.current_revision_no == 1
+            prev_updated_at = cluster.updated_at
+
+            # Join a wire duplicate from the first outlet
+            wire_dup = _make_article(
+                outlet_id=outlets[0].id,
+                url=f"https://example.org/8outlet-{tag}-wire",
+                title=f"Port traffic slows at jetty 0 {tag}",
+                body="Containers waited outside jetty 0 in Chattogram port.",
+                language="en",
+                published_time=now + timedelta(minutes=20),
+                cluster_id=cluster.id,
+            )
+            wire_dup.is_wire_duplicate = True
+            created_article_ids.append(wire_dup.id)
+            session.add(wire_dup)
+            await session.flush()
+
+            revs_before = (
+                await session.execute(
+                    select(ClusterRevision).where(ClusterRevision.cluster_id == cluster.id)
+                )
+            ).scalars().all()
+            pairs_with_wire = [
+                *((art, outlets[idx]) for idx, art in enumerate(originals)),
+                (wire_dup, outlets[0]),
+            ]
+            assert (
+                has_material_fact_diff(
+                    cluster,
+                    pairs_with_wire,
+                    dict(cluster.coverage_breakdown),
+                    trigger_article_ids=[wire_dup.id],
+                    existing_revs=revs_before,
+                )
+                is False
+            )
+
+            rev2_created = await apply_cluster_summary_and_emit(
+                session,
+                cluster,
+                trigger_article_ids=[wire_dup.id],
+                allow_llm=False,
+            )
+            await session.commit()
+            assert rev2_created is False
+            assert cluster.current_revision_no == 1
+            assert cluster.updated_at == prev_updated_at
+
+            revs_after = (
+                await session.execute(
+                    select(ClusterRevision).where(ClusterRevision.cluster_id == cluster.id)
+                )
+            ).scalars().all()
+            assert len(revs_after) == 1
+    finally:
+        await _cleanup_db(
+            article_ids=created_article_ids,
+            cluster_ids=created_cluster_ids,
+        )
+        await engine.dispose()

@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import func, or_, select, text, update
@@ -687,14 +687,18 @@ async def list_active_developing_events(
     *,
     include_recent: bool = False,
     limit: int = 20,
+    tier: Literal["crisis", "trending"] | None = None,
 ) -> tuple[list[DevelopingEvent], list[DevelopingEvent]]:
     """Return active (developing/monitoring) events and optional recent retired events."""
+    active_conditions = [
+        DevelopingEvent.status.in_(("developing", "monitoring")),
+        DevelopingEvent.is_force_retired.is_(False),
+    ]
+    if tier is not None:
+        active_conditions.append(DevelopingEvent.sensitivity_tier == tier)
     active_stmt = (
         select(DevelopingEvent)
-        .where(
-            DevelopingEvent.status.in_(("developing", "monitoring")),
-            DevelopingEvent.is_force_retired.is_(False),
-        )
+        .where(*active_conditions)
         .order_by(
             DevelopingEvent.is_pinned_spotlight.desc(),
             DevelopingEvent.pinned_at.desc().nulls_last(),
@@ -710,12 +714,15 @@ async def list_active_developing_events(
         return (active_events, [])
 
     cutoff = datetime.now(UTC) - timedelta(days=14)
+    recent_conditions = [
+        DevelopingEvent.status.in_(("resolved", "archived")),
+        DevelopingEvent.last_development_at >= cutoff,
+    ]
+    if tier is not None:
+        recent_conditions.append(DevelopingEvent.sensitivity_tier == tier)
     recent_stmt = (
         select(DevelopingEvent)
-        .where(
-            DevelopingEvent.status.in_(("resolved", "archived")),
-            DevelopingEvent.last_development_at >= cutoff,
-        )
+        .where(*recent_conditions)
         .order_by(
             DevelopingEvent.last_development_at.desc(),
             DevelopingEvent.spotlight_score.desc(),
