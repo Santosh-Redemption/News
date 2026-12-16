@@ -611,3 +611,72 @@ async def test_run_pipeline_once_wires_hydration_tick_reset_and_coalescing(
         assert events_seen["coalesce_calls"] == []
         assert stats["summarized"] == 0
 
+
+@pytest.mark.asyncio
+async def test_apply_cluster_summary_queries_db_max_revision_when_preloaded_revs_stale() -> None:
+    """Coalesced apply_cluster_summary_and_emit avoids duplicate revision_no on stale preload."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.models import ClusterRevision
+    from app.pipeline.summarizer import apply_cluster_summary_and_emit
+
+    cid = uuid4()
+    art, outlet = _make_original("prothom-alo")
+    cluster = SimpleNamespace(
+        id=cid,
+        event_time=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+        published_time=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+        location_precision="District-wide",
+        district_id="BD2003",
+        upazila_id=None,
+        category="national",
+        is_travel_alert=False,
+        content_type="news",
+        headline_en="Old",
+        headline_bn="পুরনো",
+        summary_en="Old summary",
+        summary_bn="পুরনো সারাংশ",
+        fact_attributions=[],
+        corroboration_index=0,
+        coverage_breakdown={},
+        current_revision_no=1,
+        updated_at=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+    )
+
+    added_objs: list[Any] = []
+    fake_session = AsyncMock(spec=AsyncSession)
+    fake_session.execute = AsyncMock(return_value=SimpleNamespace(scalar_one=lambda: 5))
+    fake_session.add = MagicMock(side_effect=added_objs.append)
+    fake_session.flush = AsyncMock()
+
+    stale_preloaded_revs = [SimpleNamespace(revision_no=1)]
+    synth = SummarySynthesisResult(
+        headline_en="New EN",
+        headline_bn="নতুন বিএন",
+        summary_en="Updated summary [Prothom Alo].",
+        summary_bn="হালনাগাদ সারাংশ [প্রথম আলো]।",
+        what_changed_en="Added update.",
+        what_changed_bn="হালনাগাদ যুক্ত।",
+        fact_attributions=[],
+        used_llm=True,
+    )
+
+    updated = await apply_cluster_summary_and_emit(
+        fake_session,
+        cluster,  # type: ignore[arg-type]
+        trigger_article_ids=[art.id],
+        force_revision=True,
+        precomputed_synthesis=synth,
+        preloaded_articles=[(art, outlet)],
+        preloaded_revisions=stale_preloaded_revs,  # type: ignore[arg-type]
+        precomputed_coords=(91.83, 22.35),
+    )
+
+    assert updated is True
+    assert cluster.current_revision_no == 6
+    revs = [obj for obj in added_objs if isinstance(obj, ClusterRevision)]
+    assert len(revs) == 1
+    assert revs[0].revision_no == 6
+

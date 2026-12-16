@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -2783,6 +2784,21 @@ async def _commit_article_chunk(
     return cluster_index
 
 
+_NEWS_PIPELINE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_news_pipeline_lock() -> asyncio.Lock:
+    """Return the single-flight lock for news pipeline runs on the active event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _NEWS_PIPELINE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _NEWS_PIPELINE_LOCKS[loop] = lock
+    return lock
+
+
 async def run_pipeline_once(
     *,
     force_all: bool = False,
@@ -2798,6 +2814,72 @@ async def run_pipeline_once(
     alerts_only: bool = False,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
+    if not alerts_only:
+        news_lock = _get_news_pipeline_lock()
+        if news_lock.locked():
+            logger.warning(
+                "Skipping overlapping run_pipeline_once pass; another news pipeline pass is already active."
+            )
+            return {
+                "ingested": 0,
+                "processed": 0,
+                "filtered": 0,
+                "failed": 0,
+                "consolidated": 0,
+                "summarized": 0,
+                "events_synced": 0,
+                "alerts_polled": 0,
+                "alerts_succeeded": 0,
+                "alerts_failed": 0,
+                "alerts_upserted": 0,
+                "alerts_changed": 0,
+                "alerts_expired": 0,
+            }
+        async with news_lock:
+            return await _run_pipeline_once_unlocked(
+                force_all=force_all,
+                max_articles_per_outlet=max_articles_per_outlet,
+                target_date=target_date,
+                embedder=embedder,
+                ner=ner,
+                emb_classifier=emb_classifier,
+                verifier=verifier,
+                gazetteer=gazetteer,
+                cluster_index=cluster_index,
+                run_alerts=run_alerts,
+                alerts_only=alerts_only,
+            )
+
+    return await _run_pipeline_once_unlocked(
+        force_all=force_all,
+        max_articles_per_outlet=max_articles_per_outlet,
+        target_date=target_date,
+        embedder=embedder,
+        ner=ner,
+        emb_classifier=emb_classifier,
+        verifier=verifier,
+        gazetteer=gazetteer,
+        cluster_index=cluster_index,
+        run_alerts=run_alerts,
+        alerts_only=alerts_only,
+    )
+
+
+async def _run_pipeline_once_unlocked(
+    *,
+    force_all: bool = False,
+    max_articles_per_outlet: int = 10,
+    target_date: date | None = None,
+    embedder: EmbedderProtocol | None = None,
+    ner: LocationNerProtocol | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
+    verifier: ClusterPairVerifierProtocol | None = None,
+    gazetteer: GeoGazetteer | None = None,
+    cluster_index: ClusterVectorIndex | None = None,
+    run_alerts: bool = False,
+    alerts_only: bool = False,
+) -> dict[str, int]:
+    """Internal implementation of run_pipeline_once (caller enforces single-flight)."""
     pass_t0 = time.monotonic()
     caller_cluster_index = cluster_index
     cluster_index = None
@@ -3744,7 +3826,7 @@ async def run_pipeline_once(
                         cluster_index.remove(cid)
                 if cache_stem is not None:
                     try:
-                        cluster_index.save_cache(cache_stem)
+                        await asyncio.to_thread(cluster_index.save_cache, cache_stem)
                     except Exception as exc:
                         logger.warning(
                             "Failed saving ClusterVectorIndex cache to %s: %s",
@@ -3873,6 +3955,7 @@ async def run_daemon(
             id="news_pipeline_tick",
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=60,
             kwargs={
                 "force_all": False,
                 "max_articles_per_outlet": 10,
@@ -3891,6 +3974,7 @@ async def run_daemon(
             id="alert_pipeline_tick",
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=60,
             kwargs={"force_all": False},
         )
 
@@ -3970,19 +4054,19 @@ async def run_daemon(
             | EVENT_JOB_MAX_INSTANCES,
         )
 
-    scheduler.start()
-    logger.info(
-        "Worker scheduler started (news=%dm, alerts=%dm, run_alerts=%s, alerts_only=%s).",
-        interval_minutes,
-        alert_interval_minutes,
-        run_alerts,
-        alerts_only,
-    )
+    if stop_event is None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, active_stop.set)
+            except NotImplementedError:
+                pass
 
-    # Run immediate initial pass(es) on startup
-    if run_alerts or alerts_only:
+    # Run immediate initial pass(es) before starting the interval scheduler
+    # so a long initial pass cannot overlap the first scheduled tick.
+    if (run_alerts or alerts_only) and not active_stop.is_set():
         await run_alert_pipeline_once(force_all=False)
-    if not alerts_only:
+    if not alerts_only and not active_stop.is_set():
         await run_pipeline_once(
             force_all=False,
             max_articles_per_outlet=10,
@@ -3992,13 +4076,17 @@ async def run_daemon(
             run_alerts=False,
         )
 
-    if stop_event is None:
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, active_stop.set)
-            except NotImplementedError:
-                pass
+    scheduler_started = False
+    if not active_stop.is_set():
+        scheduler.start()
+        scheduler_started = True
+        logger.info(
+            "Worker scheduler started (news=%dm, alerts=%dm, run_alerts=%s, alerts_only=%s).",
+            interval_minutes,
+            alert_interval_minutes,
+            run_alerts,
+            alerts_only,
+        )
 
     try:
         while not active_stop.is_set():
@@ -4031,7 +4119,8 @@ async def run_daemon(
                         run_alerts=False,
                     )
     finally:
-        scheduler.shutdown(wait=False)
+        if scheduler_started:
+            scheduler.shutdown(wait=False)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

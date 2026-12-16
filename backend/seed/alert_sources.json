@@ -195,8 +195,8 @@
     "agency_en": "Rumor Scanner Bangladesh",
     "agency_bn": "রিউমর স্ক্যানার বাংলাদেশ",
     "domain": "rumorscanner.com",
-    "source_url": "https://rumorscanner.com/feed/",
-    "adapter_type": "rss_alert",
+    "source_url": "https://rumorscanner.com/api/posts?limit=10&sort=-publishedAt&where[categories.breadcrumbs.url][equals]=/fact-check",
+    "adapter_type": "json_api",
     "alert_category": "fact_check",
     "priority_tier": 2,
     "default_severity": "minor",
@@ -205,9 +205,16 @@
     "rate_limit_rpm": 6,
     "is_active": true,
     "adapter_config": {
+      "items_path": "docs",
+      "id_path": "id",
+      "title_path": "title",
+      "summary_path": "content",
+      "url_path": "slug",
+      "url_template": "https://rumorscanner.com/{value}",
+      "issued_at_path": "publishedAt",
       "max_items": 10
     },
-    "notes": "Verified active WordPress RSS feed for viral rumor and disaster-scam verification."
+    "notes": "Live Payload CMS JSON API filtered to /fact-check posts (replaces retired WordPress /feed/ RSS)."
   },
   {
     "id": "dismislab",

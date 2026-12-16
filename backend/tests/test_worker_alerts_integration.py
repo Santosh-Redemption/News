@@ -445,3 +445,77 @@ async def test_run_daemon_registers_independent_alert_pipeline_tick(
     assert "alert_pipeline_tick" in recorded_jobs
     assert recorded_jobs["alert_pipeline_tick"]["func"] is _noop_alerts
     assert recorded_jobs["news_pipeline_tick"]["kwargs"]["run_alerts"] is False
+    assert recorded_jobs["news_pipeline_tick"]["misfire_grace_time"] == 60
+    assert recorded_jobs["alert_pipeline_tick"]["misfire_grace_time"] == 60
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_starts_scheduler_after_initial_pass_and_skips_overlapping_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial startup passes complete before scheduler.start(), and overlapping news runs skip."""
+    from app import worker
+
+    call_order: list[str] = []
+
+    class _FakeScheduler:
+        def add_job(self, func: Any, trigger: str, **kwargs: Any) -> None:
+            call_order.append(f"add_job:{kwargs['id']}")
+
+        def start(self) -> None:
+            call_order.append("scheduler.start")
+
+        def shutdown(self, wait: bool = False) -> None:
+            call_order.append("scheduler.shutdown")
+
+    async def _startup_news(*args: Any, **kwargs: Any) -> dict[str, int]:
+        call_order.append("initial_news")
+        return {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
+
+    async def _startup_alerts(*args: Any, **kwargs: Any) -> dict[str, int]:
+        call_order.append("initial_alerts")
+        return {"polled_sources": 0}
+
+    stop_ev = asyncio.Event()
+    stop_ev.set()  # Won't start scheduler if already set; test non-set path via mocked wait.
+    stop_ev2 = asyncio.Event()
+
+    async def _immediate_wait(self: asyncio.Event) -> bool:
+        return True
+
+    monkeypatch.setattr("app.worker.BgeM3Embedder", lambda *a, **kw: object())
+    monkeypatch.setattr("app.worker.LazyTransformerLocationNer", lambda *a, **kw: object())
+    monkeypatch.setattr("app.worker.AsyncIOScheduler", _FakeScheduler)
+    monkeypatch.setattr("app.worker.run_pipeline_once", _startup_news)
+    monkeypatch.setattr("app.worker.run_alert_pipeline_once", _startup_alerts)
+    monkeypatch.setattr(asyncio.Event, "wait", _immediate_wait)
+
+    await run_daemon(interval_minutes=5, stop_event=stop_ev2)
+
+    assert call_order.index("initial_alerts") < call_order.index("scheduler.start")
+    assert call_order.index("initial_news") < call_order.index("scheduler.start")
+    assert call_order[-1] == "scheduler.shutdown"
+
+    # Also verify single-flight lock inside real run_pipeline_once skips concurrent call.
+    monkeypatch.undo()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    unlocked_calls = 0
+
+    async def _slow_impl(**kwargs: Any) -> dict[str, int]:
+        nonlocal unlocked_calls
+        unlocked_calls += 1
+        entered.set()
+        await release.wait()
+        return {"ingested": 1, "processed": 1, "filtered": 0, "failed": 0, "consolidated": 0}
+
+    monkeypatch.setattr(worker, "_run_pipeline_once_unlocked", _slow_impl)
+    t1 = asyncio.create_task(worker.run_pipeline_once())
+    await entered.wait()
+    overlap_stats = await worker.run_pipeline_once()
+    assert overlap_stats["ingested"] == 0
+    assert overlap_stats["processed"] == 0
+    release.set()
+    first_stats = await t1
+    assert first_stats["ingested"] == 1
+    assert unlocked_calls == 1

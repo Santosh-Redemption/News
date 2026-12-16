@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import instructor
 import litellm
+import numpy as np
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1531,6 +1532,93 @@ def _cluster_matches_active_event(
     return sim
 
 
+def _match_unattached_clusters_to_events_sync(
+    cluster_snapshots: Sequence[
+        tuple[int, Sequence[float] | np.ndarray, set[str], bool, str, str]
+    ],
+    event_snapshots: Sequence[
+        tuple[int, Sequence[float] | np.ndarray, set[str], set[str]]
+    ],
+) -> list[tuple[int, int]]:
+    """Vectorized Step A2 matching offloaded to a thread; returns (cluster_idx, event_idx) pairs."""
+    if not cluster_snapshots or not event_snapshots:
+        return []
+
+    first_ev_vec = np.asarray(event_snapshots[0][1], dtype=np.float64)
+    dim = int(first_ev_vec.size)
+    if dim == 0:
+        return []
+
+    e_mat = np.zeros((len(event_snapshots), dim), dtype=np.float64)
+    for row_idx, (_ev_idx, vec, _dists, _tokens) in enumerate(event_snapshots):
+        arr = np.asarray(vec, dtype=np.float64)
+        if arr.size == dim:
+            norm = float(np.linalg.norm(arr))
+            if norm > 0.0:
+                e_mat[row_idx] = arr / norm
+
+    valid_c_rows: list[int] = []
+    c_vecs: list[np.ndarray] = []
+    for row_idx, (_c_idx, vec, _dists, _is_nat, _title, _summary) in enumerate(cluster_snapshots):
+        arr = np.asarray(vec, dtype=np.float64)
+        if arr.size == dim:
+            norm = float(np.linalg.norm(arr))
+            if norm > 0.0:
+                valid_c_rows.append(row_idx)
+                c_vecs.append(arr / norm)
+
+    if not valid_c_rows:
+        return []
+
+    c_mat = np.vstack(c_vecs)
+    sims = np.clip(c_mat @ e_mat.T, -1.0, 1.0)
+    min_cos = min(CENTROID_OVERLAP_MIN_COSINE, CENTROID_NATIONAL_MIN_COSINE)
+
+    matches: list[tuple[int, int]] = []
+    for mat_row, c_snap_idx in enumerate(valid_c_rows):
+        c_idx, _vec, cluster_dists, is_national_or_dhaka, title_text, summary_text = (
+            cluster_snapshots[c_snap_idx]
+        )
+        row_sims = sims[mat_row]
+        cand_ev_indices = np.flatnonzero(row_sims >= min_cos)
+        if cand_ev_indices.size == 0:
+            continue
+
+        geo_pass_cands: list[tuple[int, float, set[str]]] = []
+        for ev_pos in cand_ev_indices.tolist():
+            sim = float(row_sims[ev_pos])
+            ev_idx, _ev_vec, event_dists, event_tokens = event_snapshots[ev_pos]
+            has_geo_overlap = bool(cluster_dists & event_dists)
+            if has_geo_overlap and sim >= CENTROID_OVERLAP_MIN_COSINE:
+                pass
+            elif is_national_or_dhaka and sim >= CENTROID_NATIONAL_MIN_COSINE:
+                pass
+            else:
+                continue
+            geo_pass_cands.append((ev_idx, sim, event_tokens))
+
+        if not geo_pass_cands:
+            continue
+
+        cluster_tokens = extract_entity_tokens(title_text, summary_text)
+        if not cluster_tokens:
+            continue
+
+        best_ev_idx: int | None = None
+        best_sim = -1.0
+        for ev_idx, sim, event_tokens in geo_pass_cands:
+            if not (cluster_tokens & event_tokens):
+                continue
+            if sim > best_sim:
+                best_sim = sim
+                best_ev_idx = ev_idx
+
+        if best_ev_idx is not None:
+            matches.append((c_idx, best_ev_idx))
+
+    return matches
+
+
 def _connected_unattached_components(
     clusters: Sequence[NewsCluster],
 ) -> list[list[NewsCluster]]:
@@ -1671,24 +1759,52 @@ async def sync_developing_events(
                     stats["attached_clusters"] += 1
                     changed = True
 
-    # Step A2: Event-centroid & entity-anchor fallback attachment
+    # Step A2: Event-centroid & entity-anchor fallback attachment (vectorized off event loop)
     active_centroid_events = [
         ev
         for ev in active_events
         if ev.centroid_embedding is not None
         and _ensure_utc(ev.last_development_at) >= archive_cutoff
     ]
-    for c in eligible_unattached:
-        if c.developing_event_id is not None or not active_centroid_events:
-            continue
-        best_ev: DevelopingEvent | None = None
-        best_sim = -1.0
-        for ev in active_centroid_events:
-            sim = _cluster_matches_active_event(c, ev)
-            if sim is not None and sim > best_sim:
-                best_sim = sim
-                best_ev = ev
-        if best_ev is not None:
+    unattached_with_vecs = [
+        (idx, c)
+        for idx, c in enumerate(eligible_unattached)
+        if c.developing_event_id is None and c.centroid_embedding is not None
+    ]
+    if unattached_with_vecs and active_centroid_events:
+        cluster_snapshots = [
+            (
+                idx,
+                c.centroid_embedding,
+                {
+                    d
+                    for d in [c.district_id, *(c.mentioned_district_ids or [])]
+                    if d
+                },
+                (c.location_precision == "National")
+                or (c.district_id == DHAKA_DISTRICT_ID),
+                f"{c.headline_en} {c.headline_bn}",
+                f"{c.summary_en} {c.summary_bn}",
+            )
+            for idx, c in unattached_with_vecs
+        ]
+        event_snapshots = [
+            (
+                ev_idx,
+                ev.centroid_embedding,
+                set(ev.affected_district_ids or []),
+                set(ev.entity_anchors or []),
+            )
+            for ev_idx, ev in enumerate(active_centroid_events)
+        ]
+        matched_pairs = await asyncio.to_thread(
+            _match_unattached_clusters_to_events_sync,
+            cluster_snapshots,
+            event_snapshots,
+        )
+        for c_idx, ev_idx in matched_pairs:
+            c = eligible_unattached[c_idx]
+            best_ev = active_centroid_events[ev_idx]
             c.developing_event_id = best_ev.id
             attached_event_ids.add(best_ev.id)
             stats["attached_clusters"] += 1

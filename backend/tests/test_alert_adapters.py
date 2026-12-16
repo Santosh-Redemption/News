@@ -1253,3 +1253,75 @@ async def test_fetch_source_response_retries_read_timeout_and_honors_timeout_ove
         with pytest.raises(httpx.ReadTimeout):
             await fetch_source_response(client, source)
     assert always_fail_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_json_api_adapter_parses_payload_cms_lexical_and_url_template() -> None:
+    """JsonApiAdapter extracts Payload CMS Lexical text and formats slug URLs via url_template."""
+    from app.pipeline.alerts import strip_html_and_normalize
+    from app.pipeline.alerts.json_api import JsonApiAdapter
+
+    payload = {
+        "docs": [
+            {
+                "id": 15732,
+                "title": "চাচা-ভাতিজাকে দুই ভাই দাবি নিয়ে অপপ্রচার",
+                "slug": "gias-hummam-quader-chowdhury-claim",
+                "publishedAt": "2026-12-15T11:40:27.000Z",
+                "content": {
+                    "root": {
+                        "type": "root",
+                        "children": [
+                            {
+                                "type": "paragraph",
+                                "children": [
+                                    {"text": "সম্প্রতি সামাজিক মাধ্যমে একটি ভুয়া দাবি ছড়িয়েছে।"}
+                                ],
+                            },
+                            {
+                                "type": "paragraph",
+                                "children": [
+                                    {"text": "অনুসন্ধানে দেখা গেছে দাবিটি সঠিক নয়।"}
+                                ],
+                            },
+                        ],
+                    }
+                },
+            }
+        ]
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    source = _make_source(
+        source_id="rumor-scanner",
+        adapter_type="json_api",
+        alert_category="fact_check",
+        source_url="https://rumorscanner.com/api/posts?limit=10&sort=-publishedAt",
+        adapter_config={
+            "items_path": "docs",
+            "id_path": "id",
+            "title_path": "title",
+            "summary_path": "content",
+            "url_path": "slug",
+            "url_template": "https://rumorscanner.com/{value}",
+            "issued_at_path": "publishedAt",
+            "max_items": 10,
+        },
+    )
+
+    adapter = JsonApiAdapter()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        res = await adapter.fetch_result(client, source)
+
+    assert res.not_modified is False
+    assert len(res.items) == 1
+    item = res.items[0]
+    assert item.external_id == "15732"
+    assert item.title == strip_html_and_normalize("চাচা-ভাতিজাকে দুই ভাই দাবি নিয়ে অপপ্রচার")
+    assert item.summary == strip_html_and_normalize(
+        "সম্প্রতি সামাজিক মাধ্যমে একটি ভুয়া দাবি ছড়িয়েছে। অনুসন্ধানে দেখা গেছে দাবিটি সঠিক নয়।"
+    )
+    assert item.source_url == "https://rumorscanner.com/gias-hummam-quader-chowdhury-claim"
+    assert item.issued_at == datetime(2026, 12, 15, 11, 40, 27, tzinfo=UTC)

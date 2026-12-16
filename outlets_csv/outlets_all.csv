@@ -1,4 +1,4 @@
-﻿id,name_en,name_bn,scope,division_id,division_name_en,district_id,district_name_en,domain,feed_url,feed_type,tier,language,poll_interval_minutes,rate_limit_rpm,is_active,has_section_map
+id,name_en,name_bn,scope,division_id,division_name_en,district_id,district_name_en,domain,feed_url,feed_type,tier,language,poll_interval_minutes,rate_limit_rpm,is_active,has_section_map
 bbc-bangla,BBC Bangla,বিবিসি বাংলা,national,,,,,www.bbc.com,https://feeds.bbci.co.uk/bengali/rss.xml,rss,1,bn,15,10,True,True
 bdnews24-bn,bdnews24 Bangla,বিডিনিউজ২৪ বাংলা,national,,,,,bangla.bdnews24.com,https://bangla.bdnews24.com/sitemap.xml,sitemap,1,bn,10,10,True,True
 bdnews24-en,bdnews24.com,বিডিনিউজ২৪,national,,,,,bdnews24.com,https://bdnews24.com/sitemap.xml,sitemap,1,en,10,10,True,True
@@ -122,7 +122,7 @@ saptahik-lalmonirhat-barta,Saptahik Lalmonirhat Barta,Saptahik Lalmonirhat Barta
 daily-juger-alo,Daily Juger Alo,Daily Juger Alo,local,BD55,Rangpur,BD5585,Rangpur,jugeralo.com,https://jugeralo.com/feed/,rss,3,bn,45,6,True,False
 uttor-bangla,Uttor Bangla,Uttor Bangla,local,BD55,Rangpur,BD5585,Rangpur,uttorbangla.com,https://news.google.com/rss/search?q=site:uttorbangla.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
 dainik-banglar-alo,Dainik Banglar Alo,Dainik Banglar Alo,local,BD55,Rangpur,BD5594,Thakurgaon,banglaralobd.com,https://news.google.com/rss/search?q=site:banglaralobd.com+when:3d&hl=bn&gl=BD&ceid=BD:bn,gnews_rss,3,bn,60,6,True,False
-daily-khowai,Daily Khowai,Daily Khowai,local,BD60,Sylhet,BD6036,Habiganj,dailykhowai.com,https://dailykhowai.com/feed/,rss,3,bn,45,6,True,False
+daily-khowai,Daily Khowai,Daily Khowai,local,BD60,Sylhet,BD6036,Habiganj,dailykhowai.com,https://dailykhowai.com/feed/,rss,3,bn,45,6,False,False
 habiganjnews24,Habiganjnews24,Habiganjnews24,local,BD60,Sylhet,BD6036,Habiganj,habiganjnews24.com,https://habiganjnews24.com/feed/,rss,3,bn,45,6,True,False
 dainik-moumachi-kantha,Dainik Moumachi Kantha,Dainik Moumachi Kantha,local,BD60,Sylhet,BD6058,Moulvibazar,mkantho.com,https://mkantho.com/feed/,rss,3,bn,45,6,True,False
 sunamganj-journal,Sunamganj Journal,Sunamganj Journal,local,BD60,Sylhet,BD6090,Sunamganj,sunamganjjournal.com,https://sunamganjjournal.com/feed/,rss,3,bn,45,6,True,False

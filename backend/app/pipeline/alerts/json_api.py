@@ -198,6 +198,33 @@ def _coerce_coordinates(
     return None
 
 
+def _extract_lexical_text(value: Any, *, max_chars: int = 500) -> str:
+    """Extract plain text from Payload CMS Lexical rich-text JSON trees."""
+    chunks: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            text_val = node.get("text")
+            if isinstance(text_val, str) and text_val.strip():
+                chunks.append(text_val)
+            children = node.get("children")
+            if isinstance(children, list):
+                for child in children:
+                    _walk(child)
+            elif "root" in node and isinstance(node.get("root"), dict):
+                _walk(node["root"])
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(value)
+    text = strip_html_and_normalize(" ".join(chunks))
+    if max_chars > 0 and len(text) > max_chars:
+        clipped = text[:max_chars].rsplit(" ", 1)[0].strip() or text[:max_chars].strip()
+        return f"{clipped}…"
+    return text
+
+
 def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
     """Parse arbitrary JSON list/object feeds using adapter_config dot-paths."""
     cfg = source.adapter_config or {}
@@ -212,6 +239,7 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
     summary_path = str(cfg.get("summary_path") or "summary")
     instruction_path = str(cfg.get("instruction_path") or "instruction")
     url_path = str(cfg.get("url_path") or "url")
+    url_template = cfg.get("url_template")
     issued_path = str(cfg.get("issued_at_path") or "issued_at")
     expires_path = str(cfg.get("expires_at_path") or "expires_at")
     severity_path = str(cfg.get("severity_path") or "severity")
@@ -233,7 +261,12 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
             or _get_by_path(rec, "description")
             or title
         )
-        summary = strip_html_and_normalize(str(summary_raw or "")) or title
+        if isinstance(summary_raw, dict) and (
+            "root" in summary_raw or "children" in summary_raw
+        ):
+            summary = _extract_lexical_text(summary_raw) or title
+        else:
+            summary = strip_html_and_normalize(str(summary_raw or "")) or title
         if not title and not summary:
             continue
         if not title:
@@ -243,7 +276,14 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
         instruction = strip_html_and_normalize(str(instruction_val)) if instruction_val else None
 
         url_val = _get_by_path(rec, url_path)
-        source_url = str(url_val).strip() if url_val else source.source_url
+        if url_val:
+            raw_url = str(url_val).strip()
+            if url_template and not raw_url.startswith(("http://", "https://")):
+                source_url = str(url_template).format(value=raw_url.lstrip("/"))
+            else:
+                source_url = raw_url
+        else:
+            source_url = source.source_url
 
         issued_raw = (
             _get_by_path(rec, issued_path)

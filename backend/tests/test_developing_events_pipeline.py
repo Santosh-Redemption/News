@@ -709,3 +709,111 @@ async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: Non
                         ),
                     )
                 )
+
+
+def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
+    """Vectorized Step A2 helper matches _cluster_matches_active_event across geo/national gates."""
+    from app.pipeline.developing_events import (
+        _cluster_matches_active_event,
+        _match_unattached_clusters_to_events_sync,
+    )
+
+    now = datetime.now(UTC)
+    c_overlap = _make_memory_cluster(
+        district_id="BD2003",
+        location_precision="District-wide",
+        headline_en="Gas explosion in Chattogram factory",
+        summary_en="Chattogram factory gas explosion injured workers.",
+        event_time=now,
+    )
+    c_overlap.centroid_embedding = _unit_vec(1, 2, 0.2)
+
+    c_national = _make_memory_cluster(
+        district_id=None,
+        location_precision="National",
+        headline_en="Bangladesh Bank policy rate update",
+        summary_en="Bangladesh Bank raised policy rate.",
+        event_time=now,
+    )
+    c_national.centroid_embedding = _unit_vec(5)
+
+    c_no_entity = _make_memory_cluster(
+        district_id="BD2003",
+        location_precision="District-wide",
+        headline_en="Unrelated local report",
+        summary_en="Nothing matching here.",
+        event_time=now,
+    )
+    c_no_entity.centroid_embedding = _unit_vec(1)
+
+    ev_overlap = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="routine",
+        primary_category="accident",
+        title_en="Chattogram blast",
+        title_bn="চট্টগ্রাম বিস্ফোরণ",
+        situation_summary_en="Summary",
+        situation_summary_bn="সারাংশ",
+        fact_attributions=[],
+        affected_district_ids=["BD2003"],
+        started_at=now,
+        last_development_at=now,
+        centroid_embedding=_unit_vec(1),
+        entity_anchors=["chattogram", "gas"],
+    )
+    ev_national = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="routine",
+        primary_category="economy",
+        title_en="BB rate",
+        title_bn="ব্যাংক হার",
+        situation_summary_en="Summary",
+        situation_summary_bn="সারাংশ",
+        fact_attributions=[],
+        affected_district_ids=[],
+        started_at=now,
+        last_development_at=now,
+        centroid_embedding=_unit_vec(5),
+        entity_anchors=["bank", "policy"],
+    )
+
+    clusters = [c_overlap, c_national, c_no_entity]
+    events = [ev_overlap, ev_national]
+
+    expected: list[tuple[int, int]] = []
+    for c_idx, c in enumerate(clusters):
+        best_ev_idx: int | None = None
+        best_sim = -1.0
+        for ev_idx, ev in enumerate(events):
+            sim = _cluster_matches_active_event(c, ev)
+            if sim is not None and sim > best_sim:
+                best_sim = sim
+                best_ev_idx = ev_idx
+        if best_ev_idx is not None:
+            expected.append((c_idx, best_ev_idx))
+
+    cluster_snaps = [
+        (
+            idx,
+            c.centroid_embedding,
+            {d for d in [c.district_id, *(c.mentioned_district_ids or [])] if d},
+            (c.location_precision == "National") or (c.district_id == "BD3026"),
+            f"{c.headline_en} {c.headline_bn}",
+            f"{c.summary_en} {c.summary_bn}",
+        )
+        for idx, c in enumerate(clusters)
+    ]
+    event_snaps = [
+        (
+            ev_idx,
+            ev.centroid_embedding,
+            set(ev.affected_district_ids or []),
+            set(ev.entity_anchors or []),
+        )
+        for ev_idx, ev in enumerate(events)
+    ]
+    actual = _match_unattached_clusters_to_events_sync(cluster_snaps, event_snaps)
+    assert expected == [(0, 0), (1, 1)]
+    assert actual == expected

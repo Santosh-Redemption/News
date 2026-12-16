@@ -1700,7 +1700,21 @@ async def apply_cluster_summary_and_emit(
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
 
-        next_rev_no = (existing_revs[-1].revision_no + 1) if existing_revs else 1
+        if preloaded_revisions is not None and precomputed_synthesis is not None and isinstance(session, AsyncSession):
+            db_max_rev = (
+                await session.execute(
+                    select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(
+                        ClusterRevision.cluster_id == cluster.id
+                    )
+                )
+            ).scalar_one()
+            base_rev = max(
+                int(db_max_rev or 0),
+                existing_revs[-1].revision_no if existing_revs else 0,
+            )
+            next_rev_no = base_rev + 1
+        else:
+            next_rev_no = (existing_revs[-1].revision_no + 1) if existing_revs else 1
         cluster.current_revision_no = next_rev_no
 
         rev = ClusterRevision(
