@@ -32,7 +32,6 @@ export const ALL_CATEGORIES: readonly NewsCategory[] = [
   "crime",
   "economy",
   "politics",
-  "health",
   "education",
   "other",
 ] as const;

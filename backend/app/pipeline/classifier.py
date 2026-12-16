@@ -659,12 +659,15 @@ _RAW_SUBCATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "নাটক",
         "কনসার্ট",
         "ট্রেইলার",
+        "ট্রেলার",
+        "খলনায়ক",
         "টিজার",
         "ওয়েব সিরিজ",
         "বলিউড",
         "হলিউড",
         "বক্স অফিস",
         "মিউজিক ভিডিও",
+        "একতা কাপুর",
         "entertainment",
         "cinema",
         "movie",
@@ -674,6 +677,7 @@ _RAW_SUBCATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
         "concert",
         "box office",
         "filmmaker",
+        "trailer",
         "trailer",
         "teaser",
         "web series",
@@ -974,8 +978,10 @@ _FEATURE_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 
 _SPORTS_TITLE_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:ম্যাচ|বোলিং|ব্যাটিং|উইকেট|বিশ্বকাপ|ক্রিকেট|ফুটবল|গোলরক্ষক|সেঞ্চুরি|টুর্নামেন্ট)(?![\u0980-\u09FF])"
-        r"|\b(?:cricket|football|fifa|world\s+cup|match|wicket|tournament|pochettino|premier\s+league)\b"
+        r"(?<![\u0980-\u09FF])(?:ম্যাচ|বোলিং|ব্যাটিং|উইকেট|বিশ্বকাপ|ক্রিকেট|ফুটবল|গোলরক্ষক|সেঞ্চুরি|টুর্নামেন্ট|"
+        r"আইপিএল|বিপিএল|চ্যাম্পিয়ন্স\s+লিগ|প্রিমিয়ার\s+লিগ|সৌদি\s+লিগ|লাল\s+কার্ড|রোনালদো|মেসি|মরিনিও|কোহলি|বার্সেলোনা|আর্সেনাল|ম্যানইউ)(?![\u0980-\u09FF])"
+        r"|\b(?:cricket|football|fifa|world\s+cup|match|wicket|tournament|pochettino|premier\s+league|"
+        r"champions\s+league|ipl|bpl|la\s+liga|serie\s+a|bundesliga|ballon\s+d'?or|ronaldo|messi)\b"
     ),
     re.IGNORECASE | re.UNICODE,
 )

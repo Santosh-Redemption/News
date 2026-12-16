@@ -42,10 +42,8 @@ import {
 import { DIVISIONS, getDistrictsByDivision } from "@/lib/geo";
 import {
   ALL_CATEGORIES,
-  ALL_CONTENT_TYPES,
   ALL_PRECISIONS,
   CATEGORY_LABELS,
-  CONTENT_TYPE_LABELS,
   getDictionary,
   PRECISION_LABELS,
   SCOPE_LABELS,
@@ -57,7 +55,6 @@ import type {
 } from "@/types/contract";
 import type {
   ClusterSortMode,
-  ContentType,
   CoverageScopeFilter,
   DatePreset,
   FacetBucket,
@@ -297,10 +294,6 @@ export function FeedFilterBar({
   const precisionCounts = useMemo(
     () => toCountMap(facets?.precisions),
     [facets?.precisions],
-  );
-  const contentTypeCounts = useMemo(
-    () => toCountMap(facets?.content_types),
-    [facets?.content_types],
   );
   const languageCounts = useMemo(
     () => toCountMap(facets?.languages),
@@ -778,48 +771,6 @@ export function FeedFilterBar({
           className="border-t border-[var(--border-rule)] pt-4 space-y-4 press-evidence-enter"
         >
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {/* Content Type (Multi-Select) */}
-            <div className="space-y-1.5">
-              <span className={labelClass}>{dict.contentTypeLabel}</span>
-              <div className="flex flex-wrap gap-1.5">
-                {ALL_CONTENT_TYPES.map((ct: ContentType) => {
-                  const selected = state.content_types.includes(ct);
-                  const count = facets
-                    ? (contentTypeCounts.get(ct) ?? 0)
-                    : undefined;
-                  return (
-                    <button
-                      key={ct}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => {
-                        const next = selected
-                          ? state.content_types.filter((item) => item !== ct)
-                          : [...state.content_types, ct];
-                        navigateTo({ ...state, content_types: next });
-                      }}
-                      className={`inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                        selected
-                          ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
-                          : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
-                      }`}
-                    >
-                      <span>{CONTENT_TYPE_LABELS[ct][locale]}</span>
-                      {count !== undefined && (
-                        <span
-                          className={`font-mono text-[10.5px] tabular-nums ${
-                            selected ? "opacity-85" : "text-[var(--ink-secondary)]"
-                          }`}
-                        >
-                          {count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
             {/* Language */}
             <div className="space-y-1.5">
               <span className={labelClass}>{dict.languageFilterLabel}</span>

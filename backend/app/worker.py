@@ -102,7 +102,10 @@ from app.pipeline.pair_verifier import (
     build_pair_verifier,
     reset_pair_verifier_tick_counters,
 )
-from app.pipeline.scope_filter import check_article_scope
+from app.pipeline.scope_filter import (
+    check_article_scope,
+    is_foreign_subject_article,
+)
 from app.pipeline.summarizer import (
     ClusterSummaryInput,
     SummarySynthesisResult,
@@ -987,9 +990,19 @@ async def _process_single_article(
             )
         return
 
+    is_foreign_subj = is_foreign_subject_article(
+        article.title,
+        url=article.url,
+        rss_categories=article.rss_categories,
+        outlet_id=article.outlet_id,
+    )
     outlet_district_id = (
         outlet_obj.district_id
-        if outlet_obj is not None and outlet_obj.scope == "local"
+        if (
+            not is_foreign_subj
+            and outlet_obj is not None
+            and outlet_obj.scope == "local"
+        )
         else None
     )
     geo_res: GeocodeResult = await _run_tracked_thread(
@@ -1004,6 +1017,23 @@ async def _process_single_article(
         parent="process",
         detail=article.outlet_id,
     )
+    if is_foreign_subj and geo_res.location_precision != "National":
+        title_geo = gazetteer.geocode(
+            article.title,
+            "",
+            language=article.language,
+            ner=None,
+            outlet_district_id=None,
+        )
+        if title_geo.location_precision == "National":
+            geo_res = GeocodeResult(
+                location_precision="National",
+                district_id=None,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=None,
+            )
 
     if precomputed_vec is not None:
         vec = precomputed_vec

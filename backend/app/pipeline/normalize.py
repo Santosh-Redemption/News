@@ -77,6 +77,21 @@ _JUNK_TITLE_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
+_ALWAYS_JUNK_TITLE_RE = re.compile(
+    _precompose_nuktas(
+        r"(?:^\s*(?:caption|country|trade|stock|politics|economy|national|bangladesh|"
+        r"law\s*(?:&|and)\s*order|privacy\s+policy|affiliate\s+disclosure|"
+        r"terms\s+(?:of\s+service|&\s*conditions|and\s+conditions)|contact\s+us|about\s+us|"
+        r"test\s+schedule|news\s+weather|agriculture\s+news|"
+        r"budget(?:-\d{4}-\d{2}|\s+\d{4}-\d{2}))\s*$|"
+        r"^\s*(?:business|special|national|politics|economy|sports|world|international|"
+        r"entertainment|opinion|মুক্ত\s+সময়)\s*[-–—|]\s*"
+        r"(?:united\s+news\s+of\s+bangladesh|amader\s+shomoy|bss|unb|prothom\s+alo|daily\s+star)\s*$|"
+        r"সকল\s+খবর\s*$)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
 _TRAILING_CMS_ID_RE = re.compile(r"\s*(?:\|\|?|::)\s*[0-9০-৯]{5,}\s*$")
 _TRAILING_MEDIA_PAREN_RE = re.compile(
     r"\s*[\(\[]\s*(?:video|videos|ভিডিও|photo|photos|ছবি)\s*[\)\]]\s*$",
@@ -414,10 +429,14 @@ def is_junk_section_page(title: str, body: str) -> bool:
     b_norm = normalize_bangla(body)
     if not t_norm:
         return True
+    if _ALWAYS_JUNK_TITLE_RE.search(t_norm):
+        return True
     if len(b_norm) < 350:
         if _JUNK_TITLE_RE.search(t_norm):
             return True
         t_clean = clean_headline_for_matching(t_norm)
-        if t_clean and t_clean != t_norm and _JUNK_TITLE_RE.search(t_clean):
+        if t_clean and t_clean != t_norm and (
+            _ALWAYS_JUNK_TITLE_RE.search(t_clean) or _JUNK_TITLE_RE.search(t_clean)
+        ):
             return True
     return False

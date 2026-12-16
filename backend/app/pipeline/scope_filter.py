@@ -1,12 +1,14 @@
 """Single-source-of-truth scope filter for Aparajeyo News Intelligence Engine.
 
 Keeps core Bangladesh factual news (`transport`, `weather_disaster`, `civic`, `crime`,
-`economy`, `politics`, `education`), `sports`, `travel` (travel/tourism & travel alerts),
-and `international` news with a clear Bangladesh nexus.
+`economy`, `politics`, `education`), Bangladesh-nexus `sports`, `travel` (travel/tourism
+& travel alerts), and `international` news with a clear Bangladesh nexus.
 
-Drops `opinion`, `editorial`, `feature`, `analysis`, `health`, `entertainment`,
-`technology`, non-Bangladesh `international`, and lifestyle/wellness/horoscope/recipe/trivia
-pieces across pre-fetch (Gate 1), post-extract (Gate 2), worker, and DB cleanup stages.
+Drops `opinion`, `editorial`, `feature`, `analysis`, `health`, `entertainment` (except
+Bangladesh crime/court stories), `technology`, non-Bangladesh `international`,
+non-Bangladesh `sports`, casino/gambling SEO spam, job circulars, non-news sister
+domains, commercial PR fluff, and junk/utility/lifestyle/trivia pages across pre-fetch
+(Gate 1), post-extract (Gate 2), worker, and DB cleanup stages.
 """
 
 from __future__ import annotations
@@ -75,6 +77,34 @@ _INTERNATIONAL_SECTION_TOKENS: frozenset[str] = frozenset(
     )
 )
 
+_BLOCKED_DOMAINS: tuple[str, ...] = (
+    "bigganchinta.com",
+    "kishoralo.com",
+    "bondhushava.com",
+    "haal.fashion",
+    "nagorik.prothomalo.com",
+    "trust.prothomalo.com",
+)
+
+_BLOCKED_URL_SECTIONS: frozenset[str] = frozenset(
+    normalize_bangla(tok).lower()
+    for tok in (
+        "fun",
+        "category",
+        "tag",
+        "author",
+        "privacy",
+        "affiliate",
+        "terms",
+        "contact",
+        "about",
+        "jobs",
+        "career",
+        "chakri",
+        "latestnews",
+    )
+)
+
 _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
     normalize_bangla(m).lower()
     for m in (
@@ -89,6 +119,58 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "রংপুর",
         "ময়মনসিংহ",
         "কক্সবাজার",
+        "গাজীপুর",
+        "নারায়ণগঞ্জ",
+        "কুমিল্লা",
+        "নরসিংদী",
+        "বগুড়া",
+        "যশোর",
+        "সাতক্ষীরা",
+        "চুয়াডাঙ্গা",
+        "মৌলভীবাজার",
+        "কিশোরগঞ্জ",
+        "ফরিদপুর",
+        "টাঙ্গাইল",
+        "পাবনা",
+        "দিনাজপুর",
+        "নোয়াখালী",
+        "ফেনী",
+        "ভোলা",
+        "পিরোজপুর",
+        "পটুয়াখালী",
+        "ঝিনাইদহ",
+        "কুষ্টিয়া",
+        "মেহেরপুর",
+        "মাগুরা",
+        "নড়াইল",
+        "সুনামগঞ্জ",
+        "হবিগঞ্জ",
+        "ব্রাহ্মণবাড়িয়া",
+        "চাঁদপুর",
+        "লক্ষ্মীপুর",
+        "মানিকগঞ্জ",
+        "মুন্সীগঞ্জ",
+        "শরীয়তপুর",
+        "মাদারীপুর",
+        "গোপালগঞ্জ",
+        "রাজবাড়ী",
+        "জামালপুর",
+        "শেরপুর",
+        "নেত্রকোনা",
+        "সিরাজগঞ্জ",
+        "নাটোর",
+        "নওগাঁ",
+        "চাঁপাইনবাবগঞ্জ",
+        "জয়পুরহাট",
+        "গাইবান্ধা",
+        "কুড়িগ্রাম",
+        "লালমনিরহাট",
+        "নীলফামারী",
+        "ঠাকুরগাঁও",
+        "পঞ্চগড়",
+        "ঝালকাঠি",
+        "বরগুনা",
+        "বাগেরহাট",
         "রোহিঙ্গা",
         "পদ্মা",
         "যমুনা",
@@ -110,6 +192,31 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "আরিচা",
         "পাটুরিয়া",
         "দৌলতদিয়া",
+        "বঙ্গভবন",
+        "সচিবালয়",
+        "জাতীয় সংসদ",
+        "হাইকোর্ট",
+        "সুপ্রিম কোর্ট",
+        "বাংলাদেশ ব্যাংক",
+        "বিএনপি",
+        "জামায়াত",
+        "আওয়ামী লীগ",
+        "ছাত্রলীগ",
+        "এনসিপি",
+        "মুক্তিযুদ্ধ",
+        "মুক্তিযোদ্ধা",
+        "বিজয় দিবস",
+        "শহীদ বুদ্ধিজীবী",
+        "স্বাধীনতা দিবস",
+        "জাতীয় স্মৃতিসৌধ",
+        "বিসিএস",
+        "ইউএনও",
+        "ডিএমপি",
+        "স্বাস্থ্য অধিদপ্তর",
+        "আবহাওয়া অধিদপ্তর",
+        "টাকা",
+        "লাখ টাকা",
+        "কোটি টাকা",
         "bangladesh",
         "bangladeshi",
         "dhaka",
@@ -124,6 +231,61 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "cox's bazar",
         "coxs bazar",
         "coxs-bazar",
+        "gazipur",
+        "narayanganj",
+        "cumilla",
+        "comilla",
+        "narsingdi",
+        "bogura",
+        "bogra",
+        "jashore",
+        "jessore",
+        "satkhira",
+        "chuadanga",
+        "moulvibazar",
+        "kishoreganj",
+        "faridpur",
+        "tangail",
+        "pabna",
+        "dinajpur",
+        "noakhali",
+        "feni",
+        "bhola",
+        "pirojpur",
+        "patuakhali",
+        "jhenaidah",
+        "kushtia",
+        "meherpur",
+        "magura",
+        "narail",
+        "sunamganj",
+        "habiganj",
+        "brahmanbaria",
+        "chandpur",
+        "lakshmipur",
+        "manikganj",
+        "munshiganj",
+        "shariatpur",
+        "madaripur",
+        "gopalganj",
+        "rajbari",
+        "jamalpur",
+        "sherpur",
+        "netrokona",
+        "sirajganj",
+        "natore",
+        "naogaon",
+        "chapainawabganj",
+        "joypurhat",
+        "gaibandha",
+        "kurigram",
+        "lalmonirhat",
+        "nilphamari",
+        "thakurgaon",
+        "panchagarh",
+        "jhalokati",
+        "barguna",
+        "bagerhat",
         "st-martin",
         "st martin",
         "saint martin",
@@ -142,6 +304,71 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "biman",
         "probashi",
         "expatriate bangladeshi",
+        "bangabhaban",
+        "bangladesh bank",
+        "bnp",
+        "jamaat",
+        "awami league",
+        "chhatra league",
+        "ncp",
+        "liberation war",
+        "victory day",
+        "bcs",
+        "dmp",
+        "rab",
+        "taka",
+    )
+)
+
+_BD_SPORTS_MARKERS: tuple[str, ...] = tuple(
+    normalize_bangla(m).lower()
+    for m in (
+        "বিসিবি",
+        "বিপিএল",
+        "বাফুফে",
+        "বিসিএল",
+        "ডিপিএল",
+        "টাইগার",
+        "টাইগার্স",
+        "মিরপুর",
+        "শেরেবাংলা",
+        "শহীদ চান্দু",
+        "সাকিব",
+        "তামিম",
+        "মুশফিক",
+        "মাহমুদউল্লাহ",
+        "লিটন",
+        "নাজমুল হোসেন শান্ত",
+        "তাসকিন",
+        "মুস্তাফিজ",
+        "নাহিদ রানা",
+        "তাওহিদ হৃদয়",
+        "তানজিদ",
+        "মেহেদী হাসান মিরাজ",
+        "শামীম হোসেন",
+        "হামজা চৌধুরী",
+        "সাবিনা খাতুন",
+        "আফিয়া আশিমা",
+        "tigers",
+        "bcb",
+        "bpl",
+        "bff",
+        "shakib",
+        "tamim",
+        "mushfiqur",
+        "mahmudullah",
+        "litton",
+        "shanto",
+        "taskin",
+        "mustafizur",
+        "nahid rana",
+        "towhid hridoy",
+        "mehidy",
+        "shamim hossain",
+        "hamza choudhury",
+        "mirpur",
+        "sher-e-bangla",
+        "afia ashima",
     )
 )
 
@@ -155,6 +382,101 @@ _BD_ASCII_RE = re.compile(
 _BD_BN_RE = re.compile(
     r"(?<![\u0980-\u09FF])(?:" + "|".join(re.escape(m) for m in _BN_BD_MARKERS) + r")",
     re.UNICODE,
+)
+
+_ASCII_BD_SPORTS_MARKERS = tuple(m for m in _BD_SPORTS_MARKERS if m.isascii())
+_BN_BD_SPORTS_MARKERS = tuple(m for m in _BD_SPORTS_MARKERS if not m.isascii())
+
+_BD_SPORTS_ASCII_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(m) for m in _ASCII_BD_SPORTS_MARKERS)
+    + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_BD_SPORTS_BN_RE = re.compile(
+    r"(?<![\u0980-\u09FF])(?:" + "|".join(re.escape(m) for m in _BN_BD_SPORTS_MARKERS) + r")",
+    re.UNICODE,
+)
+
+_FOREIGN_SUBJECT_TITLE_RE = re.compile(
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:"
+        r"ট্রাম্প|পুতিন|জেলেনস্কি|নেতানিয়াহু|নেতানিয়াহু|আইজেনকোট|বাইডেন|নরেন্দ্র\s+মোদি|"
+        r"শুভেন্দু|কিম\s+জং|কিমের|ইউক্রেন|রাশিয়া|রাশিয়া|ক্রেমলিন|ইসরায়েল|ইসরাইল|গাজা|"
+        r"ইরান|ইয়েমেন|হুতি|রিয়াদ|জেদ্দা|সৌদি|সউদী|বেলুচিস্তান|পশ্চিমবঙ্গ|"
+        r"যুক্তরাষ্ট্র|যুক্তরাজ্য|ইংল্যান্ড|ফ্রান্স|জার্মানি|ব্রাজিল|টেক্সাস|আর্জেন্টিনা|"
+        r"মরক্কো|স্পেন|অস্ট্রেলিয়া|দক্ষিণ\s+আফ্রিকা|আফগানিস্তান|সিরিয়া|লেবানন|"
+        r"পেন্টাগন|হোয়াইট\s+হাউস|নাসা|স্পেসএক্স|এনভিডিয়া|জি-?২০|"
+        r"বার্মিংহাম|বামিংহাম|লন্ডন|নিউইয়র্ক|মস্কো|ওয়াশিংটন|প্যারিস|বার্লিন|বেইজিং|টোকিও|তেহরান|"
+        r"কলকাতা|মুম্বাই|দিল্লি"
+        r")(?:ের|ে|কে|তে|য়|র|ও)?(?![\u0980-\u09FF])"
+        r"|\b(?:"
+        r"trump|putin|zelenskyy|zelensky|netanyahu|eisenkot|biden|modi|kim\s+jong|"
+        r"ukraine|russia|kremlin|israel|gaza|iran|yemen|houthi|riyadh|jeddah|"
+        r"saudi(?:\s+arabia)?|balochistan|west\s+bengal|uk\s+inflation|"
+        r"bank\s+of\s+england|federal\s+reserve|spacex|nasa|nvidia|stonehenge|"
+        r"cape\s+verde|afghanistan|syria|lebanon|united\s+kingdom|germany|"
+        r"france|spain|brazil|texas|australia|south\s+africa|argentina|morocco|g-?20"
+        r")\b"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_GAMBLING_SPAM_RE = re.compile(
+    normalize_bangla(
+        r"(?:\b(?:casino\s+review|online\s+casino|playing\s+from\s+a\s+phone|"
+        r"1xbet|melbet|mostbet|dragon\s+money|slot\s+game|betting\s+app|jackpot\s+bonus)\b|"
+        r"ক্যাসিনো\s+অ্যাপ|বেটিং\s+অ্যাপ)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_GAMBLING_ENFORCEMENT_RE = re.compile(
+    normalize_bangla(
+        r"(?:\b(?:arrest(?:ed)?|police|raid(?:ed)?|ban(?:ned)?|detain(?:ed)?|court|case|illegal|crackdown)\b|"
+        r"গ্রেফতার|গ্রেপ্তার|আটক|অভিযান|মামলা|পুলিশ|র‍্যাব|নিষিদ্ধ)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_JOB_CIRCULAR_RE = re.compile(
+    normalize_bangla(
+        r"(?:^\s*নিয়োগ\s+বিজ্ঞপ্তি\s*$|"
+        r"নিয়োগ\s+বিজ্ঞপ্তি|"
+        r"অভিজ্ঞতা\s+ছাড়াই|"
+        r"লাগবে\s+না\s+অভিজ্ঞতা|"
+        r"বয়সসীমা|"
+        r"স্নাতক\s+পাসে|"
+        r"পদে\s+(?:একাধিক\s+)?(?:জনবল\s+)?নিয়োগ|"
+        r"জনবল\s+নিয়োগ|"
+        r"অফিসার\s+নিয়োগ|"
+        r"নিয়োগ\s+দেবে|"
+        r"ম্যানেজার\s+নেবে|"
+        r"চাকরি\s+দেবে|"
+        r"চাকরির\s+সুযোগ|"
+        r"আবেদন\s+অনলাইনে|"
+        r"\b(?:job\s+circular|announces\s+recruitment\s+for|trainee\s+engineering\s+officers|walk-in\s+interview)\b)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_BARE_JOB_CIRCULAR_RE = re.compile(
+    normalize_bangla(r"^\s*নিয়োগ\s+বিজ্ঞপ্তি\s*$"),
+    re.UNICODE,
+)
+
+_GOVT_EMPLOYMENT_POLICY_RE = re.compile(
+    normalize_bangla(
+        r"(?:সরকার|মন্ত্রণালয়|মন্ত্রী|প্রতিমন্ত্রী|বিসিএস|পিএসসি|\b(?:government|ministry|minister|bcs|psc)\b)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_JOB_CONTROVERSY_EXEMPT_RE = re.compile(
+    normalize_bangla(
+        r"(?:অভিযোগে|বাদ|বাতিল|স্থগিত|তদন্ত|দুর্নীতি|জালিয়াতি|প্রক্রিয়া\s+থেকে)"
+    ),
+    re.IGNORECASE | re.UNICODE,
 )
 
 _TRAVEL_TITLE_RE = re.compile(
@@ -180,20 +502,78 @@ _OFF_SCOPE_TITLE_RE = re.compile(
         r"সুস্থ\s+থাকতে|"
         r"হেলথ\s+টিপস|"
         r"স্বাস্থ্য\s+টিপস|"
+        r"সবুজ\s+রঙের\s+আলু|"
+        r"শরীরে\s+কী\s+হচ্ছে|"
+        r"নেপথ্যে\s+কাজ\s+করছে\s+কোন\s+বিজ্ঞান|"
+        r"কাঁচ\s+কি\s+সবসময়ই\s+স্বচ্ছ|"
+        r"হাজার\s+বছরের\s+পুরোনো|"
+        r"রিপলি.{0,3}স\s+বিলিভ\s+ইট\s+অর\s+নট|"
         r"আজকের\s+রাশিফল|"
         r"(?<![\u0980-\u09FF])রাশিফল(?![\u0980-\u09FF])|"
         r"নামাজের\s+সময়সূচি|"
+        r"সেহরি-?ইফতারের.*সময়সূচি|"
+        r"ইফতারের\s+সময়সূচি|"
         r"রান্নার\s+রেসিপি|"
         r"(?<![\u0980-\u09FF])রেসিপি(?![\u0980-\u09FF])|"
         r"অ্যাপ\s+স্টোর\s+অ্যাওয়ার্ডস|"
         r"মুছে\s+ফেলার\s+সহজ\s+উপায়|"
         r"ফোন\s+ঘাঁটার\s+অভ্যাস|"
+        r"হোয়াটসঅ্যাপ\s+অ্যাকাউন্ট|"
+        r"ব্যান\s+হতে\s+পারে\s+আপনার|"
+        r"ফেরত\s+আনবেন\s+যেভাবে|"
+        r"ফেসবুক-ইনস্টাগ্রাম\s+পোস্ট-রিলস|"
+        r"বিয়ের\s+ছবি|"
+        r"ট্রেলারে\s+খলনায়ক|"
+        r"একতা\s+কাপুর|"
         r"ভাইরাল\s+ভিডিও|"
         r"\bhealth\s+tips\b|"
         r"\bweight\s+loss\b|"
         r"\bskin\s+care\b|"
-        r"\bviral\s+video\b"
+        r"\bviral\s+video\b|"
+        r"\bbelieve\s+it\s+or\s+not\b|"
+        r"\bsupermarket\s+shop\s+you\b|"
+        r"\bdate\s+palm\s+juice\b|"
+        r"\brevisiting\s+.+\s+in\s+'"
         r")"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_PR_FLUFF_RE = re.compile(
+    normalize_bangla(
+        r"(?:কিডস\s+টাইম\s+ফেয়ার|\bwinter\s+fiesta\b|কিস্তিতে.*ওষুধ|"
+        r"নির্বাহী\s+সম্পাদক\s+হলেন|লিডারশিপ\s+ট্রেনিং\s+কর্মশালা|"
+        r"বিজ্ঞাপন\s+খাতের\s+পেশাজীবীদের\s+কর্মশালা|অ্যালামনাইয়ের\s+পুনর্মিলনী|"
+        r"অভিষেক\s+অনুষ্ঠান|নবীনবরণ|প্রীতি\s+ম্যাচ|"
+        r"ক্রীড়া\s+উৎসব|ক্রীড়া\s+প্রতিযোগিতা|বার্ষিক\s+ক্রীড়া)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CIVIC_OBSERVANCE_EXEMPT_RE = re.compile(
+    normalize_bangla(
+        r"(?:বিজয়\s+দিবস|বিজয়ের\s+দিন|মুক্তিযুদ্ধ|মুক্তিযোদ্ধা|শহীদ\s+বুদ্ধিজীবী|"
+        r"স্বাধীনতা\s+দিবস|মাতৃভাষা\s+দিবস|স্মৃতিসৌধ|বঙ্গভবন|প্রধানমন্ত্রী|রাষ্ট্রপতি|"
+        r"শিক্ষা\s+কার্যক্রমের\s+উদ্বোধন|"
+        r"\b(?:victory\s+day|liberation\s+war|martyr|independence\s+day|"
+        r"chief\s+justice|prime\s+minister|president)\b)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_DEFENSE_SECURITY_RE = re.compile(
+    normalize_bangla(
+        r"(?:ইউএভি|ড্রোন|সামরিক|সীমান্ত|ক্ষেপণাস্ত্র|সেনাবাহিনী|"
+        r"\b(?:uav|drone|military|border|missile|defence|defense)\b)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CRIME_COURT_RE = re.compile(
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:আদালত|আদালতের|কারাগার|কারাগারে|গ্রেফতার|গ্রেপ্তার|আটক|মামলা|হত্যা|"
+        r"ধর্ষণ|হামলা|রিমান্ড|জামিন|রায়|পুলিশ|র‍্যাব)(?![\u0980-\u09FF])"
+        r"|\b(?:court|jail|prison|arrest(?:ed)?|detain(?:ed)?|murder|case|bail|verdict|remand|police)\b"
     ),
     re.IGNORECASE | re.UNICODE,
 )
@@ -222,6 +602,36 @@ def _url_slug_text(url: str | None) -> str:
     return normalize_bangla(unquote(parsed.path)).replace("-", " ").replace("_", " ").lower()
 
 
+def _is_blocked_domain(url: str | None) -> bool:
+    if not url:
+        return False
+    host = (urlparse(url.strip()).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == dom or host.endswith(f".{dom}") for dom in _BLOCKED_DOMAINS)
+
+
+def _blocked_url_section_reason(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if host == "news.google.com":
+        return None
+    path_lower = normalize_bangla(unquote(parsed.path)).lower()
+    if "job-circular" in path_lower:
+        return "off_scope:job_circular"
+    tokens = _extract_url_section_tokens(url)
+    for tok in tokens:
+        if tok in _BLOCKED_URL_SECTIONS:
+            if tok in ("category", "tag", "author", "privacy", "affiliate", "terms", "contact", "about", "latestnews"):
+                return "junk_section_page"
+            if tok in ("jobs", "career", "chakri"):
+                return "off_scope:job_circular"
+            return "section:off_scope"
+    return None
+
+
 def _has_bangladesh_nexus(
     title: str,
     body: str = "",
@@ -233,6 +643,96 @@ def _has_bangladesh_nexus(
     if not combined:
         return False
     return bool(_BD_ASCII_RE.search(combined) or _BD_BN_RE.search(combined))
+
+
+def _has_bangladesh_sports_nexus(
+    title: str,
+    body: str = "",
+    *,
+    url: str | None = None,
+) -> bool:
+    """Return True when a sports story has a Bangladesh team/player/venue/board nexus."""
+    if _has_bangladesh_nexus(title, body, url=url):
+        return True
+    combined = normalize_bangla(f"{title}\n{body}\n{_url_slug_text(url)}").lower()
+    if not combined:
+        return False
+    return bool(_BD_SPORTS_ASCII_RE.search(combined) or _BD_SPORTS_BN_RE.search(combined))
+
+
+def has_foreign_subject_title(title: str) -> bool:
+    """Return True when headline explicitly centers on a foreign country, leader, or agency."""
+    title_norm = normalize_bangla(title or "")
+    if not title_norm:
+        return False
+    return bool(_FOREIGN_SUBJECT_TITLE_RE.search(title_norm))
+
+
+def _is_gambling_spam(title: str, body: str = "") -> bool:
+    t_norm = normalize_bangla(title or "")
+    if not t_norm or not _GAMBLING_SPAM_RE.search(t_norm):
+        return False
+    combined = normalize_bangla(f"{title}\n{body[:400]}")
+    return not bool(_GAMBLING_ENFORCEMENT_RE.search(combined))
+
+
+def _is_job_circular(title: str, url: str | None = None) -> bool:
+    t_norm = normalize_bangla(title or "")
+    if not t_norm:
+        return False
+    if _BARE_JOB_CIRCULAR_RE.search(t_norm):
+        return True
+    if _JOB_CIRCULAR_RE.search(t_norm):
+        if _GOVT_EMPLOYMENT_POLICY_RE.search(t_norm) or _JOB_CONTROVERSY_EXEMPT_RE.search(t_norm):
+            return False
+        return True
+    if url and "job-circular" in normalize_bangla(unquote(url)).lower():
+        return True
+    return False
+
+
+def _is_pr_fluff(title: str) -> bool:
+    t_norm = normalize_bangla(title or "")
+    if not t_norm or not _PR_FLUFF_RE.search(t_norm):
+        return False
+    return not bool(_CIVIC_OBSERVANCE_EXEMPT_RE.search(t_norm))
+
+
+def _is_bd_crime_story(title: str, body: str = "", *, url: str | None = None) -> bool:
+    t_norm = normalize_bangla(title or "")
+    if not t_norm or not _CRIME_COURT_RE.search(t_norm):
+        return False
+    if has_foreign_subject_title(title) and not _has_bangladesh_nexus(title, body, url=url):
+        return False
+    # Keep domestic celebrity crime/court stories when there is a BD nexus (or no foreign subject)
+    if _has_bangladesh_nexus(title, body, url=url):
+        return True
+    return False
+
+
+def _is_bd_defense_security_story(
+    title: str, body: str = "", *, url: str | None = None
+) -> bool:
+    """Return True when a technology-tagged headline covers Bangladesh defense or border security."""
+    t_norm = normalize_bangla(title or "")
+    if not t_norm or not _DEFENSE_SECURITY_RE.search(t_norm):
+        return False
+    return _has_bangladesh_nexus(title, body, url=url)
+
+
+def _is_dropped_subcategory_exempt(
+    subcategory: str | None,
+    title: str,
+    body: str = "",
+    *,
+    url: str | None = None,
+) -> bool:
+    """Return True when a dropped-subcategory item qualifies for a mission exemption."""
+    if subcategory == "entertainment":
+        return _is_bd_crime_story(title, body, url=url)
+    if subcategory == "technology":
+        return _is_bd_defense_security_story(title, body, url=url)
+    return False
 
 
 def _url_has_international_section(
@@ -249,6 +749,19 @@ def _url_has_international_section(
             return True
     tokens = _section_tokens(url, rss_categories)
     return any(tok in _INTERNATIONAL_SECTION_TOKENS for tok in tokens)
+
+
+def is_foreign_subject_article(
+    title: str,
+    *,
+    url: str | None = None,
+    rss_categories: Sequence[str] | None = None,
+    outlet_id: str | None = None,
+) -> bool:
+    """Return True if an article's headline/section indicates an international/foreign subject."""
+    return has_foreign_subject_title(title) or _url_has_international_section(
+        url, rss_categories, outlet_id=outlet_id
+    )
 
 
 def _is_travel_signal(
@@ -310,8 +823,17 @@ def check_candidate_scope(
     if sec_ct in ("feature", "analysis"):
         return ScopeDecision(False, f"content_type:{sec_ct}")
 
+    if _is_blocked_domain(url):
+        return ScopeDecision(False, "domain:off_scope")
+
+    blocked_sec_reason = _blocked_url_section_reason(url)
+    if blocked_sec_reason is not None:
+        return ScopeDecision(False, blocked_sec_reason)
+
     if sec_sub == "sports":
-        return ScopeDecision(True, "sports")
+        if _has_bangladesh_sports_nexus(title, "", url=url):
+            return ScopeDecision(True, "sports")
+        return ScopeDecision(False, "sports:non_bd")
 
     if sec_cat == "health":
         return ScopeDecision(False, "section:health")
@@ -329,6 +851,10 @@ def check_candidate_scope(
     if title.strip():
         if is_junk_section_page(title, ""):
             return ScopeDecision(False, "junk_section_page")
+        if _is_gambling_spam(title):
+            return ScopeDecision(False, "spam:gambling")
+        if _is_job_circular(title, url=url):
+            return ScopeDecision(False, "off_scope:job_circular")
         ct = detect_content_type(
             title, "", url=url, rss_categories=rss_categories, outlet_id=outlet_id
         )
@@ -336,11 +862,23 @@ def check_candidate_scope(
             return ScopeDecision(False, f"content_type:{ct}")
         if _OFF_SCOPE_TITLE_RE.search(normalize_bangla(title)):
             return ScopeDecision(False, "title:off_scope")
+        if _is_pr_fluff(title):
+            return ScopeDecision(False, "off_scope:pr_event")
         cls_title = classify_article(
             title, "", url=url, rss_categories=rss_categories, outlet_id=outlet_id
         )
-        if cls_title.subcategory == "entertainment":
+        if cls_title.subcategory == "sports":
+            if _has_bangladesh_sports_nexus(title, "", url=url):
+                return ScopeDecision(True, "sports")
+            return ScopeDecision(False, "sports:non_bd")
+        if cls_title.subcategory == "entertainment" and not _is_bd_crime_story(
+            title, "", url=url
+        ):
             return ScopeDecision(False, "subcategory:entertainment")
+        if has_foreign_subject_title(title) and not _has_bangladesh_nexus(
+            title, "", url=url
+        ):
+            return ScopeDecision(False, "international:non_bd")
 
     return ScopeDecision(True, "in_scope")
 
@@ -387,8 +925,23 @@ def check_article_scope(
     if cls_res.content_type != "news":
         return ScopeDecision(False, f"content_type:{cls_res.content_type}")
 
+    if _is_blocked_domain(url):
+        return ScopeDecision(False, "domain:off_scope")
+
+    blocked_sec_reason = _blocked_url_section_reason(url)
+    if blocked_sec_reason is not None:
+        return ScopeDecision(False, blocked_sec_reason)
+
+    if _is_gambling_spam(title, body):
+        return ScopeDecision(False, "spam:gambling")
+
+    if _is_job_circular(title, url=url):
+        return ScopeDecision(False, "off_scope:job_circular")
+
     if cls_res.subcategory == "sports":
-        return ScopeDecision(True, "sports")
+        if _has_bangladesh_sports_nexus(title, body, url=url):
+            return ScopeDecision(True, "sports")
+        return ScopeDecision(False, "sports:non_bd")
 
     sec_cat, sec_sub, _ = classify_from_url_and_sections(
         url, rss_categories, outlet_id=outlet_id
@@ -405,7 +958,12 @@ def check_article_scope(
 
     if cls_res.category == "health":
         return ScopeDecision(False, "category:health")
-    if cls_res.subcategory in _DROPPED_SUBCATEGORIES:
+    if (
+        cls_res.subcategory in _DROPPED_SUBCATEGORIES
+        and not _is_dropped_subcategory_exempt(
+            cls_res.subcategory, title, body, url=url
+        )
+    ):
         return ScopeDecision(False, f"subcategory:{cls_res.subcategory}")
     if cls_res.subcategory == "international" and not _has_bangladesh_nexus(
         title, body, url=url
@@ -415,6 +973,14 @@ def check_article_scope(
     if _OFF_SCOPE_TITLE_RE.search(normalize_bangla(title)):
         return ScopeDecision(False, "title:off_scope")
 
+    if _is_pr_fluff(title):
+        return ScopeDecision(False, "off_scope:pr_event")
+
+    if has_foreign_subject_title(title) and not _has_bangladesh_nexus(
+        title, body, url=url
+    ):
+        return ScopeDecision(False, "international:non_bd")
+
     if title.strip():
         cls_title = classify_article(
             title,
@@ -423,7 +989,13 @@ def check_article_scope(
             rss_categories=rss_categories,
             outlet_id=outlet_id,
         )
-        if cls_title.subcategory == "entertainment":
+        if cls_title.subcategory == "sports":
+            if _has_bangladesh_sports_nexus(title, body, url=url):
+                return ScopeDecision(True, "sports")
+            return ScopeDecision(False, "sports:non_bd")
+        if cls_title.subcategory == "entertainment" and not _is_bd_crime_story(
+            title, body, url=url
+        ):
             return ScopeDecision(False, "subcategory:entertainment")
 
     return ScopeDecision(True, "in_scope")
@@ -440,6 +1012,7 @@ def check_cluster_scope(
 
     headlines = f"{cluster.headline_en or ''}\n{cluster.headline_bn or ''}".strip()
     summaries = f"{cluster.summary_en or ''}\n{cluster.summary_bn or ''}".strip()
+    headline_primary = (cluster.headline_en or cluster.headline_bn or "").strip()
 
     if cluster.is_travel_alert or detect_travel_alert(headlines, summaries):
         return ScopeDecision(True, "travel")
@@ -456,28 +1029,87 @@ def check_cluster_scope(
     if cluster.content_type != "news":
         return ScopeDecision(False, f"content_type:{cluster.content_type}")
 
-    if cluster.subcategory == "sports":
-        return ScopeDecision(True, "sports")
+    if articles:
+        if all(_is_blocked_domain(art.url) for art in articles):
+            return ScopeDecision(False, "domain:off_scope")
+        blocked_reasons = [
+            reason
+            for art in articles
+            if (reason := _blocked_url_section_reason(art.url)) is not None
+        ]
+        if len(blocked_reasons) == len(articles):
+            return ScopeDecision(False, blocked_reasons[0])
+
+    if headlines and is_junk_section_page(headlines, summaries):
+        return ScopeDecision(False, "junk_section_page")
+    if headline_primary and is_junk_section_page(headline_primary, summaries):
+        return ScopeDecision(False, "junk_section_page")
+
+    if _is_gambling_spam(headlines, summaries):
+        return ScopeDecision(False, "spam:gambling")
+
+    member_urls = " ".join(art.url or "" for art in articles)
+    if _is_job_circular(headline_primary or headlines, url=member_urls):
+        return ScopeDecision(False, "off_scope:job_circular")
+
+    is_sports_cluster = cluster.subcategory == "sports" or (
+        bool(headlines) and classify_article(headlines, "").subcategory == "sports"
+    )
+    if is_sports_cluster:
+        has_bd_sports = _has_bangladesh_sports_nexus(
+            headlines, summaries
+        ) or any(
+            _has_bangladesh_sports_nexus(art.title, (art.body or "").strip(), url=art.url)
+            for art in articles
+        )
+        if has_bd_sports:
+            return ScopeDecision(True, "sports")
+        return ScopeDecision(False, "sports:non_bd")
 
     if cluster.category == "health":
         return ScopeDecision(False, "category:health")
 
     if cluster.subcategory in _DROPPED_SUBCATEGORIES:
-        return ScopeDecision(False, f"subcategory:{cluster.subcategory}")
+        is_exempt = _is_dropped_subcategory_exempt(
+            cluster.subcategory, headlines, summaries, url=member_urls
+        ) or any(
+            _is_dropped_subcategory_exempt(
+                cluster.subcategory, art.title, (art.body or "").strip(), url=art.url
+            )
+            for art in articles
+        )
+        if not is_exempt:
+            return ScopeDecision(False, f"subcategory:{cluster.subcategory}")
 
-    if cluster.subcategory == "international" and not _has_bangladesh_nexus(
-        headlines, summaries
-    ):
-        return ScopeDecision(False, "subcategory:international_non_bd")
+    if cluster.subcategory == "international" or has_foreign_subject_title(headlines):
+        has_bd = _has_bangladesh_nexus(headlines, summaries) or any(
+            _has_bangladesh_nexus(art.title, (art.body or "").strip(), url=art.url)
+            for art in articles
+        )
+        if not has_bd:
+            reason = (
+                "subcategory:international_non_bd"
+                if cluster.subcategory == "international"
+                else "international:non_bd"
+            )
+            return ScopeDecision(False, reason)
 
     if _OFF_SCOPE_TITLE_RE.search(normalize_bangla(headlines)):
         return ScopeDecision(False, "title:off_scope")
 
+    if _is_pr_fluff(headlines):
+        return ScopeDecision(False, "off_scope:pr_event")
+
     if headlines:
-        if not articles and is_junk_section_page(headlines, summaries):
-            return ScopeDecision(False, "junk_section_page")
         if classify_article(headlines, "").subcategory == "entertainment":
-            return ScopeDecision(False, "subcategory:entertainment")
+            has_bd_crime = _is_bd_crime_story(
+                headlines, summaries, url=member_urls
+            ) or any(
+                _is_bd_crime_story(art.title, (art.body or "").strip(), url=art.url)
+                for art in articles
+            )
+            if not has_bd_crime:
+                return ScopeDecision(False, "subcategory:entertainment")
 
     if articles:
         first_rejection: ScopeDecision | None = None

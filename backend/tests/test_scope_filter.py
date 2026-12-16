@@ -802,3 +802,80 @@ async def test_cleanup_out_of_scope_purges_off_scope_and_keeps_sports_travel_and
             await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_cids)))
             await session.commit()
         await engine.dispose()
+
+
+def test_tightened_scope_filter_drops_9_off_mission_buckets_and_keeps_bd_only_sports_and_civic() -> None:
+    """Rejects foreign news/sports, gambling spam, job ads, sister domains, PR fluff, & stubs; keeps BD sports, civic Victory Day, & BD celebrity crime."""
+    must_drop = [
+        # 1. Foreign world news without /world/ slug
+        ("https://observerbd.com/news/613877", "Turkey to ‘quickly receive’ F-35 fighter jets: Trump", "President Trump spoke about F-35 deliveries to Ankara."),
+        ("https://www.example.com/news/1001", "Zelenskyy expresses readiness to resign to end war", "Talks continued in Europe over the Ukraine war."),
+        ("https://www.example.com/news/1002", "UK inflation steady ahead of Bank of England decision", "Inflation held steady ahead of the rate vote."),
+        ("https://www.example.com/news/1003", "টেক্সাসে স্পেসএক্সের স্টারবেস পরীক্ষাকেন্দ্রে আগুন", "টেক্সাসের পরীক্ষাকেন্দ্রে অগ্নিকাণ্ডের ঘটনা ঘটেছে।"),
+        ("https://www.example.com/news/1004", "Death Toll Rises to 55 in Saudi-Led Coalition Airstrike on Yemen Prison", "Airstrikes hit a detention facility in Yemen."),
+        ("https://www.example.com/news/1005", "যুক্তরাষ্ট্রসহ তিন দেশের বিরুদ্ধে পারমাণবিক শক্তি বাড়ানোর ঘোষণা কিমের", "পিয়ংইয়ংয়ের রাষ্ট্রীয় গণমাধ্যমে এ ঘোষণা দেওয়া হয়।"),
+        # 2. Foreign-only sports
+        ("https://www.dhakapost.com/sports/505824", "ইংল্যান্ডের বিপক্ষে দক্ষিণ আফ্রিকার একাদশ ঘোষণা", "কেপটাউনে টেস্ট ম্যাচের একাদশ ঘোষণা করেছে দক্ষিণ আফ্রিকা।"),
+        ("https://observerbd.com/news/613869", "IPL 2027 schedule", "Fixtures for the upcoming Indian Premier League season."),
+        ("https://www.prothomalo.com/sports/football/i15nuoqsdu", "১৩ বছর আগের সেই লাল কার্ড, শাস্তি থেকে মুক্ত মরিনিও", "ইউরোপীয় ফুটবলের পুরোনো ঘটনায় রায়।"),
+        ("https://www.mzamin.com/article/70656/barca", "বাসে হামলার ধাক্কা সামলে শেষ ষোলোয় বার্সেলোনা", "চ্যাম্পিয়ন্স লিগে জয় পেয়েছে বার্সেলোনা।"),
+        ("https://www.example.com/sports/99", "সৌদি লিগে রোনালদোর রেকর্ড ভাঙলেন টনি", "সৌদি প্রো লিগে নতুন রেকর্ড হয়েছে।"),
+        # 3. Casino / gambling SEO spam
+        ("https://thebangladeshtoday.com/bangladesh/2026/12/16/40", "Dragon Money Casino Review 2027: Playing From a Phone", "Slot game bonuses and mobile casino review."),
+        # 4. Job circulars & recruitment ads
+        ("https://mathabhanga.com/news/11", "নিয়োগ বিজ্ঞপ্তি", "আগ্রহী প্রার্থীদের আবেদন করতে বলা হয়েছে।"),
+        ("https://www.example.com/news/22", "অভিজ্ঞতা ছাড়াই নিয়োগ দেবে নগদ, ১৯ বছর হলেই আবেদন", "স্নাতক পাসে আবেদন করা যাবে।"),
+        ("https://www.example.com/news/23", "১০০ জনকে নিয়োগ দেবে গোল্ডেন হারভেস্ট, লাগবে না অভিজ্ঞতা", "অনলাইনে আবেদন গ্রহণ চলছে।"),
+        ("https://www.example.com/news/24", "US-Bangla Airlines announces recruitment for Trainee Engineering Officers", "Apply online before deadline."),
+        # 5. Sister domains & /fun/
+        ("https://www.bigganchinta.com/physics/7fiogdir6v", "কাঁচ কি সবসময়ই স্বচ্ছ", "পদার্থবিজ্ঞানের দৃষ্টিতে কাঁচের গঠন।"),
+        ("https://www.kishoralo.com/stories/abc", "কিশোরদের গল্প", "কিশোর আলোর গল্প।"),
+        ("https://www.haal.fashion/style/abc", "শীতের ফ্যাশন ট্রেন্ড", "ফ্যাশন টিপস।"),
+        ("https://www.prothomalo.com/fun/d7x9rg8gpi", "রিপলি’ স বিলিভ ইট অর নট!", "মজার তথ্য।"),
+        # 6. Bollywood / showbiz
+        ("https://news.google.com/rss/articles/CBMi1", "‘কিং’ ট্রেলারে খলনায়ক অভিষেকের চমক", "বলিউডের নতুন সিনেমার ট্রেলার প্রকাশ।"),
+        # 7. Health clickbait, tech tips, Sehri-Iftar schedules
+        ("https://www.dailyamardesh.com/video/amduzlo129fwo", "সবুজ রঙের আলু খাচ্ছেন? শরীরে কী হচ্ছে জানেন কি?", "খাদ্য ও স্বাস্থ্য তথ্য।"),
+        ("https://www.dailyamardesh.com/video/amdysod3s4lg4", "ব্যান হতে পারে আপনার হোয়াটসঅ্যাপ অ্যাকাউন্ট, ফেরত আনবেন যেভাবে", "অ্যাকাউন্ট সুরক্ষার উপায়।"),
+        ("https://www.banglatribune.com/others/987812/sehri", "ঈদের সম্ভাব্য তারিখসহ সেহরি-ইফতারের পূর্ণাঙ্গ সময়সূচি প্রকাশ", "রমজানের সময়সূচি।"),
+        # 8. Junk stubs, category & utility pages
+        ("https://www.example.com/news/30", "Caption", "Short caption."),
+        ("https://pirojpurerkatha.com/privacy/", "Privacy Policy", "This privacy policy outlines how we collect and process cookies and user data across our digital platform in full detail. " * 6),
+        ("https://pirojpurerkatha.com/affiliate/", "Affiliate Disclosure", "Disclosure of affiliate links across articles and product recommendations. " * 8),
+        ("https://thefinancialexpress.com.bd/category/trade", "Trade", "Trade category listing."),
+        ("https://news.google.com/rss/articles/CBMi2", "Business - United News of Bangladesh", "Section archive."),
+        # 9. Corporate PR / fairs / staff notices
+        ("https://www.example.com/news/40", "Winter Fiesta begins in Dhaka to celebrate the winter season", "Lifestyle fair stalls opened."),
+        ("https://news.google.com/rss/articles/CBMi3", "শিশুদের সৃজনশীলতা উদ্‌যাপনে কাল শুরু হচ্ছে ‘কিডস টাইম ফেয়ার’", "শিশুমেলা শুরু হচ্ছে।"),
+        ("https://somoyerprotyasha.com/123", "দৈনিক ভোরের চেতনার নির্বাহী সম্পাদক হলেন মোন্নাফ খান বায়েজিদ", "নির্বাহী সম্পাদক পদে যোগদান করেছেন।"),
+    ]
+    for url, title, body in must_drop:
+        dec = check_article_scope(title, body, url=url)
+        assert dec.in_scope is False, f"Expected DROP for {title!r} ({url}), got {dec}"
+
+    must_keep = [
+        # BD-only sports
+        ("https://observerbd.com/news/613878", "BCB President Tamim Iqbal hopeful for Bangladeshi representation in IPL auction", "Tamim Iqbal spoke about Bangladeshi players in the auction."),
+        ("https://www.deshrupantor.com/743071/era", "Bangladesh spinner Afia Ashima Era reported for suspect bowling action", "BCB confirmed the match officials report."),
+        ("https://news.google.com/rss/articles/CBMi4", "মিরপুরে দ্বিতীয় টেস্টে বাংলাদেশ দলের জয়", "ক্রিকেট ম্যাচে বাংলাদেশ সহজ জয় পেয়েছে।"),
+        # Official / civic Victory Day observances (kept!)
+        ("https://karatoa.com.bd/article/195122", "বঙ্গভবনে বিজয় দিবসের অনুষ্ঠানে প্রধানমন্ত্রী", "মহান বিজয় দিবস উপলক্ষে বঙ্গভবনে সংবর্ধনা ও আলোচনা সভা অনুষ্ঠিত হয়েছে।"),
+        ("https://patradoot.net/news/1", "সাতক্ষীরা প্রেসক্লাবে মহান বিজয় দিবসের আলোচনা সভা অনুষ্ঠিত", "মহান বিজয় দিবস উপলক্ষে আলোচনা সভায় বক্তারা মুক্তিযুদ্ধের চেতনার কথা বলেন।"),
+        # BD celebrity crime / court (kept!)
+        ("https://www.example.com/news/55", "অভিনেত্রী জ্যোতিকে কারাগারে আটকে রাখার আবেদন মঞ্জুর আদালতের", "ঢাকার আদালত পুলিশ হেফাজত শেষে কারাগারে পাঠানোর নির্দেশ দিয়েছেন।"),
+        # Govt employment policy (kept!)
+        ("https://www.deshrupantor.com/741370/govt-recruitment", "এক লাখ প্রাথমিক স্বাস্থ্যকর্মী নিয়োগ দেবে সরকার: স্বাস্থ্য প্রতিমন্ত্রী", "স্বাস্থ্য ও পরিবার কল্যাণ মন্ত্রণালয়ের পরিকল্পনা।"),
+        # BD bilateral / expat story with foreign country
+        ("https://www.dailyamardesh.com/world/amdrivr83qh05", "আমিরাতে ১০ লাখ দিরহামের লটারি জিতলেন বাংলাদেশি প্রবাসী সামির", "সংযুক্ত আরব আমিরাতে প্রবাসী বাংলাদেশি শ্রমিক।"),
+        # Local district crime
+        ("https://mathabhanga.com/news/99", "গাংনীর আদিল হত্যা মামলার দুই আসামী গ্রেফতার", "মেহেরপুরের গাংনী থানা পুলিশ দুই আসামিকে গ্রেফতার করেছে।"),
+        # Gambling police crackdown (not spam!)
+        ("https://www.example.com/crime/77", "অনলাইন ক্যাসিনো চক্রের ৩ সদস্য গ্রেফতার, র‍্যাবের অভিযান", "ঢাকায় র‍্যাব-৩ অভিযান চালিয়ে জুয়ার অ্যাপ পরিচালনাকারীদের আটক করেছে।"),
+        # Tightened false-positive regressions (recruitment controversy, university launch, BD defense UAV)
+        ("https://www.example.com/sports/78", "ছাত্রলীগ সংশ্লিষ্টতার অভিযোগে বিসিবিরঅফিসার নিয়োগ প্রক্রিয়া থেকে বাদ", "বাংলাদেশ ক্রিকেট বোর্ডের (বিসিবি) অফিসার নিয়োগ প্রক্রিয়া থেকে একজন প্রার্থীকে বাদ দেওয়া হয়েছে।"),
+        ("https://www.example.com/national/79", "নওগাঁ বিশ্ববিদ্যালয়ের শিক্ষা কার্যক্রমের উদ্বোধন ও নবীনবরণ ১৮ জুলাই", "নওগাঁ বিশ্ববিদ্যালয়ে নতুন শিক্ষাবর্ষের শিক্ষা কার্যক্রমের উদ্বোধন অনুষ্ঠিত হতে যাচ্ছে।"),
+        ("https://www.example.com/national/80", "ইসরাইলি প্রযুক্তিতে তৈরি ইউএভি দিয়ে বাংলাদেশকে টার্গেট করছে ভারত", "বাংলাদেশ-ভারত সীমান্ত এলাকায় ড্রোন ও ইউএভি নজরদারি নিয়ে নিরাপত্তা বিশ্লেষণ।"),
+    ]
+    for url, title, body in must_keep:
+        dec = check_article_scope(title, body, url=url)
+        assert dec.in_scope is True, f"Expected KEEP for {title!r} ({url}), got {dec}"

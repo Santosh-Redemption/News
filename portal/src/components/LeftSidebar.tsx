@@ -28,7 +28,6 @@ const TOPIC_ORDER: readonly NewsCategory[] = [
   "weather_disaster",
   "civic",
   "crime",
-  "health",
   "education",
   "other",
 ];

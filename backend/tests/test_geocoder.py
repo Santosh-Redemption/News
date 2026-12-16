@@ -1064,3 +1064,42 @@ def test_gazetteer_c_vs_pure_python_full_parity(
         res_c = gazetteer.geocode(title, body, language=language, ner=NullLocationNer())
         res_py = pure_gazetteer.geocode(title, body, language=language, ner=NullLocationNer())
         assert res_c == res_py
+
+
+def test_foreign_subject_detection_prevents_local_prior_override() -> None:
+    """Foreign-subject stories flagged by scope_filter do not receive local district_prior in worker."""
+    from app.pipeline.scope_filter import is_foreign_subject_article
+
+    assert (
+        is_foreign_subject_article(
+            "Houthi rebels launch attacks on Riyadh, Jeddah port",
+            url="https://karatoa.com.bd/article/194200",
+        )
+        is True
+    )
+    assert (
+        is_foreign_subject_article(
+            "Bangladeshi workers in Malaysia seek consular help",
+            url="https://www.thedailystar.net/news/world/asia/news/bd-workers",
+        )
+        is True
+    )
+    assert (
+        is_foreign_subject_article(
+            "বগুড়ায় মহাসড়কে ট্রাক দুর্ঘটনায় নিহত ২",
+            url="https://karatoa.com.bd/article/194201",
+        )
+        is False
+    )
+
+    gaz = GeoGazetteer.from_json()
+    # Passing outlet_district_id=None on a foreign headline keeps it National instead of Bogura!
+    res = gaz.geocode(
+        "Houthi rebels launch attacks on Riyadh, Jeddah port",
+        "Coalition officials reported intercepts near Riyadh.",
+        language="en",
+        ner=NullLocationNer(),
+        outlet_district_id=None,
+    )
+    assert res.location_precision == "National"
+    assert res.district_id is None

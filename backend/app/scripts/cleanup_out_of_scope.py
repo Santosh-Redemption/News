@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import ClusterMerge, NewsArticle, NewsCluster
 from app.db.repositories import insert_outbox_event
 from app.db.session import AsyncSessionLocal, engine
+from app.pipeline.developing_events import sync_developing_events
 from app.pipeline.scope_filter import check_article_scope, check_cluster_scope
 from app.pipeline.summarizer import compute_affected_dates
 
@@ -50,6 +51,7 @@ class CleanupSummary:
     articles_to_delete: int
     reason_counts: dict[str, int]
     applied: bool
+    sample_headlines: dict[str, list[str]] | None = None
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -65,6 +67,7 @@ async def run_cleanup(
     tombstone_retention_hours: int = 72,
     emit_outbox: bool = True,
     now_utc: datetime | None = None,
+    show_samples: int = 0,
 ) -> CleanupSummary:
     """Inspect and optionally purge/tombstone out-of-scope non-mock DB rows."""
     ref_now = _as_utc(now_utc) if now_utc is not None else datetime.now(UTC)
@@ -107,6 +110,7 @@ async def run_cleanup(
             articles_by_cluster[art.cluster_id].append(art)
 
     reason_counts: Counter[str] = Counter()
+    sample_headlines: dict[str, list[str]] = defaultdict(list)
     delete_cluster_ids: set[UUID] = set()
     preserved_sports = 0
     preserved_travel = 0
@@ -118,6 +122,10 @@ async def run_cleanup(
         if not decision.in_scope:
             delete_cluster_ids.add(cluster.id)
             reason_counts[decision.reason] += 1
+            if show_samples > 0 and len(sample_headlines[decision.reason]) < show_samples:
+                hl = (cluster.headline_en or cluster.headline_bn or "").strip()
+                if hl:
+                    sample_headlines[decision.reason].append(hl)
         elif decision.reason == "sports":
             preserved_sports += 1
         elif decision.reason == "travel":
@@ -250,9 +258,19 @@ async def run_cleanup(
                         },
                     )
 
+        affected_event_ids = {
+            cluster_by_id[cid].developing_event_id
+            for cid in del_cids
+            if cluster_by_id[cid].developing_event_id is not None
+        }
+
         for start in range(0, len(del_cids), _CHUNK_SIZE):
             chunk = del_cids[start : start + _CHUNK_SIZE]
             await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(chunk)))
+
+        if affected_event_ids:
+            await session.flush()
+            await sync_developing_events(session, now_utc=ref_now, allow_llm=False)
 
         await session.commit()
 
@@ -268,6 +286,7 @@ async def run_cleanup(
         articles_to_delete=len(hard_delete_article_ids),
         reason_counts=dict(sorted(reason_counts.items(), key=lambda x: (-x[1], x[0]))),
         applied=apply,
+        sample_headlines=dict(sample_headlines) if show_samples > 0 else None,
     )
 
 
@@ -291,6 +310,9 @@ def _format_summary(summary: CleanupSummary) -> str:
         lines.append("Breakdown by rejection reason:")
         for reason, count in summary.reason_counts.items():
             lines.append(f"  - {reason:<30s}: {count}")
+            if summary.sample_headlines:
+                for sample in summary.sample_headlines.get(reason, []):
+                    lines.append(f"      * {sample[:110]}")
     return "\n".join(lines)
 
 
@@ -323,6 +345,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not emit cluster_removed events into realtime_outbox.",
     )
+    parser.add_argument(
+        "--show-samples",
+        type=int,
+        default=0,
+        help="Print up to N sample headlines per rejection reason (default: 0).",
+    )
     return parser.parse_args(argv)
 
 
@@ -334,6 +362,7 @@ async def _async_main(args: argparse.Namespace) -> None:
                 apply=bool(args.apply),
                 tombstone_retention_hours=int(args.tombstone_retention_hours),
                 emit_outbox=not bool(args.no_outbox),
+                show_samples=max(0, int(args.show_samples)),
             )
             print(_format_summary(summary))
     finally:

@@ -23,10 +23,6 @@ import { LeadDispatchCarousel } from "@/components/LeadDispatchCarousel";
 import { LocalNewsWidget } from "@/components/LocalNewsWidget";
 import { MediaCoveragePulse } from "@/components/MediaCoveragePulse";
 import { OfficialAlertsBand } from "@/components/OfficialAlertsBand";
-import {
-  OpinionAnalysisBand,
-  type OpinionAnalysisEntry,
-} from "@/components/OpinionAnalysisBand";
 import { PortalShell } from "@/components/PortalShell";
 import {
   RegionalDivisionDesk,
@@ -65,7 +61,6 @@ import {
   getMapBaseUrl,
 } from "@/lib/mapLink";
 import type { LanguageCode, NewsCategory, NewsPinDetail } from "@/types/contract";
-import type { ContentType } from "@/types/trace";
 
 export const dynamic = "force-dynamic";
 
@@ -238,10 +233,6 @@ export default async function LocaleFeedPage({
     verifiedResult,
     blindspotResult,
     travelResult,
-    analysisResult,
-    editorialResult,
-    opinionResult,
-    featureResult,
     alertsResult,
     eventsResult,
     ...divisionResults
@@ -252,10 +243,6 @@ export default async function LocaleFeedPage({
           verRes,
           blindRes,
           travRes,
-          anaRes,
-          edRes,
-          opRes,
-          featRes,
           alRes,
           evRes,
           ...divRes
@@ -268,10 +255,6 @@ export default async function LocaleFeedPage({
           }),
           fetchClusters({ local_only: true, limit: 4 }),
           fetchClusters({ travel_alerts_only: true, limit: 5 }),
-          fetchClusters({ content_type: "analysis", limit: 3 }),
-          fetchClusters({ content_type: "editorial", limit: 3 }),
-          fetchClusters({ content_type: "opinion", limit: 3 }),
-          fetchClusters({ content_type: "feature", limit: 3 }),
           fetchAlerts({ limit: 6 }),
           fetchDevelopingEvents({ limit: 10 }),
           ...DIVISIONS.map((div) =>
@@ -290,10 +273,6 @@ export default async function LocaleFeedPage({
           verRes,
           blindRes,
           travRes,
-          anaRes,
-          edRes,
-          opRes,
-          featRes,
           alRes,
           evRes,
           ...divRes,
@@ -319,10 +298,6 @@ export default async function LocaleFeedPage({
           facRes,
           outRes,
           upzRes,
-          null,
-          null,
-          null,
-          null,
           null,
           null,
           null,
@@ -672,51 +647,6 @@ export default async function LocaleFeedPage({
   // Final Latest Intelligence Stream excludes Lead, Corroborated, Blindspots,
   // Daily Briefing, AND Topic Desk stories (zero duplicates anywhere!).
   const latestFeedItems = remainingNewsPool.filter((i) => !usedIds.has(i.id));
-
-  // 6) Opinion, Analysis & Features Monograph Entries (up to 4 unique items)
-  const opinionSources: {
-    ct: Exclude<ContentType, "news">;
-    items: NewsPinDetail[];
-  }[] = [
-    {
-      ct: "analysis",
-      items: analysisResult?.ok ? analysisResult.data.items : [],
-    },
-    {
-      ct: "editorial",
-      items: editorialResult?.ok ? editorialResult.data.items : [],
-    },
-    {
-      ct: "opinion",
-      items: opinionResult?.ok ? opinionResult.data.items : [],
-    },
-    {
-      ct: "feature",
-      items: featureResult?.ok ? featureResult.data.items : [],
-    },
-  ];
-  const opinionEntries: OpinionAnalysisEntry[] = [];
-  const usedOpinionIds = new Set<string>();
-  for (const bucket of opinionSources) {
-    const first = bucket.items.find(
-      (x) => !usedIds.has(x.id) && !usedOpinionIds.has(x.id),
-    );
-    if (first) {
-      usedOpinionIds.add(first.id);
-      opinionEntries.push({ contentType: bucket.ct, item: first });
-    }
-  }
-  if (opinionEntries.length < 4) {
-    for (const bucket of opinionSources) {
-      for (const cand of bucket.items) {
-        if (opinionEntries.length >= 4) break;
-        if (!usedIds.has(cand.id) && !usedOpinionIds.has(cand.id)) {
-          usedOpinionIds.add(cand.id);
-          opinionEntries.push({ contentType: bucket.ct, item: cand });
-        }
-      }
-    }
-  }
 
   // 7) 8-Division Activity Pulse & Interactive Regional Desk
   const divisionPulseRows: DivisionPulseRow[] = [];
@@ -1106,13 +1036,6 @@ export default async function LocaleFeedPage({
             </section>
           </aside>
         </section>
-
-        {/* 5) Full-Width Opinion, Analysis & Features Monograph Strip */}
-        <OpinionAnalysisBand
-          entries={opinionEntries}
-          locale={locale}
-          referenceNowMs={referenceNowMs}
-        />
 
         {/* 6) Full-Width 3-Column Category Desk Spotlights */}
         {topicDesks.length > 0 && (
