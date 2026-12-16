@@ -50,6 +50,8 @@ class StageEvent:
     total: int = 0
     detail: str = ""
     elapsed_s: float = 0.0
+    next_news_in_s: float | None = None
+    next_alert_in_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -4205,22 +4205,53 @@ async def _run_pipeline_once_unlocked(
 
 
 def _emit_idle_countdown(scheduler: Any, fallback_minutes: int) -> None:
-    """Emit StageEvent('idle', 'started') using earliest APScheduler next_run_time."""
+    """Emit StageEvent('idle', 'started') with real APScheduler remaining seconds."""
     detail = f"Every {fallback_minutes}m"
+    news_rem_s: float | None = None
+    alert_rem_s: float | None = None
     if hasattr(scheduler, "get_jobs"):
         try:
             jobs = scheduler.get_jobs() or []
-            next_runs = [getattr(j, "next_run_time", None) for j in jobs]
-            next_runs = [dt for dt in next_runs if dt is not None]
-            if next_runs:
+            next_runs: list[datetime] = []
+            for job in jobs:
+                nrt = getattr(job, "next_run_time", None)
+                if nrt is None:
+                    continue
+                next_runs.append(nrt)
+                rem_s = max(0.0, (nrt - datetime.now(nrt.tzinfo or UTC)).total_seconds())
+                job_id = str(getattr(job, "id", "") or "")
+                if job_id == "news_pipeline_tick":
+                    news_rem_s = rem_s
+                elif job_id == "alert_pipeline_tick":
+                    alert_rem_s = rem_s
+
+            if news_rem_s is not None and alert_rem_s is not None:
+                nm, ns = divmod(int(news_rem_s), 60)
+                am, as_ = divmod(int(alert_rem_s), 60)
+                detail = f"Next news in {nm:02d}:{ns:02d} · alerts in {am:02d}:{as_:02d}"
+            elif news_rem_s is not None:
+                nm, ns = divmod(int(news_rem_s), 60)
+                detail = f"Next news in {nm:02d}:{ns:02d}"
+            elif alert_rem_s is not None:
+                am, as_ = divmod(int(alert_rem_s), 60)
+                detail = f"Next alerts in {am:02d}:{as_:02d}"
+            elif next_runs:
                 earliest = min(next_runs)
                 now_ref = datetime.now(earliest.tzinfo or UTC)
-                rem_s = max(0, int((earliest - now_ref).total_seconds()))
-                mins, secs = divmod(rem_s, 60)
+                rem_s_i = max(0, int((earliest - now_ref).total_seconds()))
+                mins, secs = divmod(rem_s_i, 60)
                 detail = f"Next tick in {mins:02d}:{secs:02d} (every {fallback_minutes}m)"
         except Exception:
             pass
-    emit(StageEvent("idle", "started", detail=detail))
+    emit(
+        StageEvent(
+            "idle",
+            "started",
+            detail=detail,
+            next_news_in_s=news_rem_s,
+            next_alert_in_s=alert_rem_s,
+        )
+    )
 
 
 async def run_daemon(

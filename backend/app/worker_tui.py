@@ -513,6 +513,8 @@ class WorkerTuiApp(App[SessionSummary]):
         self._stage_started_mono = self._started_mono
         self._current_stage = "Initializing…"
         self._next_tick_at_mono: float | None = None
+        self._next_news_at_mono: float | None = None
+        self._next_alert_at_mono: float | None = None
         self._completed = False
         self._paused = False
         self._is_idle = False
@@ -908,8 +910,24 @@ class WorkerTuiApp(App[SessionSummary]):
                 return
             self._is_idle = True
             self._current_stage = label
-            if self._interval_minutes:
-                self._next_tick_at_mono = time.monotonic() + (self._interval_minutes * 60)
+            now_mono = time.monotonic()
+            if event.next_news_in_s is not None or event.next_alert_in_s is not None:
+                self._next_news_at_mono = (
+                    now_mono + max(0.0, event.next_news_in_s)
+                    if event.next_news_in_s is not None
+                    else None
+                )
+                self._next_alert_at_mono = (
+                    now_mono + max(0.0, event.next_alert_in_s)
+                    if event.next_alert_in_s is not None
+                    else None
+                )
+                self._next_tick_at_mono = None
+            else:
+                self._next_news_at_mono = None
+                self._next_alert_at_mono = None
+                if self._interval_minutes:
+                    self._next_tick_at_mono = now_mono + (self._interval_minutes * 60)
             self._refresh_header_meta()
             self._refresh_stepper()
             pct, detail = self._stage_bar_values(event)
@@ -918,6 +936,8 @@ class WorkerTuiApp(App[SessionSummary]):
 
         self._is_idle = False
         self._next_tick_at_mono = None
+        self._next_news_at_mono = None
+        self._next_alert_at_mono = None
         now_mono = time.monotonic()
 
         if event.status == "started":
@@ -1583,8 +1603,23 @@ class WorkerTuiApp(App[SessionSummary]):
         self._refresh_header_meta()
         if self._completed:
             return
-        if self._next_tick_at_mono is not None:
-            rem = max(0.0, self._next_tick_at_mono - time.monotonic())
+        now_mono = time.monotonic()
+        if self._next_news_at_mono is not None or self._next_alert_at_mono is not None:
+            parts: list[str] = []
+            if self._next_news_at_mono is not None:
+                news_rem = max(0.0, self._next_news_at_mono - now_mono)
+                parts.append(f"Next news in {_fmt_duration(news_rem)}")
+            if self._next_alert_at_mono is not None:
+                alert_rem = max(0.0, self._next_alert_at_mono - now_mono)
+                label = (
+                    f"alerts in {_fmt_duration(alert_rem)}"
+                    if parts
+                    else f"Next alerts in {_fmt_duration(alert_rem)}"
+                )
+                parts.append(label)
+            self._update_stage_bar(detail=" · ".join(parts))
+        elif self._next_tick_at_mono is not None:
+            rem = max(0.0, self._next_tick_at_mono - now_mono)
             self._update_stage_bar(detail=f"Next tick in {_fmt_duration(rem)}")
         else:
             try:

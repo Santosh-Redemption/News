@@ -602,3 +602,65 @@ async def test_daemon_state_gates_idle_event_sync_and_hourly_prune(
     )
     assert event_sync_calls == [False, True]
     assert len(prune_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_idle_countdown_tracks_real_news_and_alert_schedules_in_tui(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alert tick finishing must not reset the 30m news countdown in WorkerTuiApp."""
+    from app.worker_telemetry import StageEvent
+    from app.worker_tui import WorkerTuiApp
+
+    emitted: list[StageEvent] = []
+    monkeypatch.setattr("app.worker.emit", lambda ev: emitted.append(ev))
+
+    now = datetime.now(UTC)
+    fake_scheduler = MagicMock()
+    fake_scheduler.get_jobs.return_value = [
+        MagicMock(id="news_pipeline_tick", next_run_time=now + timedelta(seconds=373)),
+        MagicMock(id="alert_pipeline_tick", next_run_time=now + timedelta(seconds=600)),
+    ]
+
+    worker._emit_idle_countdown(fake_scheduler, 30)
+    assert len(emitted) == 1
+    ev = emitted[0]
+    assert ev.stage == "idle"
+    assert ev.next_news_in_s is not None and 370.0 <= ev.next_news_in_s <= 374.0
+    assert ev.next_alert_in_s is not None and 597.0 <= ev.next_alert_in_s <= 601.0
+    assert "Next news in" in ev.detail and "alerts in" in ev.detail
+
+    gate = asyncio.Event()
+
+    async def _worker_coro(stop_ev: asyncio.Event, _trig_ev: asyncio.Event) -> None:
+        gate.set()
+        await stop_ev.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="daemon",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+        interval_minutes=30,
+        alert_interval_minutes=10,
+    )
+    async with app.run_test(size=(120, 36)) as pilot:
+        await gate.wait()
+        app._handle_stage_event(ev)
+        app._refresh_clock()
+        await pilot.pause()
+
+        assert app._next_tick_at_mono is None
+        assert app._next_news_at_mono is not None
+        assert app._next_alert_at_mono is not None
+        assert app._next_alert_at_mono - app._next_news_at_mono > 200.0
+        from textual.widgets import Static
+
+        stage_meta = str(app.query_one("#stage-meta", Static).render())
+        assert "Next news in 06:" in stage_meta
+        assert "alerts in" in stage_meta
+        await app.action_quit()
+
