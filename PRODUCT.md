@@ -13,7 +13,7 @@ web
 
 ## Product Purpose
 
-Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news intelligence portal that turns multi-outlet reporting from curated international, national, and district-level Bangladeshi sources (`135` curated / `91` active across international/national & `37` local districts) into single-event clusters with transparent Corroboration Index scoring, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
+Deliver a fast, impartial, bilingual (`bn` / `en`) Bangladesh news intelligence portal that turns multi-outlet reporting from curated international, national, and district-level Bangladeshi sources (`135` curated / `90` active across international/national & `37` local districts) into single-event clusters with transparent Corroboration Index scoring, claim-level verbatim provenance, and direct geographic links to the live Bangladesh map. Success means a daily reader grasps the day's verified briefing and coverage gaps within seconds, while an editor or monitor can audit any claim down to its verbatim source excerpt in one click.
 
 ## Positioning
 
@@ -27,7 +27,7 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 
 ## Capabilities and Constraints
 
-- Closed 9-category taxonomy (`transport`, `weather_disaster`, `civic`, `crime`, `economy`, `politics`, `health`, `education`, `other`) plus optional display-only `subcategory`.
+- Closed 9-category API taxonomy (`transport`, `weather_disaster`, `civic`, `crime`, `economy`, `politics`, `health`, `education`, `other`) plus optional display-only `subcategory`; the Portal UI exposes the 8 active hard-news categories (omitting `"health"`, dropped at ingestion) and omits `OpinionAnalysisBand` / `content_type` filter drawers to match strict factual news scope.
 - 4-level Bangladesh geographic precision (`Exact`, `Upazila`, `District-wide`, `National`), plus optional `locality_name_en/bn`, `resolved_landmark`, `coordinates`, `event_time_evidence`, and `is_travel_alert`.
 - Hybrid search & multi-facet filtering (`q`, `division_id`, `district_id`, `upazila_id`, `precision`, `category`, `min_corroboration`, `local_only`, `date`, `travel_alerts_only`, cursor pagination).
 - Interactive Event Traceback & Multi-Day Developing Events: clickable `[Outlet]` citations in `AttributedSummary`, linked `ClaimEvidenceDrawer` with verbatim quotes, `EventEvolutionTimeline` with corroboration-index deltas and snapshots, `WireAuditSection` separating originals from syndicated duplicates, multi-day `parent_cluster` / `followup_clusters` story threads, plus first-class `DevelopingEventSpotlightBand` and `DevelopingEventTimeline` grouping multi-day crisis & trending developments with a bilingual *"Situation So Far"* synthesis.
@@ -41,7 +41,7 @@ Unlike conventional news aggregators or opaque AI summaries, Aparajeyo pairs cro
 
 ## Evidence on Hand
 
-- 135 curated Bangladeshi outlets (`91` active across `29` national and `62` local outlets in `37` districts via `backend/seed/outlets.json`), 18 official & news-derived alert sources (`10` active via `backend/seed/alert_sources.json`, including BMD CAP/USF weather, USGS quakes, BAMIS PDF-extracted bulletins with 14-day expiry, DMP traffic, BGD e-GOV CIRT cyber, Rumor Scanner/Dismislab/FactWatch fact-checks, and `news-incident-alerts` for `unrest`/`law_enforcement`/`transport`), and HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
+- 135 curated Bangladeshi outlets (`90` active across `29` international/national and `61` local outlets in `37` districts via `backend/seed/outlets.json`), 18 official & news-derived alert sources (`10` active via `backend/seed/alert_sources.json`, including BMD CAP/USF weather, USGS quakes, BAMIS PDF-extracted bulletins with 14-day expiry, DMP traffic, BGD e-GOV CIRT cyber, Rumor Scanner Payload CMS JSON API / Dismislab / FactWatch fact-checks, and `news-incident-alerts` for `unrest`/`law_enforcement`/`transport`), and HDX COD-AB v03 Bangladesh gazetteer (`portal/src/lib/geo.ts` — 8 divisions, 64 districts, 507 upazilas, 80 metro thanas, 4,540 ADM4 unions, 4,189 landmarks).
 - Live FastAPI endpoints (`GET /api/v1/news/clusters`, `GET /api/v1/news/search`, `GET /api/v1/news/clusters/:id/trace`, `GET /api/v1/news/events`, `GET /api/v1/news/events/:id`, `GET /api/v1/alerts`, `GET /api/v1/alerts/:id`, `GET /api/v1/pins?overlay=alerts`).
 - **Absence to respect:** `NewsPinDetail` contains no `image_url` or editorial photography field. The UI must not invent or depend on fake news photos; visual structure comes from real data, typography, coverage-scope graphics, and geographic metadata.
 
