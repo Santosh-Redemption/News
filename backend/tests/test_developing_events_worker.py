@@ -367,3 +367,227 @@ async def test_prune_stale_storage_keeps_active_event_vectors_and_prunes_old_arc
                 await session.execute(
                     delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids))
                 )
+
+
+async def test_consolidate_clusters_from_two_events_migrates_and_retires(
+    seeded_db: None,
+) -> None:
+    """Merging clusters from two events migrates unlocked siblings and retires absorbed."""
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_high_id = uuid.uuid4()
+    ev_low_id = uuid.uuid4()
+    older_id = uuid.uuid4()
+    newer_id = uuid.uuid4()
+    newer_sib_id = uuid.uuid4()
+    newer_locked_id = uuid.uuid4()
+    cluster_ids = [older_id, newer_id, newer_sib_id, newer_locked_id]
+    ev_ids = [ev_high_id, ev_low_id]
+    vec = _unit_vec(77)
+    vec_diff = _unit_vec(78)
+    vec_locked = _unit_vec(79)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            outlets = (
+                await session.execute(select(Outlet).where(Outlet.is_active.is_(True)).limit(2))
+            ).scalars().all()
+            assert len(outlets) >= 2
+
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev_high = DevelopingEvent(
+                    id=ev_high_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="High Priority Crisis",
+                    title_bn="উচ্চ অগ্রাধিকার সংকট",
+                    situation_summary_en="Summary [Prothom Alo].",
+                    situation_summary_bn="সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
+                        "unique_original_count": 2,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("80.00"),
+                    spotlight_score=Decimal("1200.00"),
+                    started_at=now - timedelta(hours=3),
+                    last_development_at=now - timedelta(hours=2),
+                    entity_anchors=["bandarban"],
+                )
+                ev_low = DevelopingEvent(
+                    id=ev_low_id,
+                    status="developing",
+                    sensitivity_tier="trending",
+                    primary_category="crime",
+                    title_en="Lower Priority Event",
+                    title_bn="কম অগ্রাধিকার ঘটনা",
+                    situation_summary_en="Summary [Daily Star].",
+                    situation_summary_bn="সারাংশ [ডেইলি স্টার]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=3,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
+                        "unique_original_count": 2,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("70.00"),
+                    spotlight_score=Decimal("600.00"),
+                    started_at=now - timedelta(hours=2),
+                    last_development_at=now - timedelta(minutes=30),
+                    entity_anchors=["bandarban"],
+                )
+                session.add_all([ev_high, ev_low])
+                await session.flush()
+
+                def _cl(
+                    cid: uuid.UUID,
+                    ev_id: uuid.UUID,
+                    pub: datetime,
+                    headline: str,
+                    emb: list[float],
+                    locked: bool = False,
+                ) -> NewsCluster:
+                    return NewsCluster(
+                        id=cid,
+                        developing_event_id=ev_id,
+                        event_membership_locked=locked,
+                        district_id="BD2003",
+                        location_precision="District-wide",
+                        geom="SRID=4326;POINT(92.2194 22.1953)",
+                        category="crime",
+                        content_type="news",
+                        is_travel_alert=False,
+                        event_time=pub,
+                        event_time_confidence="high",
+                        published_time=pub,
+                        headline_en=headline,
+                        headline_bn="বান্দরবানে সেনাবাহিনীর অভিযান",
+                        summary_en="Army launched raid in Bandarban [Prothom Alo].",
+                        summary_bn="বান্দরবানে সেনাবাহিনী অভিযান চালিয়েছে [প্রথম আলো]।",
+                        corroboration_index=Decimal("75.00"),
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 1,
+                            "local_count": 0,
+                            "unique_original_count": 1,
+                            "syndicated_duplicate_count": 0,
+                        },
+                        fact_attributions=[],
+                        centroid_embedding=emb,
+                        title_centroid_embedding=emb,
+                        cluster_languages=["en"],
+                        mentioned_district_ids=["BD2003"],
+                        is_seeded_mock=False,
+                        current_revision_no=1,
+                    )
+
+                older = _cl(
+                    older_id, ev_high_id, now - timedelta(hours=2),
+                    "Army raid in Bandarban hills", vec,
+                )
+                newer = _cl(
+                    newer_id, ev_low_id, now - timedelta(hours=1),
+                    "Army raid in Bandarban hills", vec,
+                )
+                newer_sib = _cl(
+                    newer_sib_id, ev_low_id, now - timedelta(minutes=40),
+                    "Unrelated follow-up report on border checkpoint", vec_diff,
+                )
+                newer_locked = _cl(
+                    newer_locked_id, ev_low_id, now - timedelta(minutes=20),
+                    "Locked border checkpoint note", vec_locked, locked=True,
+                )
+                session.add_all([older, newer, newer_sib, newer_locked])
+                await session.flush()
+
+                for cid, outlet, idx in [
+                    (older_id, outlets[0], 1),
+                    (newer_id, outlets[1], 2),
+                ]:
+                    session.add(
+                        NewsArticle(
+                            id=uuid.uuid4(),
+                            outlet_id=outlet.id,
+                            url=f"https://example.org/ev-merge-{cid}-{idx}",
+                            title="Army raid in Bandarban hills",
+                            title_norm="army raid in bandarban hills",
+                            title_clean_norm="army raid in bandarban hills",
+                            body="Army launched raid in Bandarban hills.",
+                            body_norm="army launched raid in bandarban hills",
+                            language="en",
+                            published_time=now - timedelta(hours=3 - idx),
+                            minhash_sig=b"\x01" * 16,
+                            dense_embedding=vec,
+                            title_embedding=vec,
+                            cluster_id=cid,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        )
+                    )
+
+            async with session.begin():
+                merged = await consolidate_recent_clusters(
+                    session,
+                    verifier=RuleBasedPairVerifier(),
+                    reference_time=now,
+                    lookback_hours=6,
+                )
+                assert merged == 1
+
+            async with session.begin():
+                survivor = await session.get(NewsCluster, older_id)
+                sib = await session.get(NewsCluster, newer_sib_id)
+                locked = await session.get(NewsCluster, newer_locked_id)
+                absorbed_ev = await session.get(DevelopingEvent, ev_low_id)
+                retired_outbox = (
+                    await session.execute(
+                        select(RealtimeOutbox).where(
+                            RealtimeOutbox.event_type == "developing_event_retired",
+                            RealtimeOutbox.payload["id"].astext == str(ev_low_id),
+                        )
+                    )
+                ).scalars().all()
+
+                assert survivor is not None and survivor.developing_event_id == ev_high_id
+                assert sib is not None and sib.developing_event_id == ev_high_id
+                assert locked is not None and locked.developing_event_id == ev_low_id
+                assert absorbed_ev is not None
+                assert absorbed_ev.status == "archived"
+                assert absorbed_ev.cluster_count == 0
+                assert absorbed_ev.spotlight_score == Decimal("0.00")
+                assert len(retired_outbox) == 1
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(NewsArticle).where(NewsArticle.cluster_id.in_(cluster_ids))
+                )
+                await session.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(cluster_ids))
+                )
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids))
+                )
+                await session.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(x) for x in [*cluster_ids, *ev_ids]]
+                        )
+                    )
+                )

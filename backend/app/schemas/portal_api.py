@@ -125,6 +125,14 @@ class ClusterTraceResponse(BaseModel):
     all_articles: list[TraceArticleItem]
     parent_cluster: RelatedClusterSummary | None = None
     followup_clusters: list[RelatedClusterSummary]
+    thread_clusters: list[RelatedClusterSummary] = Field(
+        default_factory=list,
+        description=(
+            "Chronologically ordered connected story thread (including cluster.id "
+            "when connected via parent_cluster_id lineage or developing_event_id "
+            "siblings; empty [] for standalone clusters)."
+        ),
+    )
     developing_event: RelatedDevelopingEventSummary | None = None
 
 

@@ -1194,3 +1194,329 @@ async def test_aggregate_sources_keeps_24_and_outbox_caps_12() -> None:
     )
     assert len(outbox_summary["sources"]) == 12
     assert any(s["outlet_id"] == "outlet-14-1" for s in outbox_summary["sources"])
+
+
+async def test_step_a1_multihop_and_stops_at_locked_detached_parent(
+    seeded_db: None,
+) -> None:
+    """Step A1 attaches multi-hop descendants but stops at locked detached parent."""
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_id = uuid.uuid4()
+    c_root_id = uuid.uuid4()
+    c_u1_id = uuid.uuid4()
+    c_u2_id = uuid.uuid4()
+    c_locked_id = uuid.uuid4()
+    c_behind_lock_id = uuid.uuid4()
+    cids = [c_root_id, c_u1_id, c_u2_id, c_locked_id, c_behind_lock_id]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev = DevelopingEvent(
+                    id=ev_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Root crisis event",
+                    title_bn="মূল সংকট ঘটনা",
+                    situation_summary_en="Summary [Prothom Alo].",
+                    situation_summary_bn="সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    affected_district_ids=["BD2003"],
+                    started_at=now - timedelta(hours=6),
+                    last_development_at=now - timedelta(hours=5),
+                    entity_anchors=["bandarban"],
+                )
+                session.add(ev)
+                await session.flush()
+
+                c_root = _make_memory_cluster(
+                    cluster_id=c_root_id,
+                    event_time=now - timedelta(hours=5),
+                    headline_en="Root incident",
+                )
+                c_root.developing_event_id = ev_id
+                c_u1 = _make_memory_cluster(
+                    cluster_id=c_u1_id,
+                    parent_cluster_id=c_root_id,
+                    event_time=now - timedelta(hours=4),
+                    headline_en="Unlocked child 1",
+                )
+                c_u2 = _make_memory_cluster(
+                    cluster_id=c_u2_id,
+                    parent_cluster_id=c_u1_id,
+                    event_time=now - timedelta(hours=3),
+                    headline_en="Unlocked grandchild 2",
+                )
+                c_locked = _make_memory_cluster(
+                    cluster_id=c_locked_id,
+                    parent_cluster_id=c_root_id,
+                    event_time=now - timedelta(hours=2),
+                    headline_en="Locked detached child",
+                )
+                c_locked.event_membership_locked = True
+                c_locked.developing_event_id = None
+                c_behind_lock = _make_memory_cluster(
+                    cluster_id=c_behind_lock_id,
+                    parent_cluster_id=c_locked_id,
+                    event_time=now - timedelta(hours=1),
+                    headline_en="Child behind locked detached parent",
+                )
+                for cl in (c_root, c_u1, c_u2, c_locked, c_behind_lock):
+                    cl.geom = "SRID=4326;POINT(92.2194 22.1953)"
+                session.add_all([c_root, c_u1, c_u2, c_locked, c_behind_lock])
+
+            async with session.begin():
+                await sync_developing_events(session, now_utc=now, allow_llm=False)
+
+            async with session.begin():
+                rows = {
+                    c.id: c
+                    for c in (
+                        await session.execute(
+                            select(NewsCluster).where(NewsCluster.id.in_(cids))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                }
+                assert rows[c_u1_id].developing_event_id == ev_id
+                assert rows[c_u2_id].developing_event_id == ev_id
+                assert rows[c_locked_id].developing_event_id is None
+                assert rows[c_behind_lock_id].developing_event_id is None
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(cids)))
+                await session.execute(delete(DevelopingEvent).where(DevelopingEvent.id == ev_id))
+                await session.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext == str(ev_id)
+                    )
+                )
+
+
+def test_step_b_groups_siblings_sharing_external_parent_cluster_id() -> None:
+    """_connected_unattached_components unions siblings sharing an external (>14d) parent."""
+    from app.pipeline.developing_events import _connected_unattached_components
+
+    now = datetime.now(UTC)
+    external_parent_a = uuid.uuid4()
+    external_parent_b = uuid.uuid4()
+
+    c1 = _make_memory_cluster(
+        parent_cluster_id=external_parent_a,
+        event_time=now - timedelta(days=2),
+        headline_en="Sibling 1 of external parent A",
+    )
+    c2 = _make_memory_cluster(
+        parent_cluster_id=external_parent_a,
+        event_time=now - timedelta(days=1),
+        headline_en="Sibling 2 of external parent A",
+    )
+    c3 = _make_memory_cluster(
+        parent_cluster_id=c2.id,
+        event_time=now,
+        headline_en="Child of sibling 2",
+    )
+    c_other = _make_memory_cluster(
+        parent_cluster_id=external_parent_b,
+        event_time=now - timedelta(hours=3),
+        headline_en="Sibling of external parent B",
+    )
+
+    comps = _connected_unattached_components([c1, c2, c3, c_other])
+    assert len(comps) == 2
+    assert [c.id for c in comps[0]] == [c1.id, c2.id, c3.id]
+    assert [c.id for c in comps[1]] == [c_other.id]
+
+
+async def test_bangla_entity_anchors_preserved_alongside_over_64_ascii_tokens() -> None:
+    """Balanced anchor cap keeps Bangla anchors even with >64 ASCII tokens and long summary_en."""
+    from app.pipeline.developing_events import (
+        _cap_bilingual_entity_anchors,
+        _cluster_matches_active_event,
+    )
+
+    now = datetime.now(UTC)
+    long_en_summary = ("Details " + ("x" * 260))
+    clusters = [
+        _make_memory_cluster(
+            district_id="BD2015",
+            event_time=now - timedelta(hours=5 - idx),
+            headline_en=" ".join(f"TokenAlpha{idx}{k:02d}" for k in range(18)),
+            headline_bn="চট্টগ্রাম বন্দরে শ্রমিকদের ধর্মঘট ঘোষণা" if idx == 0 else "বন্দরের আপডেট",
+            summary_en=long_en_summary,
+            summary_bn=(
+                "আনোয়ারা ও কর্ণফুলী টার্মিনালে পণ্য খালাস বন্ধ রয়েছে।"
+                if idx == 0
+                else "পরিস্থিতি পর্যবেক্ষণ করা হচ্ছে।"
+            ),
+        )
+        for idx in range(5)
+    ]
+    for cl in clusters:
+        cl.centroid_embedding = _unit_vec(12)
+
+    ev = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="routine",
+        primary_category="economy",
+        title_en="",
+        title_bn="",
+        situation_summary_en="",
+        situation_summary_bn="",
+        fact_attributions=[],
+        affected_district_ids=[],
+        started_at=now - timedelta(hours=5),
+        last_development_at=now - timedelta(hours=1),
+        entity_anchors=[],
+    )
+
+    mock_session = AsyncMock()
+    await recompute_event_aggregates(
+        mock_session,
+        ev,
+        now_utc=now,
+        allow_llm=False,
+        preloaded_clusters=clusters,
+        preloaded_source_stats=(
+            {
+                "international_count": 0,
+                "national_count": 5,
+                "local_count": 0,
+                "unique_original_count": 5,
+                "syndicated_duplicate_count": 0,
+            },
+            {cl.id: ["Prothom Alo"] for cl in clusters},
+            [],
+        ),
+    )
+
+    assert len(ev.entity_anchors) == 64
+    bn_anchors = [t for t in ev.entity_anchors if not t.isascii()]
+    assert len(bn_anchors) > 0
+    assert any(t in bn_anchors for t in ("চট্টগ্রাম", "কর্ণফুলী", "আনোয়ারা"))
+
+    balanced = _cap_bilingual_entity_anchors(
+        {f"ascii{i:02d}" for i in range(70)} | {f"বাংলা{i:02d}" for i in range(40)}
+    )
+    assert len(balanced) == 64
+    assert sum(1 for t in balanced if t.isascii()) == 32
+    assert sum(1 for t in balanced if not t.isascii()) == 32
+
+    c_bn_followup = _make_memory_cluster(
+        district_id="BD2015",
+        event_time=now,
+        headline_en="Port update",
+        headline_bn="কর্ণফুলী টার্মিনালে পরিস্থিতি",
+        summary_en="Short update.",
+        summary_bn="কর্ণফুলী ও চট্টগ্রাম বন্দরে অচলাবস্থা অব্যাহত।",
+    )
+    c_bn_followup.centroid_embedding = _unit_vec(12)
+    assert _cluster_matches_active_event(c_bn_followup, ev) is not None
+
+
+async def test_sports_blocked_from_trending_and_trending_upgrades_to_crisis() -> None:
+    """Sports cluster is excluded from trending attachment; crisis cluster upgrades trending."""
+    from app.pipeline.developing_events import (
+        _cluster_matches_active_event,
+        _match_unattached_clusters_to_events_sync,
+    )
+
+    now = datetime.now(UTC)
+    ev = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="trending",
+        primary_category="economy",
+        title_en="Dhaka transit update",
+        title_bn="ঢাকা পরিবহন আপডেট",
+        situation_summary_en="Metro update [Prothom Alo].",
+        situation_summary_bn="মেট্রো আপডেট [প্রথম আলো]।",
+        fact_attributions=[],
+        affected_district_ids=["BD3026"],
+        started_at=now - timedelta(days=1),
+        last_development_at=now - timedelta(hours=2),
+        centroid_embedding=_unit_vec(30),
+        entity_anchors=["dhaka", "metro", "transit"],
+    )
+
+    sports_cluster = _make_memory_cluster(
+        district_id="BD3026",
+        category="sports",
+        subcategory="sports",
+        event_time=now,
+        headline_en="Dhaka metro sports tournament",
+        summary_en="Dhaka metro transit trophy cricket match.",
+    )
+    sports_cluster.centroid_embedding = _unit_vec(30)
+
+    assert _cluster_matches_active_event(sports_cluster, ev) is None
+    vec_matches = _match_unattached_clusters_to_events_sync(
+        [
+            (
+                0,
+                sports_cluster.centroid_embedding,
+                {"BD3026"},
+                True,
+                sports_cluster.headline_en,
+                sports_cluster.headline_bn,
+                sports_cluster.summary_en,
+                sports_cluster.summary_bn,
+                sports_cluster.subcategory or "",
+            )
+        ],
+        [
+            (
+                0,
+                ev.centroid_embedding,
+                set(ev.affected_district_ids),
+                set(ev.entity_anchors),
+                ev.sensitivity_tier,
+            )
+        ],
+    )
+    assert vec_matches == []
+
+    # Attaching a crisis-qualifying cluster upgrades trending -> crisis on recompute
+    c1 = _make_memory_cluster(
+        district_id="BD3026",
+        category="economy",
+        event_time=now - timedelta(days=1),
+        headline_en="Dhaka transit strike begins",
+        summary_en="Dhaka transit suspended.",
+    )
+    c2 = _make_memory_cluster(
+        district_id="BD3026",
+        category="crime",
+        event_time=now,
+        headline_en="Clashes erupt during Dhaka transit blockade, 2 killed",
+        headline_bn="ঢাকা অবরোধে সংঘর্ষে ২ জন নিহত",
+        summary_en="Violent clashes broke out in Dhaka leaving two dead.",
+        summary_bn="ঢাকায় সংঘর্ষে ২ জন নিহত হয়েছেন।",
+        corroboration_index=85.0,
+    )
+    mock_session = AsyncMock()
+    changed = await recompute_event_aggregates(
+        mock_session,
+        ev,
+        now_utc=now,
+        allow_llm=False,
+        preloaded_clusters=[c1, c2],
+        preloaded_source_stats=(
+            {
+                "international_count": 0,
+                "national_count": 6,
+                "local_count": 0,
+                "unique_original_count": 6,
+                "syndicated_duplicate_count": 0,
+            },
+            {c1.id: ["Prothom Alo"], c2.id: ["Daily Star"]},
+            [],
+        ),
+    )
+    assert changed is True
+    assert ev.sensitivity_tier == "crisis"

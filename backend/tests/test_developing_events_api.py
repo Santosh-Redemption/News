@@ -768,3 +768,138 @@ async def test_events_claim_preserves_14th_outlet_and_tier_filter_and_started_bs
         cache = getattr(app.state, "developing_events_cache", None)
         if cache is not None:
             cache.clear()
+
+
+async def test_cluster_trace_returns_multihop_thread_and_event_siblings(
+    client: httpx.AsyncClient,
+    seeded_db: None,
+) -> None:
+    """Trace endpoint returns multi-hop thread + event siblings, and [] for standalone."""
+    _ = seeded_db
+    now = datetime.now(UTC).replace(microsecond=0)
+    ev_id = uuid.uuid4()
+    c_a_id = uuid.uuid4()
+    c_b_id = uuid.uuid4()
+    c_c_id = uuid.uuid4()
+    c_sib_id = uuid.uuid4()
+    c_standalone_id = uuid.uuid4()
+    cids = [c_a_id, c_b_id, c_c_id, c_sib_id, c_standalone_id]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    DevelopingEvent(
+                        id=ev_id,
+                        status="developing",
+                        sensitivity_tier="crisis",
+                        primary_category="crime",
+                        title_en="Thread Trace Event",
+                        title_bn="থ্রেড ট্রেস ঘটনা",
+                        situation_summary_en="Summary [Prothom Alo].",
+                        situation_summary_bn="সারাংশ [প্রথম আলো]।",
+                        fact_attributions=[],
+                        affected_district_ids=[],
+                        cluster_count=4,
+                        distinct_bst_days=2,
+                        unique_original_sources_count=4,
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 4,
+                            "local_count": 0,
+                            "unique_original_count": 4,
+                            "syndicated_duplicate_count": 0,
+                        },
+                        max_corroboration_index=Decimal("75.00"),
+                        spotlight_score=Decimal("1050.00"),
+                        started_at=now - timedelta(hours=6),
+                        last_development_at=now,
+                        entity_anchors=[],
+                    )
+                )
+                await session.flush()
+
+                def _mk(
+                    cid: uuid.UUID,
+                    event_time: datetime,
+                    headline: str,
+                    *,
+                    parent_id: uuid.UUID | None = None,
+                    developing_event_id: uuid.UUID | None = None,
+                ) -> NewsCluster:
+                    return NewsCluster(
+                        id=cid,
+                        parent_cluster_id=parent_id,
+                        developing_event_id=developing_event_id,
+                        location_precision="National",
+                        category="crime",
+                        content_type="news",
+                        is_travel_alert=False,
+                        event_time=event_time,
+                        event_time_confidence="high",
+                        published_time=event_time,
+                        headline_en=headline,
+                        headline_bn=headline,
+                        summary_en=headline,
+                        summary_bn=headline,
+                        corroboration_index=Decimal("70.00"),
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 1,
+                            "local_count": 0,
+                            "unique_original_count": 1,
+                            "syndicated_duplicate_count": 0,
+                        },
+                        fact_attributions=[],
+                    )
+
+                session.add_all(
+                    [
+                        _mk(c_a_id, now - timedelta(hours=6), "Step A", developing_event_id=ev_id),
+                        _mk(
+                            c_b_id,
+                            now - timedelta(hours=4),
+                            "Step B",
+                            parent_id=c_a_id,
+                            developing_event_id=ev_id,
+                        ),
+                        _mk(
+                            c_c_id,
+                            now - timedelta(hours=2),
+                            "Step C",
+                            parent_id=c_b_id,
+                            developing_event_id=ev_id,
+                        ),
+                        _mk(c_sib_id, now, "Step A2 Sibling", developing_event_id=ev_id),
+                        _mk(c_standalone_id, now - timedelta(hours=1), "Standalone"),
+                    ]
+                )
+
+        trace_cache = getattr(app.state, "cluster_trace_cache", None)
+        if trace_cache is not None:
+            trace_cache.clear()
+
+        expected_thread = [str(c_a_id), str(c_b_id), str(c_c_id), str(c_sib_id)]
+
+        resp_c = await client.get(f"/api/v1/news/clusters/{c_c_id}/trace")
+        assert resp_c.status_code == 200
+        parsed_c = ClusterTraceResponse.model_validate(resp_c.json())
+        assert [item.id for item in parsed_c.thread_clusters] == expected_thread
+
+        resp_a = await client.get(f"/api/v1/news/clusters/{c_a_id}/trace")
+        assert resp_a.status_code == 200
+        parsed_a = ClusterTraceResponse.model_validate(resp_a.json())
+        assert [item.id for item in parsed_a.thread_clusters] == expected_thread
+
+        resp_s = await client.get(f"/api/v1/news/clusters/{c_standalone_id}/trace")
+        assert resp_s.status_code == 200
+        parsed_s = ClusterTraceResponse.model_validate(resp_s.json())
+        assert parsed_s.thread_clusters == []
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(cids)))
+                await session.execute(delete(DevelopingEvent).where(DevelopingEvent.id == ev_id))
+        trace_cache = getattr(app.state, "cluster_trace_cache", None)
+        if trace_cache is not None:
+            trace_cache.clear()

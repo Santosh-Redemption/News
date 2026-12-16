@@ -539,6 +539,92 @@ def _format_evidence_time(raw: str) -> str:
         return raw
 
 
+_THREAD_MAX_ANCESTOR_HOPS = 10
+_THREAD_MAX_CLUSTERS = 25
+
+
+async def _load_thread_clusters(
+    session: AsyncSession,
+    cluster: NewsCluster,
+) -> list[RelatedClusterSummary]:
+    """Return chronologically ordered connected story thread, or [] if standalone."""
+    discovered_ids: set[UUID] = {cluster.id}
+    curr_parent: UUID | None = cluster.parent_cluster_id
+    seen_ancestors: set[UUID] = {cluster.id}
+
+    for _ in range(_THREAD_MAX_ANCESTOR_HOPS):
+        if curr_parent is None or curr_parent in seen_ancestors:
+            break
+        seen_ancestors.add(curr_parent)
+        parent_row = (
+            await session.execute(
+                select(NewsCluster.id, NewsCluster.parent_cluster_id).where(
+                    NewsCluster.id == curr_parent
+                )
+            )
+        ).first()
+        if parent_row is None:
+            break
+        discovered_ids.add(parent_row[0])
+        curr_parent = parent_row[1]
+
+    frontier: set[UUID] = set(discovered_ids)
+    while frontier and len(discovered_ids) < _THREAD_MAX_CLUSTERS:
+        remaining = _THREAD_MAX_CLUSTERS - len(discovered_ids)
+        child_ids = list(
+            (
+                await session.execute(
+                    select(NewsCluster.id)
+                    .where(
+                        NewsCluster.parent_cluster_id.in_(frontier),
+                        ~NewsCluster.id.in_(discovered_ids),
+                    )
+                    .order_by(NewsCluster.event_time.asc(), NewsCluster.id.asc())
+                    .limit(remaining)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not child_ids:
+            break
+        discovered_ids.update(child_ids)
+        frontier = set(child_ids)
+
+    if cluster.developing_event_id is not None and len(discovered_ids) < _THREAD_MAX_CLUSTERS:
+        remaining = _THREAD_MAX_CLUSTERS - len(discovered_ids)
+        sibling_ids = list(
+            (
+                await session.execute(
+                    select(NewsCluster.id)
+                    .where(
+                        NewsCluster.developing_event_id == cluster.developing_event_id,
+                        ~NewsCluster.id.in_(discovered_ids),
+                    )
+                    .order_by(NewsCluster.event_time.asc(), NewsCluster.id.asc())
+                    .limit(remaining)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        discovered_ids.update(sibling_ids)
+
+    if len(discovered_ids) <= 1:
+        return []
+
+    thread_res = await session.execute(
+        select(NewsCluster, District.name_en, District.name_bn)
+        .outerjoin(District, NewsCluster.district_id == District.id)
+        .where(NewsCluster.id.in_(discovered_ids))
+        .order_by(NewsCluster.event_time.asc(), NewsCluster.id.asc())
+    )
+    return [
+        _to_related_summary(t_cl, t_dist_en, t_dist_bn)
+        for t_cl, t_dist_en, t_dist_bn in thread_res.all()
+    ]
+
+
 @router.get("/{cluster_id}/trace")
 async def get_cluster_trace(
     cluster_id: str,
@@ -702,6 +788,8 @@ async def get_cluster_trace(
                 distinct_bst_days=int(dev_ev.distinct_bst_days),
             )
 
+    thread_clusters = await _load_thread_clusters(session, cluster)
+
     trace_payload = ClusterTraceResponse(
         cluster=cluster_detail,
         fact_attributions_detailed=fact_attributions_detailed,
@@ -709,6 +797,7 @@ async def get_cluster_trace(
         all_articles=all_articles,
         parent_cluster=parent_cluster,
         followup_clusters=followup_clusters,
+        thread_clusters=thread_clusters,
         developing_event=developing_event,
     )
     body_bytes = trace_payload.model_dump_json().encode("utf-8")

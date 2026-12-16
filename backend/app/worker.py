@@ -77,7 +77,7 @@ from app.pipeline.dedup_cluster import (
     update_centroid,
     vector_index_cache_path,
 )
-from app.pipeline.developing_events import sync_developing_events
+from app.pipeline.developing_events import _emit_event_outbox, sync_developing_events
 from app.pipeline.event_time import (
     EventTimeResult,
     extract_event_time_detailed,
@@ -691,10 +691,30 @@ async def _mark_article_filtered(
         if remaining_cnt == 0:
             old_cluster = await session.get(NewsCluster, old_cluster_id)
             if old_cluster is not None and not old_cluster.is_seeded_mock:
+                if old_cluster.parent_cluster_id is not None:
+                    parent_pub_time = (
+                        await session.execute(
+                            select(NewsCluster.published_time).where(
+                                NewsCluster.id == old_cluster.parent_cluster_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if parent_pub_time is not None:
+                        await session.execute(
+                            update(NewsCluster)
+                            .where(
+                                NewsCluster.parent_cluster_id == old_cluster_id,
+                                NewsCluster.id != old_cluster.parent_cluster_id,
+                                NewsCluster.published_time >= parent_pub_time,
+                            )
+                            .values(parent_cluster_id=old_cluster.parent_cluster_id)
+                            .execution_options(synchronize_session="fetch")
+                        )
                 await session.execute(
                     update(NewsCluster)
                     .where(NewsCluster.parent_cluster_id == old_cluster_id)
                     .values(parent_cluster_id=None)
+                    .execution_options(synchronize_session="fetch")
                 )
                 await session.execute(
                     delete(ClusterMerge).where(
@@ -2203,6 +2223,72 @@ async def _run_coalesced_llm_summaries(
     return summarized
 
 
+async def _reconcile_merged_cluster_events(
+    session: AsyncSession,
+    older: NewsCluster,
+    newer: NewsCluster,
+) -> None:
+    """Reconcile developing_event_id when older absorbs newer during consolidation."""
+    older_ev_id = older.developing_event_id
+    newer_ev_id = newer.developing_event_id
+    if older_ev_id is None:
+        if newer_ev_id is not None and not getattr(older, "event_membership_locked", False):
+            older.developing_event_id = newer_ev_id
+        return
+    if newer_ev_id is None or older_ev_id == newer_ev_id:
+        return
+
+    older_ev = await session.get(DevelopingEvent, older_ev_id)
+    newer_ev = await session.get(DevelopingEvent, newer_ev_id)
+    if older_ev is None or newer_ev is None:
+        return
+
+    older_priority = (bool(older_ev.is_pinned_spotlight), float(older_ev.spotlight_score), True)
+    newer_priority = (bool(newer_ev.is_pinned_spotlight), float(newer_ev.spotlight_score), False)
+    if older_priority >= newer_priority:
+        surviving_ev, absorbed_ev = older_ev, newer_ev
+    else:
+        surviving_ev, absorbed_ev = newer_ev, older_ev
+
+    absorbed_clusters = list(
+        (
+            await session.execute(
+                select(NewsCluster).where(NewsCluster.developing_event_id == absorbed_ev.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await session.execute(
+        update(NewsCluster)
+        .where(
+            NewsCluster.developing_event_id == absorbed_ev.id,
+            NewsCluster.event_membership_locked.is_(False),
+            NewsCluster.id != newer.id,
+        )
+        .values(developing_event_id=surviving_ev.id)
+        .execution_options(synchronize_session="fetch")
+    )
+    if (
+        older.developing_event_id == absorbed_ev.id
+        and not getattr(older, "event_membership_locked", False)
+    ):
+        older.developing_event_id = surviving_ev.id
+
+    if surviving_ev.root_cluster_id == newer.id:
+        surviving_ev.root_cluster_id = older.id
+    if surviving_ev.latest_cluster_id == newer.id:
+        surviving_ev.latest_cluster_id = older.id
+
+    was_active = absorbed_ev.status in ("developing", "monitoring")
+    absorbed_ev.status = "archived"
+    absorbed_ev.cluster_count = 0
+    absorbed_ev.spotlight_score = Decimal("0.00")
+    absorbed_ev.updated_at = datetime.now(UTC)
+    if was_active:
+        await _emit_event_outbox(session, absorbed_ev, absorbed_clusters, [], retired=True)
+
+
 async def consolidate_recent_clusters(
     session: AsyncSession,
     *,
@@ -2427,15 +2513,6 @@ async def consolidate_recent_clusters(
                 )
                 else None
             )
-            inherited_event_id = (
-                newer.developing_event_id
-                if (
-                    older.developing_event_id is None
-                    and newer.developing_event_id is not None
-                    and not getattr(older, "event_membership_locked", False)
-                )
-                else None
-            )
 
             moved_articles = await list_cluster_articles(
                 session, absorbed_id, include_wire_duplicates=True
@@ -2474,8 +2551,7 @@ async def consolidate_recent_clusters(
                 older.parent_cluster_id = None
             elif inherited_parent_id is not None:
                 older.parent_cluster_id = inherited_parent_id
-            if inherited_event_id is not None:
-                older.developing_event_id = inherited_event_id
+            await _reconcile_merged_cluster_events(session, older, newer)
 
             # 3. Record redirect absorbed -> survivor before deleting absorbed.
             await record_cluster_merge(session, absorbed_id, older.id)

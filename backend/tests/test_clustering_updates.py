@@ -1396,3 +1396,164 @@ async def test_eight_outlet_cluster_wire_duplicate_join_no_revision_loop(
             cluster_ids=created_cluster_ids,
         )
         await engine.dispose()
+
+
+async def test_reaction_mismatch_across_unrelated_districts_blocks_followup(
+    seeded_db: None,
+) -> None:
+    """Cross-district protest does not hijack parent_cluster_id unless Dhaka/National linked."""
+    _ = seeded_db
+    now = datetime.now(UTC)
+    created_cluster_ids: list[UUID] = []
+    inc_vec = _unit_vec(140)
+    protest_vec = _unit_vec(140, secondary_idx=141, cos_with_primary=0.90)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            incident = _make_cluster(
+                published_time=now - timedelta(hours=4),
+                headline_en="Factory fire kills 5 workers in Chattogram",
+                headline_bn="চট্টগ্রামে কারখানায় অগ্নিকাণ্ডে ৫ শ্রমিক নিহত",
+                summary_en="Five workers died after a fire broke out in a Chattogram factory.",
+                summary_bn="চট্টগ্রামে কারখানায় আগুনে ৫ শ্রমিক নিহত হয়েছেন।",
+                district_id="BD2015",
+                centroid_embedding=inc_vec,
+                title_centroid_embedding=inc_vec,
+                cluster_languages=["en", "bn"],
+                category="civic",
+            )
+            session.add(incident)
+            await session.commit()
+            created_cluster_ids.append(incident.id)
+
+            # Unrelated district (Rajshahi BD5081) protest -> geo_ok=False and not Dhaka/National
+            res_rajshahi = await find_matching_cluster_detailed(
+                session,
+                protest_vec,
+                now,
+                "BD5081",
+                None,
+                ["BD5081"],
+                title_embedding=protest_vec,
+                article_title="Students hold protest rally in Rajshahi",
+                article_body="Demonstrators blocked roads in Rajshahi demanding justice.",
+                article_language="en",
+                verifier=RuleBasedPairVerifier(),
+            )
+            assert res_rajshahi.cluster is None
+            assert res_rajshahi.decision == "different"
+            assert res_rajshahi.verified_parent_id is None
+
+            # Dhaka (BD3026) protest sharing entity/number anchor -> allowed as follow-up
+            res_dhaka = await find_matching_cluster_detailed(
+                session,
+                protest_vec,
+                now,
+                "BD3026",
+                None,
+                ["BD3026"],
+                title_embedding=protest_vec,
+                article_title="Students stage protest in Dhaka over Chattogram factory fire",
+                article_body="Protesters in Dhaka demanded compensation for Chattogram victims.",
+                article_language="en",
+                verifier=RuleBasedPairVerifier(),
+            )
+            assert res_dhaka.cluster is None
+            assert res_dhaka.decision == "followup"
+            assert res_dhaka.verified_parent_id == incident.id
+    finally:
+        await _cleanup_db(cluster_ids=created_cluster_ids)
+        await engine.dispose()
+
+
+async def test_mark_article_filtered_reparents_causal_child_on_middle_delete(
+    seeded_db: None,
+) -> None:
+    """Deleting emptied middle cluster B in A -> B -> C reparents causal child C -> A."""
+    from app.pipeline.classifier import ClassificationResult
+    from app.worker import _mark_article_filtered
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    created_article_ids: list[UUID] = []
+    created_cluster_ids: list[UUID] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            outlet = (
+                await session.execute(
+                    select(Outlet).where(Outlet.is_active.is_(True)).limit(1)
+                )
+            ).scalar_one()
+
+            cl_a = _make_cluster(
+                published_time=now - timedelta(days=2),
+                headline_en="Root incident A",
+                headline_bn="মূল ঘটনা এ",
+                district_id="BD3026",
+            )
+            cl_b = _make_cluster(
+                published_time=now - timedelta(days=1),
+                headline_en="Middle cluster B",
+                headline_bn="মধ্যবর্তী ক্লাস্টার বি",
+                district_id="BD3026",
+            )
+            cl_b.parent_cluster_id = cl_a.id
+            cl_c = _make_cluster(
+                published_time=now,
+                headline_en="Causal child C",
+                headline_bn="পরবর্তী ক্লাস্টার সি",
+                district_id="BD3026",
+            )
+            cl_c.parent_cluster_id = cl_b.id
+            cl_non_causal = _make_cluster(
+                published_time=now - timedelta(days=3),
+                headline_en="Non-causal older child D",
+                headline_bn="অকারণ ক্লাস্টার ডি",
+                district_id="BD3026",
+            )
+            cl_non_causal.parent_cluster_id = cl_b.id
+
+            session.add_all([cl_a, cl_b, cl_c, cl_non_causal])
+            await session.flush()
+            created_cluster_ids.extend([cl_a.id, cl_b.id, cl_c.id, cl_non_causal.id])
+
+            art_b = _make_article(
+                outlet_id=outlet.id,
+                url=f"https://example.org/filter-mid-{uuid4()}",
+                title="Middle filtered article",
+                body="Some sports article text.",
+                language="en",
+                published_time=now - timedelta(days=1),
+                cluster_id=cl_b.id,
+            )
+            session.add(art_b)
+            await session.flush()
+            created_article_ids.append(art_b.id)
+
+            await _mark_article_filtered(
+                session,
+                art_b,
+                ClassificationResult(
+                    content_type="opinion",
+                    category="politics",
+                    subcategory="politics",
+                    is_travel_alert=False,
+                    confidence=0.95,
+                    source="rule",
+                ),
+            )
+            await session.commit()
+
+            b_after = await session.get(NewsCluster, cl_b.id)
+            c_after = await session.get(NewsCluster, cl_c.id)
+            d_after = await session.get(NewsCluster, cl_non_causal.id)
+            assert b_after is None
+            assert c_after is not None and c_after.parent_cluster_id == cl_a.id
+            assert d_after is not None and d_after.parent_cluster_id is None
+    finally:
+        await _cleanup_db(
+            article_ids=created_article_ids,
+            cluster_ids=created_cluster_ids,
+        )
+        await engine.dispose()

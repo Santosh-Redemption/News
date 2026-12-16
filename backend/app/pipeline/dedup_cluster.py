@@ -1505,17 +1505,6 @@ async def find_matching_cluster_detailed(
         auto_thresh = CLUSTER_AUTO_MERGE_CROSS if is_cross else CLUSTER_AUTO_MERGE_MONO
         grey_thresh = CLUSTER_GREY_ZONE_CROSS if is_cross else CLUSTER_GREY_ZONE_MONO
 
-        # Reaction/protest veto: NEVER merge into an incident pin; link as follow-up if causal.
-        if reaction_mismatch:
-            cluster_pub = getattr(cluster, "published_time", None)
-            if (
-                adj_score >= max(0.65, grey_thresh - 0.03)
-                and (cluster_pub is None or _to_utc_dt(cluster_pub) <= _to_utc_dt(published_time))
-            ):
-                if best_followup is None or adj_score > best_followup[0]:
-                    best_followup = (adj_score, cos_title, cos_body, cluster)
-            continue
-
         geo_ok = _passes_geo_guard(
             primary_district_id=primary_district_id,
             primary_upazila_id=primary_upazila_id,
@@ -1528,6 +1517,34 @@ async def find_matching_cluster_detailed(
             cos_title=cos_title,
             adj_score=adj_score,
         )
+
+        # Reaction/protest veto: NEVER merge into an incident pin; link as follow-up if causal.
+        if reaction_mismatch:
+            cluster_pub = getattr(cluster, "published_time", None)
+            followup_geo_ok = geo_ok or (
+                primary_district_id in (None, DHAKA_DISTRICT_ID)
+                and cluster.district_id is not None
+                and bool(
+                    anchor_delta > 0
+                    or (
+                        extract_entity_tokens(article_title, article_body)
+                        & extract_entity_tokens(cluster_title, cluster_body)
+                    )
+                    or (
+                        extract_significant_numbers(article_title)
+                        & extract_significant_numbers(cluster_title)
+                    )
+                )
+            )
+            if (
+                followup_geo_ok
+                and adj_score >= max(0.65, grey_thresh - 0.03)
+                and (cluster_pub is None or _to_utc_dt(cluster_pub) <= _to_utc_dt(published_time))
+            ):
+                if best_followup is None or adj_score > best_followup[0]:
+                    best_followup = (adj_score, cos_title, cos_body, cluster)
+            continue
+
         if not geo_ok:
             continue
 
