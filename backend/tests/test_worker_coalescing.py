@@ -1261,15 +1261,29 @@ async def test_run_pipeline_once_new_multi_outlet_cluster_ends_with_one_rev_and_
         assert reloaded_entry.headline_en == f"LLM Signal Upgrade {tag}"
     finally:
         async with AsyncSessionLocal() as cleanup:
+            cleanup_cids = set(
+                (
+                    await cleanup.execute(
+                        select(NewsArticle.cluster_id).where(
+                            NewsArticle.id.in_([art1.id, art2.id]),
+                            NewsArticle.cluster_id.is_not(None),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if created_cid is not None:
+                cleanup_cids.add(created_cid)
             await cleanup.execute(
                 delete(NewsArticle).where(NewsArticle.id.in_([art1.id, art2.id]))
             )
-            if created_cid is not None:
+            if cleanup_cids:
                 await cleanup.execute(
-                    delete(ClusterRevision).where(ClusterRevision.cluster_id == created_cid)
+                    delete(ClusterRevision).where(ClusterRevision.cluster_id.in_(cleanup_cids))
                 )
                 await cleanup.execute(
-                    delete(NewsCluster).where(NewsCluster.id == created_cid)
+                    delete(NewsCluster).where(NewsCluster.id.in_(cleanup_cids))
                 )
             await cleanup.execute(
                 delete(Outlet).where(Outlet.id.in_([outlet_a.id, outlet_b.id]))

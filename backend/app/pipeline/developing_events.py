@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+from app.api.events import partition_cited_sources
 from app.config import settings
 from app.db.models import (
     DevelopingEvent,
@@ -1351,30 +1352,7 @@ def _cap_outbox_sources(
     """Cap outbox payload sources while preserving outlets cited in summary/claims."""
     if len(sources) <= max_sources:
         return list(sources)
-    summary_text = (
-        f"{event.situation_summary_en or ''} {event.situation_summary_bn or ''}"
-    ).lower()
-    claim_oids = {
-        str(oid).lower()
-        for item in (event.fact_attributions or [])
-        for oid in (item.get("outlet_ids") or [])
-    }
-    cited: list[dict[str, Any]] = []
-    uncited: list[dict[str, Any]] = []
-    for src in sources:
-        oid = str(src.get("outlet_id") or "").lower()
-        name_en = str(src.get("outlet_name_en") or "").lower()
-        name_bn = str(src.get("outlet_name_bn") or "").lower()
-        is_cited = (
-            (oid and oid in claim_oids)
-            or (oid and f"[{oid}]" in summary_text)
-            or (name_en and f"[{name_en}]" in summary_text)
-            or (name_bn and f"[{name_bn}]" in summary_text)
-        )
-        if is_cited:
-            cited.append(src)
-        else:
-            uncited.append(src)
+    cited, uncited = partition_cited_sources(event, sources)
     return (cited + uncited)[:max_sources]
 
 
@@ -2294,6 +2272,8 @@ async def sync_developing_events(
 
             for ev in existing_events:
                 if ev.id in promoted_event_ids:
+                    continue
+                if ev.is_force_retired:
                     continue
                 if ev.is_manual_title and ev.is_manual_summary:
                     continue

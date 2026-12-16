@@ -1,5 +1,6 @@
 """Public Developing Events API endpoints (Contract v2.5)."""
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -59,7 +60,7 @@ def _safe_coverage_breakdown(raw: dict[str, Any] | None) -> CoverageBreakdown:
 
 
 def _select_recent_step_indices(count: int, clusters: list[NewsCluster]) -> list[int]:
-    """Select up to 3 chronological milestone indices (root, highest-corroboration middle, latest)."""
+    """Select up to 3 milestone indices (root, highest-corroboration middle, latest)."""
     if count <= 3:
         return list(range(count))
     middle_indices = range(1, count - 1)
@@ -70,6 +71,53 @@ def _select_recent_step_indices(count: int, clusters: list[NewsCluster]) -> list
     return [0, best_mid, count - 1]
 
 
+def _source_field(src: ArticleSource | Mapping[str, Any], field: str) -> str:
+    val = src.get(field) if isinstance(src, Mapping) else getattr(src, field, None)
+    return str(val or "")
+
+
+def partition_cited_sources[SourceT: (ArticleSource, Mapping[str, Any])](
+    event: DevelopingEvent,
+    sources: Sequence[SourceT],
+    *,
+    deduplicate: bool = False,
+) -> tuple[list[SourceT], list[SourceT]]:
+    """Partition sources into (cited, uncited) using summary brackets and fact attributions."""
+    summary_text = (
+        f"{event.situation_summary_en or ''} {event.situation_summary_bn or ''}"
+    ).lower()
+    claim_outlet_ids: set[str] = {
+        str(oid).lower()
+        for item in (event.fact_attributions or [])
+        for oid in (item.get("outlet_ids") or [])
+    }
+    cited: list[SourceT] = []
+    uncited: list[SourceT] = []
+    seen_outlets: set[str] = set()
+
+    for src in sources:
+        oid_raw = _source_field(src, "outlet_id")
+        if deduplicate:
+            if oid_raw in seen_outlets:
+                continue
+            seen_outlets.add(oid_raw)
+        oid = oid_raw.lower()
+        name_en = _source_field(src, "outlet_name_en").lower()
+        name_bn = _source_field(src, "outlet_name_bn").lower()
+        is_cited = (
+            (bool(oid) and oid in claim_outlet_ids)
+            or (bool(oid) and f"[{oid}]" in summary_text)
+            or (bool(name_en) and f"[{name_en}]" in summary_text)
+            or (bool(name_bn) and f"[{name_bn}]" in summary_text)
+        )
+        if is_cited:
+            cited.append(src)
+        else:
+            uncited.append(src)
+
+    return cited, uncited
+
+
 def _pick_summary_sources(
     event: DevelopingEvent,
     candidate_sources: list[ArticleSource],
@@ -77,32 +125,7 @@ def _pick_summary_sources(
     max_sources: int = 12,
 ) -> list[ArticleSource]:
     """Deduplicate original member sources, prioritizing outlets cited in summary/claims."""
-    summary_text = f"{event.situation_summary_en} {event.situation_summary_bn}".lower()
-    claim_outlet_ids: set[str] = {
-        str(oid).lower()
-        for item in (event.fact_attributions or [])
-        for oid in (item.get("outlet_ids") or [])
-    }
-    cited: list[ArticleSource] = []
-    uncited: list[ArticleSource] = []
-    seen_outlets: set[str] = set()
-
-    for src in candidate_sources:
-        if src.outlet_id in seen_outlets:
-            continue
-        seen_outlets.add(src.outlet_id)
-        oid_lower = src.outlet_id.lower()
-        is_cited = (
-            oid_lower in claim_outlet_ids
-            or f"[{oid_lower}]" in summary_text
-            or f"[{src.outlet_name_en.lower()}]" in summary_text
-            or f"[{src.outlet_name_bn.lower()}]" in summary_text
-        )
-        if is_cited:
-            cited.append(src)
-        else:
-            uncited.append(src)
-
+    cited, uncited = partition_cited_sources(event, candidate_sources, deduplicate=True)
     return (cited + uncited)[:max_sources]
 
 

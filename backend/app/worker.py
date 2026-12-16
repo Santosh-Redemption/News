@@ -848,15 +848,12 @@ async def _process_single_article(
             cluster = await session.get(NewsCluster, orig.cluster_id)
             if cluster is not None:
                 await session.flush()
-                replace_initial = (
-                    not allow_llm_summary
-                    and _is_tick_initial_extractive(
-                        cluster, dirty_summary_clusters, initial_extractive_cluster_ids
-                    )
+                dup_summary_kwargs = _extractive_replace_kwargs(
+                    cluster,
+                    allow_llm_summary,
+                    dirty_summary_clusters,
+                    initial_extractive_cluster_ids,
                 )
-                dup_summary_kwargs: dict[str, Any] = {}
-                if replace_initial:
-                    dup_summary_kwargs["replace_initial_revision"] = True
                 diff_detected = await apply_cluster_summary_and_emit(
                     session,
                     cluster,
@@ -881,7 +878,7 @@ async def _process_single_article(
                             "language": article.language,
                             "is_update": True,
                             "initial_extractive_rev": (
-                                replace_initial
+                                bool(dup_summary_kwargs)
                                 and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
                             ),
                         },
@@ -1204,15 +1201,12 @@ async def _process_single_article(
                     language=article.language,
                 )
 
-            replace_initial = (
-                not allow_llm_summary
-                and _is_tick_initial_extractive(
-                    existing_cluster, dirty_summary_clusters, initial_extractive_cluster_ids
-                )
+            edit_summary_kwargs = _extractive_replace_kwargs(
+                existing_cluster,
+                allow_llm_summary,
+                dirty_summary_clusters,
+                initial_extractive_cluster_ids,
             )
-            edit_summary_kwargs: dict[str, Any] = {}
-            if replace_initial:
-                edit_summary_kwargs["replace_initial_revision"] = True
             diff_detected = await apply_cluster_summary_and_emit(
                 session,
                 existing_cluster,
@@ -1370,15 +1364,12 @@ async def _process_single_article(
             int(getattr(matched_cluster, "current_revision_no", 0) or 0) < 1
             or not matched_cluster.summary_en
         )
-        replace_initial = (
-            not allow_llm_summary
-            and _is_tick_initial_extractive(
-                matched_cluster, dirty_summary_clusters, initial_extractive_cluster_ids
-            )
+        join_summary_kwargs = _extractive_replace_kwargs(
+            matched_cluster,
+            allow_llm_summary,
+            dirty_summary_clusters,
+            initial_extractive_cluster_ids,
         )
-        join_summary_kwargs: dict[str, Any] = {}
-        if replace_initial:
-            join_summary_kwargs["replace_initial_revision"] = True
         diff_detected = await apply_cluster_summary_and_emit(
             session,
             matched_cluster,
@@ -1413,7 +1404,7 @@ async def _process_single_article(
                     "language": article.language,
                     "is_update": True,
                     "initial_extractive_rev": (
-                        (replace_initial or was_unrevised)
+                        (bool(join_summary_kwargs) or was_unrevised)
                         and int(getattr(matched_cluster, "current_revision_no", 0) or 0) == 1
                     ),
                 },
@@ -1548,6 +1539,33 @@ def _is_tick_initial_extractive(
     if dirty_summary_clusters is not None:
         return bool(dirty_summary_clusters.get(cid, {}).get("initial_extractive_rev"))
     return False
+
+
+def _extractive_replace_kwargs(
+    cluster: NewsCluster,
+    allow_llm_summary: bool,
+    dirty_summary_clusters: dict[UUID, dict[str, Any]] | None,
+    initial_extractive_cluster_ids: set[UUID] | None,
+) -> dict[str, Any]:
+    """Return replace_initial_revision kwarg when overwriting a tick-local extractive rev."""
+    if not allow_llm_summary and _is_tick_initial_extractive(
+        cluster, dirty_summary_clusters, initial_extractive_cluster_ids
+    ):
+        return {"replace_initial_revision": True}
+    return {}
+
+
+def _extract_initial_extractive_ids(
+    *dirty_maps: dict[UUID, dict[str, Any]] | None,
+) -> set[UUID]:
+    """Collect cluster IDs whose rev 1 in ``dirty_maps`` is a tick-local extractive placeholder."""
+    return {
+        cid
+        for dirty_map in dirty_maps
+        if dirty_map is not None
+        for cid, entry in dirty_map.items()
+        if entry.get("initial_extractive_rev")
+    }
 
 
 def _resolve_surviving_cluster_id(
@@ -2229,11 +2247,21 @@ async def _reconcile_merged_cluster_events(
     newer: NewsCluster,
 ) -> None:
     """Reconcile developing_event_id when older absorbs newer during consolidation."""
+
+    def _repoint_cluster_refs(ev: DevelopingEvent) -> None:
+        if ev.root_cluster_id == newer.id:
+            ev.root_cluster_id = older.id
+        if ev.latest_cluster_id == newer.id:
+            ev.latest_cluster_id = older.id
+
     older_ev_id = older.developing_event_id
     newer_ev_id = newer.developing_event_id
     if older_ev_id is None:
         if newer_ev_id is not None and not getattr(older, "event_membership_locked", False):
             older.developing_event_id = newer_ev_id
+            newer_ev = await session.get(DevelopingEvent, newer_ev_id)
+            if newer_ev is not None:
+                _repoint_cluster_refs(newer_ev)
         return
     if newer_ev_id is None or older_ev_id == newer_ev_id:
         return
@@ -2275,10 +2303,7 @@ async def _reconcile_merged_cluster_events(
     ):
         older.developing_event_id = surviving_ev.id
 
-    if surviving_ev.root_cluster_id == newer.id:
-        surviving_ev.root_cluster_id = older.id
-    if surviving_ev.latest_cluster_id == newer.id:
-        surviving_ev.latest_cluster_id = older.id
+    _repoint_cluster_refs(surviving_ev)
 
     was_active = absorbed_ev.status in ("developing", "monitoring")
     absorbed_ev.status = "archived"
@@ -2668,15 +2693,12 @@ async def consolidate_recent_clusters(
                 )
 
             # 7. Append revision & emit upserted event for survivor AFTER cluster_removed.
-            replace_initial = (
-                not allow_llm_summary
-                and _is_tick_initial_extractive(
-                    older, dirty_summary_clusters, initial_extractive_cluster_ids
-                )
+            consolidate_summary_kwargs = _extractive_replace_kwargs(
+                older,
+                allow_llm_summary,
+                dirty_summary_clusters,
+                initial_extractive_cluster_ids,
             )
-            consolidate_summary_kwargs: dict[str, Any] = {}
-            if replace_initial:
-                consolidate_summary_kwargs["replace_initial_revision"] = True
             diff_detected = await apply_cluster_summary_and_emit(
                 session,
                 older,
@@ -3687,16 +3709,9 @@ async def _run_pipeline_once_unlocked(
                     article_cluster_ops: list[tuple[str, Any]] = []
                     article_lsh_ops: list[dict[str, Any]] = []
                     known_initial_extractive_ids = (
-                        {
-                            cid
-                            for cid, entry in dirty_summary_clusters.items()
-                            if entry.get("initial_extractive_rev")
-                        }
-                        | {
-                            cid
-                            for cid, entry in chunk_dirty_clusters.items()
-                            if entry.get("initial_extractive_rev")
-                        }
+                        _extract_initial_extractive_ids(
+                            dirty_summary_clusters, chunk_dirty_clusters
+                        )
                         if coalesce_summaries
                         else None
                     )
@@ -3890,11 +3905,7 @@ async def _run_pipeline_once_unlocked(
                         merged_into=con_merged_into if coalesce_summaries else None,
                         dirty_summary_clusters=con_dirty if coalesce_summaries else None,
                         initial_extractive_cluster_ids=(
-                            {
-                                cid
-                                for cid, entry in dirty_summary_clusters.items()
-                                if entry.get("initial_extractive_rev")
-                            }
+                            _extract_initial_extractive_ids(dirty_summary_clusters)
                             if coalesce_summaries
                             else None
                         ),

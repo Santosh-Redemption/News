@@ -69,19 +69,8 @@ export function AttributedSummary({
       const nextToken = tokens[idx + 1] ?? "";
       const followedByPunct = /^[.।,?!;:]/.test(nextToken);
 
-      return (
-        <button
-          key={idx}
-          type="button"
-          aria-pressed={isActive}
-          onClick={() => onSelectOutlet?.(source.outlet_id)}
-          title={`${displayName} (${scopeFull})`}
-          className={`ml-1 ${followedByPunct ? "mr-0" : "mr-1"} inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-xs font-semibold transition-colors align-baseline cursor-pointer ${
-            isActive
-              ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
-              : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest-tint)] hover:text-[var(--brand-forest)]"
-          }`}
-        >
+      const chipContent = (
+        <>
           <span>{displayName}</span>
           <span
             className={`rounded-[1px] px-1 font-mono text-[10px] font-bold ${
@@ -92,6 +81,41 @@ export function AttributedSummary({
           >
             {scopeShort}
           </span>
+        </>
+      );
+
+      const chipToneClass = isActive
+        ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
+        : onSelectOutlet
+          ? "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)] hover:border-[var(--brand-forest)] hover:bg-[var(--brand-forest-tint)] hover:text-[var(--brand-forest)]"
+          : "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]";
+
+      const chipClassName = `ml-1 ${followedByPunct ? "mr-0" : "mr-1"} inline-flex items-center gap-1 rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-xs font-semibold align-baseline ${
+        onSelectOutlet ? "transition-colors cursor-pointer " : ""
+      }${chipToneClass}`;
+
+      if (!onSelectOutlet) {
+        return (
+          <span
+            key={idx}
+            title={`${displayName} (${scopeFull})`}
+            className={chipClassName}
+          >
+            {chipContent}
+          </span>
+        );
+      }
+
+      return (
+        <button
+          key={idx}
+          type="button"
+          aria-pressed={isActive}
+          onClick={() => onSelectOutlet(source.outlet_id)}
+          title={`${displayName} (${scopeFull})`}
+          className={chipClassName}
+        >
+          {chipContent}
         </button>
       );
     });
