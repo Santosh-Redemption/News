@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 import instructor
@@ -19,6 +19,7 @@ from app.config import settings
 from app.db.repositories import get_today_llm_spend_usd, record_llm_usage
 from app.pipeline.llm_profiles import get_llm_profile, get_model_spec, is_gemma4_model
 from app.pipeline.llm_utils import (
+    _maybe_savepoint,
     acquire_model_slot,
     build_instructor_client,
     build_llm_request_kwargs,
@@ -72,7 +73,17 @@ _DATE_PHRASE_RE = re.compile(
     rf"|(?:{_MONTH_NAMES_BN})\s*\d{{1,2}})",
     re.IGNORECASE | re.UNICODE,
 )
+_DURATION_EN_RE = re.compile(
+    r"\b\d+\s*(?:hours?|hrs?|days?|minutes?)\b",
+    re.IGNORECASE,
+)
+_SOUTH_ASIAN_GROUPED_INT_RE = re.compile(r"\b\d{1,3}(?:,\d{2})+(?:,\d{3})\b")
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+_RARE_NUM_PREFIX_RE = re.compile(r"(?:^|\b)(?:tk\.?|taka|৳)\s*$", re.IGNORECASE)
+_RARE_NUM_SUFFIX_RE = re.compile(
+    r"^\s*(?:[-–]?\s*(?:years?|yrs?|crore|cr|lakh|lakhs|million|billion|tk|taka)\b|%|কোটি|লাখ|লক্ষ|বছর)",
+    re.IGNORECASE | re.UNICODE,
+)
 
 # Reaction / protest / condemnation framing cues (checked on headline).
 _REACTION_EN_RE = re.compile(
@@ -81,6 +92,15 @@ _REACTION_EN_RE = re.compile(
     r"outrage|slam(?:s|med)?|denounc(?:e|es|ed|ing)|calls?\s+for\s+justice|"
     r"protest\s+march|sit-in|vigil)\b",
     re.IGNORECASE,
+)
+_NON_PROTEST_DEMAND_RE = re.compile(
+    r"\b(?:gas|power|electricity|energy|fuel|water|oil|coal|market|consumer|"
+    r"domestic|export|import|credit|loan|dollar|peak|rising|growing|ransom|extortion)"
+    r"(?:\s*(?:,|and)\s*(?:gas|power|electricity|energy|fuel|water|oil|coal))*"
+    r"\s+demands?\b"
+    r"|\bdemand(?:s|ed|ing)?\s+(?:ransom|extortion|money|tk|taka|crore|lakh)\b"
+    r"|(?:চাঁদা(?:র)?|মুক্তিপণ(?:ের)?)\s+দাবি(?:তে|র)?",
+    re.IGNORECASE | re.UNICODE,
 )
 _REACTION_BN_STRONG = (
     "বিক্ষোভ",
@@ -428,8 +448,46 @@ _EN_STOPWORDS = frozenset(
         "death",
         "fire",
         "crash",
+        "crashes",
         "accident",
         "attack",
+        "road",
+        "roads",
+        "truck",
+        "trucks",
+        "bus",
+        "buses",
+        "court",
+        "courts",
+        "case",
+        "cases",
+        "arrest",
+        "arrests",
+        "arrested",
+        "hospital",
+        "hospitals",
+        "student",
+        "students",
+        "worker",
+        "workers",
+        "victory",
+        "day",
+        "days",
+        "rally",
+        "rallies",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "hurt",
+        "filed",
+        "sent",
     }
 )
 _BN_STOPWORDS = frozenset(
@@ -496,6 +554,25 @@ _BN_STOPWORDS = frozenset(
         "উপজেলায়",
         "উপজেলায়",
         "সদর",
+        "সড়ক",
+        "সড়ক",
+        "দুর্ঘটনা",
+        "আদালত",
+        "মামলা",
+        "গ্রেপ্তার",
+        "গ্রেফতার",
+        "আটক",
+        "হাসপাতাল",
+        "আগুন",
+        "দাবি",
+        "শিক্ষার্থী",
+        "শ্রমিক",
+        "বিজয়",
+        "বিজয়",
+        "দিবস",
+        "সমাবেশ",
+        "ট্রাক",
+        "বাস",
     }
 )
 _BN_CASE_SUFFIXES = ("গুলো", "দের", "ের", "তে", "কে", "য়ে", "য়ে", "য়", "য়", "ে", "র")
@@ -541,10 +618,22 @@ class _LlmPairDecisionOutput(BaseModel):
     @field_validator("decision", mode="before")
     @classmethod
     def _coerce_decision(cls, value: Any) -> Any:
+        if isinstance(value, dict) and set(value.keys()) == {"decision"}:
+            value = value["decision"]
         if isinstance(value, (list, tuple)) and len(value) == 1:
             value = value[0]
         if isinstance(value, str):
-            return value.strip().lower()
+            cleaned = (
+                value.strip()
+                .strip("'\"`.")
+                .strip()
+                .lower()
+                .replace("-", "_")
+                .replace(" ", "_")
+            )
+            if cleaned == "follow_up":
+                return "followup"
+            return cleaned
         return value
 
 
@@ -554,7 +643,9 @@ def extract_significant_numbers(text: str) -> set[str]:
         return set()
     ascii_text = text.translate(_BN_TO_ASCII_DIGITS)
     masked = _CLOCK_TIME_RE.sub(" ", ascii_text)
+    masked = _DURATION_EN_RE.sub(" ", masked)
     masked = _DATE_PHRASE_RE.sub(" ", masked)
+    masked = _SOUTH_ASIAN_GROUPED_INT_RE.sub(lambda m: m.group(0).replace(",", ""), masked)
 
     numbers: set[str] = set()
     for match in _NUMBER_TOKEN_RE.finditer(masked):
@@ -566,9 +657,17 @@ def extract_significant_numbers(text: str) -> set[str]:
         is_int = "." not in raw
         if is_int:
             ival = int(val)
-            # Ignore trivial 0/1 and calendar years 1950..2039.
-            if ival <= 1 or 1950 <= ival <= 2039:
+            # Ignore trivial <=0, calendar years 1950..2039, and standalone counts < 10.
+            if ival <= 0 or 1950 <= ival <= 2039:
                 continue
+            if ival < 10:
+                prefix = masked[max(0, match.start() - 12) : match.start()]
+                suffix = masked[match.end() : match.end() + 24]
+                if not (
+                    _RARE_NUM_PREFIX_RE.search(prefix)
+                    or _RARE_NUM_SUFFIX_RE.search(suffix)
+                ):
+                    continue
             numbers.add(str(ival))
         else:
             if val <= 0.0:
@@ -582,11 +681,12 @@ def has_reaction_framing(title: str, body: str = "") -> bool:
     del body  # Intentionally headline-only to avoid body-paragraph noise.
     if not title:
         return False
-    if _REACTION_EN_RE.search(title):
+    cleaned = _NON_PROTEST_DEMAND_RE.sub(" ", title)
+    if _REACTION_EN_RE.search(cleaned):
         return True
-    if any(marker in title for marker in _REACTION_BN_STRONG):
+    if any(marker in cleaned for marker in _REACTION_BN_STRONG):
         return True
-    if "দাবি" in title and not _BN_DABI_CLAIM_RE.search(title):
+    if "দাবি" in cleaned and not _BN_DABI_CLAIM_RE.search(cleaned):
         return True
     return False
 
@@ -603,11 +703,18 @@ def _strip_bn_suffix(token: str) -> str:
     """Lightly stem Bangla noun case suffixes while keeping root length >= 2."""
     if token in _CANONICAL_ENTITY_MAP:
         return _CANONICAL_ENTITY_MAP[token]
+    if token in _BN_STOPWORDS:
+        return token
     for suf in _BN_CASE_SUFFIXES:
         if token.endswith(suf) and len(token) - len(suf) >= 2:
             stem = token[: -len(suf)]
             if stem in _CANONICAL_ENTITY_MAP:
                 return _CANONICAL_ENTITY_MAP[stem]
+            if stem in _BN_STOPWORDS:
+                return stem
+    for suf in _BN_CASE_SUFFIXES:
+        if token.endswith(suf) and len(token) - len(suf) >= 2:
+            stem = token[: -len(suf)]
             if len(stem) >= 3:
                 return stem
     return token
@@ -646,6 +753,20 @@ def extract_entity_tokens(title: str, body: str = "") -> set[str]:
     return tokens
 
 
+def _to_utc(dt: datetime) -> datetime:
+    """Normalize naive or offset datetimes to timezone-aware UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _time_gap_hours(pub_a: datetime | None, pub_b: datetime | None) -> float:
+    """Return absolute hours between two timestamps, normalizing naive values to UTC."""
+    if pub_a is None or pub_b is None:
+        return 0.0
+    return abs((_to_utc(pub_a) - _to_utc(pub_b)).total_seconds()) / 3600.0
+
+
 def detect_stage_shift(
     title_a: str,
     body_a: str,
@@ -671,11 +792,7 @@ def detect_stage_shift(
     if (prosp_a and comp_b and not prosp_b) or (prosp_b and comp_a and not prosp_a):
         return True
 
-    dt_hours = (
-        abs((pub_a - pub_b).total_seconds()) / 3600.0
-        if pub_a is not None and pub_b is not None
-        else 0.0
-    )
+    dt_hours = _time_gap_hours(pub_a, pub_b)
 
     if dt_hours > 6.0:
         toll_a = bool(_TOLL_PROGRESSION_EN_RE.search(title_a)) or any(
@@ -762,11 +879,7 @@ class RuleBasedPairVerifier:
         )
         both_national = ctx.district_a is None and ctx.district_b is None
         is_cross_lingual = bool(ctx.lang_a and ctx.lang_b and ctx.lang_a != ctx.lang_b)
-        dt_hours = (
-            abs((ctx.pub_a - ctx.pub_b).total_seconds()) / 3600.0
-            if ctx.pub_a is not None and ctx.pub_b is not None
-            else 0.0
-        )
+        dt_hours = _time_gap_hours(ctx.pub_a, ctx.pub_b)
 
         # 1. Reaction / protest framing mismatch -> NEVER merge into incident pin.
         if has_reaction_framing(ctx.title_a) != has_reaction_framing(ctx.title_b):
@@ -800,11 +913,12 @@ class RuleBasedPairVerifier:
         geo_compatible = same_dist or both_national or dist_overlap
 
         # 4. Strong anchor confirmation -> clear same_event.
-        if shared_nums and (shared_ents or same_dist or dist_overlap) and dt_hours <= 48.0:
-            return "same_event", False
-
-        if len(shared_ents) >= 2 and geo_compatible and dt_hours <= 48.0:
-            return "same_event", False
+        anchor_count = len(shared_ents) + len(shared_nums)
+        if anchor_count >= 2 and ctx.sem_score >= 0.78 and dt_hours <= 48.0:
+            if shared_nums and (shared_ents or same_dist or dist_overlap):
+                return "same_event", False
+            if len(shared_ents) >= 2 and geo_compatible:
+                return "same_event", False
 
         # 5. Borderline / grey-zone heuristics (marked ambiguous so Hybrid LLM can tie-break).
         if is_cross_lingual:
@@ -846,6 +960,13 @@ class RuleBasedPairVerifier:
         return decision
 
 
+def _conservative_fallback(rule_decision: PairDecision, sem_score: float) -> PairDecision:
+    """Map unverified ambiguous same_event decisions to different below 0.785."""
+    if rule_decision == "same_event" and sem_score < 0.785:
+        return "different"
+    return rule_decision
+
+
 class HybridLlmPairVerifier:
     """Deterministic anchor/reaction rules first + tiny LiteLLM tie-breaker in grey zone."""
 
@@ -862,6 +983,7 @@ class HybridLlmPairVerifier:
         if not is_ambiguous:
             return rule_decision
 
+        fallback_decision = _conservative_fallback(rule_decision, ctx.sem_score)
         verifier_mode = str(getattr(settings, "GREY_ZONE_VERIFIER", "hybrid")).strip().lower()
         llm_enabled = bool(getattr(settings, "GREY_ZONE_LLM_ENABLED", True))
         api_key = settings.LLM_API_KEY.strip()
@@ -870,18 +992,19 @@ class HybridLlmPairVerifier:
             or not llm_enabled
             or not api_key
         ):
-            return rule_decision
+            return fallback_decision
 
         global _pair_verifier_gemma_calls_this_tick
 
         prompt = (
             "Classify the relationship between two Bangladeshi news reports.\n"
-            "Return ONLY one decision:\n"
-            "- same_event: both report the exact same event/incident "
+            'Respond ONLY with JSON matching {"decision": "<value>"} where <value> is one of:\n'
+            '- "same_event": both report the exact same specific incident/event '
             "(including translations or minor updates).\n"
-            "- followup: Report A is a protest, reaction, condemnation, "
+            '- "followup": Report A is a protest, reaction, condemnation, '
             "investigation, or next-stage development of Report B.\n"
-            "- different: unrelated events or distinct incidents.\n\n"
+            '- "different": distinct incidents or merely similar generic topics '
+            "(e.g. separate road crashes, separate court cases, or different venues/victims).\n\n"
             f"Report A ({ctx.lang_a}, district={ctx.district_a or 'National'}):\n"
             f"Headline: {ctx.title_a[:220]}\n"
             f"Lead: {ctx.body_a[:260]}\n\n"
@@ -893,7 +1016,10 @@ class HybridLlmPairVerifier:
         messages = [
             {
                 "role": "system",
-                "content": "You are a strict news event clustering verifier.",
+                "content": (
+                    "You are a strict news event clustering verifier. "
+                    'Output ONLY valid JSON: {"decision": "same_event" | "followup" | "different"}.'
+                ),
             },
             {"role": "user", "content": prompt},
         ]
@@ -920,11 +1046,12 @@ class HybridLlmPairVerifier:
                     detail="no_candidates",
                 )
             )
-            return rule_decision
+            return fallback_decision
 
         if profile.enforce_usd_budget and session is not None:
             try:
-                today_spend = await get_today_llm_spend_usd(session)
+                async with _maybe_savepoint(session):
+                    today_spend = await get_today_llm_spend_usd(session)
             except Exception:
                 today_spend = 0.0
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
@@ -937,7 +1064,7 @@ class HybridLlmPairVerifier:
                         detail=f"${today_spend:.4f} >= ${settings.DAILY_LLM_BUDGET_USD:.2f}",
                     )
                 )
-                return rule_decision
+                return fallback_decision
 
         client = build_instructor_client(
             instructor,
@@ -976,19 +1103,21 @@ class HybridLlmPairVerifier:
                 messages=messages,
                 default_timeout=12,
                 temperature=0.0,
-                max_tokens=40,
+                max_tokens=120 if profile.name == "proxy" else 40,
                 api_base=api_base,
                 extra=extra,
             )
-
-            if is_gemma:
-                _pair_verifier_gemma_calls_this_tick += 1
+            if profile.name == "proxy":
+                llm_kwargs["timeout"] = min(float(llm_kwargs["timeout"]), 15.0)
+            llm_kwargs["max_retries"] = 1
 
             try:
                 parsed, raw_completion = await asyncio.wait_for(
                     client.chat.completions.create_with_completion(**llm_kwargs),
                     timeout=float(llm_kwargs["timeout"]) + 2.0,
                 )
+                if is_gemma:
+                    _pair_verifier_gemma_calls_this_tick += 1
                 used_model = candidate_model
                 break
             except Exception as exc:
@@ -1031,15 +1160,15 @@ class HybridLlmPairVerifier:
                     model=candidate_models[0],
                     status="fallback",
                     items=1,
-                    detail=f"rule={rule_decision}",
+                    detail=f"rule={fallback_decision}",
                 )
             )
             logger.warning(
-                "Grey-zone LLM verifier failed; using deterministic decision '%s': %s",
-                rule_decision,
+                "Grey-zone LLM verifier failed; using conservative decision '%s': %s",
+                fallback_decision,
                 last_exc,
             )
-            return rule_decision
+            return fallback_decision
 
         usage = getattr(raw_completion, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -1068,12 +1197,13 @@ class HybridLlmPairVerifier:
 
         if session is not None:
             try:
-                await record_llm_usage(
-                    session,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cost_usd=cost_usd,
-                )
+                async with _maybe_savepoint(session):
+                    await record_llm_usage(
+                        session,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost_usd,
+                    )
             except Exception as exc:
                 logger.warning("Failed to record grey-zone verifier LLM usage: %s", exc)
 

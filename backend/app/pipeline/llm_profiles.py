@@ -207,7 +207,7 @@ def _build_default_model_spec(model: str) -> ModelSpec:
     )
 
 
-def _build_proxy_model_spec(model: str) -> ModelSpec:
+def _build_proxy_model_spec(model: str, *, timeout_s: float = 60.0) -> ModelSpec:
     """Build a proxy ModelSpec allowing multi-provider failover latency and high-TPM batches."""
     gemma4 = is_gemma4_model(model)
     return ModelSpec(
@@ -215,7 +215,7 @@ def _build_proxy_model_spec(model: str) -> ModelSpec:
         rpm=None,
         tpm=None,
         rpd=None,
-        timeout_s=60.0,
+        timeout_s=timeout_s,
         omit_temperature=_should_omit_temperature(model),
         omit_thinking_params=gemma4,
         omit_max_tokens=gemma4,
@@ -320,7 +320,8 @@ def get_llm_profile(
             resolved = normalize_proxy_model(raw_override) if raw_override else base_model
             lanes[task] = [resolved]
             if resolved not in proxy_models:
-                proxy_models[resolved] = _build_proxy_model_spec(resolved)
+                task_timeout = 15.0 if task == "pair_verifier" else 60.0
+                proxy_models[resolved] = _build_proxy_model_spec(resolved, timeout_s=task_timeout)
         return LlmProfile(
             name="proxy",
             enforce_usd_budget=False,

@@ -919,6 +919,207 @@ def test_rule_based_verifier_stage_shift_and_reaction_rules() -> None:
     assert dec == "followup"
 
 
+def test_pair_verifier_rejects_generic_nouns_and_small_counts() -> None:
+    """Generic nouns, non-protest demands, small counts, and naive timestamps are handled safely."""
+    from app.pipeline.pair_verifier import (
+        detect_stage_shift,
+        extract_entity_tokens,
+        extract_significant_numbers,
+        has_reaction_framing,
+    )
+
+    tokens_bn = extract_entity_tokens("সড়ক দুর্ঘটনায় আদালতে মামলা ও গ্রেপ্তার", "")
+    assert not (tokens_bn & {"সড়ক", "দুর্ঘটনা", "আদালত", "মামলা", "গ্রেপ্তার"})
+    tokens_en = extract_entity_tokens(
+        "Two injured in Dhaka road accident, case filed in court", ""
+    )
+    assert not (tokens_en & {"road", "accident", "case", "court", "injured", "two"})
+
+    assert has_reaction_framing("চাঁদা দাবি না দেওয়ায় ব্যবসায়ীর ওপর হামলা") is False
+    assert has_reaction_framing("মুক্তিপণ দাবি করে শিশু অপহরণ") is False
+    assert has_reaction_framing("Gas demand surges across Dhaka") is False
+    assert has_reaction_framing("Power demand hits summer peak") is False
+    assert has_reaction_framing("বিচারের দাবিতে মানববন্ধন") is True
+    assert has_reaction_framing("Students demand justice after attack") is True
+
+    assert "100000" in extract_significant_numbers("Compensation of Tk 1,00,000 announced")
+    nums_small = extract_significant_numbers("2 killed in 24 hours")
+    assert "2" not in nums_small
+    assert "24" not in nums_small
+    assert {"5", "3"} <= extract_significant_numbers("Tk 5 crore allocated for 3 years")
+
+    t_aware = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    t_naive = datetime(2026, 12, 5, 6, 0)
+    assert detect_stage_shift("A", "", t_aware, "B", "", t_naive) is False
+
+    verifier = RuleBasedPairVerifier()
+    ctx = PairContext(
+        title_a="Two injured in Dhaka road accident, case filed in court",
+        title_b="Two hurt in Dhaka road crash, arrested sent to court",
+        body_a="",
+        body_b="",
+        lang_a="en",
+        lang_b="en",
+        pub_a=t_aware,
+        pub_b=t_naive,
+        district_a="BD3026",
+        district_b="BD3026",
+        sem_score=0.75,
+    )
+    decision, is_ambiguous = verifier.decide_with_confidence(ctx)
+    assert decision == "different" or is_ambiguous is True
+    assert (decision, is_ambiguous) != ("same_event", False)
+
+    # Even with >=2 rare anchors, sem_score < 0.78 must never emit ("same_event", False).
+    ctx_low_sem = PairContext(
+        title_a="Shahbagh protesters block Tk 1,00,000 relief convoy",
+        title_b="Shahbagh marchers stop Tk 1,00,000 aid trucks",
+        body_a="",
+        body_b="",
+        lang_a="en",
+        lang_b="en",
+        pub_a=t_aware,
+        pub_b=t_naive,
+        district_a="BD3026",
+        district_b="BD3026",
+        sem_score=0.77,
+    )
+    dec_low, amb_low = verifier.decide_with_confidence(ctx_low_sem)
+    assert (dec_low, amb_low) != ("same_event", False)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_pair_verifier_conservative_fallback_on_llm_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HybridLlmPairVerifier falls back to different on LLM error when sem_score < 0.785."""
+    from types import SimpleNamespace
+
+    from app.pipeline import llm_utils, pair_verifier
+
+    llm_utils.reset_model_cooldowns()
+    pair_verifier.reset_pair_verifier_tick_counters()
+
+    monkeypatch.setattr(pair_verifier.settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "gemini/gemma-4-31b-it")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_VERIFIER", "hybrid")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_LLM_ENABLED", True)
+
+    async def _boom(**_kwargs: object) -> tuple[object, object]:
+        raise RuntimeError("boom")
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_boom))
+    )
+    monkeypatch.setattr(pair_verifier.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+
+    t = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    verifier = pair_verifier.HybridLlmPairVerifier()
+    ctx = PairContext(
+        title_a="Protests erupt at Shahbagh over quota",
+        title_b="Teachers rally at Shahbagh for pay scale",
+        body_a="",
+        body_b="",
+        lang_a="en",
+        lang_b="en",
+        pub_a=t,
+        pub_b=t - timedelta(hours=3),
+        district_a="BD3026",
+        district_b="BD3026",
+        sem_score=0.77,
+    )
+    decision = await verifier.verify(None, ctx)
+    assert decision == "different"
+    assert pair_verifier._pair_verifier_gemma_calls_this_tick == 0
+
+
+@pytest.mark.asyncio
+async def test_hybrid_pair_verifier_proxy_limits_and_savepoint_wrapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proxy pair_verifier sets timeout_s=15.0, max_tokens=120, max_retries=1, and savepoints."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from app.pipeline import llm_profiles, llm_utils, pair_verifier
+
+    llm_utils.reset_model_cooldowns()
+    pair_verifier.reset_pair_verifier_tick_counters()
+
+    prof = llm_profiles.get_llm_profile(
+        "proxy",
+        primary_model="auto:bangla",
+        task_models={"pair_verifier": "auto:fast"},
+    )
+    assert prof.models["openai/auto:fast"].timeout_s == 15.0
+
+    monkeypatch.setattr(pair_verifier.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_BASE", "http://127.0.0.1:3010/v1")
+    monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_VERIFIER_MODEL", "auto:fast")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_INSTRUCTOR_MODE", "auto")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_KEY", "proxy-test-key")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_VERIFIER", "hybrid")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_LLM_ENABLED", True)
+
+    recorded_calls: list[dict[str, object]] = []
+
+    async def _ok_completion(**kwargs: object) -> tuple[object, object]:
+        recorded_calls.append(dict(kwargs))
+        usage_resp = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10),
+        )
+        return pair_verifier._LlmPairDecisionOutput(decision="different"), usage_resp
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_ok_completion))
+    )
+    monkeypatch.setattr(pair_verifier.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+    monkeypatch.setattr(pair_verifier.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    nested_events: list[str] = []
+    in_nested = False
+
+    class _FakeSession:
+        @asynccontextmanager
+        async def begin_nested(self):
+            nonlocal in_nested
+            nested_events.append("enter")
+            in_nested = True
+            try:
+                yield
+            finally:
+                in_nested = False
+                nested_events.append("exit")
+
+    async def _fake_record_usage(_session: object, **_kw: object) -> None:
+        nested_events.append(f"record_in_nested={in_nested}")
+
+    monkeypatch.setattr(pair_verifier, "record_llm_usage", _fake_record_usage)
+
+    t = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    ctx = PairContext(
+        title_a="Flood relief distributed in Dhaka",
+        title_b="Emergency shelter opened in Dhaka",
+        body_a="",
+        body_b="",
+        lang_a="en",
+        lang_b="en",
+        pub_a=t,
+        pub_b=t,
+        district_a="BD3026",
+        district_b="BD3026",
+        sem_score=0.76,
+    )
+    dec = await pair_verifier.HybridLlmPairVerifier().verify(_FakeSession(), ctx)  # type: ignore[arg-type]
+    assert dec == "different"
+    assert recorded_calls[0]["max_tokens"] == 120
+    assert recorded_calls[0]["timeout"] == 15.0
+    assert recorded_calls[0]["max_retries"] == 1
+    assert "record_in_nested=True" in nested_events
+
+
 def test_compute_bcubed_and_eval_clustering_cli_offline(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
