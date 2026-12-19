@@ -1758,3 +1758,680 @@ async def test_mark_article_filtered_reparents_causal_child_on_middle_delete(
             cluster_ids=created_cluster_ids,
         )
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mixed_language_cluster_maintains_bn_en_subcentroids_for_second_en_article(
+    seeded_db: None,
+) -> None:
+    """ClusterVectorIndex tracks bn/en sub-centroids so a 2nd EN article avoids 80% BN dilution."""
+    from app.pipeline.dedup_cluster import ClusterVectorIndex
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    v_bn = _unit_vec(200)
+    v_en = _unit_vec(201)
+    v_en2_mono = _unit_vec(201, secondary_idx=202, cos_with_primary=0.85)
+    v_en2_grey = _unit_vec(201, secondary_idx=202, cos_with_primary=0.75)
+    v_en2_cross = _unit_vec(200, secondary_idx=203, cos_with_primary=0.76)
+
+    created_article_ids: list[UUID] = []
+    created_cluster_ids: list[UUID] = []
+    tag = uuid4().hex[:8]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            outlets = (
+                await session.execute(select(Outlet).where(Outlet.is_active.is_(True)).limit(5))
+            ).scalars().all()
+            assert len(outlets) >= 2
+
+            # Pooled centroid of 4 bn + 1 en
+            import numpy as np
+
+            pooled = (4.0 * np.asarray(v_bn) + np.asarray(v_en))
+            pooled = (pooled / np.linalg.norm(pooled)).tolist()
+
+            cluster = _make_cluster(
+                published_time=now - timedelta(hours=2),
+                headline_en=f"Padma bridge toll plaza fire {tag}",
+                headline_bn=f"পদ্মা সেতুর টোল প্লাজায় অগ্নিকাণ্ড {tag}",
+                summary_en="Fire broke out near Padma bridge toll plaza in Munshiganj.",
+                summary_bn="মুন্সীগঞ্জে পদ্মা সেতুর টোল প্লাজার কাছে আগুন লেগেছে।",
+                district_id="BD3059",
+                centroid_embedding=pooled,
+                title_centroid_embedding=pooled,
+                cluster_languages=["bn", "en"],
+            )
+            session.add(cluster)
+            await session.flush()
+            created_cluster_ids.append(cluster.id)
+
+            for i in range(4):
+                art_bn = _make_article(
+                    outlet_id=outlets[i % len(outlets)].id,
+                    url=f"https://example.org/subc-bn-{tag}-{i}",
+                    title=f"পদ্মা সেতুর টোল প্লাজায় অগ্নিকাণ্ড {tag} {i}",
+                    body="মুন্সীগঞ্জে পদ্মা সেতুর টোল প্লাজায় আগুন লেগেছে।",
+                    language="bn",
+                    published_time=now - timedelta(hours=2),
+                    cluster_id=cluster.id,
+                    dense_embedding=v_bn,
+                    title_embedding=v_bn,
+                )
+                session.add(art_bn)
+                created_article_ids.append(art_bn.id)
+
+            art_en = _make_article(
+                outlet_id=outlets[1].id,
+                url=f"https://example.org/subc-en-{tag}",
+                title=f"Padma bridge toll plaza fire {tag}",
+                body="Fire broke out near Padma bridge toll plaza in Munshiganj.",
+                language="en",
+                published_time=now - timedelta(hours=1),
+                cluster_id=cluster.id,
+                dense_embedding=v_en,
+                title_embedding=v_en,
+            )
+            session.add(art_en)
+            created_article_ids.append(art_en.id)
+            await session.commit()
+
+            idx, _ = await ClusterVectorIndex.sync_recent(
+                session, cutoff=now - timedelta(days=7)
+            )
+            entry = idx.get_entry(cluster.id)
+            assert entry is not None
+            assert entry.centroid_bn is not None and entry.centroid_en is not None
+            assert entry.count_bn == 4 and entry.count_en == 1
+
+            # 2nd EN article matching centroid_en at >= 0.80 succeeds despite 80% BN pooled dilution
+            res_match = await find_matching_cluster_detailed(
+                session,
+                v_en2_mono,
+                now,
+                "BD3059",
+                None,
+                ["BD3059"],
+                title_embedding=v_en2_mono,
+                article_title=f"Fire hits Padma bridge toll plaza {tag}",
+                article_body="Fire broke out at the Padma bridge toll plaza in Munshiganj.",
+                article_language="en",
+                verifier=RuleBasedPairVerifier(),
+                cluster_index=idx,
+            )
+            assert res_match.cluster is not None
+            assert res_match.cluster.id == cluster.id
+            assert res_match.decision == "same_event"
+
+            # 2nd EN article at 0.75 (< 0.80 mono) does not auto-merge
+            # when verifier returns different
+            class _RejectVerifier:
+                async def verify(self, _session, _ctx):
+                    return "different"
+
+            res_grey = await find_matching_cluster_detailed(
+                session,
+                v_en2_grey,
+                now,
+                "BD3059",
+                None,
+                ["BD3059"],
+                title_embedding=v_en2_grey,
+                article_title=f"Padma bridge toll plaza update {tag}",
+                article_body="Padma bridge toll plaza report.",
+                article_language="en",
+                verifier=_RejectVerifier(),
+                cluster_index=idx,
+            )
+            assert res_grey.cluster is None
+            assert res_grey.decision == "different"
+
+            # 2nd EN article matching opposite-language centroid_bn at >= 0.74 cross-lingual merges
+            res_cross = await find_matching_cluster_detailed(
+                session,
+                v_en2_cross,
+                now,
+                "BD3059",
+                None,
+                ["BD3059"],
+                title_embedding=v_en2_cross,
+                article_title=f"Munshiganj Padma bridge fire {tag}",
+                article_body="Fire broke out at Padma bridge toll plaza.",
+                article_language="en",
+                verifier=RuleBasedPairVerifier(),
+                cluster_index=idx,
+            )
+            assert res_cross.cluster is not None
+            assert res_cross.cluster.id == cluster.id
+            assert res_cross.decision == "same_event"
+    finally:
+        await _cleanup_db(
+            article_ids=created_article_ids,
+            cluster_ids=created_cluster_ids,
+        )
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ensure_parent_link_causal_rejects_equal_timestamp_cycle(
+    seeded_db: None,
+) -> None:
+    """_ensure_parent_link_causal rejects self-links and multi-hop equal-timestamp cycles."""
+    from app.worker import _ensure_parent_link_causal
+
+    _ = seeded_db
+    t_eq = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    created_cluster_ids: list[UUID] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            cl_a = _make_cluster(
+                published_time=t_eq,
+                headline_en="Cluster A",
+                headline_bn="ক্লাস্টার এ",
+                district_id="BD3026",
+            )
+            cl_b = _make_cluster(
+                published_time=t_eq,
+                headline_en="Cluster B",
+                headline_bn="ক্লাস্টার বি",
+                district_id="BD3026",
+            )
+            cl_c = _make_cluster(
+                published_time=t_eq,
+                headline_en="Cluster C",
+                headline_bn="ক্লাস্টার সি",
+                district_id="BD3026",
+            )
+            session.add_all([cl_a, cl_b, cl_c])
+            await session.flush()
+            created_cluster_ids.extend([cl_a.id, cl_b.id, cl_c.id])
+
+            # Build A <- B <- C
+            cl_b.parent_cluster_id = cl_a.id
+            cl_c.parent_cluster_id = cl_b.id
+            await session.flush()
+
+            # Valid causal chain A <- B <- C returns True
+            assert await _ensure_parent_link_causal(session, cl_c) is True
+            assert cl_c.parent_cluster_id == cl_b.id
+
+            # Setting A.parent_cluster_id = B creates cycle A <-> B -> must return False and clear
+            cl_a.parent_cluster_id = cl_b.id
+            assert await _ensure_parent_link_causal(session, cl_a) is False
+            assert cl_a.parent_cluster_id is None
+
+            # Self-link A.parent_cluster_id = A -> must return False and clear
+            cl_a.parent_cluster_id = cl_a.id
+            assert await _ensure_parent_link_causal(session, cl_a) is False
+            assert cl_a.parent_cluster_id is None
+    finally:
+        await _cleanup_db(cluster_ids=created_cluster_ids)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_geo_guard_symmetric_multidistrict_and_referral_gated_upazila_conflict(
+    seeded_db: None,
+) -> None:
+    """_passes_geo_guard checks cluster.mentioned_district_ids and gates upazila relaxation."""
+    from app.pipeline.dedup_cluster import _passes_geo_guard
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    cluster_multi = _make_cluster(
+        published_time=now,
+        headline_en="Countrywide transport strike disrupts highways",
+        headline_bn="দেশব্যাপী পরিবহন ধর্মঘটে মহাসড়কে ভোগান্তি",
+        district_id="BD3026",
+        mentioned_district_ids=["BD3026", "BD2015", "BD5081"],
+    )
+    # Cluster has 3+ mentioned districts; incoming mentions only 1 (different primary district)
+    assert (
+        _passes_geo_guard(
+            primary_district_id="BD5081",
+            primary_upazila_id=None,
+            extracted_district_ids=["BD5081"],
+            article_title="Transport strike stalls Rajshahi buses",
+            article_body="Buses stayed off roads in Rajshahi during the strike.",
+            cluster=cluster_multi,
+            cluster_title=cluster_multi.headline_en,
+            cluster_body=cluster_multi.summary_en,
+            cos_title=0.86,
+            adj_score=0.86,
+        )
+        is True
+    )
+
+    cluster_upz = _make_cluster(
+        published_time=now,
+        headline_en="Factory blast injures three in Savar",
+        headline_bn="সাভারে কারখানায় বিস্ফোরণে তিনজন আহত",
+        district_id="BD3026",
+        upazila_id="BD302672",
+        location_precision="Upazila",
+    )
+    # Different upazila in same district at adj_score=0.90 WITHOUT referral cue -> blocked
+    assert (
+        _passes_geo_guard(
+            primary_district_id="BD3026",
+            primary_upazila_id="BD302614",
+            extracted_district_ids=["BD3026"],
+            article_title="Road mishap injures three in Dhamrai",
+            article_body="Three people were injured in Dhamrai.",
+            cluster=cluster_upz,
+            cluster_title=cluster_upz.headline_en,
+            cluster_body=cluster_upz.summary_en,
+            cos_title=0.78,
+            adj_score=0.90,
+        )
+        is False
+    )
+    # Different upazila in same district at adj_score=0.90 WITH referral cue -> allowed
+    assert (
+        _passes_geo_guard(
+            primary_district_id="BD3026",
+            primary_upazila_id="BD302614",
+            extracted_district_ids=["BD3026"],
+            article_title="Injured victim referred to Dhaka hospital",
+            article_body="The injured worker was referred to DMCH for treatment.",
+            cluster=cluster_upz,
+            cluster_title=cluster_upz.headline_en,
+            cluster_body=cluster_upz.summary_en,
+            cos_title=0.78,
+            adj_score=0.90,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_best_auto_eviction_second_best_and_non_news_edit_remove(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale best_auto is evicted to inspect 2nd-best; non-news edit removes from index."""
+    from app.pipeline.classifier import ClassificationResult
+    from app.pipeline.dedup_cluster import ClusterVectorIndex
+    from app.worker import _process_single_article
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    v_main = _unit_vec(210)
+    v_second = _unit_vec(210, secondary_idx=211, cos_with_primary=0.88)
+    created_cluster_ids: list[UUID] = []
+    created_article_ids: list[UUID] = []
+    tag = uuid4().hex[:8]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            c_stale = _make_cluster(
+                published_time=now - timedelta(hours=2),
+                headline_en=f"Chattogram port cargo fire {tag}",
+                headline_bn=f"চট্টগ্রাম বন্দরে পণ্যবাহী জাহাজে আগুন {tag}",
+                district_id="BD2015",
+                centroid_embedding=v_main,
+                title_centroid_embedding=v_main,
+                cluster_languages=["en"],
+            )
+            c_valid = _make_cluster(
+                published_time=now - timedelta(hours=1),
+                headline_en=f"Cargo fire breaks out at Chattogram port {tag}",
+                headline_bn=f"চট্টগ্রাম বন্দরে কার্গো আগুনের ঘটনা {tag}",
+                district_id="BD2015",
+                centroid_embedding=v_second,
+                title_centroid_embedding=v_second,
+                cluster_languages=["en"],
+            )
+            session.add_all([c_stale, c_valid])
+            await session.commit()
+            created_cluster_ids.extend([c_stale.id, c_valid.id])
+
+            idx = ClusterVectorIndex()
+            idx.upsert(c_stale)
+            idx.upsert(c_valid)
+
+            # Delete c_stale in DB without notifying idx
+            await session.execute(delete(NewsCluster).where(NewsCluster.id == c_stale.id))
+            await session.commit()
+
+            res = await find_matching_cluster_detailed(
+                session,
+                v_main,
+                now,
+                "BD2015",
+                None,
+                ["BD2015"],
+                title_embedding=v_main,
+                article_title=f"Chattogram port cargo fire {tag}",
+                article_body="Fire broke out in a cargo vessel at Chattogram port.",
+                article_language="en",
+                verifier=RuleBasedPairVerifier(),
+                cluster_index=idx,
+            )
+            assert res.cluster is not None
+            assert res.cluster.id == c_valid.id
+            assert idx.get_entry(c_stale.id) is None
+
+            # Also verify find_parent_cluster does not return a stale deleted parent from idx
+            idx.upsert(c_stale)
+            parent_id = await find_parent_cluster(
+                session,
+                v_main,
+                now + timedelta(hours=5),
+                "BD2015",
+                title_embedding=v_main,
+                extracted_district_ids=["BD2015"],
+                article_title=f"Probe committee formed over Chattogram port fire {tag}",
+                article_body="Authorities formed a probe body over the port fire.",
+                article_language="en",
+                cluster_index=idx,
+            )
+            assert parent_id == c_valid.id
+            assert idx.get_entry(c_stale.id) is None
+
+            # In-place edit turning non-news must remove c_valid.id from idx
+            outlet = (
+                await session.execute(select(Outlet).where(Outlet.is_active.is_(True)).limit(1))
+            ).scalar_one()
+            art = _make_article(
+                outlet_id=outlet.id,
+                url=f"https://example.org/non-news-edit-{tag}",
+                title=f"Cargo fire breaks out at Chattogram port {tag}",
+                body="Fire broke out at Chattogram port.",
+                language="en",
+                published_time=now - timedelta(hours=1),
+                cluster_id=c_valid.id,
+                update_count=1,
+            )
+            session.add(art)
+            await session.flush()
+            created_article_ids.append(art.id)
+
+            class _NoopEmbedder:
+                def encode(self, texts: list[str]) -> list[list[float]]:
+                    return [v_second for _ in texts]
+
+            monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
+            gaz = await GeoGazetteer.from_db(session)
+            await _process_single_article(
+                session,
+                art,
+                gaz,
+                _NoopEmbedder(),
+                precomputed_cls=ClassificationResult(
+                    content_type="opinion",
+                    category="economy",
+                    subcategory="economy",
+                    is_travel_alert=False,
+                    confidence=0.95,
+                    source="rule",
+                ),
+                allow_llm_summary=False,
+                cluster_index=idx,
+            )
+            await session.commit()
+            assert idx.get_entry(c_valid.id) is None
+    finally:
+        await _cleanup_db(
+            article_ids=created_article_ids,
+            cluster_ids=created_cluster_ids,
+        )
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_consolidation_same_event_repoint_locked_unlink_and_multipass(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consolidation repoints same-event refs, unlinks locked clusters, and runs fixpoint passes."""
+    from app.db.models import DevelopingEvent
+    from app.pipeline.dedup_cluster import evaluate_cluster_consolidation_pair
+    from app.worker import _reconcile_merged_cluster_events
+
+    _ = seeded_db
+    monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
+    now = datetime.now(UTC)
+    tag = uuid4().hex[:8]
+    created_cluster_ids: list[UUID] = []
+    created_article_ids: list[UUID] = []
+    created_event_ids: list[UUID] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            outlets = (
+                await session.execute(select(Outlet).where(Outlet.is_active.is_(True)).limit(3))
+            ).scalars().all()
+            assert len(outlets) >= 2
+
+            # 1. Deterministic sorted(langs_newer)[0] check
+            v1 = _unit_vec(220)
+            c_old = _make_cluster(
+                published_time=now - timedelta(hours=3),
+                headline_en=f"Sylhet flood shelter opened {tag}",
+                headline_bn=f"সিলেটে বন্যা আশ্রয়কেন্দ্র খোলা হয়েছে {tag}",
+                district_id="BD6091",
+                centroid_embedding=v1,
+                title_centroid_embedding=v1,
+                cluster_languages=["bn", "en"],
+            )
+            c_new = _make_cluster(
+                published_time=now - timedelta(hours=2),
+                headline_en=f"Sylhet flood shelter opened for families {tag}",
+                headline_bn=f"সিলেটে বন্যা আশ্রয়কেন্দ্র চালু {tag}",
+                district_id="BD6091",
+                centroid_embedding=v1,
+                title_centroid_embedding=v1,
+                cluster_languages=["en", "bn"],
+            )
+            assert (
+                await evaluate_cluster_consolidation_pair(
+                    session, c_old, c_new, verifier=RuleBasedPairVerifier()
+                )
+                == "same_event"
+            )
+
+            # 2. Same-event _repoint_cluster_refs before delete(newer)
+            ev_same = DevelopingEvent(
+                id=uuid4(),
+                status="developing",
+                sensitivity_tier="trending",
+                primary_category="crime",
+                title_en="Shared Event",
+                title_bn="যৌথ ঘটনা",
+                situation_summary_en="Summary.",
+                situation_summary_bn="সারাংশ।",
+                fact_attributions=[],
+                primary_district_id="BD6091",
+                affected_district_ids=["BD6091"],
+                cluster_count=2,
+                distinct_bst_days=1,
+                unique_original_sources_count=2,
+                coverage_breakdown={},
+                max_corroboration_index=Decimal("50.00"),
+                spotlight_score=Decimal("100.00"),
+                started_at=now - timedelta(hours=3),
+                last_development_at=now - timedelta(hours=1),
+                entity_anchors=["sylhet"],
+            )
+            session.add(ev_same)
+            await session.flush()
+            created_event_ids.append(ev_same.id)
+
+            c_old.developing_event_id = ev_same.id
+            c_new.developing_event_id = ev_same.id
+            session.add_all([c_old, c_new])
+            await session.flush()
+            created_cluster_ids.extend([c_old.id, c_new.id])
+
+            ev_same.root_cluster_id = c_new.id
+            ev_same.latest_cluster_id = c_new.id
+            await session.flush()
+
+            await _reconcile_merged_cluster_events(session, c_old, c_new)
+            assert ev_same.root_cluster_id == c_old.id
+            assert ev_same.latest_cluster_id == c_old.id
+
+            # 2b. Absorbing an event unlinks event_membership_locked clusters before archiving
+            ev_abs = DevelopingEvent(
+                id=uuid4(),
+                status="developing",
+                sensitivity_tier="trending",
+                primary_category="crime",
+                title_en="Absorbed Event",
+                title_bn="শোষিত ঘটনা",
+                situation_summary_en="Summary.",
+                situation_summary_bn="সারাংশ।",
+                fact_attributions=[],
+                primary_district_id="BD6091",
+                affected_district_ids=["BD6091"],
+                cluster_count=2,
+                distinct_bst_days=1,
+                unique_original_sources_count=1,
+                coverage_breakdown={},
+                max_corroboration_index=Decimal("40.00"),
+                spotlight_score=Decimal("10.00"),
+                started_at=now - timedelta(hours=2),
+                last_development_at=now - timedelta(hours=1),
+                entity_anchors=["sylhet"],
+            )
+            session.add(ev_abs)
+            await session.flush()
+            created_event_ids.append(ev_abs.id)
+
+            c_abs_new = _make_cluster(
+                published_time=now - timedelta(hours=1),
+                headline_en=f"Absorbed cluster {tag}",
+                headline_bn=f"শোষিত ক্লাস্টার {tag}",
+                district_id="BD6091",
+                centroid_embedding=v1,
+                title_centroid_embedding=v1,
+                cluster_languages=["en"],
+            )
+            c_abs_new.developing_event_id = ev_abs.id
+            c_locked = _make_cluster(
+                published_time=now - timedelta(minutes=30),
+                headline_en=f"Locked cluster {tag}",
+                headline_bn=f"লকড ক্লাস্টার {tag}",
+                district_id="BD6091",
+                centroid_embedding=_unit_vec(225),
+                title_centroid_embedding=_unit_vec(225),
+                cluster_languages=["en"],
+            )
+            c_locked.developing_event_id = ev_abs.id
+            c_locked.event_membership_locked = True
+            session.add_all([c_abs_new, c_locked])
+            await session.flush()
+            created_cluster_ids.extend([c_abs_new.id, c_locked.id])
+
+            await _reconcile_merged_cluster_events(session, c_old, c_abs_new)
+            await session.refresh(c_locked)
+            assert ev_abs.status == "archived"
+            assert ev_abs.cluster_count == 0
+            assert c_locked.developing_event_id is None
+
+            # 3. Multi-pass transitive consolidation + no redundant 3rd
+            # list_cluster_articles call. Chain: A <-> B (cos 0.86),
+            # B <-> C (cos 0.92), A <-> C (cos 0.62 < 0.65 prefilter).
+            # Pass 1 merges A <- B; A's centroid shifts toward C -> Pass 2 merges A <- C.
+            v_a = _unit_vec(230)
+            v_b = _unit_vec(230, secondary_idx=231, cos_with_primary=0.86)
+            import math as _m
+
+            c0 = 0.62
+            c1 = (0.92 - 0.86 * c0) / _m.sqrt(1.0 - 0.86 * 0.86)
+            c2 = _m.sqrt(max(0.0, 1.0 - c0 * c0 - c1 * c1))
+            v_c = [0.0] * 1024
+            v_c[230] = c0
+            v_c[231] = c1
+            v_c[232] = c2
+
+            t_base = now - timedelta(hours=4)
+            cl_a = _make_cluster(
+                published_time=t_base,
+                headline_en=f"Flood relief train launched in Sylhet {tag}",
+                headline_bn=f"সিলেটে বন্যা ত্রাণ ট্রেন চালু {tag}",
+                district_id="BD6091",
+                centroid_embedding=v_a,
+                title_centroid_embedding=v_a,
+                cluster_languages=["bn"],
+            )
+            cl_b = _make_cluster(
+                published_time=t_base + timedelta(minutes=30),
+                headline_en=f"Flood relief train launched in Sylhet district {tag}",
+                headline_bn=f"সিলেট জেলায় বন্যা ত্রাণ ট্রেন চালু {tag}",
+                district_id="BD6091",
+                centroid_embedding=v_b,
+                title_centroid_embedding=v_b,
+                cluster_languages=["bn"],
+            )
+            cl_c = _make_cluster(
+                published_time=t_base + timedelta(minutes=60),
+                headline_en=f"Special flood relief train starts in Sylhet {tag}",
+                headline_bn=f"সিলেটে বিশেষ বন্যা ত্রাণ ট্রেন যাত্রা {tag}",
+                district_id="BD6091",
+                centroid_embedding=v_c,
+                title_centroid_embedding=v_c,
+                cluster_languages=["bn"],
+            )
+            session.add_all([cl_a, cl_b, cl_c])
+            await session.flush()
+            created_cluster_ids.extend([cl_a.id, cl_b.id, cl_c.id])
+
+            for idx_art, (cl, vec) in enumerate([(cl_a, v_a), (cl_b, v_b), (cl_c, v_c)]):
+                art = _make_article(
+                    outlet_id=outlets[idx_art % len(outlets)].id,
+                    url=f"https://example.org/multipass-{tag}-{idx_art}",
+                    title=cl.headline_bn,
+                    body="সিলেটে বন্যা দুর্গতদের জন্য বিশেষ ত্রাণ ট্রেন চালু করা হয়েছে।",
+                    language="bn",
+                    published_time=cl.published_time,
+                    cluster_id=cl.id,
+                    dense_embedding=vec,
+                    title_embedding=vec,
+                )
+                session.add(art)
+                created_article_ids.append(art.id)
+            await session.commit()
+
+            import app.worker as worker_mod
+
+            orig_list_articles = worker_mod.list_cluster_articles
+            call_count = 0
+
+            async def _counted_list_articles(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                return await orig_list_articles(*args, **kwargs)
+
+            monkeypatch.setattr(worker_mod, "list_cluster_articles", _counted_list_articles)
+            gaz = await GeoGazetteer.from_db(session)
+            merged = await consolidate_recent_clusters(
+                session,
+                gazetteer=gaz,
+                verifier=RuleBasedPairVerifier(),
+                reference_time=now,
+                lookback_hours=12,
+                anchor_cluster_ids={cl_a.id, cl_b.id, cl_c.id},
+                allow_llm_summary=False,
+            )
+            await session.commit()
+            assert merged == 2
+            # 2 merges * 2 calls/merge = 4 (NOT 6 from redundant 3rd call inside summarizer)
+            assert call_count <= 4
+            assert await session.get(NewsCluster, cl_b.id) is None
+            assert await session.get(NewsCluster, cl_c.id) is None
+    finally:
+        async with AsyncSessionLocal() as session:
+            if created_event_ids:
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(created_event_ids))
+                )
+                await session.commit()
+        await _cleanup_db(
+            article_ids=created_article_ids,
+            cluster_ids=created_cluster_ids,
+        )
+        await engine.dispose()

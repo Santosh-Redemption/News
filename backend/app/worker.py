@@ -544,19 +544,60 @@ def _upgrade_cluster_location_from_snapshot(
         cluster.locality_name_bn = loc_bn
 
 
+def _to_utc_dt_worker(dt: datetime) -> datetime:
+    """Normalize naive or tz-aware datetime to UTC."""
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 async def _ensure_parent_link_causal(
     session: AsyncSession,
     cluster: NewsCluster,
-) -> None:
-    """Clear parent_cluster_id if self-referential or temporally non-causal."""
+) -> bool:
+    """Clear parent_cluster_id if missing, self-referential, cyclic, or non-causal.
+
+    Walks up to 16 ancestors in DB/session and rejects any cycle or self-link.
+    Returns True when parent_cluster_id is absent or valid; False when cleared.
+    """
     if cluster.parent_cluster_id is None:
-        return
+        return True
     if cluster.parent_cluster_id == cluster.id:
         cluster.parent_cluster_id = None
-        return
-    parent = await session.get(NewsCluster, cluster.parent_cluster_id)
-    if parent is None or parent.published_time > cluster.published_time:
+        return False
+
+    seen: set[UUID] = {cluster.id}
+    curr_id: UUID | None = cluster.parent_cluster_id
+    child_pub = _to_utc_dt_worker(cluster.published_time)
+    for hop in range(16):
+        if curr_id is None:
+            return True
+        if curr_id in seen:
+            cluster.parent_cluster_id = None
+            return False
+        seen.add(curr_id)
+        ancestor = await session.get(NewsCluster, curr_id)
+        if ancestor is None:
+            if hop == 0:
+                cluster.parent_cluster_id = None
+                return False
+            return True
+        anc_pub = _to_utc_dt_worker(ancestor.published_time)
+        if anc_pub > child_pub:
+            cluster.parent_cluster_id = None
+            return False
+        if (
+            anc_pub == child_pub
+            and cluster.developing_event_id is not None
+            and ancestor.developing_event_id == cluster.developing_event_id
+        ):
+            cluster.parent_cluster_id = None
+            return False
+        child_pub = anc_pub
+        curr_id = ancestor.parent_cluster_id
+
+    if curr_id is not None and curr_id in seen:
         cluster.parent_cluster_id = None
+        return False
+    return True
 
 
 async def _recompute_cluster_consensus(
@@ -1004,6 +1045,10 @@ async def _process_single_article(
                     force_revision=True,
                     allow_llm=allow_llm_summary,
                 )
+                if staged_cluster_ops is not None:
+                    staged_cluster_ops.append(("remove", existing_non_news.id))
+                elif cluster_index is not None:
+                    cluster_index.remove(existing_non_news.id)
                 return
 
         standalone_cluster = NewsCluster(
@@ -1261,8 +1306,11 @@ async def _process_single_article(
             )
             if staged_cluster_ops is not None:
                 staged_cluster_ops.append(("upsert", existing_cluster))
+                staged_cluster_ops.append(
+                    ("subcentroids", (existing_cluster.id, originals))
+                )
             elif cluster_index is not None:
-                cluster_index.upsert(existing_cluster)
+                cluster_index.upsert(existing_cluster, originals=originals)
             if (
                 dirty_summary_clusters is not None
                 and not allow_llm_summary
@@ -1514,8 +1562,9 @@ async def _process_single_article(
         )
         if staged_cluster_ops is not None:
             staged_cluster_ops.append(("upsert", matched_cluster))
+            staged_cluster_ops.append(("subcentroids", (matched_cluster.id, originals)))
         elif cluster_index is not None:
-            cluster_index.upsert(matched_cluster)
+            cluster_index.upsert(matched_cluster, originals=originals)
         if (
             dirty_summary_clusters is not None
             and not allow_llm_summary
@@ -1632,10 +1681,14 @@ async def _process_single_article(
         lsh_index=lsh_index,
         staged_lsh_ops=staged_lsh_ops,
     )
+    initial_originals: list[Any] = (
+        [(article, outlet_obj)] if outlet_obj is not None else [article]
+    )
     if staged_cluster_ops is not None:
         staged_cluster_ops.append(("upsert", new_cluster))
+        staged_cluster_ops.append(("subcentroids", (new_cluster.id, initial_originals)))
     elif cluster_index is not None:
-        cluster_index.upsert(new_cluster)
+        cluster_index.upsert(new_cluster, originals=initial_originals)
     if (
         dirty_summary_clusters is not None
         and not allow_llm_summary
@@ -2401,13 +2454,24 @@ async def _reconcile_merged_cluster_events(
     older_ev_id = older.developing_event_id
     newer_ev_id = newer.developing_event_id
     if older_ev_id is None:
-        if newer_ev_id is not None and not getattr(older, "event_membership_locked", False):
-            older.developing_event_id = newer_ev_id
+        if newer_ev_id is not None:
             newer_ev = await session.get(DevelopingEvent, newer_ev_id)
-            if newer_ev is not None:
-                _repoint_cluster_refs(newer_ev)
+            if not getattr(older, "event_membership_locked", False):
+                older.developing_event_id = newer_ev_id
+                if newer_ev is not None:
+                    _repoint_cluster_refs(newer_ev)
+            elif newer_ev is not None:
+                if newer_ev.root_cluster_id == newer.id:
+                    newer_ev.root_cluster_id = None
+                if newer_ev.latest_cluster_id == newer.id:
+                    newer_ev.latest_cluster_id = None
         return
-    if newer_ev_id is None or older_ev_id == newer_ev_id:
+    if newer_ev_id is None:
+        return
+    if older_ev_id == newer_ev_id:
+        shared_ev = await session.get(DevelopingEvent, older_ev_id)
+        if shared_ev is not None:
+            _repoint_cluster_refs(shared_ev)
         return
 
     older_ev = await session.get(DevelopingEvent, older_ev_id)
@@ -2441,11 +2505,27 @@ async def _reconcile_merged_cluster_events(
         .values(developing_event_id=surviving_ev.id)
         .execution_options(synchronize_session="fetch")
     )
-    if (
-        older.developing_event_id == absorbed_ev.id
-        and not getattr(older, "event_membership_locked", False)
-    ):
-        older.developing_event_id = surviving_ev.id
+    if older.developing_event_id == absorbed_ev.id:
+        if not getattr(older, "event_membership_locked", False):
+            older.developing_event_id = surviving_ev.id
+        else:
+            older.developing_event_id = None
+
+    # Unlink remaining event_membership_locked clusters before archiving absorbed_ev
+    # so they do not stay stranded on a 0-count archived event.
+    await session.execute(
+        update(NewsCluster)
+        .where(
+            NewsCluster.developing_event_id == absorbed_ev.id,
+            NewsCluster.id != newer.id,
+        )
+        .values(developing_event_id=None)
+        .execution_options(synchronize_session="fetch")
+    )
+    if absorbed_ev.root_cluster_id == newer.id:
+        absorbed_ev.root_cluster_id = None
+    if absorbed_ev.latest_cluster_id == newer.id:
+        absorbed_ev.latest_cluster_id = None
 
     _repoint_cluster_refs(surviving_ev)
 
@@ -2569,336 +2649,388 @@ async def consolidate_recent_clusters(
     active_gazetteer = gazetteer
     max_delta_seconds = float(lookback_hours * 3600)
 
-    body_mat = np.stack(
-        [_to_unit_vector(cl.centroid_embedding) for cl in clusters],
-        axis=0,
-    )
-    title_mat = np.stack(
-        [
-            _to_unit_vector(
-                cl.title_centroid_embedding
-                if cl.title_centroid_embedding is not None
-                else cl.centroid_embedding
-            )
-            for cl in clusters
-        ],
-        axis=0,
-    )
-
     dead_ids: set[UUID] = set()
     merged_count = 0
-    n = len(clusters)
     con_t0 = time.monotonic()
 
-    for i in range(n):
-        older = clusters[i]
-        if older.id in dead_ids:
-            emit(
-                StageEvent(
-                    stage="consolidate",
-                    status="progress",
-                    current=i + 1,
-                    total=n,
-                    detail=f"merged={merged_count}",
-                    elapsed_s=time.monotonic() - con_t0,
-                )
-            )
-            continue
-        if i + 1 >= n:
-            emit(
-                StageEvent(
-                    stage="consolidate",
-                    status="progress",
-                    current=i + 1,
-                    total=n,
-                    detail=f"merged={merged_count}",
-                    elapsed_s=time.monotonic() - con_t0,
-                )
-            )
+    for _pass_idx in range(3):
+        live_clusters = [cl for cl in clusters if cl.id not in dead_ids]
+        if len(live_clusters) < 2:
             break
-
-        body_sims = body_mat[i + 1 :] @ body_mat[i]
-        title_sims = title_mat[i + 1 :] @ title_mat[i]
-        best_sims = np.maximum(body_sims, title_sims)
-
-        candidate_indices: list[tuple[float, int]] = []
-        for offset, sim_val in enumerate(best_sims):
-            if float(sim_val) < _CONSOLIDATION_PREFILTER_MIN_COS:
-                continue
-            j = i + 1 + offset
-            newer = clusters[j]
-            if newer.id in dead_ids:
-                continue
-            if anchor_set is not None and older.id not in anchor_set and newer.id not in anchor_set:
-                continue
-            dt_sec = abs((newer.published_time - older.published_time).total_seconds())
-            if dt_sec > max_delta_seconds:
-                continue
-            candidate_indices.append((float(sim_val), j))
-
-        candidate_indices.sort(key=lambda item: item[0], reverse=True)
-
-        for _, j in candidate_indices:
-            newer = clusters[j]
-            if older.id in dead_ids or newer.id in dead_ids:
-                continue
-
-            decision = await evaluate_cluster_consolidation_pair(
-                session,
-                older,
-                newer,
-                verifier=active_verifier,
+        live_clusters.sort(
+            key=lambda cl: (
+                _to_utc_dt_worker(cl.published_time),
+                _to_utc_dt_worker(cl.created_at or cl.published_time),
+                cl.id,
             )
-            if decision != "same_event":
-                continue
-
-            absorbed_id = newer.id
-            prev_event_time = older.event_time
-            prev_precision = older.location_precision
-            prev_district_id = older.district_id
-
-            newer_loc_snapshot = (
-                newer.location_precision,
-                newer.district_id,
-                newer.upazila_id,
-                newer.resolved_landmark,
-                newer.geom,
-                newer.locality_name_en,
-                newer.locality_name_bn,
-            )
-            absorbed_evt_bst = (
-                newer.event_time.astimezone(BST)
-                if newer.event_time.tzinfo
-                else newer.event_time.replace(tzinfo=BST)
-            )
-            absorbed_affected_dates = compute_affected_dates(newer.event_time)
-            absorbed_district_id = newer.district_id
-            inherited_parent_id = (
-                newer.parent_cluster_id
-                if (
-                    older.parent_cluster_id is None
-                    and newer.parent_cluster_id is not None
-                    and newer.parent_cluster_id != older.id
+        )
+        clusters = live_clusters
+        body_mat = np.stack(
+            [_to_unit_vector(cl.centroid_embedding) for cl in clusters],
+            axis=0,
+        )
+        title_mat = np.stack(
+            [
+                _to_unit_vector(
+                    cl.title_centroid_embedding
+                    if cl.title_centroid_embedding is not None
+                    else cl.centroid_embedding
                 )
-                else None
-            )
+                for cl in clusters
+            ],
+            axis=0,
+        )
 
-            moved_articles = await list_cluster_articles(
-                session, absorbed_id, include_wire_duplicates=True
-            )
-            moved_original_ids = [
-                art.id for art, _ in moved_articles if not art.is_wire_duplicate
-            ]
-            trigger_ids = moved_original_ids or [art.id for art, _ in moved_articles]
+        pass_merged = 0
+        n = len(clusters)
 
-            # 1. Move all articles from absorbed -> survivor.
-            await session.execute(
-                update(NewsArticle)
-                .where(NewsArticle.cluster_id == absorbed_id)
-                .values(cluster_id=older.id)
-                .execution_options(synchronize_session="fetch")
-            )
-
-            # 2. Reparent causal child clusters from absorbed -> survivor (clear non-causal).
-            await session.execute(
-                update(NewsCluster)
-                .where(
-                    NewsCluster.parent_cluster_id == absorbed_id,
-                    NewsCluster.id != older.id,
-                    NewsCluster.published_time >= older.published_time,
-                )
-                .values(parent_cluster_id=older.id)
-                .execution_options(synchronize_session="fetch")
-            )
-            await session.execute(
-                update(NewsCluster)
-                .where(NewsCluster.parent_cluster_id == absorbed_id)
-                .values(parent_cluster_id=None)
-                .execution_options(synchronize_session="fetch")
-            )
-            if older.parent_cluster_id == absorbed_id:
-                older.parent_cluster_id = None
-            elif inherited_parent_id is not None:
-                older.parent_cluster_id = inherited_parent_id
-            await _reconcile_merged_cluster_events(session, older, newer)
-
-            # 3. Record redirect absorbed -> survivor before deleting absorbed.
-            await record_cluster_merge(session, absorbed_id, older.id)
-
-            # 4. Emit Contract v2.1 cluster_removed for absorbed BEFORE upserting survivor.
-            await insert_outbox_event(
-                session,
-                event_type="cluster_removed",
-                district_id=absorbed_district_id,
-                affected_dates=absorbed_affected_dates,
-                payload={
-                    "id": str(absorbed_id),
-                    "merged_into_id": str(older.id),
-                    "date": absorbed_evt_bst.strftime("%Y-%m-%d"),
-                },
-            )
-
-            # 5. Delete absorbed cluster (revisions cascade; redirects already reparented).
-            await session.delete(newer)
-            await session.flush()
-
-            # 6. Recompute survivor centroids, timestamps, languages, districts, & B5 consensus.
-            originals = await list_cluster_articles(
-                session, older.id, include_wire_duplicates=False
-            )
-            if originals:
-                new_body_centroid = _compute_mean_centroid(
-                    [art.dense_embedding for art, _ in originals]
-                )
-                new_title_centroid = _compute_mean_centroid(
-                    [
-                        art.title_embedding
-                        if art.title_embedding is not None
-                        else art.dense_embedding
-                        for art, _ in originals
-                    ]
-                )
-                if new_body_centroid is not None:
-                    older.centroid_embedding = new_body_centroid
-                    body_mat[i] = _to_unit_vector(new_body_centroid)
-                if new_title_centroid is not None:
-                    older.title_centroid_embedding = new_title_centroid
-                    title_mat[i] = _to_unit_vector(new_title_centroid)
-
-                older.published_time = min(art.published_time for art, _ in originals)
-                older.last_article_time = max(
-                    (art.content_updated_at or art.published_time) for art, _ in originals
-                )
-            older.updated_at = datetime.now(UTC)
-
-            await _ensure_parent_link_causal(session, older)
-            max_cls_conf = await _recompute_cluster_consensus(
-                older,
-                originals,
-                location_snapshot=newer_loc_snapshot,
-                emb_classifier=emb_classifier,
-            )
-            await session.flush()
-
-            if active_gazetteer is None:
-                gaz_t0 = time.monotonic()
+        for i in range(n):
+            older = clusters[i]
+            if older.id in dead_ids:
                 emit(
-                    JobEvent(
-                        job_id="init:gazetteer",
-                        kind="model_load",
-                        name="GeoGazetteer.from_db",
-                        status="running",
-                        parent="consolidate",
+                    StageEvent(
+                        stage="consolidate",
+                        status="progress",
+                        current=i + 1,
+                        total=n,
+                        detail=f"merged={merged_count}",
+                        elapsed_s=time.monotonic() - con_t0,
                     )
                 )
-                try:
-                    active_gazetteer = await GeoGazetteer.from_db(session)
-                except Exception as exc:
+                continue
+            if i + 1 >= n:
+                emit(
+                    StageEvent(
+                        stage="consolidate",
+                        status="progress",
+                        current=i + 1,
+                        total=n,
+                        detail=f"merged={merged_count}",
+                        elapsed_s=time.monotonic() - con_t0,
+                    )
+                )
+                break
+
+            body_sims = body_mat[i + 1 :] @ body_mat[i]
+            title_sims = title_mat[i + 1 :] @ title_mat[i]
+            best_sims = np.maximum(body_sims, title_sims)
+
+            candidate_indices: list[tuple[float, int]] = []
+            for offset, sim_val in enumerate(best_sims):
+                if float(sim_val) < _CONSOLIDATION_PREFILTER_MIN_COS:
+                    continue
+                j = i + 1 + offset
+                newer = clusters[j]
+                if newer.id in dead_ids:
+                    continue
+                if (
+                    anchor_set is not None
+                    and older.id not in anchor_set
+                    and newer.id not in anchor_set
+                ):
+                    continue
+                dt_sec = abs(
+                    (
+                        _to_utc_dt_worker(newer.published_time)
+                        - _to_utc_dt_worker(older.published_time)
+                    ).total_seconds()
+                )
+                if dt_sec > max_delta_seconds:
+                    continue
+                candidate_indices.append((float(sim_val), j))
+
+            candidate_indices.sort(key=lambda item: item[0], reverse=True)
+
+            for _, j in candidate_indices:
+                newer = clusters[j]
+                if older.id in dead_ids or newer.id in dead_ids:
+                    continue
+
+                decision = await evaluate_cluster_consolidation_pair(
+                    session,
+                    older,
+                    newer,
+                    verifier=active_verifier,
+                )
+                if decision != "same_event":
+                    continue
+
+                absorbed_id = newer.id
+                prev_event_time = older.event_time
+                prev_precision = older.location_precision
+                prev_district_id = older.district_id
+
+                newer_loc_snapshot = (
+                    newer.location_precision,
+                    newer.district_id,
+                    newer.upazila_id,
+                    newer.resolved_landmark,
+                    newer.geom,
+                    newer.locality_name_en,
+                    newer.locality_name_bn,
+                )
+                absorbed_evt_bst = (
+                    newer.event_time.astimezone(BST)
+                    if newer.event_time.tzinfo
+                    else newer.event_time.replace(tzinfo=BST)
+                )
+                absorbed_affected_dates = compute_affected_dates(newer.event_time)
+                absorbed_district_id = newer.district_id
+                inherited_parent_id = (
+                    newer.parent_cluster_id
+                    if (
+                        older.parent_cluster_id is None
+                        and newer.parent_cluster_id is not None
+                        and newer.parent_cluster_id != older.id
+                    )
+                    else None
+                )
+
+                moved_articles = await list_cluster_articles(
+                    session,
+                    absorbed_id,
+                    include_wire_duplicates=True,
+                    include_embeddings=False,
+                )
+                moved_original_ids = [
+                    art.id for art, _ in moved_articles if not art.is_wire_duplicate
+                ]
+                trigger_ids = moved_original_ids or [art.id for art, _ in moved_articles]
+
+                # 1. Move all articles from absorbed -> survivor.
+                await session.execute(
+                    update(NewsArticle)
+                    .where(NewsArticle.cluster_id == absorbed_id)
+                    .values(cluster_id=older.id)
+                    .execution_options(synchronize_session="fetch")
+                )
+
+                # 2. Reparent causal child clusters from absorbed -> survivor (clear non-causal).
+                older_ancestor_ids: set[UUID] = {older.id}
+                anc_cursor = older.parent_cluster_id
+                for _ in range(16):
+                    if anc_cursor is None or anc_cursor in older_ancestor_ids:
+                        break
+                    older_ancestor_ids.add(anc_cursor)
+                    anc_row = await session.get(NewsCluster, anc_cursor)
+                    anc_cursor = anc_row.parent_cluster_id if anc_row is not None else None
+
+                await session.execute(
+                    update(NewsCluster)
+                    .where(
+                        NewsCluster.parent_cluster_id == absorbed_id,
+                        NewsCluster.id.not_in(older_ancestor_ids),
+                        NewsCluster.published_time >= older.published_time,
+                    )
+                    .values(parent_cluster_id=older.id)
+                    .execution_options(synchronize_session="fetch")
+                )
+                await session.execute(
+                    update(NewsCluster)
+                    .where(NewsCluster.parent_cluster_id == absorbed_id)
+                    .values(parent_cluster_id=None)
+                    .execution_options(synchronize_session="fetch")
+                )
+                if older.parent_cluster_id == absorbed_id:
+                    older.parent_cluster_id = None
+                elif inherited_parent_id is not None:
+                    older.parent_cluster_id = inherited_parent_id
+                await _reconcile_merged_cluster_events(session, older, newer)
+
+                # 3. Record redirect absorbed -> survivor before deleting absorbed.
+                await record_cluster_merge(session, absorbed_id, older.id)
+
+                # 4. Emit Contract v2.1 cluster_removed for absorbed BEFORE upserting survivor.
+                await insert_outbox_event(
+                    session,
+                    event_type="cluster_removed",
+                    district_id=absorbed_district_id,
+                    affected_dates=absorbed_affected_dates,
+                    payload={
+                        "id": str(absorbed_id),
+                        "merged_into_id": str(older.id),
+                        "date": absorbed_evt_bst.strftime("%Y-%m-%d"),
+                    },
+                )
+
+                # 5. Delete absorbed cluster (revisions cascade; redirects already reparented).
+                await session.delete(newer)
+                await session.flush()
+
+                # 6. Recompute survivor centroids, timestamps, languages, districts, & B5 consensus.
+                all_older_articles = await list_cluster_articles(
+                    session, older.id, include_wire_duplicates=True
+                )
+                originals = [
+                    (art, outlet)
+                    for art, outlet in all_older_articles
+                    if not art.is_wire_duplicate
+                ]
+                if originals:
+                    new_body_centroid = _compute_mean_centroid(
+                        [art.dense_embedding for art, _ in originals]
+                    )
+                    new_title_centroid = _compute_mean_centroid(
+                        [
+                            art.title_embedding
+                            if art.title_embedding is not None
+                            else art.dense_embedding
+                            for art, _ in originals
+                        ]
+                    )
+                    if new_body_centroid is not None:
+                        older.centroid_embedding = new_body_centroid
+                        body_mat[i] = _to_unit_vector(new_body_centroid)
+                    if new_title_centroid is not None:
+                        older.title_centroid_embedding = new_title_centroid
+                        title_mat[i] = _to_unit_vector(new_title_centroid)
+
+                    older.published_time = min(art.published_time for art, _ in originals)
+                    older.last_article_time = max(
+                        (art.content_updated_at or art.published_time) for art, _ in originals
+                    )
+                older.updated_at = datetime.now(UTC)
+
+                await _ensure_parent_link_causal(session, older)
+                max_cls_conf = await _recompute_cluster_consensus(
+                    older,
+                    originals,
+                    location_snapshot=newer_loc_snapshot,
+                    emb_classifier=emb_classifier,
+                )
+                await session.flush()
+
+                if active_gazetteer is None:
+                    gaz_t0 = time.monotonic()
                     emit(
                         JobEvent(
                             job_id="init:gazetteer",
                             kind="model_load",
                             name="GeoGazetteer.from_db",
-                            status="error",
-                            detail=str(exc) or type(exc).__name__,
+                            status="running",
+                            parent="consolidate",
+                        )
+                    )
+                    try:
+                        active_gazetteer = await GeoGazetteer.from_db(session)
+                    except Exception as exc:
+                        emit(
+                            JobEvent(
+                                job_id="init:gazetteer",
+                                kind="model_load",
+                                name="GeoGazetteer.from_db",
+                                status="error",
+                                detail=str(exc) or type(exc).__name__,
+                                elapsed_s=time.monotonic() - gaz_t0,
+                                parent="consolidate",
+                            )
+                        )
+                        raise
+                    emit(
+                        JobEvent(
+                            job_id="init:gazetteer",
+                            kind="model_load",
+                            name="GeoGazetteer.from_db",
+                            status="done",
+                            detail=(
+                                f"{len(getattr(active_gazetteer, 'districts', ()) or ())} "
+                                "districts"
+                            ),
                             elapsed_s=time.monotonic() - gaz_t0,
                             parent="consolidate",
                         )
                     )
-                    raise
-                emit(
-                    JobEvent(
-                        job_id="init:gazetteer",
-                        kind="model_load",
-                        name="GeoGazetteer.from_db",
-                        status="done",
-                        detail=f"{len(getattr(active_gazetteer, 'districts', ()) or ())} districts",
-                        elapsed_s=time.monotonic() - gaz_t0,
-                        parent="consolidate",
+                rep_lang = older.cluster_languages[0] if older.cluster_languages else "bn"
+
+                def _verify_on_consolidate(
+                    synth: SummarySynthesisResult,
+                    *,
+                    _cluster: NewsCluster = older,
+                    _gaz: GeoGazetteer = active_gazetteer,
+                    _conf: float = max_cls_conf,
+                    _lang: str = rep_lang,
+                ) -> None:
+                    apply_llm_low_confidence_verification(
+                        _cluster,
+                        synth,
+                        gazetteer=_gaz,
+                        cls_confidence=_conf,
+                        ambiguous_upazilas=None,
+                        language=_lang,
                     )
-                )
-            rep_lang = older.cluster_languages[0] if older.cluster_languages else "bn"
 
-            def _verify_on_consolidate(
-                synth: SummarySynthesisResult,
-                *,
-                _cluster: NewsCluster = older,
-                _gaz: GeoGazetteer = active_gazetteer,
-                _conf: float = max_cls_conf,
-                _lang: str = rep_lang,
-            ) -> None:
-                apply_llm_low_confidence_verification(
-                    _cluster,
-                    synth,
-                    gazetteer=_gaz,
-                    cls_confidence=_conf,
-                    ambiguous_upazilas=None,
-                    language=_lang,
-                )
-
-            # 7. Append revision & emit upserted event for survivor AFTER cluster_removed.
-            consolidate_summary_kwargs = _extractive_replace_kwargs(
-                older,
-                allow_llm_summary,
-                dirty_summary_clusters,
-                initial_extractive_cluster_ids,
-            )
-            diff_detected = await apply_cluster_summary_and_emit(
-                session,
-                older,
-                trigger_article_ids=trigger_ids,
-                previous_event_time=prev_event_time,
-                previous_location_precision=prev_precision,
-                previous_district_id=prev_district_id,
-                force_revision=True,
-                allow_llm=allow_llm_summary,
-                on_synthesis=_verify_on_consolidate,
-                **consolidate_summary_kwargs,
-            )
-
-            if merged_into is not None:
-                merged_into[absorbed_id] = older.id
-            if (
-                dirty_summary_clusters is not None
-                and not allow_llm_summary
-                and diff_detected
-                and getattr(older, "content_type", "news") == "news"
-            ):
-                _merge_dirty_cluster_entry(
+                # 7. Append revision & emit upserted event for survivor AFTER cluster_removed.
+                consolidate_summary_kwargs = _extractive_replace_kwargs(
+                    older,
+                    allow_llm_summary,
                     dirty_summary_clusters,
-                    older.id,
-                    {
-                        "trigger_article_ids": list(trigger_ids),
-                        "previous_event_time": older.event_time,
-                        "previous_location_precision": older.location_precision,
-                        "previous_district_id": older.district_id,
-                        "max_cls_conf": max_cls_conf,
-                        "language": rep_lang,
-                        "is_update": True,
-                        "initial_extractive_rev": (
-                            int(getattr(older, "current_revision_no", 0) or 0) == 1
-                        ),
-                    },
+                    initial_extractive_cluster_ids,
+                )
+                if apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY:
+                    consolidate_summary_kwargs["preloaded_articles"] = all_older_articles
+                diff_detected = await apply_cluster_summary_and_emit(
+                    session,
+                    older,
+                    trigger_article_ids=trigger_ids,
+                    previous_event_time=prev_event_time,
+                    previous_location_precision=prev_precision,
+                    previous_district_id=prev_district_id,
+                    force_revision=True,
+                    allow_llm=allow_llm_summary,
+                    on_synthesis=_verify_on_consolidate,
+                    **consolidate_summary_kwargs,
                 )
 
-            dead_ids.add(absorbed_id)
-            if cluster_index is not None:
-                cluster_index.remove(absorbed_id)
-                cluster_index.upsert(older)
-            if anchor_set is not None:
-                anchor_set.add(older.id)
-            merged_count += 1
+                if merged_into is not None:
+                    for k, v in list(merged_into.items()):
+                        if v == absorbed_id:
+                            merged_into[k] = older.id
+                    merged_into[absorbed_id] = older.id
+                if (
+                    dirty_summary_clusters is not None
+                    and not allow_llm_summary
+                    and diff_detected
+                    and getattr(older, "content_type", "news") == "news"
+                ):
+                    _merge_dirty_cluster_entry(
+                        dirty_summary_clusters,
+                        older.id,
+                        {
+                            "trigger_article_ids": list(trigger_ids),
+                            "previous_event_time": older.event_time,
+                            "previous_location_precision": older.location_precision,
+                            "previous_district_id": older.district_id,
+                            "max_cls_conf": max_cls_conf,
+                            "language": rep_lang,
+                            "is_update": True,
+                            "initial_extractive_rev": (
+                                int(getattr(older, "current_revision_no", 0) or 0) == 1
+                            ),
+                        },
+                    )
 
-        emit(
-            StageEvent(
-                stage="consolidate",
-                status="progress",
-                current=i + 1,
-                total=n,
-                detail=f"merged={merged_count}",
-                elapsed_s=time.monotonic() - con_t0,
+                dead_ids.add(absorbed_id)
+                if cluster_index is not None:
+                    cluster_index.remove(absorbed_id)
+                    cluster_index.upsert(older, originals=originals)
+                if anchor_set is not None:
+                    anchor_set.add(older.id)
+                merged_count += 1
+                pass_merged += 1
+
+            emit(
+                StageEvent(
+                    stage="consolidate",
+                    status="progress",
+                    current=i + 1,
+                    total=n,
+                    detail=f"merged={merged_count}",
+                    elapsed_s=time.monotonic() - con_t0,
+                )
             )
-        )
+
+        if pass_merged == 0:
+            break
 
     if merged_count:
         logger.info("Consolidated %d split clusters into surviving events.", merged_count)
@@ -3934,6 +4066,9 @@ async def _run_pipeline_once_unlocked(
                                 cluster_index.remove(payload)
                             elif op == "upsert":
                                 cluster_index.upsert(payload)
+                            elif op == "subcentroids":
+                                cid, origs = payload
+                                cluster_index.update_subcentroids(cid, origs)
                     chunk_article_ids.append(article_id)
                     if article.pipeline_status == "filtered":
                         chunk_filtered += 1

@@ -73,7 +73,7 @@ DHAKA_DISTRICT_ID = "BD3026"
 _VALID_EMBEDDER_BACKENDS = frozenset({"auto", "onnx_int8", "pytorch"})
 ONNX_INT8_MODEL_FILENAME = "model_int8.onnx"
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u0980-\u09FF]+", re.UNICODE)
-_VECTOR_INDEX_CACHE_VERSION = 1
+_VECTOR_INDEX_CACHE_VERSION = 2
 _SYNC_FETCH_CHUNK_SIZE = 200
 
 logger = logging.getLogger(__name__)
@@ -1004,6 +1004,53 @@ _CLUSTER_INDEX_PROJECTION = (
 )
 
 
+def _compute_lang_subcentroids(
+    articles: Sequence[Any],
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    int,
+    np.ndarray | None,
+    np.ndarray | None,
+    int,
+]:
+    """Compute L2-normalized bn/en body & title sub-centroids and article counts."""
+    bn_body: list[np.ndarray] = []
+    bn_title: list[np.ndarray] = []
+    en_body: list[np.ndarray] = []
+    en_title: list[np.ndarray] = []
+
+    for item in articles:
+        art = item[0] if isinstance(item, tuple) and len(item) == 2 else item
+        if getattr(art, "is_wire_duplicate", False):
+            continue
+        lang = getattr(art, "language", None)
+        if lang not in ("bn", "en"):
+            continue
+        b_raw = getattr(art, "dense_embedding", None)
+        if b_raw is None:
+            continue
+        b_arr = np.asarray(b_raw, dtype=np.float64)
+        if b_arr.size == 0 or not np.all(np.isfinite(b_arr)):
+            continue
+        t_raw = getattr(art, "title_embedding", None)
+        t_arr = np.asarray(t_raw if t_raw is not None else b_raw, dtype=np.float64)
+        if t_arr.shape != b_arr.shape or not np.all(np.isfinite(t_arr)):
+            t_arr = b_arr
+        if lang == "bn":
+            bn_body.append(b_arr)
+            bn_title.append(t_arr)
+        else:
+            en_body.append(b_arr)
+            en_title.append(t_arr)
+
+    c_bn = _to_unit_f32(np.mean(np.stack(bn_body, axis=0), axis=0)) if bn_body else None
+    t_bn = _to_unit_f32(np.mean(np.stack(bn_title, axis=0), axis=0)) if bn_title else None
+    c_en = _to_unit_f32(np.mean(np.stack(en_body, axis=0), axis=0)) if en_body else None
+    t_en = _to_unit_f32(np.mean(np.stack(en_title, axis=0), axis=0)) if en_title else None
+    return c_bn, t_bn, len(bn_body), c_en, t_en, len(en_body)
+
+
 @dataclass(slots=True)
 class _ClusterIndexEntry:
     """In-memory vector & metadata snapshot for one active NewsCluster."""
@@ -1026,6 +1073,12 @@ class _ClusterIndexEntry:
     has_title_vec: bool
     updated_at: datetime | None = None
     current_revision_no: int = 1
+    centroid_bn: np.ndarray | None = None
+    centroid_en: np.ndarray | None = None
+    title_centroid_bn: np.ndarray | None = None
+    title_centroid_en: np.ndarray | None = None
+    count_bn: int = 0
+    count_en: int = 0
 
 
 class ClusterVectorIndex:
@@ -1037,6 +1090,12 @@ class ClusterVectorIndex:
         self._body_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._title_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._has_title_mask: np.ndarray = np.empty((0,), dtype=bool)
+        self._bn_body_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._bn_title_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._has_bn_mask: np.ndarray = np.empty((0,), dtype=bool)
+        self._en_body_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._en_title_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._has_en_mask: np.ndarray = np.empty((0,), dtype=bool)
         self._dirty: bool = False
 
     def __len__(self) -> int:
@@ -1046,7 +1105,12 @@ class ClusterVectorIndex:
         """Return cached cluster entry by UUID, if present."""
         return self._entries.get(cluster_id)
 
-    def upsert(self, cluster: Any) -> None:
+    def upsert(
+        self,
+        cluster: Any,
+        *,
+        originals: Sequence[Any] | None = None,
+    ) -> None:
         """Insert or refresh one cluster in the index (or remove if ineligible)."""
         cid = getattr(cluster, "id", None)
         if cid is None:
@@ -1064,6 +1128,50 @@ class ClusterVectorIndex:
         title_emb = getattr(cluster, "title_centroid_embedding", None)
         has_title_vec = title_emb is not None
         title_vec = _to_unit_f32(title_emb) if has_title_vec else body_vec
+        langs = list(getattr(cluster, "cluster_languages", None) or [])
+        prev = self._entries.get(cid)
+
+        c_bn: np.ndarray | None = None
+        t_bn: np.ndarray | None = None
+        cnt_bn = 0
+        c_en: np.ndarray | None = None
+        t_en: np.ndarray | None = None
+        cnt_en = 0
+
+        if originals is not None:
+            c_bn, t_bn, cnt_bn, c_en, t_en, cnt_en = _compute_lang_subcentroids(originals)
+        elif set(langs) == {"bn"}:
+            c_bn, t_bn = body_vec, title_vec
+            cnt_bn = (
+                prev.count_bn
+                if (
+                    prev is not None
+                    and prev.count_bn > 0
+                    and prev.body_vec.shape == body_vec.shape
+                    and np.allclose(prev.body_vec, body_vec, atol=1e-6)
+                )
+                else 1
+            )
+        elif set(langs) == {"en"}:
+            c_en, t_en = body_vec, title_vec
+            cnt_en = (
+                prev.count_en
+                if (
+                    prev is not None
+                    and prev.count_en > 0
+                    and prev.body_vec.shape == body_vec.shape
+                    and np.allclose(prev.body_vec, body_vec, atol=1e-6)
+                )
+                else 1
+            )
+        elif (
+            prev is not None
+            and prev.body_vec.shape == body_vec.shape
+            and np.allclose(prev.body_vec, body_vec, atol=1e-6)
+        ):
+            c_bn, t_bn, cnt_bn = prev.centroid_bn, prev.title_centroid_bn, prev.count_bn
+            c_en, t_en, cnt_en = prev.centroid_en, prev.title_centroid_en, prev.count_en
+
         self._entries[cid] = _ClusterIndexEntry(
             id=cid,
             published_time=cluster.published_time,
@@ -1075,7 +1183,7 @@ class ClusterVectorIndex:
                 getattr(cluster, "location_precision", "National") or "National"
             ),
             mentioned_district_ids=list(getattr(cluster, "mentioned_district_ids", None) or []),
-            cluster_languages=list(getattr(cluster, "cluster_languages", None) or []),
+            cluster_languages=langs,
             headline_en=str(getattr(cluster, "headline_en", "") or ""),
             headline_bn=str(getattr(cluster, "headline_bn", "") or ""),
             summary_en=str(getattr(cluster, "summary_en", "") or ""),
@@ -1085,7 +1193,66 @@ class ClusterVectorIndex:
             has_title_vec=has_title_vec,
             updated_at=getattr(cluster, "updated_at", None),
             current_revision_no=int(getattr(cluster, "current_revision_no", 1) or 1),
+            centroid_bn=c_bn,
+            centroid_en=c_en,
+            title_centroid_bn=t_bn,
+            title_centroid_en=t_en,
+            count_bn=cnt_bn,
+            count_en=cnt_en,
         )
+        self._dirty = True
+
+    def update_subcentroids(self, cluster_id: UUID, originals: Sequence[Any]) -> None:
+        """Recompute bn/en sub-centroids on an existing entry from cluster articles."""
+        entry = self._entries.get(cluster_id)
+        if entry is None:
+            return
+        c_bn, t_bn, cnt_bn, c_en, t_en, cnt_en = _compute_lang_subcentroids(originals)
+        entry.centroid_bn = c_bn
+        entry.title_centroid_bn = t_bn
+        entry.count_bn = cnt_bn
+        entry.centroid_en = c_en
+        entry.title_centroid_en = t_en
+        entry.count_en = cnt_en
+        self._dirty = True
+
+    def record_article_join(
+        self,
+        cluster_id: UUID,
+        *,
+        language: str | None,
+        body_embedding: Sequence[float] | np.ndarray,
+        title_embedding: Sequence[float] | np.ndarray | None = None,
+    ) -> None:
+        """Incrementally update pooled & per-language sub-centroids when an article joins."""
+        entry = self._entries.get(cluster_id)
+        if entry is None:
+            return
+        b_vec = _to_unit_f32(body_embedding)
+        t_vec = _to_unit_f32(title_embedding) if title_embedding is not None else b_vec
+        total_before = max(1, entry.count_bn + entry.count_en)
+        entry.body_vec = _to_unit_f32(update_centroid(entry.body_vec, b_vec, total_before))
+        entry.title_vec = _to_unit_f32(update_centroid(entry.title_vec, t_vec, total_before))
+        if title_embedding is not None:
+            entry.has_title_vec = True
+        if language == "bn":
+            entry.centroid_bn = _to_unit_f32(
+                update_centroid(entry.centroid_bn, b_vec, entry.count_bn)
+            )
+            entry.title_centroid_bn = _to_unit_f32(
+                update_centroid(entry.title_centroid_bn, t_vec, entry.count_bn)
+            )
+            entry.count_bn += 1
+        elif language == "en":
+            entry.centroid_en = _to_unit_f32(
+                update_centroid(entry.centroid_en, b_vec, entry.count_en)
+            )
+            entry.title_centroid_en = _to_unit_f32(
+                update_centroid(entry.title_centroid_en, t_vec, entry.count_en)
+            )
+            entry.count_en += 1
+        if language and language not in entry.cluster_languages:
+            entry.cluster_languages = sorted([*entry.cluster_languages, language])
         self._dirty = True
 
     def remove(self, cluster_id: UUID) -> None:
@@ -1102,21 +1269,72 @@ class ClusterVectorIndex:
             self._body_mat = np.empty((0, 0), dtype=np.float32)
             self._title_mat = np.empty((0, 0), dtype=np.float32)
             self._has_title_mask = np.empty((0,), dtype=bool)
+            self._bn_body_mat = np.empty((0, 0), dtype=np.float32)
+            self._bn_title_mat = np.empty((0, 0), dtype=np.float32)
+            self._has_bn_mask = np.empty((0,), dtype=bool)
+            self._en_body_mat = np.empty((0, 0), dtype=np.float32)
+            self._en_title_mat = np.empty((0, 0), dtype=np.float32)
+            self._has_en_mask = np.empty((0,), dtype=bool)
             self._dirty = False
             return
         ids: list[UUID] = []
         body_rows: list[np.ndarray] = []
         title_rows: list[np.ndarray] = []
         has_title_flags: list[bool] = []
+        bn_body_rows: list[np.ndarray] = []
+        bn_title_rows: list[np.ndarray] = []
+        has_bn_flags: list[bool] = []
+        en_body_rows: list[np.ndarray] = []
+        en_title_rows: list[np.ndarray] = []
+        has_en_flags: list[bool] = []
         for cid, entry in self._entries.items():
             ids.append(cid)
             body_rows.append(entry.body_vec)
             title_rows.append(entry.title_vec)
             has_title_flags.append(entry.has_title_vec)
+            zeros = np.zeros_like(entry.body_vec)
+            if entry.centroid_bn is not None and entry.centroid_bn.shape == entry.body_vec.shape:
+                bn_body_rows.append(entry.centroid_bn)
+                bn_title_rows.append(
+                    entry.title_centroid_bn
+                    if (
+                        entry.title_centroid_bn is not None
+                        and entry.title_centroid_bn.shape == entry.body_vec.shape
+                    )
+                    else entry.centroid_bn
+                )
+                has_bn_flags.append(True)
+            else:
+                bn_body_rows.append(zeros)
+                bn_title_rows.append(zeros)
+                has_bn_flags.append(False)
+
+            if entry.centroid_en is not None and entry.centroid_en.shape == entry.body_vec.shape:
+                en_body_rows.append(entry.centroid_en)
+                en_title_rows.append(
+                    entry.title_centroid_en
+                    if (
+                        entry.title_centroid_en is not None
+                        and entry.title_centroid_en.shape == entry.body_vec.shape
+                    )
+                    else entry.centroid_en
+                )
+                has_en_flags.append(True)
+            else:
+                en_body_rows.append(zeros)
+                en_title_rows.append(zeros)
+                has_en_flags.append(False)
+
         self._ids = ids
         self._body_mat = np.stack(body_rows, axis=0)
         self._title_mat = np.stack(title_rows, axis=0)
         self._has_title_mask = np.asarray(has_title_flags, dtype=bool)
+        self._bn_body_mat = np.stack(bn_body_rows, axis=0)
+        self._bn_title_mat = np.stack(bn_title_rows, axis=0)
+        self._has_bn_mask = np.asarray(has_bn_flags, dtype=bool)
+        self._en_body_mat = np.stack(en_body_rows, axis=0)
+        self._en_title_mat = np.stack(en_title_rows, axis=0)
+        self._has_en_mask = np.asarray(has_en_flags, dtype=bool)
         self._dirty = False
 
     def _ingest_projected_rows(self, rows: Sequence[Any]) -> None:
@@ -1146,6 +1364,11 @@ class ClusterVectorIndex:
             b_vec = _to_unit_f32(body_emb)
             has_title_vec = title_emb is not None
             t_vec = _to_unit_f32(title_emb) if has_title_vec else b_vec
+            lang_list = list(langs or [])
+            c_bn = b_vec if set(lang_list) == {"bn"} else None
+            t_bn = t_vec if set(lang_list) == {"bn"} else None
+            c_en = b_vec if set(lang_list) == {"en"} else None
+            t_en = t_vec if set(lang_list) == {"en"} else None
             self._entries[cid] = _ClusterIndexEntry(
                 id=cid,
                 published_time=pub_ts,
@@ -1155,7 +1378,7 @@ class ClusterVectorIndex:
                 upazila_id=upz_id,
                 location_precision=str(loc_prec or "National"),
                 mentioned_district_ids=list(ment_dists or []),
-                cluster_languages=list(langs or []),
+                cluster_languages=lang_list,
                 headline_en=str(hl_en or ""),
                 headline_bn=str(hl_bn or ""),
                 summary_en=str(sum_en or ""),
@@ -1165,8 +1388,60 @@ class ClusterVectorIndex:
                 has_title_vec=has_title_vec,
                 updated_at=updated_ts,
                 current_revision_no=int(rev_no or 1),
+                centroid_bn=c_bn,
+                centroid_en=c_en,
+                title_centroid_bn=t_bn,
+                title_centroid_en=t_en,
+                count_bn=1 if c_bn is not None else 0,
+                count_en=1 if c_en is not None else 0,
             )
             self._dirty = True
+
+    async def _populate_subcentroids_from_db(
+        self,
+        session: AsyncSession,
+        cluster_ids: Sequence[UUID],
+    ) -> None:
+        """Compute bn/en sub-centroids from NewsArticle rows for mixed-language clusters."""
+        mixed_ids = [
+            cid
+            for cid in cluster_ids
+            if (entry := self._entries.get(cid)) is not None
+            and len({"bn", "en"} & set(entry.cluster_languages)) >= 2
+        ]
+        if not mixed_ids:
+            return
+        for start in range(0, len(mixed_ids), _SYNC_FETCH_CHUNK_SIZE):
+            chunk = mixed_ids[start : start + _SYNC_FETCH_CHUNK_SIZE]
+            stmt = select(
+                NewsArticle.cluster_id,
+                NewsArticle.language,
+                NewsArticle.dense_embedding,
+                NewsArticle.title_embedding,
+            ).where(
+                NewsArticle.cluster_id.in_(chunk),
+                NewsArticle.is_wire_duplicate.is_(False),
+                NewsArticle.dense_embedding.is_not(None),
+            )
+            art_rows = (await session.execute(stmt)).all()
+            grouped: dict[UUID, list[Any]] = {cid: [] for cid in chunk}
+            for cid, lang, d_emb, t_emb in art_rows:
+                if cid in grouped:
+                    grouped[cid].append(
+                        type(
+                            "_SubCentArt",
+                            (),
+                            {
+                                "language": lang,
+                                "dense_embedding": d_emb,
+                                "title_embedding": t_emb,
+                                "is_wire_duplicate": False,
+                            },
+                        )()
+                    )
+            for cid, arts in grouped.items():
+                if arts:
+                    self.update_subcentroids(cid, arts)
 
     def save_cache(self, cache_stem: Path) -> None:
         """Atomically persist index matrices (.npz) and metadata (.meta.json) to disk."""
@@ -1186,6 +1461,10 @@ class ClusterVectorIndex:
                     f,
                     body_mat=self._body_mat.astype(np.float32, copy=False),
                     title_mat=self._title_mat.astype(np.float32, copy=False),
+                    bn_body_mat=self._bn_body_mat.astype(np.float32, copy=False),
+                    bn_title_mat=self._bn_title_mat.astype(np.float32, copy=False),
+                    en_body_mat=self._en_body_mat.astype(np.float32, copy=False),
+                    en_title_mat=self._en_title_mat.astype(np.float32, copy=False),
                 )
             os.replace(tmp_npz, npz_path)
         except BaseException:
@@ -1224,6 +1503,10 @@ class ClusterVectorIndex:
                     "summary_en": entry.summary_en,
                     "summary_bn": entry.summary_bn,
                     "has_title_vec": bool(entry.has_title_vec),
+                    "has_bn": entry.centroid_bn is not None,
+                    "has_en": entry.centroid_en is not None,
+                    "count_bn": int(entry.count_bn),
+                    "count_en": int(entry.count_en),
                 }
             )
 
@@ -1273,6 +1556,26 @@ class ClusterVectorIndex:
                     return None
                 body_mat = np.asarray(data["body_mat"], dtype=np.float32)
                 title_mat = np.asarray(data["title_mat"], dtype=np.float32)
+                bn_body_mat = (
+                    np.asarray(data["bn_body_mat"], dtype=np.float32)
+                    if "bn_body_mat" in data
+                    else None
+                )
+                bn_title_mat = (
+                    np.asarray(data["bn_title_mat"], dtype=np.float32)
+                    if "bn_title_mat" in data
+                    else None
+                )
+                en_body_mat = (
+                    np.asarray(data["en_body_mat"], dtype=np.float32)
+                    if "en_body_mat" in data
+                    else None
+                )
+                en_title_mat = (
+                    np.asarray(data["en_title_mat"], dtype=np.float32)
+                    if "en_title_mat" in data
+                    else None
+                )
         except Exception as exc:
             logger.warning("Failed reading ClusterVectorIndex cache at %s: %s", cache_stem, exc)
             return None
@@ -1298,6 +1601,12 @@ class ClusterVectorIndex:
         ):
             logger.warning("ClusterVectorIndex cache matrix shape/values invalid at %s", cache_stem)
             return None
+        for sub_mat in (bn_body_mat, bn_title_mat, en_body_mat, en_title_mat):
+            if sub_mat is not None and (
+                sub_mat.shape != body_mat.shape or not np.all(np.isfinite(sub_mat))
+            ):
+                logger.warning("ClusterVectorIndex sub-centroid cache invalid at %s", cache_stem)
+                return None
 
         index = cls()
         try:
@@ -1305,6 +1614,28 @@ class ClusterVectorIndex:
                 if not isinstance(item, dict):
                     raise TypeError("Cache entry is not a dict")
                 cid = UUID(item["id"])
+                has_bn = bool(item.get("has_bn", False)) and bn_body_mat is not None
+                has_en = bool(item.get("has_en", False)) and en_body_mat is not None
+                c_bn = (
+                    np.array(bn_body_mat[row_idx], dtype=np.float32, copy=True)
+                    if has_bn and bn_body_mat is not None
+                    else None
+                )
+                t_bn = (
+                    np.array(bn_title_mat[row_idx], dtype=np.float32, copy=True)
+                    if has_bn and bn_title_mat is not None
+                    else c_bn
+                )
+                c_en = (
+                    np.array(en_body_mat[row_idx], dtype=np.float32, copy=True)
+                    if has_en and en_body_mat is not None
+                    else None
+                )
+                t_en = (
+                    np.array(en_title_mat[row_idx], dtype=np.float32, copy=True)
+                    if has_en and en_title_mat is not None
+                    else c_en
+                )
                 index._entries[cid] = _ClusterIndexEntry(
                     id=cid,
                     published_time=datetime.fromisoformat(item["published_time"]),
@@ -1336,6 +1667,12 @@ class ClusterVectorIndex:
                         else None
                     ),
                     current_revision_no=int(item.get("current_revision_no", 1) or 1),
+                    centroid_bn=c_bn,
+                    centroid_en=c_en,
+                    title_centroid_bn=t_bn,
+                    title_centroid_en=t_en,
+                    count_bn=int(item.get("count_bn", 0) or 0),
+                    count_en=int(item.get("count_en", 0) or 0),
                 )
         except Exception as exc:
             logger.warning("Corrupt ClusterVectorIndex cache entry at %s: %s", cache_stem, exc)
@@ -1364,6 +1701,7 @@ class ClusterVectorIndex:
         rows = (await session.execute(stmt)).all()
         index = cls()
         index._ingest_projected_rows(rows)
+        await index._populate_subcentroids_from_db(session, list(index._entries))
         index._dirty = bool(index._entries)
         return index
 
@@ -1454,6 +1792,17 @@ class ClusterVectorIndex:
             chunk_rows = (await session.execute(chunk_stmt)).all()
             index._ingest_projected_rows(chunk_rows)
 
+        subcentroid_check_ids = list(ids_to_fetch)
+        for cid, entry in index._entries.items():
+            if (
+                cid not in subcentroid_check_ids
+                and len({"bn", "en"} & set(entry.cluster_languages)) >= 2
+                and (entry.centroid_bn is None or entry.centroid_en is None)
+            ):
+                subcentroid_check_ids.append(cid)
+        if subcentroid_check_ids:
+            await index._populate_subcentroids_from_db(session, subcentroid_check_ids)
+
         sync_stats = {
             "total": len(index),
             "fetched": len(ids_to_fetch),
@@ -1482,6 +1831,27 @@ class ClusterVectorIndex:
             min_dist = body_dists
         return cos_body, cos_title, min_dist
 
+    def _compute_subcentroid_min_dist(
+        self,
+        embedding: Sequence[float],
+        title_embedding: Sequence[float] | None,
+        body_mat: np.ndarray,
+        title_mat: np.ndarray,
+        has_mask: np.ndarray,
+    ) -> np.ndarray:
+        """Compute min dual cosine distance against bn/en sub-centroid matrix."""
+        if not np.any(has_mask):
+            return np.full(len(self._ids), np.inf, dtype=np.float32)
+        q_body = _to_unit_f32(embedding)
+        sub_body_cos = np.clip(body_mat @ q_body, -1.0, 1.0)
+        sub_dists = 1.0 - sub_body_cos
+        if title_embedding is not None:
+            q_title = _to_unit_f32(title_embedding)
+            sub_title_cos = np.clip(title_mat @ q_title, -1.0, 1.0)
+            eff_title_dists = np.where(self._has_title_mask, 1.0 - sub_title_cos, 1.0)
+            sub_dists = np.minimum(sub_dists, eff_title_dists)
+        return np.where(has_mask, sub_dists, np.inf)
+
     def search_matching_candidates(
         self,
         embedding: Sequence[float],
@@ -1498,10 +1868,17 @@ class ClusterVectorIndex:
             return []
 
         cos_body, cos_title, min_dist = self._compute_dual_scores(embedding, title_embedding)
+        bn_dist = self._compute_subcentroid_min_dist(
+            embedding, title_embedding, self._bn_body_mat, self._bn_title_mat, self._has_bn_mask
+        )
+        en_dist = self._compute_subcentroid_min_dist(
+            embedding, title_embedding, self._en_body_mat, self._en_title_mat, self._has_en_mask
+        )
+        eff_min_dist = np.minimum(min_dist, np.minimum(bn_dist, en_dist))
 
         w_start = _to_utc_dt(window_start)
         w_end = _to_utc_dt(window_end)
-        cand_indices = np.flatnonzero(min_dist <= (max_dist + 1e-6))
+        cand_indices = np.flatnonzero(eff_min_dist <= (max_dist + 1e-6))
         if cand_indices.size == 0:
             return []
 
@@ -1510,7 +1887,7 @@ class ClusterVectorIndex:
             entry = self._entries[self._ids[idx]]
             eff_ts = _to_utc_dt(entry.last_article_time or entry.published_time)
             if w_start <= eff_ts <= w_end:
-                matched.append((float(min_dist[idx]), idx))
+                matched.append((float(eff_min_dist[idx]), idx))
 
         matched.sort(key=lambda item: item[0])
         out: list[tuple[_ClusterIndexEntry, float, float]] = []
@@ -1536,10 +1913,17 @@ class ClusterVectorIndex:
             return []
 
         cos_body, cos_title, min_dist = self._compute_dual_scores(embedding, title_embedding)
+        bn_dist = self._compute_subcentroid_min_dist(
+            embedding, title_embedding, self._bn_body_mat, self._bn_title_mat, self._has_bn_mask
+        )
+        en_dist = self._compute_subcentroid_min_dist(
+            embedding, title_embedding, self._en_body_mat, self._en_title_mat, self._has_en_mask
+        )
+        eff_min_dist = np.minimum(min_dist, np.minimum(bn_dist, en_dist))
 
         c_start = _to_utc_dt(cutoff)
         c_end = _to_utc_dt(published_time)
-        cand_indices = np.flatnonzero(min_dist <= (max_dist + 1e-6))
+        cand_indices = np.flatnonzero(eff_min_dist <= (max_dist + 1e-6))
         if cand_indices.size == 0:
             return []
 
@@ -1551,7 +1935,7 @@ class ClusterVectorIndex:
             entry = self._entries[cid]
             pub_utc = _to_utc_dt(entry.published_time)
             if c_start <= pub_utc <= c_end:
-                matched.append((float(min_dist[idx]), idx))
+                matched.append((float(eff_min_dist[idx]), idx))
 
         matched.sort(key=lambda item: item[0])
         out: list[tuple[_ClusterIndexEntry, float, float]] = []
@@ -1653,14 +2037,17 @@ def _passes_geo_guard(
     extracted_district_ids: Sequence[str],
     article_title: str,
     article_body: str,
-    cluster: NewsCluster,
+    cluster: NewsCluster | _ClusterIndexEntry,
     cluster_title: str,
     cluster_body: str,
     cos_title: float,
     adj_score: float,
 ) -> bool:
     """Return True if article & cluster pass upazila/district conflict & referral guards."""
-    is_multi_district = len(set(extracted_district_ids)) >= 3
+    cluster_mentioned = getattr(cluster, "mentioned_district_ids", None) or ()
+    is_multi_district = (
+        len(set(extracted_district_ids)) >= 3 or len(set(cluster_mentioned)) >= 3
+    )
     upazila_conflict = (
         primary_upazila_id is not None
         and cluster.upazila_id is not None
@@ -1675,7 +2062,7 @@ def _passes_geo_guard(
     if not upazila_conflict and not district_conflict:
         return True
 
-    mentioned_b = set(getattr(cluster, "mentioned_district_ids", None) or [])
+    mentioned_b = set(cluster_mentioned)
     if cluster.district_id:
         mentioned_b.add(cluster.district_id)
     ext_a = set(extracted_district_ids)
@@ -1683,21 +2070,125 @@ def _passes_geo_guard(
         ext_a.add(primary_district_id)
     shares_mentioned_district = bool(ext_a & mentioned_b)
 
-    referral_relaxed = (
-        shares_mentioned_district
-        and cos_title >= 0.83
-        and (
-            has_referral_cue(article_title, article_body)
-            or has_referral_cue(cluster_title, cluster_body)
-        )
+    has_ref = has_referral_cue(article_title, article_body) or has_referral_cue(
+        cluster_title, cluster_body
     )
+    referral_relaxed = shares_mentioned_district and cos_title >= 0.83 and has_ref
     if referral_relaxed:
         return True
 
     if upazila_conflict:
-        return adj_score >= 0.88 and not district_conflict
+        return adj_score >= 0.88 and not district_conflict and has_ref
 
     return False
+
+
+def _score_entry_languages(
+    *,
+    cluster: Any,
+    cos_body: float,
+    cos_title: float,
+    embedding: Sequence[float],
+    title_embedding: Sequence[float] | None,
+    article_language: str | None,
+    body_quality: str,
+    body_len: int,
+    anchor_delta: float = 0.0,
+) -> tuple[float, float, float, float, float | None, float | None]:
+    """Score article against pooled and bn/en sub-centroids without cross-lingual dilution."""
+    pooled_sem = compute_semantic_score(
+        cos_body=cos_body,
+        cos_title=cos_title,
+        body_quality=body_quality,
+        body_len=body_len,
+    )
+    pooled_adj = pooled_sem + anchor_delta
+    is_cross = is_cross_lingual_pair(
+        article_language, getattr(cluster, "cluster_languages", None)
+    )
+
+    if not isinstance(cluster, _ClusterIndexEntry) or article_language not in ("bn", "en"):
+        if is_cross:
+            return pooled_adj, pooled_sem, cos_title, cos_body, None, pooled_adj
+        return pooled_adj, pooled_sem, cos_title, cos_body, pooled_adj, None
+
+    same_body = cluster.centroid_bn if article_language == "bn" else cluster.centroid_en
+    same_title = (
+        cluster.title_centroid_bn if article_language == "bn" else cluster.title_centroid_en
+    )
+    opp_body = cluster.centroid_en if article_language == "bn" else cluster.centroid_bn
+    opp_title = (
+        cluster.title_centroid_en if article_language == "bn" else cluster.title_centroid_bn
+    )
+
+    def _sub_score(sub_b: np.ndarray, sub_t: np.ndarray | None) -> tuple[float, float, float]:
+        cb = cosine_similarity(sub_b, embedding)
+        ct = (
+            cosine_similarity(sub_t, title_embedding)
+            if (title_embedding is not None and sub_t is not None and cluster.has_title_vec)
+            else cb
+        )
+        sem = compute_semantic_score(
+            cos_body=cb,
+            cos_title=ct,
+            body_quality=body_quality,
+            body_len=body_len,
+        )
+        return sem, ct, cb
+
+    same_lang_adj: float | None = None
+    same_tuple: tuple[float, float, float] | None = None
+    if same_body is not None:
+        s_sem, s_ct, s_cb = _sub_score(same_body, same_title)
+        same_lang_adj = s_sem + anchor_delta
+        same_tuple = (s_sem, s_ct, s_cb)
+
+    cross_lang_adj: float | None = None
+    cross_tuple: tuple[float, float, float] | None = None
+    if opp_body is not None:
+        o_sem, o_ct, o_cb = _sub_score(opp_body, opp_title)
+        if o_sem >= pooled_sem:
+            cross_lang_adj = o_sem + anchor_delta
+            cross_tuple = (o_sem, o_ct, o_cb)
+        else:
+            cross_lang_adj = pooled_adj
+            cross_tuple = (pooled_sem, cos_title, cos_body)
+    elif is_cross:
+        cross_lang_adj = pooled_adj
+        cross_tuple = (pooled_sem, cos_title, cos_body)
+
+    if same_lang_adj is not None and cross_lang_adj is not None:
+        if same_lang_adj >= cross_lang_adj:
+            assert same_tuple is not None
+            return (same_lang_adj, *same_tuple, same_lang_adj, cross_lang_adj)
+        assert cross_tuple is not None
+        return (cross_lang_adj, *cross_tuple, same_lang_adj, cross_lang_adj)
+    if same_lang_adj is not None:
+        assert same_tuple is not None
+        return (same_lang_adj, *same_tuple, same_lang_adj, None)
+    if cross_lang_adj is not None:
+        assert cross_tuple is not None
+        return (cross_lang_adj, *cross_tuple, None, cross_lang_adj)
+    return pooled_adj, pooled_sem, cos_title, cos_body, pooled_adj, None
+
+
+async def _resolve_live_cluster(
+    session: AsyncSession,
+    candidate: Any,
+    cluster_index: ClusterVectorIndex | None,
+) -> NewsCluster | None:
+    """Resolve candidate to an existing DB NewsCluster, evicting stale index entries."""
+    cid = getattr(candidate, "id", None)
+    if cid is None:
+        return None
+    resolved = await session.get(NewsCluster, cid)
+    if (
+        resolved is None
+        and cluster_index is not None
+        and isinstance(candidate, _ClusterIndexEntry)
+    ):
+        cluster_index.remove(cid)
+    return resolved
 
 
 async def find_matching_cluster_detailed(
@@ -1777,22 +2268,13 @@ async def find_matching_cluster_detailed(
     if not scored_candidates:
         return ClusterMatchResult(cluster=None, decision="different")
 
-    best_auto: tuple[float, float, float, Any] | None = None
-    best_followup: tuple[float, float, float, Any] | None = None
+    auto_candidates: list[tuple[float, float, float, Any]] = []
+    followup_candidates: list[tuple[float, float, float, Any]] = []
     grey_candidates: list[
         tuple[float, float, float, float, Any, str, str, str]
     ] = []
 
     for cluster, cos_body, cos_title in scored_candidates:
-        sem_score = compute_semantic_score(
-            cos_body=cos_body,
-            cos_title=cos_title,
-            body_quality=body_quality,
-            body_len=len(article_body),
-        )
-        is_cross = is_cross_lingual_pair(
-            article_language, getattr(cluster, "cluster_languages", None)
-        )
         cluster_title, cluster_body, cluster_lang = _cluster_representative_text(
             cluster, article_language
         )
@@ -1808,10 +2290,31 @@ async def find_matching_cluster_detailed(
             district_b=cluster.district_id,
             mentioned_districts_b=mentioned_b,
         )
-        adj_score = sem_score + anchor_delta
+        adj_score, sem_score, eff_cos_title, eff_cos_body, same_adj, cross_adj = (
+            _score_entry_languages(
+                cluster=cluster,
+                cos_body=cos_body,
+                cos_title=cos_title,
+                embedding=embedding,
+                title_embedding=title_embedding,
+                article_language=article_language,
+                body_quality=body_quality,
+                body_len=len(article_body),
+                anchor_delta=anchor_delta,
+            )
+        )
 
-        auto_thresh = CLUSTER_AUTO_MERGE_CROSS if is_cross else CLUSTER_AUTO_MERGE_MONO
-        grey_thresh = CLUSTER_GREY_ZONE_CROSS if is_cross else CLUSTER_GREY_ZONE_MONO
+        auto_ok = (
+            same_adj is not None and same_adj >= CLUSTER_AUTO_MERGE_MONO
+        ) or (cross_adj is not None and cross_adj >= CLUSTER_AUTO_MERGE_CROSS)
+        grey_ok = (
+            same_adj is not None and same_adj >= CLUSTER_GREY_ZONE_MONO
+        ) or (cross_adj is not None and cross_adj >= CLUSTER_GREY_ZONE_CROSS)
+        eff_grey_thresh = (
+            CLUSTER_GREY_ZONE_CROSS
+            if (cross_adj is not None and (same_adj is None or cross_adj >= same_adj))
+            else CLUSTER_GREY_ZONE_MONO
+        )
 
         geo_ok = _passes_geo_guard(
             primary_district_id=primary_district_id,
@@ -1822,7 +2325,7 @@ async def find_matching_cluster_detailed(
             cluster=cluster,
             cluster_title=cluster_title,
             cluster_body=cluster_body,
-            cos_title=cos_title,
+            cos_title=eff_cos_title,
             adj_score=adj_score,
         )
 
@@ -1846,11 +2349,12 @@ async def find_matching_cluster_detailed(
             )
             if (
                 followup_geo_ok
-                and adj_score >= max(0.65, grey_thresh - 0.03)
+                and adj_score >= max(0.65, eff_grey_thresh - 0.03)
                 and (cluster_pub is None or _to_utc_dt(cluster_pub) <= _to_utc_dt(published_time))
             ):
-                if best_followup is None or adj_score > best_followup[0]:
-                    best_followup = (adj_score, cos_title, cos_body, cluster)
+                followup_candidates.append(
+                    (adj_score, eff_cos_title, eff_cos_body, cluster)
+                )
             continue
 
         if not geo_ok:
@@ -1871,16 +2375,15 @@ async def find_matching_cluster_detailed(
             )
         )
 
-        if adj_score >= auto_thresh and not stage_shifted:
-            if best_auto is None or adj_score > best_auto[0]:
-                best_auto = (adj_score, cos_title, cos_body, cluster)
-        elif adj_score >= grey_thresh:
+        if auto_ok and not stage_shifted:
+            auto_candidates.append((adj_score, eff_cos_title, eff_cos_body, cluster))
+        elif grey_ok:
             grey_candidates.append(
                 (
                     adj_score,
                     sem_score,
-                    cos_title,
-                    cos_body,
+                    eff_cos_title,
+                    eff_cos_body,
                     cluster,
                     cluster_title,
                     cluster_body,
@@ -1888,22 +2391,19 @@ async def find_matching_cluster_detailed(
                 )
             )
 
-    if best_auto is not None:
-        score, cos_t, cos_b, winner = best_auto
-        resolved_winner = (
-            await session.get(NewsCluster, winner.id)
-            if isinstance(winner, _ClusterIndexEntry)
-            else winner
-        )
-        if resolved_winner is not None:
-            return ClusterMatchResult(
-                cluster=resolved_winner,
-                decision="same_event",
-                verified_parent_id=None,
-                score=score,
-                cos_title=cos_t,
-                cos_body=cos_b,
-            )
+    if auto_candidates:
+        auto_candidates.sort(key=lambda item: item[0], reverse=True)
+        for score, cos_t, cos_b, winner in auto_candidates:
+            resolved_winner = await _resolve_live_cluster(session, winner, cluster_index)
+            if resolved_winner is not None:
+                return ClusterMatchResult(
+                    cluster=resolved_winner,
+                    decision="same_event",
+                    verified_parent_id=None,
+                    score=score,
+                    cos_title=cos_t,
+                    cos_body=cos_b,
+                )
 
     if grey_candidates:
         active_verifier = verifier or build_pair_verifier()
@@ -1939,11 +2439,7 @@ async def find_matching_cluster_detailed(
             )
             decision = await active_verifier.verify(session, ctx)
             if decision == "same_event":
-                resolved_winner = (
-                    await session.get(NewsCluster, cluster.id)
-                    if isinstance(cluster, _ClusterIndexEntry)
-                    else cluster
-                )
+                resolved_winner = await _resolve_live_cluster(session, cluster, cluster_index)
                 if resolved_winner is not None:
                     return ClusterMatchResult(
                         cluster=resolved_winner,
@@ -1956,19 +2452,23 @@ async def find_matching_cluster_detailed(
             if decision == "followup":
                 cluster_pub = getattr(cluster, "published_time", None)
                 if cluster_pub is None or _to_utc_dt(cluster_pub) <= _to_utc_dt(published_time):
-                    if best_followup is None or adj_score > best_followup[0]:
-                        best_followup = (adj_score, cos_t, cos_b, cluster)
+                    followup_candidates.append((adj_score, cos_t, cos_b, cluster))
 
-    if best_followup is not None:
-        score, cos_t, cos_b, parent_cluster = best_followup
-        return ClusterMatchResult(
-            cluster=None,
-            decision="followup",
-            verified_parent_id=parent_cluster.id,
-            score=score,
-            cos_title=cos_t,
-            cos_body=cos_b,
-        )
+    if followup_candidates:
+        followup_candidates.sort(key=lambda item: item[0], reverse=True)
+        for score, cos_t, cos_b, parent_cluster in followup_candidates:
+            resolved_parent = await _resolve_live_cluster(
+                session, parent_cluster, cluster_index
+            )
+            if resolved_parent is not None:
+                return ClusterMatchResult(
+                    cluster=None,
+                    decision="followup",
+                    verified_parent_id=resolved_parent.id,
+                    score=score,
+                    cos_title=cos_t,
+                    cos_body=cos_b,
+                )
 
     return ClusterMatchResult(cluster=None, decision="different")
 
@@ -2173,21 +2673,23 @@ async def find_parent_cluster(
     art_ents = extract_entity_tokens(article_title, article_body[:200])
     art_nums = extract_significant_numbers(f"{article_title} {article_body[:200]}")
 
-    best: tuple[float, UUID] | None = None
+    parent_candidates: list[tuple[float, Any]] = []
     for cluster, cos_body, cos_title in scored_candidates:
         if exclude_cluster_id is not None and cluster.id == exclude_cluster_id:
             continue
         if _to_utc_dt(cluster.published_time) > _to_utc_dt(published_time):
             continue
 
-        sem_score = compute_semantic_score(
+        _, sem_score, _, _, same_sem, cross_sem = _score_entry_languages(
+            cluster=cluster,
             cos_body=cos_body,
             cos_title=cos_title,
+            embedding=embedding,
+            title_embedding=title_embedding,
+            article_language=article_language,
             body_quality=body_quality,
             body_len=len(article_body),
-        )
-        is_cross = is_cross_lingual_pair(
-            article_language, getattr(cluster, "cluster_languages", None)
+            anchor_delta=0.0,
         )
 
         # Tier A: Same district or both National.
@@ -2195,15 +2697,12 @@ async def find_parent_cluster(
             district_id is not None and cluster.district_id == district_id
         )
         if is_same_geo:
-            min_score = (
-                PARENT_MIN_SCORE_SAME_GEO_CROSS
-                if is_cross
-                else PARENT_MIN_SCORE_SAME_GEO_MONO
+            mono_pass = same_sem is not None and same_sem >= PARENT_MIN_SCORE_SAME_GEO_MONO
+            cross_pass = (
+                cross_sem is not None and cross_sem >= PARENT_MIN_SCORE_SAME_GEO_CROSS
             )
-            if sem_score >= min_score:
-                rank_score = sem_score + 0.03
-                if best is None or rank_score > best[0]:
-                    best = (rank_score, cluster.id)
+            if mono_pass or cross_pass:
+                parent_candidates.append((sem_score + 0.03, cluster))
             continue
 
         # Tier B: Cross-district affinity (mentioned district overlap or Dhaka/National follow-up).
@@ -2231,18 +2730,21 @@ async def find_parent_cluster(
         if not has_shared_anchor:
             continue
 
-        min_score = (
-            PARENT_MIN_SCORE_CROSS_GEO_CROSS
-            if is_cross
-            else PARENT_MIN_SCORE_CROSS_GEO_MONO
+        mono_pass = same_sem is not None and same_sem >= PARENT_MIN_SCORE_CROSS_GEO_MONO
+        cross_pass = (
+            cross_sem is not None and cross_sem >= PARENT_MIN_SCORE_CROSS_GEO_CROSS
         )
-        if sem_score >= min_score:
+        if mono_pass or cross_pass:
             geo_bonus = 0.01 if district_overlap else 0.0
-            rank_score = sem_score + geo_bonus
-            if best is None or rank_score > best[0]:
-                best = (rank_score, cluster.id)
+            parent_candidates.append((sem_score + geo_bonus, cluster))
 
-    return best[1] if best is not None else None
+    if parent_candidates:
+        parent_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _, cand in parent_candidates:
+            resolved_parent = await _resolve_live_cluster(session, cand, cluster_index)
+            if resolved_parent is not None:
+                return resolved_parent.id
+    return None
 
 
 async def evaluate_cluster_consolidation_pair(
@@ -2277,7 +2779,7 @@ async def evaluate_cluster_consolidation_pair(
     langs_newer = set(getattr(newer, "cluster_languages", None) or [])
     is_cross = bool(langs_older and langs_newer and not (langs_older & langs_newer))
 
-    newer_lang = next(iter(langs_newer), "") if langs_newer else ""
+    newer_lang = sorted(langs_newer)[0] if langs_newer else ""
     title_a, body_a, lang_a = _cluster_representative_text(newer, newer_lang or None)
     title_b, body_b, lang_b = _cluster_representative_text(older, newer_lang or None)
 
