@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections import Counter
@@ -58,7 +59,7 @@ from app.pipeline.llm_utils import (
     select_or_wait_candidates_for_task,
 )
 from app.pipeline.normalize import normalize_bangla
-from app.pipeline.pair_verifier import extract_entity_tokens
+from app.pipeline.pair_verifier import PairContext, RuleBasedPairVerifier, extract_entity_tokens
 from app.pipeline.summarizer import (
     LlmUsageRecord,
     _append_citation,
@@ -88,6 +89,12 @@ _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
 
 CENTROID_OVERLAP_MIN_COSINE = 0.72
 CENTROID_NATIONAL_MIN_COSINE = 0.76
+_MEDOID_MIN_COSINE = 0.70
+_DECAY_TAU_DAYS = 14.0
+_DECAY_GRACE_DAYS = 2.0
+_ANCHOR_RELAX_COSINE = 0.84
+_BORDERLINE_MAX_COSINE = 0.82
+_STEP_A2_PAIR_VERIFIER = RuleBasedPairVerifier()
 
 
 class _LlmEventClaim(BaseModel):
@@ -307,6 +314,7 @@ def classify_event_cluster_eligibility(
 
     for c in ordered:
         corr = float(c.corroboration_index)
+        c_orig = int((c.coverage_breakdown or {}).get("unique_original_count", 0) or 0)
         classified = classify_news_incident_alert(
             c.headline_en,
             c.headline_bn,
@@ -321,9 +329,10 @@ def classify_event_cluster_eligibility(
         classifications.append((c, classified))
         if classified is not None:
             alert_cat, severity, _, _ = classified
-            if alert_cat in ("unrest", "law_enforcement") or (
-                alert_cat == "transport" and severity == "severe"
-            ):
+            if (
+                alert_cat in ("unrest", "law_enforcement")
+                or (alert_cat == "transport" and severity == "severe")
+            ) and (corr >= 50.0 or c_orig >= 2):
                 has_multi_crisis_signal = True
                 best_alert_category = alert_cat
         if (c.category == "weather_disaster" and corr >= 50.0) or (
@@ -600,7 +609,8 @@ def _build_batch_event_prompt(entries: Sequence[tuple[str, EventDossierInput]]) 
         "for EACH developing event below.\n"
         "Rules:\n"
         "1. Return one entry in `items` for EVERY event_id listed below, copying "
-        "`event_id` verbatim (e.g. '0', '1'). Never mix facts, outlets, or claims across events.\n"
+        "`event_id` verbatim (e.g. 'e_a1b2c3d4'). Never mix facts, outlets, or "
+        "claims across events.\n"
         "2. For each event, title_en and title_bn must be concise overarching event headlines, "
         "and situation_summary_en / situation_summary_bn must be 2-4 factual sentences tracing "
         "Day 1 through the latest development.\n"
@@ -702,6 +712,10 @@ def slice_event_dossier_batches(
     return batches
 
 
+def _batch_event_key(event_id: UUID) -> str:
+    return f"e_{event_id.hex[:8]}"
+
+
 async def synthesize_event_dossier_batch_llm(
     items: Sequence[EventDossierInput],
     *,
@@ -709,6 +723,7 @@ async def synthesize_event_dossier_batch_llm(
     api_key: str | None = None,
     cooldown_wait_cap_s: float | None = None,
     _allow_missing_retry: bool = True,
+    _allow_step_trim: bool = True,
 ) -> tuple[
     dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]],
     list[LlmUsageRecord],
@@ -732,10 +747,16 @@ async def synthesize_event_dossier_batch_llm(
     )
 
     is_batch = len(prepared) > 1
+    batch_entries: list[tuple[str, EventDossierInput]] = []
     if is_batch:
-        prompt = _build_batch_event_prompt(
-            [(str(idx), item) for idx, item in enumerate(prepared)]
-        )
+        seen_keys: set[str] = set()
+        for idx, item in enumerate(prepared):
+            key = _batch_event_key(item.event_id)
+            if key in seen_keys:
+                key = f"{key}_{idx}"
+            seen_keys.add(key)
+            batch_entries.append((key, item))
+        prompt = _build_batch_event_prompt(batch_entries)
         response_model: type[BaseModel] = _LlmEventSynthesisBatch
     else:
         prompt = _build_single_event_prompt(prepared[0])
@@ -829,6 +850,7 @@ async def synthesize_event_dossier_batch_llm(
                 api_key=resolved_key,
                 cooldown_wait_cap_s=wait_cap,
                 _allow_missing_retry=_allow_missing_retry,
+                _allow_step_trim=_allow_step_trim,
             )
             r_res, r_usage, r_exh = await synthesize_event_dossier_batch_llm(
                 prepared[mid:],
@@ -836,8 +858,29 @@ async def synthesize_event_dossier_batch_llm(
                 api_key=resolved_key,
                 cooldown_wait_cap_s=wait_cap,
                 _allow_missing_retry=_allow_missing_retry,
+                _allow_step_trim=_allow_step_trim,
             )
             return {**l_res, **r_res}, [*l_usage, *r_usage], [*exhausted_models, *l_exh, *r_exh]
+        if _allow_step_trim and len(prepared[0].steps) > 4:
+            only = prepared[0]
+            trimmed_item = EventDossierInput(
+                event_id=only.event_id,
+                sensitivity_tier=only.sensitivity_tier,
+                primary_category=only.primary_category,
+                steps=[only.steps[0], *only.steps[-3:]],
+                sources=only.sources,
+                latest_headline_en=only.latest_headline_en,
+                latest_headline_bn=only.latest_headline_bn,
+            )
+            t_res, t_usage, t_exh = await synthesize_event_dossier_batch_llm(
+                [trimmed_item],
+                profile=active_profile,
+                api_key=resolved_key,
+                cooldown_wait_cap_s=wait_cap,
+                _allow_missing_retry=False,
+                _allow_step_trim=False,
+            )
+            return t_res, t_usage, [*exhausted_models, *t_exh]
         return {}, [], exhausted_models
 
     usage = getattr(raw_completion, "usage", None)
@@ -883,7 +926,12 @@ async def synthesize_event_dossier_batch_llm(
         results[prepared[0].event_id] = _parse_event_synthesis_output(parsed, prepared[0])
         return results, usage_records, exhausted_models
 
-    key_to_item = {str(idx): item for idx, item in enumerate(prepared)}
+    key_to_item: dict[str, EventDossierInput] = {}
+    for idx, (key, item) in enumerate(batch_entries):
+        key_to_item[key] = item
+        key_to_item.setdefault(item.event_id.hex[:8], item)
+        key_to_item.setdefault(str(item.event_id), item)
+        key_to_item.setdefault(str(idx), item)
     for b_item in getattr(parsed, "items", []) or ():
         key = str(getattr(b_item, "event_id", "") or "").strip()
         item = key_to_item.get(key)
@@ -893,16 +941,18 @@ async def synthesize_event_dossier_batch_llm(
 
     missing_items = [item for item in prepared if item.event_id not in results]
     if missing_items and _allow_missing_retry:
-        m_res, m_usage, m_exh = await synthesize_event_dossier_batch_llm(
-            missing_items,
-            profile=active_profile,
-            api_key=resolved_key,
-            cooldown_wait_cap_s=wait_cap,
-            _allow_missing_retry=False,
-        )
-        results.update(m_res)
-        usage_records.extend(m_usage)
-        exhausted_models.extend(m_exh)
+        for m_item in missing_items:
+            m_res, m_usage, m_exh = await synthesize_event_dossier_batch_llm(
+                [m_item],
+                profile=active_profile,
+                api_key=resolved_key,
+                cooldown_wait_cap_s=wait_cap,
+                _allow_missing_retry=False,
+                _allow_step_trim=_allow_step_trim,
+            )
+            results.update(m_res)
+            usage_records.extend(m_usage)
+            exhausted_models.extend(m_exh)
 
     return results, usage_records, exhausted_models
 
@@ -1441,25 +1491,49 @@ async def _emit_event_outbox(
 def _extract_bilingual_entity_tokens(
     headline_en: str,
     headline_bn: str,
-    summary_en: str,
-    summary_bn: str,
+    summary_en: str = "",
+    summary_bn: str = "",
 ) -> set[str]:
-    """Extract entity tokens for EN and BN separately so summary_bn is never truncated."""
-    return extract_entity_tokens(headline_en or "", summary_en or "") | extract_entity_tokens(
-        headline_bn or "", summary_bn or ""
+    """Extract canonical entity tokens exclusively from clean EN/BN headlines."""
+    del summary_en, summary_bn
+    clean_en = _BRACKET_TAG_RE.sub("", headline_en or "").strip()
+    clean_bn = _BRACKET_TAG_RE.sub("", headline_bn or "").strip()
+    return extract_entity_tokens(clean_en, "") | extract_entity_tokens(clean_bn, "")
+
+
+def _cap_bilingual_entity_anchors_salience(
+    token_counts: Mapping[str, int],
+    limit: int = 64,
+) -> list[str]:
+    """Keep up to half ASCII and half non-ASCII anchors ranked by salience, backfilling to limit."""
+    if limit <= 0 or not token_counts:
+        return []
+    half = limit // 2
+    ascii_tokens = sorted(
+        (t for t in token_counts if t.isascii()),
+        key=lambda t: (-int(token_counts[t]), t),
     )
+    non_ascii_tokens = sorted(
+        (t for t in token_counts if not t.isascii()),
+        key=lambda t: (-int(token_counts[t]), t),
+    )
+    selected_ascii = ascii_tokens[:half]
+    selected_non_ascii = non_ascii_tokens[:half]
+    spare = limit - len(selected_ascii) - len(selected_non_ascii)
+    remaining = sorted(
+        [*ascii_tokens[half:], *non_ascii_tokens[half:]],
+        key=lambda t: (-int(token_counts[t]), t),
+    )
+    backfill = remaining[:spare] if spare > 0 else []
+    return sorted([*selected_ascii, *selected_non_ascii, *backfill])
 
 
 def _cap_bilingual_entity_anchors(entity_tokens: set[str], limit: int = 64) -> list[str]:
     """Keep up to half ASCII and half non-ASCII sorted tokens, backfilling up to limit."""
-    half = limit // 2
-    ascii_tokens = sorted(t for t in entity_tokens if t.isascii())
-    non_ascii_tokens = sorted(t for t in entity_tokens if not t.isascii())
-    selected_ascii = ascii_tokens[:half]
-    selected_non_ascii = non_ascii_tokens[:half]
-    spare = limit - len(selected_ascii) - len(selected_non_ascii)
-    backfill = (ascii_tokens[half:] + non_ascii_tokens[half:])[:spare] if spare > 0 else []
-    return sorted(selected_ascii + selected_non_ascii + backfill)
+    return _cap_bilingual_entity_anchors_salience(
+        {t: 1 for t in entity_tokens},
+        limit=limit,
+    )
 
 
 async def recompute_event_aggregates(
@@ -1498,6 +1572,36 @@ async def recompute_event_aggregates(
         if event.cluster_count != 0:
             event.cluster_count = 0
             changed = True
+        if int(event.distinct_bst_days or 0) != 0:
+            event.distinct_bst_days = 0
+            changed = True
+        if int(event.unique_original_sources_count or 0) != 0:
+            event.unique_original_sources_count = 0
+            changed = True
+        if dict(event.coverage_breakdown or {}) != {}:
+            event.coverage_breakdown = {}
+            changed = True
+        if Decimal(str(event.max_corroboration_index or 0)) != Decimal("0.00"):
+            event.max_corroboration_index = Decimal("0.00")
+            changed = True
+        if event.primary_district_id is not None:
+            event.primary_district_id = None
+            changed = True
+        if list(event.affected_district_ids or []) != []:
+            event.affected_district_ids = []
+            changed = True
+        if event.root_cluster_id is not None:
+            event.root_cluster_id = None
+            changed = True
+        if event.latest_cluster_id is not None:
+            event.latest_cluster_id = None
+            changed = True
+        if event.centroid_embedding is not None:
+            event.centroid_embedding = None
+            changed = True
+        if list(event.entity_anchors or []) != []:
+            event.entity_anchors = []
+            changed = True
         if event.status not in ("resolved", "archived"):
             event.status = "archived"
             changed = True
@@ -1515,6 +1619,14 @@ async def recompute_event_aggregates(
     old_status = event.status
     old_tier = event.sensitivity_tier
     old_updated_at = _ensure_utc(event.updated_at) if event.updated_at else now
+    old_unique_orig = int(event.unique_original_sources_count or 0)
+    old_breakdown = dict(event.coverage_breakdown or {})
+    old_max_corr = Decimal(str(event.max_corroboration_index or 0))
+    old_primary_dist = event.primary_district_id
+    old_affected_dists = list(event.affected_district_ids or [])
+    old_primary_cat = event.primary_category
+    old_alert_cat = event.alert_category
+    old_score = event.spotlight_score
 
     root = ordered[0]
     latest = ordered[-1]
@@ -1549,10 +1661,9 @@ async def recompute_event_aggregates(
     for c in ordered:
         if c.district_id:
             district_counts[c.district_id] += 1
-        for d in [c.district_id, *(c.mentioned_district_ids or [])]:
-            if d and d not in seen_dists:
-                seen_dists.add(d)
-                affected_dists.append(d)
+            if c.district_id not in seen_dists:
+                seen_dists.add(c.district_id)
+                affected_dists.append(c.district_id)
 
     primary_district_id: str | None = None
     if district_counts:
@@ -1578,7 +1689,7 @@ async def recompute_event_aggregates(
 
     running_centroid: list[float] | None = None
     centroid_count = 0
-    entity_tokens: set[str] = set()
+    entity_token_counts: Counter[str] = Counter()
     detected_alert_cat: str | None = None
 
     new_tier = event.sensitivity_tier
@@ -1613,14 +1724,11 @@ async def recompute_event_aggregates(
                     running_centroid, c_vec, centroid_count
                 )
                 centroid_count += 1
-        entity_tokens.update(
-            _extract_bilingual_entity_tokens(
-                c.headline_en,
-                c.headline_bn,
-                c.summary_en,
-                c.summary_bn,
-            )
-        )
+        for tok in _extract_bilingual_entity_tokens(
+            c.headline_en or "",
+            c.headline_bn or "",
+        ):
+            entity_token_counts[tok] += 1
         if new_tier == "crisis":
             classified = classify_news_incident_alert(
                 c.headline_en,
@@ -1648,6 +1756,13 @@ async def recompute_event_aggregates(
         new_status = "archived"
     elif quiet_delta > timedelta(hours=settings.EVENT_MONITORING_AFTER_HOURS):
         new_status = "monitoring"
+    elif new_status == "monitoring":
+        if (
+            old_last_dev is not None
+            and _ensure_utc(last_dev) > old_last_dev
+            and len(ordered) > old_cluster_count
+        ):
+            new_status = "developing"
     else:
         new_status = "developing"
     _set_if_changed(event, "status", new_status)
@@ -1681,7 +1796,9 @@ async def recompute_event_aggregates(
     _set_dt_if_changed(event, "last_development_at", last_dev)
     if need_centroid_recompute and running_centroid is not None:
         event.centroid_embedding = running_centroid
-    capped_anchors = _cap_bilingual_entity_anchors(entity_tokens, limit=64)
+    capped_anchors = _cap_bilingual_entity_anchors_salience(
+        entity_token_counts, limit=64
+    )
     _set_if_changed(event, "entity_anchors", capped_anchors)
 
     missing_title = not event.is_manual_title and (
@@ -1699,11 +1816,12 @@ async def recompute_event_aggregates(
         or cluster_updated_newer
     )
 
+    allow_llm_for_synth = allow_llm and new_status not in ("resolved", "archived")
     synthesis_ran = False
     used_llm_fallback = False
     if is_dirty and (not event.is_manual_title or not event.is_manual_summary):
         synth: tuple[str, str, str, str, list[dict[str, Any]]] | None = precomputed_synthesis
-        if synth is None and allow_llm and not batch_llm_attempted:
+        if synth is None and allow_llm_for_synth and not batch_llm_attempted:
             synth = await synthesize_event_dossier_llm(
                 session,
                 event,
@@ -1711,7 +1829,7 @@ async def recompute_event_aggregates(
                 sources=dedup_sources,
             )
         if synth is None:
-            used_llm_fallback = allow_llm
+            used_llm_fallback = allow_llm_for_synth
             synth = synthesize_event_dossier_fallback(
                 ordered,
                 outlet_names_by_cluster=outlet_names_by_cluster,
@@ -1733,20 +1851,27 @@ async def recompute_event_aggregates(
             event.current_revision_no = int(event.current_revision_no or 1) + 1
         synthesis_ran = not used_llm_fallback
 
+    new_score = Decimal(f"{score:.2f}")
+    score_changed = (
+        old_score is None
+        or abs(new_score - Decimal(str(old_score))) >= _SPOTLIGHT_WRITE_MIN_DELTA
+    )
     materially_changed = (
         synthesis_ran
         or old_status != new_status
         or old_tier != new_tier
         or old_cluster_count != len(ordered)
         or old_last_dev != _ensure_utc(last_dev)
+        or old_unique_orig != unique_orig
+        or old_breakdown != breakdown
+        or old_max_corr != max_corr
+        or old_primary_dist != primary_district_id
+        or old_affected_dists != affected_dists
+        or old_primary_cat != primary_category
+        or old_alert_cat != event.alert_category
+        or score_changed
     )
-    new_score = Decimal(f"{score:.2f}")
-    old_score = event.spotlight_score
-    if (
-        old_score is None
-        or materially_changed
-        or abs(new_score - Decimal(str(old_score))) >= _SPOTLIGHT_WRITE_MIN_DELTA
-    ):
+    if materially_changed or score_changed:
         _set_decimal_if_changed(event, "spotlight_score", new_score)
 
     if used_llm_fallback:
@@ -1770,45 +1895,145 @@ async def recompute_event_aggregates(
     return materially_changed
 
 
-def _cluster_matches_active_event(
-    cluster: NewsCluster,
-    event: DevelopingEvent,
+def _evaluate_step_a2_pair(
+    *,
+    sim: float,
+    cluster_vec: Any,
+    cluster_cat: str,
+    cluster_subcat: str,
+    cluster_dists: set[str],
+    is_national_or_dhaka: bool,
+    cluster_tokens: set[str],
+    cluster_time: datetime | None,
+    c_headline_en: str,
+    c_headline_bn: str,
+    c_summary_en: str,
+    c_summary_bn: str,
+    c_district_id: str | None,
+    c_mentioned_districts: Sequence[str],
+    event_cat: str,
+    event_tier: str,
+    event_dists: set[str],
+    event_tokens: set[str],
+    event_last_dev: datetime | None,
+    root_medoid_vec: Any | None,
+    ev_title_en: str = "",
+    ev_title_bn: str = "",
+    ev_summary_en: str = "",
+    ev_summary_bn: str = "",
+    ev_primary_district_id: str | None = None,
+    check_verifier: bool = True,
 ) -> float | None:
-    """Return centroid cosine similarity if cluster passes geo + entity fallback gate."""
-    if (
-        getattr(event, "sensitivity_tier", None) == "trending"
-        and (getattr(cluster, "subcategory", None) or "").strip().lower()
-        in _EXCLUDED_TRENDING_SUBCATEGORIES
-    ):
+    """Evaluate all Step A2 anti-chaining gates for one (cluster, event) pair."""
+    if event_cat and cluster_cat != event_cat:
         return None
-    if cluster.centroid_embedding is None or event.centroid_embedding is None:
+    if event_tier == "trending" and cluster_subcat in _EXCLUDED_TRENDING_SUBCATEGORIES:
         return None
-    sim = cosine_similarity(cluster.centroid_embedding, event.centroid_embedding)
 
-    cluster_dists = {d for d in [cluster.district_id, *(cluster.mentioned_district_ids or [])] if d}
-    event_dists = set(event.affected_district_ids or [])
+    if root_medoid_vec is not None and cluster_vec is not None:
+        if cosine_similarity(cluster_vec, root_medoid_vec) < _MEDOID_MIN_COSINE:
+            return None
+
+    if cluster_time is not None and event_last_dev is not None:
+        age_days = max(
+            0.0,
+            (_ensure_utc(cluster_time) - _ensure_utc(event_last_dev)).total_seconds()
+            / 86400.0,
+        )
+        decay = math.exp(-max(0.0, age_days - _DECAY_GRACE_DAYS) / _DECAY_TAU_DAYS)
+    else:
+        decay = 1.0
+    sim_adj = sim * decay
+
     has_geo_overlap = bool(cluster_dists & event_dists)
-    is_national_or_dhaka = (cluster.location_precision == "National") or (
-        cluster.district_id == DHAKA_DISTRICT_ID
-    )
-
-    if has_geo_overlap and sim >= CENTROID_OVERLAP_MIN_COSINE:
+    if has_geo_overlap and sim_adj >= CENTROID_OVERLAP_MIN_COSINE:
         pass
-    elif is_national_or_dhaka and sim >= CENTROID_NATIONAL_MIN_COSINE:
+    elif is_national_or_dhaka and sim_adj >= CENTROID_NATIONAL_MIN_COSINE:
         pass
     else:
         return None
 
-    cluster_tokens = _extract_bilingual_entity_tokens(
-        cluster.headline_en,
-        cluster.headline_bn,
-        cluster.summary_en,
-        cluster.summary_bn,
-    )
-    event_tokens = set(event.entity_anchors or [])
-    if not (cluster_tokens & event_tokens):
+    shared_anchors = cluster_tokens & event_tokens
+    if len(shared_anchors) >= 2:
+        pass
+    elif len(shared_anchors) >= 1 and sim_adj >= _ANCHOR_RELAX_COSINE:
+        pass
+    else:
         return None
-    return sim
+
+    if check_verifier and sim_adj < _BORDERLINE_MAX_COSINE:
+        ctx = PairContext(
+            title_a=f"{c_headline_en} {c_headline_bn}".strip(),
+            body_a=_BRACKET_TAG_RE.sub("", f"{c_summary_en} {c_summary_bn}").strip(),
+            lang_a="en" if (c_headline_en or "").strip() else "bn",
+            pub_a=cluster_time or datetime.now(UTC),
+            district_a=c_district_id,
+            extracted_districts_a=list(c_mentioned_districts or ()),
+            title_b=f"{ev_title_en} {ev_title_bn}".strip(),
+            body_b=_BRACKET_TAG_RE.sub("", f"{ev_summary_en} {ev_summary_bn}").strip(),
+            lang_b="en" if (ev_title_en or "").strip() else "bn",
+            pub_b=event_last_dev,
+            district_b=ev_primary_district_id,
+            mentioned_districts_b=list(event_dists),
+            cos_title=sim_adj,
+            cos_body=sim_adj,
+            sem_score=sim_adj,
+        )
+        decision, is_ambiguous = _STEP_A2_PAIR_VERIFIER.decide_with_confidence(ctx)
+        if not (decision == "same_event" and not is_ambiguous):
+            return None
+
+    return sim_adj
+
+
+def _cluster_matches_active_event(
+    cluster: NewsCluster,
+    event: DevelopingEvent,
+    *,
+    root_medoid_embedding: Any | None = None,
+) -> float | None:
+    """Return decayed cosine similarity if cluster passes Step A2 anti-chaining gates."""
+    if cluster.centroid_embedding is None or event.centroid_embedding is None:
+        return None
+    sim = cosine_similarity(cluster.centroid_embedding, event.centroid_embedding)
+    cluster_dists = {
+        d for d in [cluster.district_id, *(cluster.mentioned_district_ids or [])] if d
+    }
+    is_national_or_dhaka = (cluster.location_precision == "National") or (
+        cluster.district_id == DHAKA_DISTRICT_ID
+    )
+    cluster_tokens = _extract_bilingual_entity_tokens(
+        cluster.headline_en or "",
+        cluster.headline_bn or "",
+    )
+    return _evaluate_step_a2_pair(
+        sim=sim,
+        cluster_vec=cluster.centroid_embedding,
+        cluster_cat=(getattr(cluster, "category", None) or "").strip().lower(),
+        cluster_subcat=(getattr(cluster, "subcategory", None) or "").strip().lower(),
+        cluster_dists=cluster_dists,
+        is_national_or_dhaka=is_national_or_dhaka,
+        cluster_tokens=cluster_tokens,
+        cluster_time=getattr(cluster, "event_time", None),
+        c_headline_en=cluster.headline_en or "",
+        c_headline_bn=cluster.headline_bn or "",
+        c_summary_en=cluster.summary_en or "",
+        c_summary_bn=cluster.summary_bn or "",
+        c_district_id=cluster.district_id,
+        c_mentioned_districts=cluster.mentioned_district_ids or (),
+        event_cat=(getattr(event, "primary_category", None) or "").strip().lower(),
+        event_tier=(getattr(event, "sensitivity_tier", None) or "").strip().lower(),
+        event_dists=set(event.affected_district_ids or ()),
+        event_tokens=set(event.entity_anchors or ()),
+        event_last_dev=getattr(event, "last_development_at", None),
+        root_medoid_vec=root_medoid_embedding,
+        ev_title_en=getattr(event, "title_en", None) or "",
+        ev_title_bn=getattr(event, "title_bn", None) or "",
+        ev_summary_en=getattr(event, "situation_summary_en", None) or "",
+        ev_summary_bn=getattr(event, "situation_summary_bn", None) or "",
+        ev_primary_district_id=getattr(event, "primary_district_id", None),
+        check_verifier=True,
+    )
 
 
 def _match_unattached_clusters_to_events_sync(
@@ -1852,51 +2077,79 @@ def _match_unattached_clusters_to_events_sync(
     matches: list[tuple[int, int]] = []
     for mat_row, c_snap_idx in enumerate(valid_c_rows):
         c_snap = cluster_snapshots[c_snap_idx]
-        c_idx, _vec, cluster_dists, is_national_or_dhaka = c_snap[:4]
-        cluster_subcat = (
-            (c_snap[8] or "").strip().lower() if len(c_snap) >= 9 else ""
-        )
+        c_idx, c_vec, cluster_dists, is_national_or_dhaka = c_snap[:4]
+        c_headline_en = str(c_snap[4] or "")
+        c_headline_bn = str(c_snap[5] or "")
+        c_summary_en = str(c_snap[6] or "") if len(c_snap) >= 7 else ""
+        c_summary_bn = str(c_snap[7] or "") if len(c_snap) >= 8 else ""
+        cluster_subcat = (str(c_snap[8] or "") if len(c_snap) >= 9 else "").strip().lower()
+        cluster_cat = (str(c_snap[9] or "") if len(c_snap) >= 10 else "").strip().lower()
+        cluster_time = c_snap[10] if len(c_snap) >= 11 else None
+        c_district_id = c_snap[11] if len(c_snap) >= 12 else None
+        c_mentioned = c_snap[12] if len(c_snap) >= 13 else ()
+
         row_sims = sims[mat_row]
         cand_ev_indices = np.flatnonzero(row_sims >= min_cos)
         if cand_ev_indices.size == 0:
             continue
 
-        geo_pass_cands: list[tuple[int, float, set[str]]] = []
-        for ev_pos in cand_ev_indices.tolist():
-            sim = float(row_sims[ev_pos])
-            ev_snap = event_snapshots[ev_pos]
-            ev_idx, _ev_vec, event_dists, event_tokens = ev_snap[:4]
-            ev_tier = ev_snap[4] if len(ev_snap) >= 5 else ""
-            if ev_tier == "trending" and cluster_subcat in _EXCLUDED_TRENDING_SUBCATEGORIES:
-                continue
-            has_geo_overlap = bool(cluster_dists & event_dists)
-            if has_geo_overlap and sim >= CENTROID_OVERLAP_MIN_COSINE:
-                pass
-            elif is_national_or_dhaka and sim >= CENTROID_NATIONAL_MIN_COSINE:
-                pass
-            else:
-                continue
-            geo_pass_cands.append((ev_idx, sim, event_tokens))
-
-        if not geo_pass_cands:
-            continue
-
         if len(c_snap) >= 8:
             cluster_tokens = _extract_bilingual_entity_tokens(
-                c_snap[4], c_snap[5], c_snap[6], c_snap[7]
+                c_headline_en, c_headline_bn
             )
         else:
-            cluster_tokens = extract_entity_tokens(c_snap[4], c_snap[5])
+            cluster_tokens = _extract_bilingual_entity_tokens(
+                c_headline_en, ""
+            )
         if not cluster_tokens:
             continue
 
         best_ev_idx: int | None = None
         best_sim = -1.0
-        for ev_idx, sim, event_tokens in geo_pass_cands:
-            if not (cluster_tokens & event_tokens):
-                continue
-            if sim > best_sim:
-                best_sim = sim
+        for ev_pos in cand_ev_indices.tolist():
+            sim = float(row_sims[ev_pos])
+            ev_snap = event_snapshots[ev_pos]
+            ev_idx, _ev_vec, event_dists, event_tokens = ev_snap[:4]
+            ev_tier = (str(ev_snap[4] or "") if len(ev_snap) >= 5 else "").strip().lower()
+            ev_cat = (str(ev_snap[5] or "") if len(ev_snap) >= 6 else "").strip().lower()
+            ev_last_dev = ev_snap[6] if len(ev_snap) >= 7 else None
+            root_medoid_vec = ev_snap[7] if len(ev_snap) >= 8 else None
+            ev_title_en = str(ev_snap[8] or "") if len(ev_snap) >= 9 else ""
+            ev_title_bn = str(ev_snap[9] or "") if len(ev_snap) >= 10 else ""
+            ev_summary_en = str(ev_snap[10] or "") if len(ev_snap) >= 11 else ""
+            ev_summary_bn = str(ev_snap[11] or "") if len(ev_snap) >= 12 else ""
+            ev_primary_dist = ev_snap[12] if len(ev_snap) >= 13 else None
+
+            sim_adj = _evaluate_step_a2_pair(
+                sim=sim,
+                cluster_vec=c_vec,
+                cluster_cat=cluster_cat,
+                cluster_subcat=cluster_subcat,
+                cluster_dists=cluster_dists,
+                is_national_or_dhaka=is_national_or_dhaka,
+                cluster_tokens=cluster_tokens,
+                cluster_time=cluster_time,
+                c_headline_en=c_headline_en,
+                c_headline_bn=c_headline_bn,
+                c_summary_en=c_summary_en,
+                c_summary_bn=c_summary_bn,
+                c_district_id=c_district_id,
+                c_mentioned_districts=c_mentioned,
+                event_cat=ev_cat,
+                event_tier=ev_tier,
+                event_dists=event_dists,
+                event_tokens=event_tokens,
+                event_last_dev=ev_last_dev,
+                root_medoid_vec=root_medoid_vec,
+                ev_title_en=ev_title_en,
+                ev_title_bn=ev_title_bn,
+                ev_summary_en=ev_summary_en,
+                ev_summary_bn=ev_summary_bn,
+                ev_primary_district_id=ev_primary_dist,
+                check_verifier=len(ev_snap) >= 11,
+            )
+            if sim_adj is not None and sim_adj > best_sim:
+                best_sim = sim_adj
                 best_ev_idx = ev_idx
 
         if best_ev_idx is not None:
@@ -1945,27 +2198,33 @@ def _connected_unattached_components(
 
 
 def _filter_step_a2_candidates_sync(
-    cluster_meta: Sequence[tuple[int, set[str], bool, str, str, str, str, str]],
-    event_meta: Sequence[tuple[set[str], set[str], str]],
+    cluster_meta: Sequence[tuple[Any, ...]],
+    event_meta: Sequence[tuple[Any, ...]],
 ) -> list[int]:
-    """Return cluster indices passing Step A2 geo, subcategory, and entity-anchor gates."""
+    """Return cluster indices passing Step A2 geo, category, subcategory, and anchor gates."""
     if not cluster_meta or not event_meta:
         return []
     qualifying: list[int] = []
-    for (
-        c_idx,
-        cluster_dists,
-        is_national_or_dhaka,
-        headline_en,
-        headline_bn,
-        summary_en,
-        summary_bn,
-        subcat,
-    ) in cluster_meta:
+    for c_row in cluster_meta:
+        (
+            c_idx,
+            cluster_dists,
+            is_national_or_dhaka,
+            headline_en,
+            headline_bn,
+            summary_en,
+            summary_bn,
+            subcat,
+        ) = c_row[:8]
+        cluster_cat = (str(c_row[8] or "") if len(c_row) >= 9 else "").strip().lower()
         cluster_subcat = (subcat or "").strip().lower()
         geo_ev_tokens: list[set[str]] = []
-        for event_dists, event_tokens, ev_tier in event_meta:
+        for ev_row in event_meta:
+            event_dists, event_tokens, ev_tier = ev_row[:3]
+            ev_cat = (str(ev_row[3] or "") if len(ev_row) >= 4 else "").strip().lower()
             if not event_tokens:
+                continue
+            if ev_cat and cluster_cat != ev_cat:
                 continue
             if ev_tier == "trending" and cluster_subcat in _EXCLUDED_TRENDING_SUBCATEGORIES:
                 continue
@@ -2084,18 +2343,18 @@ async def sync_developing_events(
         )
 
         # Step A1: Lineage attachment via parent_cluster_id chain
-        if eligible_unattached and active_by_id:
+        known_cluster_events: dict[UUID, UUID | None] = {}
+        known_cluster_parents: dict[UUID, UUID | None] = {
+            c.id: c.parent_cluster_id for c in eligible_unattached
+        }
+        known_cluster_locked: dict[UUID, bool] = {
+            c.id: bool(c.event_membership_locked) for c in eligible_unattached
+        }
+        if eligible_unattached:
             parent_ids = {
                 c.parent_cluster_id
                 for c in eligible_unattached
                 if c.parent_cluster_id is not None
-            }
-            known_cluster_events: dict[UUID, UUID | None] = {}
-            known_cluster_parents: dict[UUID, UUID | None] = {
-                c.id: c.parent_cluster_id for c in eligible_unattached
-            }
-            known_cluster_locked: dict[UUID, bool] = {
-                c.id: bool(c.event_membership_locked) for c in eligible_unattached
             }
             frontier = set(parent_ids) - set(known_cluster_parents.keys())
             for _ in range(10):
@@ -2120,21 +2379,24 @@ async def sync_developing_events(
                         next_frontier.add(pid)
                 frontier = next_frontier
 
-            def resolve_active_ancestor_event(cluster: NewsCluster) -> UUID | None:
-                curr: UUID | None = cluster.parent_cluster_id
-                seen: set[UUID] = {cluster.id}
-                for _ in range(10):
-                    if curr is None or curr in seen:
-                        return None
-                    seen.add(curr)
-                    ev_id = known_cluster_events.get(curr)
-                    if ev_id is not None and ev_id in active_by_id:
-                        return ev_id
-                    if known_cluster_locked.get(curr) and ev_id is None:
-                        return None
-                    curr = known_cluster_parents.get(curr)
-                return None
+        def resolve_active_ancestor_event(cluster: NewsCluster) -> UUID | None:
+            curr: UUID | None = cluster.parent_cluster_id
+            seen: set[UUID] = {cluster.id}
+            for _ in range(10):
+                if curr is None or curr in seen:
+                    return None
+                seen.add(curr)
+                ev_id = known_cluster_events.get(curr)
+                if ev_id is not None and ev_id in active_by_id:
+                    return ev_id
+                if known_cluster_locked.get(curr) and ev_id is None:
+                    return None
+                curr = known_cluster_parents.get(curr)
+            return None
 
+        def propagate_step_a1_lineage() -> None:
+            if not eligible_unattached or not active_by_id:
+                return
             changed = True
             while changed:
                 changed = False
@@ -2148,6 +2410,8 @@ async def sync_developing_events(
                         attached_event_ids.add(ev_id)
                         stats["attached_clusters"] += 1
                         changed = True
+
+        propagate_step_a1_lineage()
 
         # Step A2: Event-centroid & entity-anchor attachment (pre-filter before lazy vec fetch)
         active_centroid_events = [
@@ -2177,6 +2441,7 @@ async def sync_developing_events(
                     c.summary_en or "",
                     c.summary_bn or "",
                     c.subcategory or "",
+                    c.category or "",
                 )
                 for idx, c in unattached_candidates
             ]
@@ -2185,6 +2450,7 @@ async def sync_developing_events(
                     set(ev.affected_district_ids or []),
                     set(ev.entity_anchors or []),
                     ev.sensitivity_tier or "",
+                    ev.primary_category or "",
                 )
                 for ev in active_centroid_events
             ]
@@ -2195,7 +2461,14 @@ async def sync_developing_events(
             )
             if qualifying_indices:
                 qual_cids = [eligible_unattached[idx].id for idx in qualifying_indices]
-                await _fetch_cluster_centroids(session, qual_cids, centroid_by_cluster_id)
+                root_cids = [
+                    ev.root_cluster_id
+                    for ev in active_centroid_events
+                    if ev.root_cluster_id is not None
+                ]
+                await _fetch_cluster_centroids(
+                    session, [*qual_cids, *root_cids], centroid_by_cluster_id
+                )
                 cluster_snapshots = [
                     (
                         idx,
@@ -2212,6 +2485,10 @@ async def sync_developing_events(
                         c.summary_en or "",
                         c.summary_bn or "",
                         c.subcategory or "",
+                        c.category or "",
+                        c.event_time,
+                        c.district_id,
+                        tuple(c.mentioned_district_ids or ()),
                     )
                     for idx in qualifying_indices
                     if (c := eligible_unattached[idx]).id in centroid_by_cluster_id
@@ -2224,6 +2501,18 @@ async def sync_developing_events(
                             set(ev.affected_district_ids or []),
                             set(ev.entity_anchors or []),
                             ev.sensitivity_tier or "",
+                            ev.primary_category or "",
+                            ev.last_development_at,
+                            (
+                                centroid_by_cluster_id.get(ev.root_cluster_id)
+                                if ev.root_cluster_id is not None
+                                else None
+                            ),
+                            ev.title_en or "",
+                            ev.title_bn or "",
+                            ev.situation_summary_en or "",
+                            ev.situation_summary_bn or "",
+                            ev.primary_district_id,
                         )
                         for ev_idx, ev in enumerate(active_centroid_events)
                     ]
@@ -2232,12 +2521,16 @@ async def sync_developing_events(
                         cluster_snapshots,
                         event_snapshots,
                     )
-                    for c_idx, ev_idx in matched_pairs:
-                        c = eligible_unattached[c_idx]
-                        best_ev = active_centroid_events[ev_idx]
-                        c.developing_event_id = best_ev.id
-                        attached_event_ids.add(best_ev.id)
-                        stats["attached_clusters"] += 1
+                    if matched_pairs:
+                        for c_idx, ev_idx in matched_pairs:
+                            c = eligible_unattached[c_idx]
+                            best_ev = active_centroid_events[ev_idx]
+                            c.developing_event_id = best_ev.id
+                            known_cluster_events[c.id] = best_ev.id
+                            attached_event_ids.add(best_ev.id)
+                            stats["attached_clusters"] += 1
+                        # Re-run Step A1 so children of Step A2-attached parents attach too
+                        propagate_step_a1_lineage()
 
         if stats["attached_clusters"] > 0:
             await session.flush()
@@ -2254,7 +2547,26 @@ async def sync_developing_events(
         )
 
         # Step B: Evaluate remaining unattached components for Two-Tier promotion
-        remaining_unattached = [c for c in eligible_unattached if c.developing_event_id is None]
+        def _has_blocked_external_ancestor(cluster: NewsCluster) -> bool:
+            curr: UUID | None = cluster.parent_cluster_id
+            seen: set[UUID] = {cluster.id}
+            for _ in range(10):
+                if curr is None or curr in seen:
+                    return False
+                seen.add(curr)
+                if known_cluster_locked.get(curr):
+                    return True
+                ev_id = known_cluster_events.get(curr)
+                if ev_id is not None and ev_id not in active_by_id:
+                    return True
+                curr = known_cluster_parents.get(curr)
+            return False
+
+        remaining_unattached = [
+            c
+            for c in eligible_unattached
+            if c.developing_event_id is None and not _has_blocked_external_ancestor(c)
+        ]
         all_components = _connected_unattached_components(remaining_unattached)
         candidate_components = [
             comp for comp in all_components if _component_can_possibly_promote(comp)
@@ -2493,19 +2805,23 @@ async def sync_developing_events(
             for ev in existing_events:
                 if ev.id in promoted_event_ids:
                     continue
-                if ev.is_force_retired:
+                if ev.is_force_retired or ev.status in ("resolved", "archived"):
                     continue
                 if ev.is_manual_title and ev.is_manual_summary:
                     continue
                 ordered = clusters_by_event_id.get(ev.id, [])
                 if not ordered:
                     continue
+                last_dev = ordered[-1].event_time
+                if (now - _ensure_utc(last_dev)) > timedelta(
+                    days=settings.EVENT_ARCHIVE_AFTER_DAYS
+                ):
+                    continue
                 old_cluster_count = int(ev.cluster_count)
                 old_last_dev = (
                     _ensure_utc(ev.last_development_at) if ev.last_development_at else None
                 )
                 old_updated_at = _ensure_utc(ev.updated_at) if ev.updated_at else now
-                last_dev = ordered[-1].event_time
                 cluster_updated_newer = any(
                     _ensure_utc(c.updated_at) > old_updated_at
                     for c in ordered

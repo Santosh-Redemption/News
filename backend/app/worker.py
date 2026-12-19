@@ -4329,7 +4329,7 @@ async def _run_pipeline_once_unlocked(
                 try:
                     ev_stats = await sync_developing_events(
                         session,
-                        allow_llm=True,
+                        allow_llm=bool(settings.LLM_API_KEY.strip()),
                         lifecycle_only=(effective_event_sync_mode == "lifecycle"),
                     )
                     if hasattr(session, "commit"):

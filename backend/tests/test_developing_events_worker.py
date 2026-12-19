@@ -566,7 +566,7 @@ async def test_consolidate_clusters_from_two_events_migrates_and_retires(
 
                 assert survivor is not None and survivor.developing_event_id == ev_high_id
                 assert sib is not None and sib.developing_event_id == ev_high_id
-                assert locked is not None and locked.developing_event_id == ev_low_id
+                assert locked is not None and locked.developing_event_id is None
                 assert absorbed_ev is not None
                 assert absorbed_ev.status == "archived"
                 assert absorbed_ev.cluster_count == 0

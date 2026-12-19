@@ -720,6 +720,7 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
 
     now = datetime.now(UTC)
     c_overlap = _make_memory_cluster(
+        category="transport",
         district_id="BD2003",
         location_precision="District-wide",
         headline_en="Gas explosion in Chattogram factory",
@@ -729,6 +730,7 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
     c_overlap.centroid_embedding = _unit_vec(1, 2, 0.2)
 
     c_national = _make_memory_cluster(
+        category="economy",
         district_id=None,
         location_precision="National",
         headline_en="Bangladesh Bank policy rate update",
@@ -1343,10 +1345,15 @@ async def test_bangla_entity_anchors_preserved_alongside_over_64_ascii_tokens() 
     long_en_summary = ("Details " + ("x" * 260))
     clusters = [
         _make_memory_cluster(
+            category="economy",
             district_id="BD2015",
             event_time=now - timedelta(hours=5 - idx),
             headline_en=" ".join(f"TokenAlpha{idx}{k:02d}" for k in range(18)),
-            headline_bn="চট্টগ্রাম বন্দরে শ্রমিকদের ধর্মঘট ঘোষণা" if idx == 0 else "বন্দরের আপডেট",
+            headline_bn=(
+                "চট্টগ্রাম ও কর্ণফুলী বন্দরে শ্রমিকদের ধর্মঘট ঘোষণা"
+                if idx == 0
+                else "বন্দরের আপডেট"
+            ),
             summary_en=long_en_summary,
             summary_bn=(
                 "আনোয়ারা ও কর্ণফুলী টার্মিনালে পণ্য খালাস বন্ধ রয়েছে।"
@@ -1408,6 +1415,7 @@ async def test_bangla_entity_anchors_preserved_alongside_over_64_ascii_tokens() 
     assert sum(1 for t in balanced if not t.isascii()) == 32
 
     c_bn_followup = _make_memory_cluster(
+        category="economy",
         district_id="BD2015",
         event_time=now,
         headline_en="Port update",
@@ -1520,3 +1528,725 @@ async def test_sports_blocked_from_trending_and_trending_upgrades_to_crisis() ->
     )
     assert changed is True
     assert ev.sensitivity_tier == "crisis"
+
+
+def test_step_a2_blocks_cross_category_mega_blob_and_ranks_anchors_by_salience() -> None:
+    """Step A2 blocks cross-category & summary-tag bridges and ranks anchors by salience."""
+    from app.pipeline.developing_events import (
+        _cap_bilingual_entity_anchors_salience,
+        _cluster_matches_active_event,
+        _extract_bilingual_entity_tokens,
+    )
+
+    ranked = _cap_bilingual_entity_anchors_salience(
+        {"arrested": 1, "accused": 1, "yunus": 5, "knf": 4, "rohingya": 3},
+        limit=3,
+    )
+    assert set(ranked) == {"yunus", "knf", "rohingya"}
+
+    # Summary-only [Outlet] tags must not produce entity tokens
+    toks = _extract_bilingual_entity_tokens(
+        "Port strike continues in Chattogram",
+        "চট্টগ্রাম বন্দরে ধর্মঘট অব্যাহত",
+        "Workers halted work [Prothom Alo] [The Daily Star].",
+        "শ্রমিকরা কাজ বন্ধ রেখেছেন [প্রথম আলো]।",
+    )
+    assert "prothom" not in toks and "alo" not in toks
+    assert "প্রথম" not in toks and "আলো" not in toks
+    assert "chattogram" in toks
+
+    now = datetime.now(UTC)
+    ev = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="crisis",
+        primary_category="economy",
+        title_en="Chattogram port tariff dispute",
+        title_bn="চট্টগ্রাম বন্দর শুল্ক বিতর্ক",
+        situation_summary_en="Tariff dispute [Prothom Alo].",
+        situation_summary_bn="শুল্ক বিতর্ক [প্রথম আলো]।",
+        fact_attributions=[],
+        affected_district_ids=["BD2015"],
+        started_at=now - timedelta(hours=4),
+        last_development_at=now - timedelta(hours=2),
+        centroid_embedding=_unit_vec(15),
+        entity_anchors=["chattogram", "tariff", "port", "prothom"],
+    )
+
+    # Cross-category cluster must be blocked even with identical embedding & entities
+    cross_cat = _make_memory_cluster(
+        category="crime",
+        district_id="BD2015",
+        event_time=now,
+        headline_en="Chattogram port tariff robbery arrest",
+        summary_en="Suspects arrested [Prothom Alo].",
+    )
+    cross_cat.centroid_embedding = _unit_vec(15)
+    assert _cluster_matches_active_event(cross_cat, ev) is None
+
+    # Only 1 shared headline entity at cos < 0.84 must be blocked
+    # cos(vec(15), vec(15, 16, 0.75)) = 1 / sqrt(1 + 0.5625) = 0.80
+    one_anchor = _make_memory_cluster(
+        category="economy",
+        district_id="BD2015",
+        event_time=now,
+        headline_en="Chattogram traders meet officials",
+        summary_en="Mentioned tariff [Prothom Alo].",
+    )
+    one_anchor.centroid_embedding = _unit_vec(15, 16, 0.75)
+    assert _cluster_matches_active_event(one_anchor, ev) is None
+
+    # Borderline attach (0.72 <= cos < 0.82) where RuleBasedPairVerifier is ambiguous -> blocked
+    borderline_ambig = _make_memory_cluster(
+        category="economy",
+        district_id="BD2015",
+        event_time=now - timedelta(hours=1),
+        headline_en="Chattogram port tariff committee formed",
+        summary_en="Meeting held in Chattogram.",
+    )
+    # cos = 1 / sqrt(1 + 0.8^2) ~= 0.7809 (in [0.72, 0.82), no numbers, 2 ents -> check verifier)
+    # At cos = 1 / sqrt(1 + 0.85^2) ~= 0.7618 -> ambiguous same_event/different
+    borderline_ambig.centroid_embedding = _unit_vec(15, 16, 0.85)
+    assert _cluster_matches_active_event(borderline_ambig, ev) is None
+
+
+def test_step_a2_frozen_medoid_diameter_and_time_decay() -> None:
+    """Step A2 enforces root medoid cosine >= 0.70 and 14d exponential time decay after 2d."""
+    from app.pipeline.developing_events import (
+        _DECAY_TAU_DAYS,
+        _MEDOID_MIN_COSINE,
+        _cluster_matches_active_event,
+    )
+
+    assert _MEDOID_MIN_COSINE == 0.70
+    assert _DECAY_TAU_DAYS == 14.0
+
+    now = datetime.now(UTC)
+    ev = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="crisis",
+        primary_category="crime",
+        title_en="Bandarban KNF raid",
+        title_bn="বান্দরবানে কেএনএফ অভিযান",
+        situation_summary_en="Raid underway [Prothom Alo].",
+        situation_summary_bn="অভিযান চলছে [প্রথম আলো]।",
+        fact_attributions=[],
+        affected_district_ids=["BD2003"],
+        started_at=now - timedelta(days=3),
+        last_development_at=now - timedelta(days=1),
+        centroid_embedding=_unit_vec(21),
+        entity_anchors=["bandarban", "knf", "raid"],
+    )
+
+    cand = _make_memory_cluster(
+        category="crime",
+        district_id="BD2003",
+        event_time=now,
+        headline_en="Bandarban KNF raid expands",
+        summary_en="Raid expands in Bandarban.",
+    )
+    cand.centroid_embedding = _unit_vec(21)
+
+    # Orthogonal / drifted root medoid (< 0.70) blocks attach even when centroid cos == 1.0
+    drifted_root_medoid = _unit_vec(22)
+    assert (
+        _cluster_matches_active_event(
+            cand, ev, root_medoid_embedding=drifted_root_medoid
+        )
+        is None
+    )
+
+    # Valid root medoid (>= 0.70) within 2-day grace attaches cleanly
+    valid_root_medoid = _unit_vec(21, 22, 0.5)  # cos ~= 0.894 >= 0.70
+    sim = _cluster_matches_active_event(
+        cand, ev, root_medoid_embedding=valid_root_medoid
+    )
+    assert sim is not None and sim >= 0.99
+
+    # Stale event (10 days quiet): cos = 0.90 decays to 0.90 * exp(-8/14) ~= 0.508 < 0.72
+    ev.last_development_at = now - timedelta(days=10)
+    cand.centroid_embedding = _unit_vec(21, 23, 0.45)  # raw cos ~= 0.912
+    assert (
+        _cluster_matches_active_event(
+            cand, ev, root_medoid_embedding=_unit_vec(21)
+        )
+        is None
+    )
+
+
+def test_multi_cluster_crisis_requires_corroboration_floor() -> None:
+    """Two single-outlet (corr=25) police arrest clusters must not promote to 'crisis'."""
+    t0 = datetime(2026, 4, 2, 10, 0, tzinfo=UTC)
+    c1 = _make_memory_cluster(
+        category="crime",
+        event_time=t0,
+        headline_en="Police arrest suspect in Cumilla robbery",
+        headline_bn="কুমিল্লায় ডাকাতি মামলায় একজন গ্রেপ্তার",
+        summary_en="Police arrested one suspect [Daily A].",
+        summary_bn="পুলিশ একজনকে গ্রেপ্তার করেছে [দৈনিক ক]।",
+        corroboration_index=25.0,
+        unique_original_count=1,
+    )
+    c2 = _make_memory_cluster(
+        parent_cluster_id=c1.id,
+        category="crime",
+        event_time=t0 + timedelta(hours=3),
+        headline_en="Police arrest second suspect in Cumilla",
+        headline_bn="কুমিল্লায় আরও একজন গ্রেপ্তার",
+        summary_en="Police arrested another suspect [Daily B].",
+        summary_bn="পুলিশ আরেকজনকে গ্রেপ্তার করেছে [দৈনিক খ]।",
+        corroboration_index=25.0,
+        unique_original_count=1,
+    )
+    assert classify_event_cluster_eligibility([c1, c2]) is None
+
+    # Passing >= 50.0 corroboration or >= 2 original outlets in a cluster enables crisis
+    c2.corroboration_index = Decimal("52.00")
+    assert classify_event_cluster_eligibility([c1, c2]) == ("crisis", "law_enforcement")
+
+
+async def test_recompute_districts_manual_monitoring_clear_empty_and_material_diff() -> None:
+    """Verify district purity, manual monitoring lock, empty clearing, and materially_changed."""
+    now = datetime.now(UTC)
+    c1 = _make_memory_cluster(
+        category="crime",
+        district_id="BD2003",
+        event_time=now - timedelta(hours=3),
+        headline_en="Bandarban KNF clash [Prothom Alo]",
+        summary_en="Summary [Prothom Alo].",
+        corroboration_index=75.0,
+        unique_original_count=3,
+    )
+    c1.mentioned_district_ids = ["BD3026", "BD4001"]
+    c2 = _make_memory_cluster(
+        category="crime",
+        district_id="BD2003",
+        event_time=now - timedelta(hours=2),
+        headline_en="Bandarban checkpoint expanded",
+        corroboration_index=78.0,
+        unique_original_count=3,
+    )
+    c2.mentioned_district_ids = ["BD5001"]
+    c3 = _make_memory_cluster(
+        category="crime",
+        district_id="BD3026",
+        event_time=now - timedelta(hours=1),
+        headline_en="Dhaka security briefing on Bandarban",
+        corroboration_index=76.0,
+        unique_original_count=2,
+    )
+
+    ev = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="monitoring",  # manual monitoring override despite quiet_delta=1h
+        sensitivity_tier="crisis",
+        primary_category="crime",
+        title_en="Bandarban Crisis",
+        title_bn="বান্দরবান সংকট",
+        situation_summary_en="Summary [Prothom Alo].",
+        situation_summary_bn="সারাংশ [প্রথম আলো]।",
+        fact_attributions=[],
+        primary_district_id="BD2003",
+        affected_district_ids=["BD2003", "BD3026"],
+        cluster_count=3,
+        distinct_bst_days=1,
+        unique_original_sources_count=8,
+        coverage_breakdown={
+            "international_count": 0,
+            "national_count": 8,
+            "local_count": 0,
+            "unique_original_count": 8,
+            "syndicated_duplicate_count": 0,
+        },
+        max_corroboration_index=Decimal("78.00"),
+        spotlight_score=Decimal("460.00"),
+        started_at=now - timedelta(hours=3),
+        last_development_at=now - timedelta(hours=1),
+        entity_anchors=["bandarban"],
+    )
+
+    mock_session = AsyncMock()
+    # 1. No new cluster -> manual monitoring preserved; passing mentioned districts excluded
+    await recompute_event_aggregates(
+        mock_session,
+        ev,
+        now_utc=now,
+        allow_llm=False,
+        preloaded_clusters=[c1, c2, c3],
+        preloaded_source_stats=(
+            {
+                "international_count": 0,
+                "national_count": 8,
+                "local_count": 0,
+                "unique_original_count": 8,
+                "syndicated_duplicate_count": 0,
+            },
+            {c1.id: ["Prothom Alo"], c2.id: ["Daily Star"], c3.id: ["Prothom Alo"]},
+            [],
+        ),
+    )
+    assert ev.status == "monitoring"
+    assert ev.primary_district_id == "BD2003"
+    assert set(ev.affected_district_ids) == {"BD2003", "BD3026"}
+    assert "BD4001" not in ev.affected_district_ids
+    assert "BD5001" not in ev.affected_district_ids
+
+    # 2. Source/corroboration change without cluster_count/last_dev change -> materially_changed
+    changed = await recompute_event_aggregates(
+        mock_session,
+        ev,
+        now_utc=now,
+        allow_llm=False,
+        preloaded_clusters=[c1, c2, c3],
+        preloaded_source_stats=(
+            {
+                "international_count": 1,
+                "national_count": 10,
+                "local_count": 0,
+                "unique_original_count": 11,
+                "syndicated_duplicate_count": 0,
+            },
+            {c1.id: ["Prothom Alo"], c2.id: ["Daily Star"], c3.id: ["Prothom Alo"]},
+            [],
+        ),
+    )
+    assert changed is True
+
+    # 3. Emptying clusters clears stale columns completely
+    ev.centroid_embedding = _unit_vec(1)
+    emptied_changed = await recompute_event_aggregates(
+        mock_session,
+        ev,
+        now_utc=now,
+        allow_llm=False,
+        preloaded_clusters=[],
+        preloaded_source_stats=({
+            "international_count": 0,
+            "national_count": 0,
+            "local_count": 0,
+            "unique_original_count": 0,
+            "syndicated_duplicate_count": 0,
+        }, {}, []),
+    )
+    assert emptied_changed is True
+    assert ev.status == "archived"
+    assert ev.cluster_count == 0
+    assert ev.distinct_bst_days == 0
+    assert ev.unique_original_sources_count == 0
+    assert ev.coverage_breakdown == {}
+    assert ev.max_corroboration_index == Decimal("0.00")
+    assert ev.spotlight_score == Decimal("0.00")
+    assert ev.primary_district_id is None
+    assert ev.affected_district_ids == []
+    assert ev.root_cluster_id is None
+    assert ev.latest_cluster_id is None
+    assert ev.centroid_embedding is None
+    assert ev.entity_anchors == []
+
+
+async def test_step_a2_lineage_repropagation_step_b_retired_skip_and_archive_before_llm(
+    seeded_db: None,
+) -> None:
+    """Verify A2->A1 lineage propagation, Step B retired-parent skip, and >14d archive pre-LLM."""
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_active_id = uuid.uuid4()
+    ev_retired_id = uuid.uuid4()
+    ev_stale_id = uuid.uuid4()
+    c_active_root_id = uuid.uuid4()
+    c_a2_parent_id = uuid.uuid4()
+    c_a2_child_id = uuid.uuid4()
+    c_ret_parent_id = uuid.uuid4()
+    c_ret_child1_id = uuid.uuid4()
+    c_ret_child2_id = uuid.uuid4()
+    c_stale_id = uuid.uuid4()
+    cids = [
+        c_active_root_id,
+        c_a2_parent_id,
+        c_a2_child_id,
+        c_ret_parent_id,
+        c_ret_child1_id,
+        c_ret_child2_id,
+        c_stale_id,
+    ]
+    ev_ids = [ev_active_id, ev_retired_id, ev_stale_id]
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev_active = DevelopingEvent(
+                    id=ev_active_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Bandarban KNF clash",
+                    title_bn="বান্দরবানে কেএনএফ সংঘর্ষ",
+                    situation_summary_en="Clash reported [Prothom Alo].",
+                    situation_summary_bn="সংঘর্ষের খবর [প্রথম আলো]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    root_cluster_id=None,
+                    latest_cluster_id=None,
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 4,
+                        "local_count": 0,
+                        "unique_original_count": 4,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("82.00"),
+                    spotlight_score=Decimal("1060.00"),
+                    started_at=now - timedelta(hours=10),
+                    last_development_at=now - timedelta(hours=5),
+                    centroid_embedding=_unit_vec(61),
+                    entity_anchors=["bandarban", "knf", "clash"],
+                )
+                ev_retired = DevelopingEvent(
+                    id=ev_retired_id,
+                    status="archived",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Retired event",
+                    title_bn="অবসরপ্রাপ্ত ঘটনা",
+                    situation_summary_en="Retired [Prothom Alo].",
+                    situation_summary_bn="অবসরপ্রাপ্ত [প্রথম আলো]।",
+                    fact_attributions=[],
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("80.00"),
+                    spotlight_score=Decimal("0.00"),
+                    started_at=now - timedelta(days=20),
+                    last_development_at=now - timedelta(days=18),
+                    is_force_retired=True,
+                )
+                ev_stale = DevelopingEvent(
+                    id=ev_stale_id,
+                    status="monitoring",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="",
+                    title_bn="",
+                    situation_summary_en="",
+                    situation_summary_bn="",
+                    fact_attributions=[],
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("80.00"),
+                    spotlight_score=Decimal("420.00"),
+                    started_at=now - timedelta(days=16),
+                    last_development_at=now - timedelta(days=15),
+                )
+                session.add_all([ev_active, ev_retired, ev_stale])
+                await session.flush()
+
+                c_active_root = _make_memory_cluster(
+                    cluster_id=c_active_root_id,
+                    district_id="BD2003",
+                    event_time=now - timedelta(hours=10),
+                    headline_en="Bandarban KNF clash",
+                    headline_bn="বান্দরবানে কেএনএফ সংঘর্ষ",
+                    corroboration_index=82.0,
+                )
+                c_active_root.developing_event_id = ev_active_id
+                c_active_root.centroid_embedding = _unit_vec(61)
+
+                c_a2_parent = _make_memory_cluster(
+                    cluster_id=c_a2_parent_id,
+                    district_id="BD2003",
+                    event_time=now - timedelta(hours=2),
+                    headline_en="Bandarban KNF clash update",
+                    headline_bn="বান্দরবানে কেএনএফ সংঘর্ষ আপডেট",
+                    corroboration_index=75.0,
+                )
+                c_a2_parent.centroid_embedding = _unit_vec(61)
+
+                # Unrelated centroid, but direct child of c_a2_parent -> must attach via A2->A1
+                c_a2_child = _make_memory_cluster(
+                    cluster_id=c_a2_child_id,
+                    parent_cluster_id=c_a2_parent_id,
+                    district_id="BD2003",
+                    event_time=now - timedelta(hours=1),
+                    headline_en="Separate follow-up briefing",
+                    headline_bn="পৃথক ব্রিফিং",
+                    corroboration_index=60.0,
+                )
+                c_a2_child.centroid_embedding = _unit_vec(62)
+
+                # Retired parent + 2 severe children -> Step B must skip children
+                c_ret_parent = _make_memory_cluster(
+                    cluster_id=c_ret_parent_id,
+                    district_id="BD2003",
+                    event_time=now - timedelta(days=18),
+                    headline_en="Retired parent incident",
+                    corroboration_index=80.0,
+                )
+                c_ret_parent.developing_event_id = ev_retired_id
+                c_ret_child1 = _make_memory_cluster(
+                    cluster_id=c_ret_child1_id,
+                    parent_cluster_id=c_ret_parent_id,
+                    is_travel_alert=True,
+                    district_id="BD2003",
+                    event_time=now - timedelta(hours=3),
+                    headline_en="Clashes and highway blockade in Bandarban",
+                    headline_bn="বান্দরবানে সংঘর্ষ ও অবরোধ",
+                    summary_en="Protesters clashed with police.",
+                    corroboration_index=78.0,
+                    unique_original_count=4,
+                )
+                c_ret_child2 = _make_memory_cluster(
+                    cluster_id=c_ret_child2_id,
+                    parent_cluster_id=c_ret_parent_id,
+                    is_travel_alert=True,
+                    district_id="BD2003",
+                    event_time=now - timedelta(hours=2),
+                    headline_en="Violence continues in Bandarban blockade",
+                    headline_bn="বান্দরবানে অবরোধে সহিংসতা অব্যাহত",
+                    summary_en="Clashes continued.",
+                    corroboration_index=76.0,
+                    unique_original_count=4,
+                )
+
+                c_stale = _make_memory_cluster(
+                    cluster_id=c_stale_id,
+                    district_id="BD2003",
+                    event_time=now - timedelta(days=15),
+                    headline_en="Old stale cluster",
+                    corroboration_index=80.0,
+                )
+                c_stale.developing_event_id = ev_stale_id
+
+                for cl in (
+                    c_active_root,
+                    c_a2_parent,
+                    c_a2_child,
+                    c_ret_parent,
+                    c_ret_child1,
+                    c_ret_child2,
+                    c_stale,
+                ):
+                    cl.geom = "SRID=4326;POINT(92.2194 22.1953)"
+                session.add_all(
+                    [
+                        c_active_root,
+                        c_a2_parent,
+                        c_a2_child,
+                        c_ret_parent,
+                        c_ret_child1,
+                        c_ret_child2,
+                        c_stale,
+                    ]
+                )
+                await session.flush()
+                ev_active.root_cluster_id = c_active_root_id
+                ev_active.latest_cluster_id = c_active_root_id
+
+            llm_mock = AsyncMock(
+                return_value=(
+                    "Title EN",
+                    "শিরোনাম",
+                    "Summary EN [Prothom Alo].",
+                    "সারাংশ [প্রথম আলো]।",
+                    [],
+                )
+            )
+            async with session.begin():
+                with patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_llm",
+                    new=llm_mock,
+                ):
+                    sync_stats = await sync_developing_events(
+                        session, now_utc=now, allow_llm=True
+                    )
+                    assert sync_stats["retired_events"] >= 1
+
+            # >14d stale event must archive BEFORE LLM synthesis (never triggers LLM)
+            called_ids = {call.args[1].id for call in llm_mock.call_args_list}
+            assert ev_stale_id not in called_ids
+
+            async with session.begin():
+                rows = {
+                    c.id: c
+                    for c in (
+                        await session.execute(
+                            select(NewsCluster).where(NewsCluster.id.in_(cids))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                }
+                assert rows[c_a2_parent_id].developing_event_id == ev_active_id
+                assert rows[c_a2_child_id].developing_event_id == ev_active_id
+                assert rows[c_ret_child1_id].developing_event_id is None
+                assert rows[c_ret_child2_id].developing_event_id is None
+
+                stale_ev = await session.get(DevelopingEvent, ev_stale_id)
+                assert stale_ev is not None and stale_ev.status == "archived"
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(cids)))
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids))
+                )
+                await session.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_([str(x) for x in ev_ids])
+                    )
+                )
+
+
+async def test_batch_dossier_e_uuid8_keys_and_single_item_bisect(
+    monkeypatch: Any,
+) -> None:
+    """Batch dossier uses e_<uuid8> keys and recovers oversized single-item step windows."""
+    from types import SimpleNamespace
+
+    from app.pipeline import developing_events
+
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(developing_events.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    ev_id = uuid.uuid4()
+    expected_key = f"e_{ev_id.hex[:8]}"
+    prompt = developing_events._build_batch_event_prompt(
+        [
+            (
+                expected_key,
+                developing_events.EventDossierInput(
+                    event_id=ev_id,
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    steps=[
+                        developing_events.EventTimelineStepSnapshot(
+                            day_no=1,
+                            date_iso="2026-04-01",
+                            loc_name="Dhaka",
+                            headline_en="Step 1",
+                            headline_bn="ধাপ ১",
+                            summary_en="Summary [Prothom Alo].",
+                            summary_bn="সারাংশ [প্রথম আলো]।",
+                        )
+                    ],
+                    sources=[
+                        {
+                            "outlet_id": "prothomalo",
+                            "outlet_name_en": "Prothom Alo",
+                            "outlet_name_bn": "প্রথম আলো",
+                        }
+                    ],
+                    latest_headline_en="Step 1",
+                    latest_headline_bn="ধাপ ১",
+                ),
+            )
+        ]
+    )
+    assert f"event_id={expected_key}" in prompt
+
+    # Verify batch prompt emitted by synthesize_event_dossier_batch_llm uses e_<uuid8>
+    # and single-item >4 steps bisects/trims steps on failure.
+    ev_a = developing_events.EventDossierInput(
+        event_id=ev_id,
+        sensitivity_tier="crisis",
+        primary_category="crime",
+        steps=[
+            developing_events.EventTimelineStepSnapshot(
+                day_no=i + 1,
+                date_iso="2026-04-01",
+                loc_name="Dhaka",
+                headline_en=f"Step {i + 1}",
+                headline_bn=f"ধাপ {i + 1}",
+                summary_en="Summary [Prothom Alo].",
+                summary_bn="সারাংশ [প্রথম আলো]।",
+            )
+            for i in range(6)
+        ],
+        sources=[
+            {
+                "outlet_id": "prothomalo",
+                "outlet_name_en": "Prothom Alo",
+                "outlet_name_bn": "প্রথম আলো",
+            }
+        ],
+        latest_headline_en="Step 6",
+        latest_headline_bn="ধাপ ৬",
+    )
+    ev_b_id = uuid.uuid4()
+    ev_b = developing_events.EventDossierInput(
+        event_id=ev_b_id,
+        sensitivity_tier="trending",
+        primary_category="economy",
+        steps=[ev_a.steps[0]],
+        sources=ev_a.sources,
+        latest_headline_en="Step 1",
+        latest_headline_bn="ধাপ ১",
+    )
+
+    seen_prompts: list[str] = []
+
+    async def _fake_create(**kwargs: Any) -> tuple[Any, Any]:
+        content = kwargs["messages"][1]["content"]
+        seen_prompts.append(content)
+        if kwargs["response_model"] is developing_events._LlmEventSynthesisBatch:
+            # Return only ev_b using e_<uuid8>, omitting ev_a
+            parsed_batch = developing_events._LlmEventSynthesisBatch(
+                items=[
+                    developing_events._LlmBatchEventSynthesisItem(
+                        event_id=f"e_{ev_b_id.hex[:8]}",
+                        title_en="Event B",
+                        title_bn="ঘটনা খ",
+                        situation_summary_en="Summary B [Prothom Alo].",
+                        situation_summary_bn="সারাংশ খ [প্রথম আলো]।",
+                        claims=[],
+                    )
+                ]
+            )
+            return parsed_batch, SimpleNamespace(usage=None)
+        # First single-item attempt has all 6 steps -> fail; trimmed retry succeeds
+        if "headline_en: Step 2" in content:
+            raise RuntimeError("context length exceeded")
+        return (
+            developing_events._LlmEventSynthesis(
+                title_en="Event A",
+                title_bn="ঘটনা ক",
+                situation_summary_en="Summary A [Prothom Alo].",
+                situation_summary_bn="সারাংশ ক [প্রথম আলো]।",
+                claims=[],
+            ),
+            SimpleNamespace(usage=None),
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_fake_create))
+    )
+    monkeypatch.setattr(
+        developing_events.instructor, "from_litellm", lambda _fn, **_kw: fake_client
+    )
+
+    res, _, _ = await developing_events.synthesize_event_dossier_batch_llm([ev_a, ev_b])
+    assert f"e_{ev_id.hex[:8]}" in seen_prompts[0]
+    assert f"e_{ev_b_id.hex[:8]}" in seen_prompts[0]
+    assert set(res.keys()) == {ev_id, ev_b_id}
+
+
+def test_worker_sync_developing_events_guards_empty_llm_api_key() -> None:
+    """Worker must check bool(settings.LLM_API_KEY.strip()) before passing allow_llm=True."""
+    import inspect
+
+    from app import worker
+
+    src = inspect.getsource(worker._run_pipeline_once_unlocked)
+    assert "sync_developing_events" in src
+    assert "bool(settings.LLM_API_KEY.strip())" in src
