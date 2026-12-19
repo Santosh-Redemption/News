@@ -12,12 +12,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, overload
 from urllib.parse import urlparse
 from uuid import UUID
 
 import numpy as np
-from datasketch import MinHash, MinHashLSH
+from datasketch import MinHash, MinHashLSH, MinHashLSHEnsemble
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,12 +38,15 @@ from app.pipeline.pair_verifier import (
 )
 
 WIRE_DEDUP_WINDOW_HOURS = 48
+WIRE_DEDUP_WINDOW_SECONDS = WIRE_DEDUP_WINDOW_HOURS * 3600
 WIRE_DEDUP_JACCARD_THRESHOLD = 0.75
 WIRE_DEDUP_SAME_OUTLET_JACCARD_THRESHOLD = 0.90
 WIRE_DEDUP_SNIPPET_TITLE_JACCARD_THRESHOLD = 0.80
 WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD = 0.85
 WIRE_DEDUP_SNIPPET_MIN_WORDS = 8
 WIRE_DEDUP_NUM_PERM = 128
+WIRE_DEDUP_ENSEMBLE_NUM_PART = 32
+_WIRE_ENSEMBLE_REBUILD_MIN_PENDING = 64
 
 CLUSTER_LOOKBACK_HOURS = 72
 CLUSTER_LOOKAHEAD_HOURS = 12
@@ -294,41 +297,136 @@ def _word_4grams(words: Sequence[str]) -> frozenset[tuple[str, ...]]:
     return frozenset(tuple(words[i : i + 4]) for i in range(len(words) - 3))
 
 
+@dataclass(slots=True)
+class WireDedupMatch:
+    """Result from wire-duplicate or canonical snippet-promotion lookup."""
+
+    original_article_id: UUID
+    cluster_id: UUID | None = None
+    promote_incoming_over_snippet: bool = False
+
+
+def _estimate_minhash_shingle_count(
+    title_clean_norm: str,
+    body_norm: str,
+    mh: MinHash,
+) -> int:
+    """Return unique shingle count matching compute_minhash_bytes (or MinHash estimate)."""
+    words = _tokenize_words(f"{title_clean_norm}\n{body_norm}")
+    if len(words) >= 4:
+        return max(1, len({tuple(words[i : i + 3]) for i in range(len(words) - 2)}))
+    if words:
+        cleaned = " ".join(words)
+        if len(cleaned) <= 5:
+            return 1
+        return max(1, len({cleaned[i : i + 5] for i in range(len(cleaned) - 4)}))
+    return max(1, int(round(mh.count())))
+
+
+def _within_wire_dedup_window(entry_ts: datetime, art_ts: datetime) -> bool:
+    """Enforce symmetric +-48h wire-dedup time window."""
+    return (
+        abs((_to_utc_dt(entry_ts) - _to_utc_dt(art_ts)).total_seconds())
+        <= WIRE_DEDUP_WINDOW_SECONDS
+    )
+
+
 def _snippet_vs_full_containment_score(
     *,
-    title_tokens_a: frozenset[str],
+    title_clean_a: str = "",
+    title_tokens_a: frozenset[str] | None = None,
     body_words_a: Sequence[str],
-    fourgrams_a: frozenset[tuple[str, ...]],
+    fourgrams_a: frozenset[tuple[str, ...]] | None = None,
     body_quality_a: str,
-    title_tokens_b: frozenset[str],
+    title_clean_b: str = "",
+    title_tokens_b: frozenset[str] | None = None,
     body_words_b: Sequence[str],
-    fourgrams_b: frozenset[tuple[str, ...]],
+    fourgrams_b: frozenset[tuple[str, ...]] | None = None,
     body_quality_b: str,
 ) -> float | None:
-    """Return containment score (>= 0.85) if snippet-vs-full cross-outlet wire match."""
+    """Return directional containment score (>= 0.85) for incoming a vs earlier b.
+
+    Directional: an incoming ``full`` article is never treated as a copy of an
+    earlier ``snippet`` article (returns ``0.0``).
+    """
+    if body_quality_a == "full" and body_quality_b == "snippet":
+        return 0.0
     if body_quality_a != "snippet" and body_quality_b != "snippet":
         return None
-    if not title_tokens_a or not title_tokens_b:
+
+    toks_a = (
+        title_tokens_a
+        if title_tokens_a is not None
+        else frozenset(_tokenize_words(title_clean_a))
+    )
+    toks_b = (
+        title_tokens_b
+        if title_tokens_b is not None
+        else frozenset(_tokenize_words(title_clean_b))
+    )
+    if not toks_a or not toks_b:
         return None
-    title_union = title_tokens_a | title_tokens_b
+    title_union = toks_a | toks_b
     if not title_union:
         return None
-    title_jaccard = len(title_tokens_a & title_tokens_b) / len(title_union)
+    title_jaccard = len(toks_a & toks_b) / len(title_union)
     if title_jaccard < WIRE_DEDUP_SNIPPET_TITLE_JACCARD_THRESHOLD:
         return None
 
-    if body_quality_a == "snippet" and (
-        body_quality_b != "snippet" or len(body_words_a) <= len(body_words_b)
-    ):
-        snip_words, snip_4g, full_4g = body_words_a, fourgrams_a, fourgrams_b
-    else:
-        snip_words, snip_4g, full_4g = body_words_b, fourgrams_b, fourgrams_a
+    if body_quality_a != "snippet":
+        return 0.0
+    if body_quality_b == "snippet" and len(body_words_a) > len(body_words_b):
+        return 0.0
 
-    if len(snip_words) < WIRE_DEDUP_SNIPPET_MIN_WORDS or not snip_4g or not full_4g:
+    fg_a = fourgrams_a if fourgrams_a is not None else _word_4grams(body_words_a)
+    fg_b = fourgrams_b if fourgrams_b is not None else _word_4grams(body_words_b)
+    if len(body_words_a) < WIRE_DEDUP_SNIPPET_MIN_WORDS or not fg_a or not fg_b:
         return None
-    containment = len(snip_4g & full_4g) / len(snip_4g)
+    containment = len(fg_a & fg_b) / len(fg_a)
     if containment >= WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD:
         return containment
+    return None
+
+
+def _eval_containment_or_promote(
+    *,
+    art_title_tokens: frozenset[str],
+    art_body_words: Sequence[str],
+    art_4g: frozenset[tuple[str, ...]],
+    art_quality: str,
+    cand_title_tokens: frozenset[str],
+    cand_body_words: Sequence[str],
+    cand_4g: frozenset[tuple[str, ...]] | None,
+    cand_quality: str,
+) -> tuple[bool, float] | None:
+    """Return (promote_incoming_over_snippet, score) if cross-outlet containment >= 0.85."""
+    if art_quality == "snippet":
+        score = _snippet_vs_full_containment_score(
+            title_tokens_a=art_title_tokens,
+            body_words_a=art_body_words,
+            fourgrams_a=art_4g,
+            body_quality_a=art_quality,
+            title_tokens_b=cand_title_tokens,
+            body_words_b=cand_body_words,
+            fourgrams_b=cand_4g,
+            body_quality_b=cand_quality,
+        )
+        if score is not None and score >= WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD:
+            return False, score
+        return None
+    if art_quality == "full" and cand_quality == "snippet":
+        rev_score = _snippet_vs_full_containment_score(
+            title_tokens_a=cand_title_tokens,
+            body_words_a=cand_body_words,
+            fourgrams_a=cand_4g,
+            body_quality_a=cand_quality,
+            title_tokens_b=art_title_tokens,
+            body_words_b=art_body_words,
+            fourgrams_b=art_4g,
+            body_quality_b=art_quality,
+        )
+        if rev_score is not None and rev_score >= WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD:
+            return True, rev_score
     return None
 
 
@@ -345,10 +443,12 @@ class _WireEntry:
     title_tokens: frozenset[str]
     body_words: tuple[str, ...]
     fourgrams: frozenset[tuple[str, ...]]
+    shingle_count: int
+    cluster_id: UUID | None = None
 
 
 class WireDedupIndex:
-    """In-memory outlet-aware MinHashLSH + snippet-containment index for 48h wire-dedup."""
+    """In-memory outlet-aware MinHashLSH + LSH Ensemble containment index for +-48h wire-dedup."""
 
     def __init__(
         self,
@@ -361,11 +461,38 @@ class WireDedupIndex:
         self.same_outlet_threshold = same_outlet_threshold
         self.num_perm = num_perm
         self._lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
+        self._lsh_ensemble: MinHashLSHEnsemble | None = None
+        self._pending_ensemble_ids: list[UUID] = []
         self._entries: dict[UUID, _WireEntry] = {}
         self._title_token_index: dict[str, set[UUID]] = {}
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def _ensure_ensemble_indexed(self) -> None:
+        """Build or refresh MinHashLSHEnsemble lazily in batches to avoid O(N^2) rebuilds."""
+        if not self._entries:
+            self._lsh_ensemble = None
+            self._pending_ensemble_ids.clear()
+            return
+        if (
+            self._lsh_ensemble is not None
+            and len(self._pending_ensemble_ids) < _WIRE_ENSEMBLE_REBUILD_MIN_PENDING
+        ):
+            return
+        ens = MinHashLSHEnsemble(
+            threshold=WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD,
+            num_perm=self.num_perm,
+            num_part=WIRE_DEDUP_ENSEMBLE_NUM_PART,
+        )
+        ens.index(
+            [
+                (cid, entry.minhash, entry.shingle_count)
+                for cid, entry in self._entries.items()
+            ]
+        )
+        self._lsh_ensemble = ens
+        self._pending_ensemble_ids.clear()
 
     def add_article(
         self,
@@ -376,8 +503,9 @@ class WireDedupIndex:
         title_clean_norm: str = "",
         body_quality: str = "full",
         body_norm: str = "",
+        cluster_id: UUID | None = None,
     ) -> None:
-        """Insert a non-duplicate article into the LSH & title indexes (idempotent)."""
+        """Insert a non-duplicate article into the LSH, Ensemble, and title indexes (idempotent)."""
         if article_id in self._entries or not minhash_sig:
             return
         cand_mh = minhash_from_bytes(minhash_sig)
@@ -386,6 +514,9 @@ class WireDedupIndex:
         title_tokens = frozenset(_tokenize_words(title_clean_norm))
         body_words = tuple(_tokenize_words(body_norm))
         fourgrams = _word_4grams(body_words)
+        shingle_count = _estimate_minhash_shingle_count(
+            title_clean_norm, body_norm, cand_mh
+        )
 
         self._entries[article_id] = _WireEntry(
             minhash=cand_mh,
@@ -397,12 +528,27 @@ class WireDedupIndex:
             title_tokens=title_tokens,
             body_words=body_words,
             fourgrams=fourgrams,
+            shingle_count=shingle_count,
+            cluster_id=cluster_id,
         )
         for tok in title_tokens:
             self._title_token_index.setdefault(tok, set()).add(article_id)
+        self._pending_ensemble_ids.append(article_id)
+
+    def demote_snippet(self, article_id: UUID) -> None:
+        """Remove a promoted-over snippet from active wire-dedup lookups."""
+        entry = self._entries.pop(article_id, None)
+        if entry is None:
+            return
+        for tok in entry.title_tokens:
+            bucket = self._title_token_index.get(tok)
+            if bucket is not None:
+                bucket.discard(article_id)
+                if not bucket:
+                    del self._title_token_index[tok]
 
     async def load_recent(self, session: AsyncSession, cutoff: datetime) -> int:
-        """Load non-duplicate articles published at or after cutoff into the LSH index."""
+        """Load non-duplicate news articles published at or after cutoff into the LSH index."""
         stmt = (
             select(
                 NewsArticle.id,
@@ -413,9 +559,12 @@ class WireDedupIndex:
                 NewsArticle.title_norm,
                 NewsArticle.body_quality,
                 NewsArticle.body_norm,
+                NewsArticle.cluster_id,
             )
             .where(
                 NewsArticle.is_wire_duplicate.is_(False),
+                NewsArticle.content_type == "news",
+                NewsArticle.minhash_sig != b"",
                 NewsArticle.published_time >= cutoff,
             )
             .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
@@ -429,6 +578,7 @@ class WireDedupIndex:
                 cand_title_clean = ""
                 cand_quality = "full"
                 cand_body = ""
+                cand_cluster_id: UUID | None = None
             else:
                 (
                     cand_id,
@@ -440,6 +590,7 @@ class WireDedupIndex:
                     cand_quality,
                     cand_body,
                 ) = row[:8]
+                cand_cluster_id = row[8] if len(row) > 8 else None
                 cand_title_clean = (
                     title_clean_norm
                     or clean_headline_for_matching(title_norm or "")
@@ -454,25 +605,43 @@ class WireDedupIndex:
                     title_clean_norm=cand_title_clean,
                     body_quality=cand_quality or "full",
                     body_norm=cand_body or "",
+                    cluster_id=cand_cluster_id,
                 )
                 loaded += 1
         return loaded
 
-    def query(self, article: NewsArticle) -> UUID | None:
-        """Return best wire-duplicate match (outlet-aware Jaccard + snippet containment)."""
+    def query_detailed(self, article: NewsArticle) -> WireDedupMatch | None:
+        """Return detailed wire-duplicate or canonical snippet-promotion match."""
         if not self._entries or not article.minhash_sig:
             return None
 
+        self._ensure_ensemble_indexed()
+
         target_mh = minhash_from_bytes(article.minhash_sig)
-        cutoff = article.published_time - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
-        best_match: tuple[datetime, float, UUID] | None = None
+        art_quality = getattr(article, "body_quality", "full") or "full"
+        art_title_clean = (
+            getattr(article, "title_clean_norm", None)
+            or clean_headline_for_matching(article.title or article.title_norm or "")
+            or ""
+        )
+        art_title_tokens = frozenset(_tokenize_words(art_title_clean))
+        art_body_words = tuple(_tokenize_words(article.body_norm or ""))
+        art_4g = _word_4grams(art_body_words)
+        art_shingle_count = _estimate_minhash_shingle_count(
+            art_title_clean, article.body_norm or "", target_mh
+        )
+
+        best_dup_match: tuple[datetime, float, UUID] | None = None
+        best_promote_match: tuple[datetime, float, UUID] | None = None
 
         # 1. MinHash LSH candidate check with outlet-aware thresholds.
         for cand_id in self._lsh.query(target_mh):
             if cand_id == article.id:
                 continue
             entry = self._entries.get(cand_id)
-            if entry is None or entry.published_time < cutoff:
+            if entry is None or not _within_wire_dedup_window(
+                entry.published_time, article.published_time
+            ):
                 continue
             sim = float(target_mh.jaccard(entry.minhash))
             is_same_outlet = bool(
@@ -482,60 +651,131 @@ class WireDedupIndex:
             )
             min_sim = self.same_outlet_threshold if is_same_outlet else self.threshold
             if sim >= min_sim:
+                if (
+                    not is_same_outlet
+                    and art_quality == "full"
+                    and entry.body_quality == "snippet"
+                ):
+                    rev_cont = _snippet_vs_full_containment_score(
+                        title_tokens_a=entry.title_tokens,
+                        body_words_a=entry.body_words,
+                        fourgrams_a=entry.fourgrams,
+                        body_quality_a=entry.body_quality,
+                        title_tokens_b=art_title_tokens,
+                        body_words_b=art_body_words,
+                        fourgrams_b=art_4g,
+                        body_quality_b=art_quality,
+                    )
+                    if (
+                        rev_cont is not None
+                        and rev_cont >= WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD
+                    ):
+                        prom_key = (entry.published_time, -rev_cont, cand_id)
+                        if best_promote_match is None or prom_key < best_promote_match:
+                            best_promote_match = prom_key
+                    continue
                 candidate_key = (entry.published_time, -sim, cand_id)
-                if best_match is None or candidate_key < best_match:
-                    best_match = candidate_key
+                if best_dup_match is None or candidate_key < best_dup_match:
+                    best_dup_match = candidate_key
 
-        # 2. Cross-outlet snippet-vs-full containment check via clean title token index.
-        art_title_clean = (
-            getattr(article, "title_clean_norm", None)
-            or clean_headline_for_matching(article.title or article.title_norm or "")
-        )
-        art_title_tokens = frozenset(_tokenize_words(art_title_clean))
+        # 2. Cross-outlet directional containment via MinHashLSHEnsemble + title token index.
+        containment_candidates: set[UUID] = set()
+        if self._lsh_ensemble is not None and art_quality == "snippet":
+            for cid in self._lsh_ensemble.query(target_mh, art_shingle_count):
+                if cid != article.id:
+                    containment_candidates.add(cid)
+
         if len(art_title_tokens) >= 2 and self._title_token_index:
             hit_counts: dict[UUID, int] = {}
             for tok in art_title_tokens:
                 for cid in self._title_token_index.get(tok, ()):
                     if cid != article.id:
                         hit_counts[cid] = hit_counts.get(cid, 0) + 1
+            for cid, hits in hit_counts.items():
+                if hits >= 2:
+                    containment_candidates.add(cid)
 
-            art_body_words = tuple(_tokenize_words(article.body_norm or ""))
-            art_4g = _word_4grams(art_body_words)
-            art_quality = getattr(article, "body_quality", "full") or "full"
+        for cid in self._pending_ensemble_ids:
+            if cid != article.id:
+                containment_candidates.add(cid)
 
-            for cand_id, hits in hit_counts.items():
-                if hits < 2:
-                    continue
-                entry = self._entries.get(cand_id)
-                if entry is None or entry.published_time < cutoff:
-                    continue
-                # Snippet-vs-full syndication applies only across distinct outlets.
-                if (
-                    entry.outlet_id is not None
-                    and article.outlet_id is not None
-                    and entry.outlet_id == article.outlet_id
-                ):
-                    continue
-                containment = _snippet_vs_full_containment_score(
-                    title_tokens_a=art_title_tokens,
-                    body_words_a=art_body_words,
-                    fourgrams_a=art_4g,
-                    body_quality_a=art_quality,
-                    title_tokens_b=entry.title_tokens,
-                    body_words_b=entry.body_words,
-                    fourgrams_b=entry.fourgrams,
-                    body_quality_b=entry.body_quality,
+        for cand_id in containment_candidates:
+            entry = self._entries.get(cand_id)
+            if entry is None or not _within_wire_dedup_window(
+                entry.published_time, article.published_time
+            ):
+                continue
+            # Snippet-vs-full syndication applies only across distinct outlets.
+            if (
+                entry.outlet_id is not None
+                and article.outlet_id is not None
+                and entry.outlet_id == article.outlet_id
+            ):
+                continue
+            if art_quality == "snippet" or (
+                art_quality == "full" and entry.body_quality == "snippet"
+            ):
+                res = _eval_containment_or_promote(
+                    art_title_tokens=art_title_tokens,
+                    art_body_words=art_body_words,
+                    art_4g=art_4g,
+                    art_quality=art_quality,
+                    cand_title_tokens=entry.title_tokens,
+                    cand_body_words=entry.body_words,
+                    cand_4g=entry.fourgrams,
+                    cand_quality=entry.body_quality,
                 )
-                if containment is not None:
-                    candidate_key = (
-                        entry.published_time,
-                        -containment,
-                        cand_id,
-                    )
-                    if best_match is None or candidate_key < best_match:
-                        best_match = candidate_key
+                if res is not None:
+                    is_promote, score = res
+                    cand_key = (entry.published_time, -score, cand_id)
+                    if is_promote:
+                        if best_promote_match is None or cand_key < best_promote_match:
+                            best_promote_match = cand_key
+                    elif best_dup_match is None or cand_key < best_dup_match:
+                        best_dup_match = cand_key
 
-        return best_match[2] if best_match is not None else None
+        if best_dup_match is not None:
+            matched_id = best_dup_match[2]
+            return WireDedupMatch(
+                original_article_id=matched_id,
+                cluster_id=self._entries[matched_id].cluster_id,
+                promote_incoming_over_snippet=False,
+            )
+        if best_promote_match is not None:
+            matched_id = best_promote_match[2]
+            return WireDedupMatch(
+                original_article_id=matched_id,
+                cluster_id=self._entries[matched_id].cluster_id,
+                promote_incoming_over_snippet=True,
+            )
+        return None
+
+    def query(self, article: NewsArticle) -> UUID | None:
+        """Return best wire-duplicate match ID (excluding snippet-promotion hits)."""
+        match = self.query_detailed(article)
+        if match is None or match.promote_incoming_over_snippet:
+            return None
+        return match.original_article_id
+
+
+@overload
+async def check_wire_duplicate(
+    session: AsyncSession,
+    article: NewsArticle,
+    *,
+    lsh_index: WireDedupIndex | None = None,
+    detailed: Literal[False] = False,
+) -> UUID | None: ...
+
+
+@overload
+async def check_wire_duplicate(
+    session: AsyncSession,
+    article: NewsArticle,
+    *,
+    lsh_index: WireDedupIndex | None = None,
+    detailed: Literal[True],
+) -> WireDedupMatch | None: ...
 
 
 async def check_wire_duplicate(
@@ -543,12 +783,19 @@ async def check_wire_duplicate(
     article: NewsArticle,
     *,
     lsh_index: WireDedupIndex | None = None,
-) -> UUID | None:
-    """Return matched original article ID using outlet-aware 48h wire-dedup rules."""
+    detailed: bool = False,
+) -> UUID | WireDedupMatch | None:
+    """Return matched original article ID or detailed WireDedupMatch for +-48h wire-dedup."""
     if lsh_index is not None:
-        return lsh_index.query(article)
+        match = lsh_index.query_detailed(article)
+        if detailed:
+            return match
+        if match is None or match.promote_incoming_over_snippet:
+            return None
+        return match.original_article_id
 
     cutoff = article.published_time - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
+    upper_cutoff = article.published_time + timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
     stmt = (
         select(
             NewsArticle.id,
@@ -559,10 +806,14 @@ async def check_wire_duplicate(
             NewsArticle.title_norm,
             NewsArticle.body_quality,
             NewsArticle.body_norm,
+            NewsArticle.cluster_id,
         )
         .where(
             NewsArticle.is_wire_duplicate.is_(False),
+            NewsArticle.content_type == "news",
+            NewsArticle.minhash_sig != b"",
             NewsArticle.published_time >= cutoff,
+            NewsArticle.published_time <= upper_cutoff,
             NewsArticle.id != article.id,
         )
         .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
@@ -575,13 +826,15 @@ async def check_wire_duplicate(
     art_title_clean = (
         getattr(article, "title_clean_norm", None)
         or clean_headline_for_matching(article.title or article.title_norm or "")
+        or ""
     )
     art_title_tokens = frozenset(_tokenize_words(art_title_clean))
     art_body_words = tuple(_tokenize_words(article.body_norm or ""))
     art_4g = _word_4grams(art_body_words)
     art_quality = getattr(article, "body_quality", "full") or "full"
 
-    best_match: tuple[datetime, float, UUID] | None = None
+    best_dup_match: tuple[datetime, float, UUID, UUID | None] | None = None
+    best_promote_match: tuple[datetime, float, UUID, UUID | None] | None = None
 
     for row in rows:
         if len(row) == 3:
@@ -590,6 +843,7 @@ async def check_wire_duplicate(
             cand_title_clean = ""
             cand_quality = "full"
             cand_body = ""
+            cand_cluster_id: UUID | None = None
         else:
             (
                 cand_id,
@@ -601,14 +855,18 @@ async def check_wire_duplicate(
                 cand_quality,
                 cand_body,
             ) = row[:8]
+            cand_cluster_id = row[8] if len(row) > 8 else None
             cand_title_clean = (
                 title_clean_norm
                 or clean_headline_for_matching(title_norm or "")
                 or ""
             )
 
-        if not cand_sig:
+        if not cand_sig or not _within_wire_dedup_window(
+            cand_pub, article.published_time
+        ):
             continue
+        cand_quality_resolved = cand_quality or "full"
         cand_mh = minhash_from_bytes(cand_sig)
         sim = float(target_mh.jaccard(cand_mh))
         is_same_outlet = bool(
@@ -619,30 +877,80 @@ async def check_wire_duplicate(
             if is_same_outlet
             else WIRE_DEDUP_JACCARD_THRESHOLD
         )
-        score: float | None = sim if sim >= min_sim else None
 
-        if score is None and not is_same_outlet and (
-            art_quality == "snippet" or cand_quality == "snippet"
+        if sim >= min_sim:
+            if (
+                not is_same_outlet
+                and art_quality == "full"
+                and cand_quality_resolved == "snippet"
+            ):
+                cand_title_tokens = frozenset(_tokenize_words(cand_title_clean))
+                cand_body_words = tuple(_tokenize_words(cand_body or ""))
+                rev_score = _snippet_vs_full_containment_score(
+                    title_tokens_a=cand_title_tokens,
+                    body_words_a=cand_body_words,
+                    body_quality_a=cand_quality_resolved,
+                    title_tokens_b=art_title_tokens,
+                    body_words_b=art_body_words,
+                    fourgrams_b=art_4g,
+                    body_quality_b=art_quality,
+                )
+                if (
+                    rev_score is not None
+                    and rev_score >= WIRE_DEDUP_SNIPPET_CONTAINMENT_THRESHOLD
+                ):
+                    prom_key = (cand_pub, -rev_score, cand_id, cand_cluster_id)
+                    if best_promote_match is None or prom_key < best_promote_match:
+                        best_promote_match = prom_key
+                continue
+            dup_key = (cand_pub, -sim, cand_id, cand_cluster_id)
+            if best_dup_match is None or dup_key < best_dup_match:
+                best_dup_match = dup_key
+            continue
+
+        if not is_same_outlet and (
+            art_quality == "snippet" or cand_quality_resolved == "snippet"
         ):
             cand_title_tokens = frozenset(_tokenize_words(cand_title_clean))
             cand_body_words = tuple(_tokenize_words(cand_body or ""))
-            score = _snippet_vs_full_containment_score(
-                title_tokens_a=art_title_tokens,
-                body_words_a=art_body_words,
-                fourgrams_a=art_4g,
-                body_quality_a=art_quality,
-                title_tokens_b=cand_title_tokens,
-                body_words_b=cand_body_words,
-                fourgrams_b=_word_4grams(cand_body_words),
-                body_quality_b=cand_quality or "full",
+            res = _eval_containment_or_promote(
+                art_title_tokens=art_title_tokens,
+                art_body_words=art_body_words,
+                art_4g=art_4g,
+                art_quality=art_quality,
+                cand_title_tokens=cand_title_tokens,
+                cand_body_words=cand_body_words,
+                cand_4g=None,
+                cand_quality=cand_quality_resolved,
             )
+            if res is not None:
+                is_promote, score = res
+                cand_key = (cand_pub, -score, cand_id, cand_cluster_id)
+                if is_promote:
+                    if best_promote_match is None or cand_key < best_promote_match:
+                        best_promote_match = cand_key
+                elif best_dup_match is None or cand_key < best_dup_match:
+                    best_dup_match = cand_key
 
-        if score is not None:
-            candidate_key = (cand_pub, -score, cand_id)
-            if best_match is None or candidate_key < best_match:
-                best_match = candidate_key
+    resolved_match: WireDedupMatch | None = None
+    if best_dup_match is not None:
+        resolved_match = WireDedupMatch(
+            original_article_id=best_dup_match[2],
+            cluster_id=best_dup_match[3],
+            promote_incoming_over_snippet=False,
+        )
+    elif best_promote_match is not None:
+        resolved_match = WireDedupMatch(
+            original_article_id=best_promote_match[2],
+            cluster_id=best_promote_match[3],
+            promote_incoming_over_snippet=True,
+        )
 
-    return best_match[2] if best_match is not None else None
+    if detailed:
+        return resolved_match
+    if resolved_match is None or resolved_match.promote_incoming_over_snippet:
+        return None
+    return resolved_match.original_article_id
 
 
 def _to_utc_dt(dt: datetime) -> datetime:

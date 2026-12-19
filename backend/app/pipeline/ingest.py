@@ -108,6 +108,7 @@ _EDIT_LASTMOD_WINDOW = timedelta(hours=48)
 _EDIT_HEADLINE_WINDOW = timedelta(hours=24)
 _BN_TO_EN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 _NUMERIC_ANCHOR_RE = re.compile(r"\d+(?:\.\d+)?")
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u0980-\u09FF]+", re.UNICODE)
 
 
 @dataclass(slots=True)
@@ -296,19 +297,23 @@ class _DomainRateLimiter:
         return _RateLimitPermit(sem, self._global_semaphore)
 
 
-def compute_minhash_bytes(title_norm: str, body_norm: str) -> bytes:
+def compute_minhash_bytes(title_clean_norm: str, body_norm: str) -> bytes:
     """Compute serialized 128-perm MinHash(seed=1) signature bytes (<u8)."""
-    text_val = f"{title_norm}\n{body_norm}".strip()
-    words = text_val.split()
-    if len(words) < 12:
-        if not text_val:
+    text_val = f"{title_clean_norm}\n{body_norm}".strip()
+    words = [
+        tok.lower() if tok.isascii() else tok
+        for tok in _WORD_TOKEN_RE.findall(text_val)
+    ]
+    if len(words) < 4:
+        cleaned = " ".join(words)
+        if not cleaned:
             shingles = [""]
-        elif len(text_val) <= 5:
-            shingles = [text_val]
+        elif len(cleaned) <= 5:
+            shingles = [cleaned]
         else:
-            shingles = [text_val[i : i + 5] for i in range(len(text_val) - 4)]
+            shingles = [cleaned[i : i + 5] for i in range(len(cleaned) - 4)]
     else:
-        shingles = [" ".join(words[i : i + 4]) for i in range(len(words) - 3)]
+        shingles = [" ".join(words[i : i + 3]) for i in range(len(words) - 2)]
 
     mh = MinHash(num_perm=_MINHASH_NUM_PERM, seed=_MINHASH_SEED)
     for shingle in shingles:
@@ -1177,7 +1182,7 @@ async def _fetch_and_build_article(
         if settings.STORE_RAW_HTML and html_bytes is not None
         else None
     )
-    minhash_sig = compute_minhash_bytes(title_norm, body_norm)
+    minhash_sig = compute_minhash_bytes(title_clean_norm, body_norm)
 
     return _FetchedArticle(
         outlet_id=outlet.id,

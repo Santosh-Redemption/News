@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -1000,3 +1001,655 @@ async def test_collect_outlet_candidates_retries_429_with_retry_after_and_backof
         if "Feed HTTP 429 for outlet gnews-retry-outlet" in rec.message
     ]
     assert len(warnings_429) == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Directional MinHashLSHEnsemble containment, promotion & pre_dedup guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_full_article_never_marked_wire_dup_of_earlier_snippet() -> None:
+    from app.pipeline.dedup_cluster import _snippet_vs_full_containment_score
+
+    # Incoming full-text (a) vs earlier snippet (b) must not collapse incoming into snippet
+    score = _snippet_vs_full_containment_score(
+        title_clean_a="Dhaka Metro Rail resumes service after technical fault",
+        body_words_a=(
+            "dhaka metro rail resumes service after technical fault at farmgate "
+            "station authorities confirmed repairs finished at noon"
+        ).split(),
+        body_quality_a="full",
+        title_clean_b="Dhaka Metro Rail resumes service after technical fault",
+        body_words_b="dhaka metro rail resumes service after technical fault".split(),
+        body_quality_b="snippet",
+    )
+    assert score == 0.0  # directional: full is never treated as a copy of snippet
+
+
+def test_compute_minhash_bytes_uses_clean_title_and_smooth_shingles() -> None:
+    from app.pipeline.ingest import compute_minhash_bytes, minhash_from_bytes
+
+    sig_11 = compute_minhash_bytes(
+        "metro rail resumes service", "one two three four five six seven"
+    )
+    sig_12 = compute_minhash_bytes(
+        "metro rail resumes service", "one two three four five six seven eight"
+    )
+    assert len(sig_11) > 0 and len(sig_12) > 0
+    # Smooth 3-word shingle transition (no 0.0 Jaccard cliff at 12 words)
+    assert minhash_from_bytes(sig_11).jaccard(minhash_from_bytes(sig_12)) > 0.5
+
+    # Punctuation stripping & ASCII lowercasing invariance
+    sig_punct = compute_minhash_bytes(
+        "Metro-Rail, Resumes Service!", "One, two; three four: five six seven."
+    )
+    assert sig_punct == sig_11
+
+    # < 4 words falls back to char 5-grams cleanly
+    sig_short = compute_minhash_bytes("গাজীপুরে", "আগুন")
+    assert len(sig_short) > 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_build_article_hashes_title_clean_norm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_fetch_and_build_article passes title_clean_norm (not raw title_norm) to MinHash."""
+    captured_args: list[tuple[str, str]] = []
+    orig_compute = ingest.compute_minhash_bytes
+
+    def _spy_compute(title_clean: str, body_norm: str) -> bytes:
+        captured_args.append((title_clean, body_norm))
+        return orig_compute(title_clean, body_norm)
+
+    monkeypatch.setattr(ingest, "compute_minhash_bytes", _spy_compute)
+    long_body = "Dhaka Metro Rail operations resumed across all stations today morning. " * 3
+    monkeypatch.setattr(
+        ingest,
+        "_extract_html_sync",
+        lambda _html, _url: ("Metro Rail resumes | Test Outlet", long_body, None),
+    )
+
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, text="<html><body>ok</body></html>", request=req)
+    )
+    outlet = _make_outlet(outlet_id="test-outlet", feed_type="rss")
+    limiter = _DomainRateLimiter(max_concurrency=4)
+    cand = _FeedCandidate(
+        url="https://example.com/clean-title-hash",
+        title="Metro Rail resumes | Test Outlet",
+        published_time=datetime(2026, 11, 20, 10, 0, tzinfo=UTC),
+        rss_snippet="",
+        has_feed_date=True,
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        art = await _fetch_and_build_article(client, limiter, outlet, cand)
+
+    assert art is not None
+    assert len(captured_args) == 1
+    assert captured_args[0][0] == art.title_clean_norm
+    assert "test outlet" not in captured_args[0][0].lower()
+
+
+@pytest.mark.asyncio
+async def test_wire_dedup_index_lsh_ensemble_and_promote_incoming_over_snippet() -> None:
+    """WireDedupIndex uses MinHashLSHEnsemble and signals promote_incoming_over_snippet."""
+    from datasketch import MinHashLSHEnsemble
+
+    from app.pipeline.dedup_cluster import WireDedupMatch
+
+    base_time = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    title = "Dhaka Metro Rail resumes service after technical fault"
+    snippet_body = (
+        "dhaka metro rail resumes service after technical fault at farmgate station today"
+    )
+    full_body = (
+        "dhaka metro rail resumes service after technical fault at farmgate station today "
+        "according to mass transit officials who inspected signaling cables and restored "
+        "power across all sixteen elevated stations without any further commuter delay "
+        "while engineers continue monitoring voltage stability along the northern corridor"
+    )
+    snip_cluster_id = uuid4()
+
+    snip_art = _make_article_stub(
+        title=title,
+        body=snippet_body,
+        published_time=base_time,
+        outlet_id="outlet-snip",
+    )
+    snip_art.body_quality = "snippet"
+    snip_art.title_clean_norm = title.lower()
+    snip_art.cluster_id = snip_cluster_id
+
+    full_art = _make_article_stub(
+        title=title,
+        body=full_body,
+        published_time=base_time + timedelta(minutes=15),
+        outlet_id="outlet-full",
+    )
+    full_art.body_quality = "full"
+    full_art.title_clean_norm = title.lower()
+
+    # 1. Earlier snippet indexed, incoming full -> promotes incoming over snippet (not dup)
+    idx_snip_first = WireDedupIndex()
+    idx_snip_first.add_article(
+        snip_art.id,
+        snip_art.minhash_sig,
+        snip_art.published_time,
+        outlet_id=snip_art.outlet_id,
+        title_clean_norm=snip_art.title_clean_norm,
+        body_quality=snip_art.body_quality,
+        body_norm=snip_art.body_norm,
+        cluster_id=snip_cluster_id,
+    )
+    assert idx_snip_first.query(full_art) is None
+    match_promote = idx_snip_first.query_detailed(full_art)
+    assert isinstance(idx_snip_first._lsh_ensemble, MinHashLSHEnsemble)
+    assert match_promote == WireDedupMatch(
+        original_article_id=snip_art.id,
+        cluster_id=snip_cluster_id,
+        promote_incoming_over_snippet=True,
+    )
+
+    never_called_session = MagicMock()
+    never_called_session.execute = AsyncMock(side_effect=AssertionError("DB should not be queried"))
+    assert (
+        await check_wire_duplicate(
+            never_called_session, full_art, lsh_index=idx_snip_first, detailed=True
+        )
+        == match_promote
+    )
+
+    # 2. Earlier full indexed, incoming snippet -> collapses snippet into full
+    idx_full_first = WireDedupIndex()
+    full_cluster_id = uuid4()
+    idx_full_first.add_article(
+        full_art.id,
+        full_art.minhash_sig,
+        full_art.published_time,
+        outlet_id=full_art.outlet_id,
+        title_clean_norm=full_art.title_clean_norm,
+        body_quality=full_art.body_quality,
+        body_norm=full_art.body_norm,
+        cluster_id=full_cluster_id,
+    )
+    snip_later = _make_article_stub(
+        title=title,
+        body=snippet_body,
+        published_time=base_time + timedelta(minutes=30),
+        outlet_id="outlet-snip-2",
+    )
+    snip_later.body_quality = "snippet"
+    snip_later.title_clean_norm = title.lower()
+    match_dup = idx_full_first.query_detailed(snip_later)
+    assert match_dup == WireDedupMatch(
+        original_article_id=full_art.id,
+        cluster_id=full_cluster_id,
+        promote_incoming_over_snippet=False,
+    )
+    assert idx_full_first.query(snip_later) == full_art.id
+
+
+@pytest.mark.asyncio
+async def test_wire_dedup_enforces_plus_48h_upper_time_bound() -> None:
+    """WireDedupIndex and check_wire_duplicate enforce symmetric +-48h window."""
+    t0 = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    title = "Massive warehouse fire contained in Mirpur Dhaka"
+    body = (
+        "Twelve firefighting units contained a major warehouse fire in Mirpur Dhaka "
+        "after four hours of continuous operation without casualties reported."
+    )
+    sig = compute_minhash_bytes(title.lower(), body.lower())
+
+    too_late_id = uuid4()
+    in_window_id = uuid4()
+
+    index = WireDedupIndex()
+    index.add_article(too_late_id, sig, t0 + timedelta(hours=49), outlet_id="out-a")
+    target = _make_article_stub(
+        title=title, body=body, published_time=t0, outlet_id="out-b"
+    )
+    assert index.query_detailed(target) is None
+
+    index.add_article(in_window_id, sig, t0 + timedelta(hours=47), outlet_id="out-c")
+    match = index.query_detailed(target)
+    assert match is not None and match.original_article_id == in_window_id
+
+    # Brute-force DB fallback also enforces +-48h upper bound
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock(
+        return_value=MagicMock(
+            all=MagicMock(
+                return_value=[
+                    (
+                        too_late_id,
+                        sig,
+                        t0 + timedelta(hours=49),
+                        "out-a",
+                        title.lower(),
+                        title.lower(),
+                        "full",
+                        body.lower(),
+                        None,
+                    )
+                ]
+            )
+        )
+    )
+    assert await check_wire_duplicate(fake_session, target, detailed=True) is None
+
+
+@pytest.mark.asyncio
+async def test_pre_dedup_orphan_fallback_when_original_has_no_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fall through when precomputed_dup_of_id resolves to missing/unclustered orig."""
+    from app import worker
+    from app.pipeline.classifier import ClassificationResult
+    from app.pipeline.geocoder import GeocodeResult
+
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    outlet = _make_outlet(outlet_id="outlet-b")
+    incoming = _make_article_stub(
+        title="Bridge repair begins in Sylhet",
+        body="Engineers started repairing the Surma bridge span in Sylhet this morning.",
+        published_time=now,
+        outlet_id=outlet.id,
+    )
+    incoming.title_clean_norm = incoming.title_norm
+
+    orphan_orig = _make_article_stub(
+        title="Bridge repair begins in Sylhet",
+        body="Engineers started repairing the Surma bridge span in Sylhet this morning.",
+        published_time=now - timedelta(minutes=10),
+        outlet_id="outlet-a",
+    )
+    orphan_orig.cluster_id = None  # e.g., failed/filtered/rolled back
+
+    async def _fake_get(model: Any, key: Any) -> Any:
+        if model is NewsArticle and key == orphan_orig.id:
+            return orphan_orig
+        if model is Outlet and key == outlet.id:
+            return outlet
+        return None
+
+    session = MagicMock()
+    session.get = AsyncMock(side_effect=_fake_get)
+    session.add = MagicMock()
+    session.flush = AsyncMock()
+    session.execute = AsyncMock()
+
+    gazetteer = MagicMock()
+    gazetteer.geocode = MagicMock(
+        return_value=GeocodeResult(
+            location_precision="District-wide",
+            district_id="BD6091",
+            upazila_id=None,
+            landmark_id=None,
+            resolved_landmark=None,
+            coordinates=(24.8949, 91.8687),
+        )
+    )
+    embedder = MagicMock()
+    embedder.encode = MagicMock(return_value=[[0.1] * 1024, [0.2] * 1024])
+
+    monkeypatch.setattr(
+        worker,
+        "find_matching_cluster_detailed",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                cluster=None,
+                decision="different",
+                verified_parent_id=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(worker, "find_parent_cluster", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        worker, "apply_cluster_summary_and_emit", AsyncMock(return_value=True)
+    )
+
+    cls_news = ClassificationResult(
+        category="transport",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=False,
+        confidence=0.9,
+        source="rule",
+    )
+    await worker._process_single_article(
+        session,
+        incoming,
+        gazetteer,
+        embedder,
+        precomputed_cls=cls_news,
+        precomputed_dup_of_id=orphan_orig.id,
+        skip_dup_check=True,
+        outlet=outlet,
+        allow_llm_summary=False,
+    )
+
+    assert incoming.is_wire_duplicate is False
+    assert incoming.duplicate_of_article_id is None
+    assert incoming.cluster_id is not None
+    assert incoming.pipeline_status == "completed"
+    embedder.encode.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_process_single_article_promotes_incoming_full_and_demotes_snippet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incoming full article promotes over earlier snippet in same cluster and demotes snippet."""
+    from app import worker
+    from app.pipeline.classifier import ClassificationResult
+    from app.pipeline.dedup_cluster import WireDedupMatch
+    from app.pipeline.geocoder import GeocodeResult
+
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    outlet_snip = _make_outlet(outlet_id="outlet-snip")
+    outlet_full = _make_outlet(outlet_id="outlet-full")
+    cluster_id = uuid4()
+
+    snip_art = _make_article_stub(
+        title="Metro rail service resumes in Dhaka",
+        body="Metro rail service resumed at Farmgate after brief fault.",
+        published_time=now - timedelta(minutes=20),
+        outlet_id=outlet_snip.id,
+    )
+    snip_art.body_quality = "snippet"
+    snip_art.title_clean_norm = snip_art.title_norm
+    snip_art.cluster_id = cluster_id
+    snip_art.pipeline_status = "completed"
+    snip_art.dense_embedding = [0.1] * 1024
+    snip_art.title_embedding = [0.1] * 1024
+
+    full_art = _make_article_stub(
+        title="Metro rail service resumes in Dhaka",
+        body=(
+            "Metro rail service resumed at Farmgate after brief fault as engineers "
+            "repaired overhead power lines and restored normal schedules across Dhaka."
+        ),
+        published_time=now,
+        outlet_id=outlet_full.id,
+    )
+    full_art.body_quality = "full"
+    full_art.title_clean_norm = full_art.title_norm
+
+    cluster = NewsCluster(
+        id=cluster_id,
+        location_precision="National",
+        category="transport",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=snip_art.published_time,
+        event_time_confidence="fallback",
+        published_time=snip_art.published_time,
+        last_article_time=snip_art.published_time,
+        headline_en=snip_art.title,
+        headline_bn=snip_art.title,
+        summary_en=snip_art.body,
+        summary_bn=snip_art.body,
+        corroboration_index=Decimal("30.0"),
+        coverage_breakdown={"unique_original_count": 1},
+        fact_attributions=[],
+        centroid_embedding=[0.1] * 1024,
+        title_centroid_embedding=[0.1] * 1024,
+        cluster_languages=["en"],
+        mentioned_district_ids=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+
+    async def _fake_get(model: Any, key: Any) -> Any:
+        if model is NewsArticle and key == snip_art.id:
+            return snip_art
+        if model is NewsCluster and key == cluster_id:
+            return cluster
+        if model is Outlet and key == outlet_full.id:
+            return outlet_full
+        return None
+
+    session = MagicMock()
+    session.get = AsyncMock(side_effect=_fake_get)
+    session.flush = AsyncMock()
+    session.execute = AsyncMock()
+
+    gazetteer = MagicMock()
+    gazetteer.geocode = MagicMock(
+        return_value=GeocodeResult(
+            location_precision="Exact",
+            district_id="BD3026",
+            upazila_id="BD302620",
+            landmark_id=None,
+            resolved_landmark="Farmgate",
+            coordinates=(23.7561, 90.3872),
+            extracted_district_ids=["BD3026"],
+        )
+    )
+    embedder = MagicMock()
+    embedder.encode = MagicMock(return_value=[[0.3] * 1024, [0.4] * 1024])
+
+    monkeypatch.setattr(
+        worker,
+        "check_wire_duplicate",
+        AsyncMock(
+            return_value=WireDedupMatch(
+                original_article_id=snip_art.id,
+                cluster_id=cluster_id,
+                promote_incoming_over_snippet=True,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "find_matching_cluster_detailed",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                cluster=cluster,
+                decision="same_event",
+                verified_parent_id=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "list_cluster_articles",
+        AsyncMock(return_value=[(full_art, outlet_full)]),
+    )
+    monkeypatch.setattr(
+        worker, "apply_cluster_summary_and_emit", AsyncMock(return_value=True)
+    )
+
+    cls_news = ClassificationResult(
+        category="transport",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=False,
+        confidence=0.9,
+        source="rule",
+    )
+    await worker._process_single_article(
+        session,
+        full_art,
+        gazetteer,
+        embedder,
+        precomputed_cls=cls_news,
+        skip_dup_check=False,
+        outlet=outlet_full,
+        allow_llm_summary=False,
+    )
+
+    assert full_art.is_wire_duplicate is False
+    assert full_art.duplicate_of_article_id is None
+    assert full_art.cluster_id == cluster_id
+    assert full_art.pipeline_status == "completed"
+    assert snip_art.is_wire_duplicate is True
+    assert snip_art.duplicate_of_article_id == full_art.id
+    assert cluster.location_precision == "Exact"
+    assert cluster.district_id == "BD3026"
+
+
+@pytest.mark.asyncio
+async def test_pre_dedup_filters_completed_stmt_and_indexes_only_news_and_edits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pre_dedup filters completed_stmt by news+minhash, indexes news/edits, skips opinion."""
+    from app import worker
+    from app.pipeline.classifier import ClassificationResult
+
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    outlet_a = _make_outlet(outlet_id="outlet-a")
+    outlet_b = _make_outlet(outlet_id="outlet-b")
+
+    art_edit = _make_article_stub(
+        title="Port operations resume in Chattogram",
+        body="Chattogram port resumed container handling after morning fog cleared.",
+        published_time=now - timedelta(minutes=20),
+        outlet_id=outlet_a.id,
+    )
+    art_edit.cluster_id = uuid4()
+    art_edit.update_count = 1
+    art_edit.title_clean_norm = art_edit.title_norm
+
+    art_opinion = _make_article_stub(
+        title="Opinion: Why ports need better logistics",
+        body="Analysts argue port automation needs long term investment across Bangladesh.",
+        published_time=now - timedelta(minutes=10),
+        outlet_id=outlet_b.id,
+    )
+    art_opinion.title_clean_norm = art_opinion.title_norm
+
+    art_news = _make_article_stub(
+        title="Port operations resume in Chattogram",
+        body="Chattogram port resumed container handling after morning fog cleared.",
+        published_time=now,
+        outlet_id=outlet_b.id,
+    )
+    art_news.title_clean_norm = art_news.title_norm
+
+    executed_sql: list[str] = []
+    added_to_lsh: list[UUID] = []
+    processed_dup_args: list[tuple[UUID, UUID | None]] = []
+
+    orig_add = WireDedupIndex.add_article
+
+    def _spy_add(self: WireDedupIndex, article_id: UUID, *args: Any, **kwargs: Any) -> None:
+        added_to_lsh.append(article_id)
+        orig_add(self, article_id, *args, **kwargs)
+
+    monkeypatch.setattr(WireDedupIndex, "add_article", _spy_add)
+
+    class _FakeNested:
+        async def __aenter__(self) -> _FakeNested:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> bool:
+            return False
+
+    articles_by_id = {
+        art_edit.id: art_edit,
+        art_opinion.id: art_opinion,
+        art_news.id: art_news,
+    }
+
+    class _FakeSession:
+        is_active = True
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> bool:
+            return False
+
+        async def execute(self, stmt: Any) -> Any:
+            sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+            executed_sql.append(sql_str)
+            if "JOIN outlets" in sql_str:
+                return SimpleNamespace(
+                    all=lambda: [
+                        (art_edit, outlet_a),
+                        (art_opinion, outlet_b),
+                        (art_news, outlet_b),
+                    ]
+                )
+            return SimpleNamespace(
+                all=lambda: [],
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+                rowcount=0,
+            )
+
+        async def get(self, model: Any, key: Any) -> Any:
+            if model is NewsArticle:
+                return articles_by_id.get(key)
+            return None
+
+        def begin_nested(self) -> _FakeNested:
+            return _FakeNested()
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    async def _fake_process(
+        _sess: Any,
+        article: NewsArticle,
+        *_args: Any,
+        precomputed_dup_of_id: UUID | None = None,
+        **_kwargs: Any,
+    ) -> None:
+        processed_dup_args.append((article.id, precomputed_dup_of_id))
+        article.pipeline_status = "completed"
+
+    def _fake_classify(title: str, *_args: Any, **_kwargs: Any) -> ClassificationResult:
+        ct = "opinion" if title.startswith("Opinion:") else "news"
+        return ClassificationResult(
+            category="economy",
+            subcategory=None,
+            content_type=ct,
+            is_travel_alert=False,
+            confidence=0.95,
+            source="rule",
+        )
+
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "poll_due_outlets", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        worker.GeoGazetteer, "from_db", classmethod(AsyncMock(return_value=SimpleNamespace()))
+    )
+    monkeypatch.setattr(worker, "reset_pair_verifier_tick_counters", lambda: None)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", AsyncMock())
+    monkeypatch.setattr(worker, "classify_article", _fake_classify)
+    monkeypatch.setattr(worker, "_process_single_article", _fake_process)
+    monkeypatch.setattr(worker, "consolidate_recent_clusters", AsyncMock(return_value=0))
+    monkeypatch.setattr(worker, "prune_stale_storage", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", AsyncMock(return_value=0.0))
+    monkeypatch.setattr(
+        worker.ClusterVectorIndex,
+        "sync_recent",
+        classmethod(AsyncMock(return_value=worker.ClusterVectorIndex())),
+    )
+
+    embedder = SimpleNamespace(encode=lambda texts: [[0.1] * 1024 for _ in texts])
+    await worker.run_pipeline_once(
+        embedder=embedder,  # type: ignore[arg-type]
+        ner=SimpleNamespace(),  # type: ignore[arg-type]
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    completed_queries = [s for s in executed_sql if "pipeline_status =" in s]
+    assert completed_queries, "completed_stmt query not found"
+    assert "content_type =" in completed_queries[0]
+    assert "minhash_sig !=" in completed_queries[0]
+
+    # In-place edited news article added to LSH; opinion article NOT added to LSH
+    assert art_edit.id in added_to_lsh
+    assert art_opinion.id not in added_to_lsh
+    # art_news matches art_edit via LSH!
+    assert (art_news.id, art_edit.id) in processed_dup_args
+
+

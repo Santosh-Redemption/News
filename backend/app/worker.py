@@ -69,6 +69,7 @@ from app.pipeline.dedup_cluster import (
     ClusterVectorIndex,
     EmbedderProtocol,
     WireDedupIndex,
+    WireDedupMatch,
     build_embedding_text,
     check_wire_duplicate,
     evaluate_cluster_consolidation_pair,
@@ -770,6 +771,31 @@ async def _mark_article_filtered(
     await session.flush()
 
 
+def _stage_lsh_add_article(
+    *,
+    article: NewsArticle,
+    title_clean: str,
+    cluster_id: UUID | None,
+    lsh_index: WireDedupIndex | None,
+    staged_lsh_ops: list[dict[str, Any]] | None,
+) -> None:
+    """Stage or immediately insert a news article into the wire-dedup LSH index."""
+    payload: dict[str, Any] = {
+        "article_id": article.id,
+        "minhash_sig": article.minhash_sig,
+        "published_time": article.published_time,
+        "outlet_id": article.outlet_id,
+        "title_clean_norm": title_clean,
+        "body_quality": article.body_quality,
+        "body_norm": article.body_norm,
+        "cluster_id": cluster_id,
+    }
+    if staged_lsh_ops is not None:
+        staged_lsh_ops.append(payload)
+    elif lsh_index is not None:
+        lsh_index.add_article(**payload)
+
+
 async def _process_single_article(
     session: AsyncSession,
     article: NewsArticle,
@@ -780,6 +806,7 @@ async def _process_single_article(
     precomputed_title_vec: list[float] | None = None,
     precomputed_cls: ClassificationResult | None = None,
     precomputed_dup_of_id: UUID | None = None,
+    precomputed_promote_snippet_id: UUID | None = None,
     skip_dup_check: bool = False,
     lsh_index: WireDedupIndex | None = None,
     ner: LocationNerProtocol | None = None,
@@ -831,61 +858,96 @@ async def _process_single_article(
         )
         return
 
+    promote_snippet_id: UUID | None = None
     if is_inplace_edit:
         dup_of_id: UUID | None = None
     elif skip_dup_check:
         dup_of_id = precomputed_dup_of_id
+        promote_snippet_id = precomputed_promote_snippet_id
     else:
-        dup_of_id = await check_wire_duplicate(session, article, lsh_index=lsh_index)
+        dup_res = await check_wire_duplicate(
+            session, article, lsh_index=lsh_index, detailed=True
+        )
+        if isinstance(dup_res, WireDedupMatch):
+            if dup_res.promote_incoming_over_snippet:
+                dup_of_id = None
+                promote_snippet_id = dup_res.original_article_id
+            else:
+                dup_of_id = dup_res.original_article_id
+        else:
+            dup_of_id = dup_res
 
     if dup_of_id is not None:
         orig = await session.get(NewsArticle, dup_of_id)
-        article.is_wire_duplicate = True
-        article.duplicate_of_article_id = dup_of_id
-        if orig is not None and orig.cluster_id is not None:
+        seen_chain: set[UUID] = {dup_of_id}
+        while (
+            orig is not None
+            and orig.is_wire_duplicate
+            and orig.duplicate_of_article_id is not None
+            and orig.duplicate_of_article_id not in seen_chain
+        ):
+            seen_chain.add(orig.duplicate_of_article_id)
+            dup_of_id = orig.duplicate_of_article_id
+            orig = await session.get(NewsArticle, dup_of_id)
+
+        cluster = (
+            await session.get(NewsCluster, orig.cluster_id)
+            if orig is not None
+            and orig.cluster_id is not None
+            and not orig.is_wire_duplicate
+            else None
+        )
+        if (
+            orig is None
+            or orig.cluster_id is None
+            or orig.is_wire_duplicate
+            or cluster is None
+        ):
+            # Orphan guard: original was filtered, failed, or rolled back -> fall through
+            # to normal embedding + clustering instead of committing an orphan wire dup.
+            dup_of_id = None
+        else:
+            article.is_wire_duplicate = True
+            article.duplicate_of_article_id = dup_of_id
             article.cluster_id = orig.cluster_id
             article.pipeline_status = "completed"
-            cluster = await session.get(NewsCluster, orig.cluster_id)
-            if cluster is not None:
-                await session.flush()
-                dup_summary_kwargs = _extractive_replace_kwargs(
-                    cluster,
-                    allow_llm_summary,
+            await session.flush()
+            dup_summary_kwargs = _extractive_replace_kwargs(
+                cluster,
+                allow_llm_summary,
+                dirty_summary_clusters,
+                initial_extractive_cluster_ids,
+            )
+            diff_detected = await apply_cluster_summary_and_emit(
+                session,
+                cluster,
+                trigger_article_ids=[article.id],
+                allow_llm=allow_llm_summary,
+                **dup_summary_kwargs,
+            )
+            if (
+                dirty_summary_clusters is not None
+                and not allow_llm_summary
+                and diff_detected
+                and getattr(cluster, "content_type", "news") == "news"
+            ):
+                _merge_dirty_cluster_entry(
                     dirty_summary_clusters,
-                    initial_extractive_cluster_ids,
+                    cluster.id,
+                    {
+                        "trigger_article_ids": [article.id],
+                        "previous_event_time": cluster.event_time,
+                        "previous_location_precision": cluster.location_precision,
+                        "previous_district_id": cluster.district_id,
+                        "language": article.language,
+                        "is_update": True,
+                        "initial_extractive_rev": (
+                            bool(dup_summary_kwargs)
+                            and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
+                        ),
+                    },
                 )
-                diff_detected = await apply_cluster_summary_and_emit(
-                    session,
-                    cluster,
-                    trigger_article_ids=[article.id],
-                    allow_llm=allow_llm_summary,
-                    **dup_summary_kwargs,
-                )
-                if (
-                    dirty_summary_clusters is not None
-                    and not allow_llm_summary
-                    and diff_detected
-                    and getattr(cluster, "content_type", "news") == "news"
-                ):
-                    _merge_dirty_cluster_entry(
-                        dirty_summary_clusters,
-                        cluster.id,
-                        {
-                            "trigger_article_ids": [article.id],
-                            "previous_event_time": cluster.event_time,
-                            "previous_location_precision": cluster.location_precision,
-                            "previous_district_id": cluster.district_id,
-                            "language": article.language,
-                            "is_update": True,
-                            "initial_extractive_rev": (
-                                bool(dup_summary_kwargs)
-                                and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
-                            ),
-                        },
-                    )
-        else:
-            article.pipeline_status = "completed"
-        return
+            return
 
     time_res: EventTimeResult = await _run_tracked_thread(
         "task:process_event_time",
@@ -998,28 +1060,6 @@ async def _process_single_article(
             allow_llm=allow_llm_summary,
             **standalone_summary_kwargs,
         )
-        if staged_lsh_ops is not None:
-            staged_lsh_ops.append(
-                {
-                    "article_id": article.id,
-                    "minhash_sig": article.minhash_sig,
-                    "published_time": article.published_time,
-                    "outlet_id": article.outlet_id,
-                    "title_clean_norm": title_clean,
-                    "body_quality": article.body_quality,
-                    "body_norm": article.body_norm,
-                }
-            )
-        elif lsh_index is not None:
-            lsh_index.add_article(
-                article.id,
-                article.minhash_sig,
-                article.published_time,
-                outlet_id=article.outlet_id,
-                title_clean_norm=title_clean,
-                body_quality=article.body_quality,
-                body_norm=article.body_norm,
-            )
         return
 
     is_foreign_subj = is_foreign_subject_article(
@@ -1246,30 +1286,34 @@ async def _process_single_article(
                         ),
                     },
                 )
+            _stage_lsh_add_article(
+                article=article,
+                title_clean=title_clean,
+                cluster_id=existing_cluster.id,
+                lsh_index=lsh_index,
+                staged_lsh_ops=staged_lsh_ops,
+            )
             return
 
-    if staged_lsh_ops is not None:
-        staged_lsh_ops.append(
-            {
-                "article_id": article.id,
-                "minhash_sig": article.minhash_sig,
-                "published_time": article.published_time,
-                "outlet_id": article.outlet_id,
-                "title_clean_norm": title_clean,
-                "body_quality": article.body_quality,
-                "body_norm": article.body_norm,
-            }
-        )
-    elif lsh_index is not None:
-        lsh_index.add_article(
-            article.id,
-            article.minhash_sig,
-            article.published_time,
-            outlet_id=article.outlet_id,
-            title_clean_norm=title_clean,
-            body_quality=article.body_quality,
-            body_norm=article.body_norm,
-        )
+    snip_orig: NewsArticle | None = None
+    snip_cluster: NewsCluster | None = None
+    if promote_snippet_id is not None and article.body_quality == "full":
+        cand_snip = await session.get(NewsArticle, promote_snippet_id)
+        if (
+            cand_snip is not None
+            and not cand_snip.is_wire_duplicate
+            and cand_snip.body_quality == "snippet"
+            and cand_snip.pipeline_status == "completed"
+            and cand_snip.cluster_id is not None
+        ):
+            cand_cl = await session.get(NewsCluster, cand_snip.cluster_id)
+            if (
+                cand_cl is not None
+                and cand_cl.content_type == "news"
+                and not cand_cl.is_seeded_mock
+            ):
+                snip_orig = cand_snip
+                snip_cluster = cand_cl
 
     active_verifier = verifier if verifier is not None else build_pair_verifier()
     match_res: ClusterMatchResult = await find_matching_cluster_detailed(
@@ -1288,36 +1332,128 @@ async def _process_single_article(
         cluster_index=cluster_index,
     )
 
-    if match_res.cluster is not None:
-        matched_cluster = match_res.cluster
+    matched_cluster: NewsCluster | None = match_res.cluster
+    if matched_cluster is None and snip_cluster is not None:
+        matched_cluster = snip_cluster
+
+    if matched_cluster is not None:
         prev_event_time = matched_cluster.event_time
         prev_precision = matched_cluster.location_precision
         prev_district_id = matched_cluster.district_id
 
-        existing_originals = await list_cluster_articles(
-            session,
-            matched_cluster.id,
-            include_wire_duplicates=False,
-            include_embeddings=True,
+        did_promote_snippet = (
+            snip_orig is not None
+            and snip_cluster is not None
+            and matched_cluster.id == snip_cluster.id
         )
-        orig_count = len(existing_originals)
+        if did_promote_snippet and snip_orig is not None:
+            snip_orig.is_wire_duplicate = True
+            snip_orig.duplicate_of_article_id = article.id
+            await session.execute(
+                update(NewsArticle)
+                .where(NewsArticle.duplicate_of_article_id == snip_orig.id)
+                .values(duplicate_of_article_id=article.id)
+            )
+            if staged_lsh_ops is not None:
+                staged_lsh_ops.append(
+                    {"_op": "demote_snippet", "article_id": snip_orig.id}
+                )
+            elif lsh_index is not None:
+                lsh_index.demote_snippet(snip_orig.id)
 
-        existing_centroid = (
-            list(matched_cluster.centroid_embedding)
-            if matched_cluster.centroid_embedding is not None
-            else None
-        )
-        matched_cluster.centroid_embedding = update_centroid(
-            existing_centroid, vec, orig_count
-        )
-        existing_title_centroid = (
-            list(matched_cluster.title_centroid_embedding)
-            if matched_cluster.title_centroid_embedding is not None
-            else existing_centroid
-        )
-        matched_cluster.title_centroid_embedding = update_centroid(
-            existing_title_centroid, title_vec, orig_count
-        )
+            article.is_wire_duplicate = False
+            article.duplicate_of_article_id = None
+            article.cluster_id = matched_cluster.id
+            article.pipeline_status = "completed"
+            await session.flush()
+
+            originals = await list_cluster_articles(
+                session,
+                matched_cluster.id,
+                include_wire_duplicates=False,
+                include_embeddings=True,
+            )
+            if outlet_obj is not None and all(
+                art.id != article.id for art, _ in originals
+            ):
+                originals = [*originals, (article, outlet_obj)]
+            new_body_centroid = _compute_mean_centroid(
+                [art.dense_embedding for art, _ in originals]
+            )
+            new_title_centroid = _compute_mean_centroid(
+                [
+                    art.title_embedding
+                    if art.title_embedding is not None
+                    else art.dense_embedding
+                    for art, _ in originals
+                ]
+            )
+            if new_body_centroid is not None:
+                matched_cluster.centroid_embedding = new_body_centroid
+            if new_title_centroid is not None:
+                matched_cluster.title_centroid_embedding = new_title_centroid
+
+            langs = sorted({art.language for art, _ in originals if art.language})
+            if langs:
+                matched_cluster.cluster_languages = langs
+            matched_cluster.mentioned_district_ids = sorted(
+                {
+                    d
+                    for art, _ in originals
+                    for d in (art.extracted_district_ids or ())
+                    if d
+                }
+                | ({geo_res.district_id} if geo_res.district_id else set())
+            )
+            if len(originals) == 1 and originals[0][0].id == article.id:
+                matched_cluster.location_precision = geo_res.location_precision
+                matched_cluster.district_id = geo_res.district_id
+                matched_cluster.upazila_id = geo_res.upazila_id
+                matched_cluster.resolved_landmark = geo_res.resolved_landmark
+                matched_cluster.geom = _point_wkt(geo_res.coordinates)
+                matched_cluster.locality_name_en = geo_res.locality_name_en
+                matched_cluster.locality_name_bn = geo_res.locality_name_bn
+        else:
+            existing_originals = await list_cluster_articles(
+                session,
+                matched_cluster.id,
+                include_wire_duplicates=False,
+                include_embeddings=True,
+            )
+            orig_count = len(existing_originals)
+
+            existing_centroid = (
+                list(matched_cluster.centroid_embedding)
+                if matched_cluster.centroid_embedding is not None
+                else None
+            )
+            matched_cluster.centroid_embedding = update_centroid(
+                existing_centroid, vec, orig_count
+            )
+            existing_title_centroid = (
+                list(matched_cluster.title_centroid_embedding)
+                if matched_cluster.title_centroid_embedding is not None
+                else existing_centroid
+            )
+            matched_cluster.title_centroid_embedding = update_centroid(
+                existing_title_centroid, title_vec, orig_count
+            )
+
+            article.cluster_id = matched_cluster.id
+            article.pipeline_status = "completed"
+            await session.flush()
+
+            if outlet_obj is not None and all(
+                art.id != article.id for art, _ in existing_originals
+            ):
+                originals = [*existing_originals, (article, outlet_obj)]
+            else:
+                originals = await list_cluster_articles(
+                    session,
+                    matched_cluster.id,
+                    include_wire_duplicates=False,
+                    include_embeddings=True,
+                )
 
         if article.published_time < matched_cluster.published_time:
             matched_cluster.published_time = article.published_time
@@ -1327,19 +1463,6 @@ async def _process_single_article(
         matched_cluster.last_article_time = max(current_last, article.published_time)
         matched_cluster.updated_at = datetime.now(UTC)
 
-        article.cluster_id = matched_cluster.id
-        article.pipeline_status = "completed"
-        await session.flush()
-
-        if outlet_obj is not None and all(art.id != article.id for art, _ in existing_originals):
-            originals = [*existing_originals, (article, outlet_obj)]
-        else:
-            originals = await list_cluster_articles(
-                session,
-                matched_cluster.id,
-                include_wire_duplicates=False,
-                include_embeddings=True,
-            )
         max_cls_conf = await _recompute_cluster_consensus(
             matched_cluster,
             originals,
@@ -1377,9 +1500,17 @@ async def _process_single_article(
             previous_event_time=prev_event_time,
             previous_location_precision=prev_precision,
             previous_district_id=prev_district_id,
+            force_revision=did_promote_snippet and not was_unrevised,
             allow_llm=allow_llm_summary,
             on_synthesis=_verify_on_join,
             **join_summary_kwargs,
+        )
+        _stage_lsh_add_article(
+            article=article,
+            title_clean=title_clean,
+            cluster_id=matched_cluster.id,
+            lsh_index=lsh_index,
+            staged_lsh_ops=staged_lsh_ops,
         )
         if staged_cluster_ops is not None:
             staged_cluster_ops.append(("upsert", matched_cluster))
@@ -1493,6 +1624,13 @@ async def _process_single_article(
         allow_llm=allow_llm_summary,
         on_synthesis=_verify_on_create,
         **new_summary_kwargs,
+    )
+    _stage_lsh_add_article(
+        article=article,
+        title_clean=title_clean,
+        cluster_id=new_cluster.id,
+        lsh_index=lsh_index,
+        staged_lsh_ops=staged_lsh_ops,
     )
     if staged_cluster_ops is not None:
         staged_cluster_ops.append(("upsert", new_cluster))
@@ -3024,7 +3162,10 @@ async def _commit_article_chunk(
             touched_cluster_ids.append(cid)
     if lsh_index is not None:
         for lsh_kwargs in chunk_lsh_ops:
-            lsh_index.add_article(**lsh_kwargs)
+            if lsh_kwargs.get("_op") == "demote_snippet":
+                lsh_index.demote_snippet(lsh_kwargs["article_id"])
+            else:
+                lsh_index.add_article(**lsh_kwargs)
     return cluster_index
 
 
@@ -3392,6 +3533,7 @@ async def _run_pipeline_once_unlocked(
             lsh_index = WireDedupIndex()
             pre_cls_by_id: dict[UUID, ClassificationResult] = {}
             pre_dup_of_by_id: dict[UUID, UUID] = {}
+            pre_promote_snippet_id_by_id: dict[UUID, UUID] = {}
             vec_by_id: dict[UUID, list[float]] = {}
             title_vec_by_id: dict[UUID, list[float]] = {}
 
@@ -3401,8 +3543,8 @@ async def _run_pipeline_once_unlocked(
                 earliest_pub = min(art.published_time for art, _ in pending_rows)
                 cutoff = earliest_pub - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
 
-                # Pre-load ONLY already-completed originals so unprocessed pending rows cannot
-                # shadow an already-completed original with a later timestamp.
+                # Pre-load ONLY already-completed news originals so unprocessed pending rows
+                # cannot shadow an already-completed original with a later timestamp.
                 completed_stmt = (
                     select(
                         NewsArticle.id,
@@ -3413,10 +3555,13 @@ async def _run_pipeline_once_unlocked(
                         NewsArticle.title_norm,
                         NewsArticle.body_quality,
                         NewsArticle.body_norm,
+                        NewsArticle.cluster_id,
                     )
                     .where(
                         NewsArticle.is_wire_duplicate.is_(False),
                         NewsArticle.pipeline_status == "completed",
+                        NewsArticle.content_type == "news",
+                        NewsArticle.minhash_sig != b"",
                         NewsArticle.published_time >= cutoff,
                     )
                     .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
@@ -3430,6 +3575,7 @@ async def _run_pipeline_once_unlocked(
                     cand_title_norm,
                     cand_body_quality,
                     cand_body_norm,
+                    cand_cluster_id,
                 ) in (await session.execute(completed_stmt)).all():
                     if not cand_sig:
                         continue
@@ -3446,6 +3592,7 @@ async def _run_pipeline_once_unlocked(
                         title_clean_norm=resolved_cand_title,
                         body_quality=cand_body_quality or "full",
                         body_norm=cand_body_norm or "",
+                        cluster_id=cand_cluster_id,
                     )
 
                 # (article_id, kind: "both" | "title" | "body", text)
@@ -3492,8 +3639,22 @@ async def _run_pipeline_once_unlocked(
                         continue
 
                     is_inplace_edit = art.cluster_id is not None and (art.update_count or 0) > 0
-                    if not is_inplace_edit:
-                        dup_of_id = await check_wire_duplicate(session, art, lsh_index=lsh_index)
+                    if not is_inplace_edit and cls_res.content_type == "news":
+                        dup_res = await check_wire_duplicate(
+                            session, art, lsh_index=lsh_index, detailed=True
+                        )
+                        if isinstance(dup_res, WireDedupMatch):
+                            if dup_res.promote_incoming_over_snippet:
+                                dup_of_id = None
+                                pre_promote_snippet_id_by_id[art.id] = (
+                                    dup_res.original_article_id
+                                )
+                                lsh_index.demote_snippet(dup_res.original_article_id)
+                            else:
+                                dup_of_id = dup_res.original_article_id
+                        else:
+                            dup_of_id = dup_res
+
                         if dup_of_id is not None:
                             while dup_of_id in pre_dup_of_by_id:
                                 dup_of_id = pre_dup_of_by_id[dup_of_id]
@@ -3510,16 +3671,6 @@ async def _run_pipeline_once_unlocked(
                             )
                             continue
 
-                        lsh_index.add_article(
-                            art.id,
-                            art.minhash_sig,
-                            art.published_time,
-                            outlet_id=art.outlet_id,
-                            title_clean_norm=title_clean,
-                            body_quality=art.body_quality,
-                            body_norm=art.body_norm,
-                        )
-
                     emit(
                         StageEvent(
                             stage="pre_dedup",
@@ -3533,6 +3684,17 @@ async def _run_pipeline_once_unlocked(
 
                     if cls_res.content_type != "news":
                         continue
+
+                    lsh_index.add_article(
+                        art.id,
+                        art.minhash_sig,
+                        art.published_time,
+                        outlet_id=art.outlet_id,
+                        title_clean_norm=title_clean,
+                        body_quality=art.body_quality,
+                        body_norm=art.body_norm,
+                        cluster_id=art.cluster_id,
+                    )
 
                     need_body = is_inplace_edit or art.dense_embedding is None
                     need_title = is_inplace_edit or art.title_embedding is None
@@ -3748,6 +3910,9 @@ async def _run_pipeline_once_unlocked(
                             precomputed_title_vec=title_vec_by_id.get(article_id),
                             precomputed_cls=pre_cls_by_id.get(article_id),
                             precomputed_dup_of_id=pre_dup_of_by_id.get(article_id),
+                            precomputed_promote_snippet_id=pre_promote_snippet_id_by_id.get(
+                                article_id
+                            ),
                             skip_dup_check=True,
                             lsh_index=lsh_index,
                             ner=active_ner,
