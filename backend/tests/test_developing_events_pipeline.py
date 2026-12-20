@@ -2489,11 +2489,14 @@ def test_step_a2_accepts_followup_and_fixes_bilingual_lang_pairing() -> None:
 
 
 async def test_sync_developing_events_commits_before_batch_llm_and_defers_empty_promotion(
+    seeded_db: None,
     monkeypatch: Any,
 ) -> None:
     """commit_before_llm=True commits before LLM calls without persisting empty-title events."""
+    _ = seeded_db
     from geoalchemy2.elements import WKTElement
 
+    from app.db.session import engine
     from app.pipeline import developing_events
 
     now = datetime.now(UTC)
@@ -2706,3 +2709,4 @@ async def test_sync_developing_events_commits_before_batch_llm_and_defers_empty_
                         )
                     )
                 await cleanup.execute(delete(Outlet).where(Outlet.id.in_(outlet_ids)))
+        await engine.dispose()

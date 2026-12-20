@@ -2607,7 +2607,12 @@ async def test_out_of_scope_clustered_edit_handoff_deletes_empty_cluster(
                 if ev.seq not in outbox_ids_before
                 and ev.payload.get("id") == str(cluster_id)
             ]
-            assert len(emitted) == 1
+            from zoneinfo import ZoneInfo
+
+            event_bst_hour = (now - timedelta(hours=1)).astimezone(ZoneInfo("Asia/Dhaka")).hour
+            expected_removed = 2 if event_bst_hour >= 22 else 1
+            assert len(emitted) == expected_removed
+            assert len({ev.payload.get("date") for ev in emitted}) == expected_removed
     finally:
         async with AsyncSessionLocal() as session:
             await session.execute(
