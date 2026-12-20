@@ -332,3 +332,467 @@ async def test_run_pipeline_once_skips_cleanly_when_advisory_lock_busy(
     assert stats["processed"] == 0
     assert stats["summarized"] == 0
     assert stats["failed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_boot_pass_cancels_promptly_on_stop_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop_event cancels an in-flight boot pass promptly and awaits its finally cleanup."""
+    import time
+
+    started = asyncio.Event()
+    cleanup_done = False
+
+    class _NoopLock:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def __aenter__(self) -> bool:
+            return True
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeSched:
+        def add_listener(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def add_job(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def get_jobs(self) -> list[Any]:
+            return []
+
+        def start(self) -> None:
+            return None
+
+        def pause(self) -> None:
+            return None
+
+        def shutdown(self, wait: bool = False) -> None:
+            return None
+
+    async def _fake_from_db(_session: Any) -> Any:
+        return SimpleNamespace(districts=[1])
+
+    async def _slow_boot(**_kw: Any) -> dict[str, int]:
+        nonlocal cleanup_done
+        started.set()
+        try:
+            await asyncio.sleep(5.0)
+        finally:
+            cleanup_done = True
+        return {}
+
+    @asynccontextmanager
+    async def _noop_session():
+        yield SimpleNamespace(commit=lambda: asyncio.sleep(0))
+
+    async def _zero_recover(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(worker, "WorkerAdvisoryLock", _NoopLock)
+    monkeypatch.setattr(worker, "AsyncSessionLocal", _noop_session)
+    monkeypatch.setattr(worker, "release_orphaned_in_progress_summaries", _zero_recover)
+    monkeypatch.setattr(worker, "AsyncIOScheduler", _FakeSched)
+    monkeypatch.setattr(worker, "BgeM3Embedder", lambda *a, **kw: object())
+    monkeypatch.setattr(worker, "LazyTransformerLocationNer", lambda *a, **kw: object())
+    monkeypatch.setattr(worker.GeoGazetteer, "from_db", _fake_from_db)
+    monkeypatch.setattr(worker, "run_pipeline_once", _slow_boot)
+
+    stop_ev = asyncio.Event()
+    t0 = time.monotonic()
+
+    async def _stop_soon() -> None:
+        await started.wait()
+        await asyncio.sleep(0.15)
+        stop_ev.set()
+
+    stopper = asyncio.create_task(_stop_soon())
+    try:
+        await asyncio.wait_for(
+            worker.run_daemon(run_alerts=False, stop_event=stop_ev),
+            timeout=2.0,
+        )
+    finally:
+        await asyncio.gather(stopper, return_exceptions=True)
+
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5
+    assert cleanup_done is True
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_scheduled_tick_drains_cleanup_before_engine_dispose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-flight scheduled tick cleanup finishes before _async_main calls engine.dispose()."""
+    import time
+
+    tick_started = asyncio.Event()
+    cleanup_finished_ts: float | None = None
+    engine_dispose_ts: float | None = None
+    sched_fn_ref: list[tuple[Any, dict[str, Any]]] = []
+    bg_tick: list[asyncio.Task[Any]] = []
+    paused = False
+
+    class _NoopLock:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def __aenter__(self) -> bool:
+            return True
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeSched:
+        def add_listener(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def add_job(self, fn: Any, *_a: Any, **kw: Any) -> None:
+            sched_fn_ref.append((fn, kw.get("kwargs", {})))
+
+        def get_jobs(self) -> list[Any]:
+            return []
+
+        def start(self) -> None:
+            fn, kwargs = sched_fn_ref[0]
+            bg_tick.append(asyncio.create_task(fn(**kwargs)))
+
+        def pause(self) -> None:
+            nonlocal paused
+            paused = True
+
+        def shutdown(self, wait: bool = False) -> None:
+            return None
+
+    pass_count = 0
+
+    async def _boot_then_slow_tick(**_kw: Any) -> dict[str, int]:
+        nonlocal pass_count, cleanup_finished_ts
+        pass_count += 1
+        if pass_count == 1:
+            return {}
+        tick_started.set()
+        try:
+            await asyncio.sleep(5.0)
+        finally:
+            await asyncio.sleep(0.25)
+            cleanup_finished_ts = time.monotonic()
+        return {}
+
+    async def _fake_from_db(_session: Any) -> Any:
+        return SimpleNamespace(districts=[1])
+
+    async def _fake_dispose() -> None:
+        nonlocal engine_dispose_ts
+        engine_dispose_ts = time.monotonic()
+
+    @asynccontextmanager
+    async def _noop_session():
+        yield SimpleNamespace(commit=lambda: asyncio.sleep(0))
+
+    async def _zero_recover(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(worker, "WorkerAdvisoryLock", _NoopLock)
+    monkeypatch.setattr(worker, "AsyncSessionLocal", _noop_session)
+    monkeypatch.setattr(worker, "release_orphaned_in_progress_summaries", _zero_recover)
+    monkeypatch.setattr(worker, "AsyncIOScheduler", _FakeSched)
+    monkeypatch.setattr(worker, "BgeM3Embedder", lambda *a, **kw: object())
+    monkeypatch.setattr(worker, "LazyTransformerLocationNer", lambda *a, **kw: object())
+    monkeypatch.setattr(worker.GeoGazetteer, "from_db", _fake_from_db)
+    monkeypatch.setattr(worker, "run_pipeline_once", _boot_then_slow_tick)
+    monkeypatch.setattr(
+        worker,
+        "engine",
+        SimpleNamespace(dialect=SimpleNamespace(name="sqlite"), dispose=_fake_dispose),
+    )
+
+    stop_ev = asyncio.Event()
+    args = worker._parse_args(["--no-tui", "--skip-alerts"])
+
+    async def _stop_on_tick() -> None:
+        await asyncio.wait_for(tick_started.wait(), timeout=2.0)
+        stop_ev.set()
+
+    stopper = asyncio.create_task(_stop_on_tick())
+    try:
+        await asyncio.wait_for(worker._async_main(args, stop_event=stop_ev), timeout=3.0)
+    finally:
+        await asyncio.gather(stopper, *bg_tick, return_exceptions=True)
+
+    assert paused is True
+    assert cleanup_finished_ts is not None
+    assert engine_dispose_ts is not None
+    assert cleanup_finished_ts <= engine_dispose_ts
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_second_signal_aborts_stuck_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Second SIGINT during a stuck drain forces immediate exit (< 1.0s)."""
+    import os
+    import signal
+    import time
+
+    started = asyncio.Event()
+    release_stuck = asyncio.Event()
+
+    class _NoopLock:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def __aenter__(self) -> bool:
+            return True
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeSched:
+        def add_listener(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def add_job(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def get_jobs(self) -> list[Any]:
+            return []
+
+        def start(self) -> None:
+            return None
+
+        def pause(self) -> None:
+            return None
+
+        def shutdown(self, wait: bool = False) -> None:
+            return None
+
+    async def _fake_from_db(_session: Any) -> Any:
+        return SimpleNamespace(districts=[1])
+
+    async def _stuck_boot(**_kw: Any) -> dict[str, int]:
+        started.set()
+        # Ignore first CancelledError and simulate a wedged cleanup.
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(release_stuck.wait(), timeout=5.0)
+            except asyncio.CancelledError:
+                await asyncio.wait_for(release_stuck.wait(), timeout=5.0)
+        return {}
+
+    @asynccontextmanager
+    async def _noop_session():
+        yield SimpleNamespace(commit=lambda: asyncio.sleep(0))
+
+    async def _zero_recover(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(worker, "WorkerAdvisoryLock", _NoopLock)
+    monkeypatch.setattr(worker, "AsyncSessionLocal", _noop_session)
+    monkeypatch.setattr(worker, "release_orphaned_in_progress_summaries", _zero_recover)
+    monkeypatch.setattr(worker, "AsyncIOScheduler", _FakeSched)
+    monkeypatch.setattr(worker, "BgeM3Embedder", lambda *a, **kw: object())
+    monkeypatch.setattr(worker, "LazyTransformerLocationNer", lambda *a, **kw: object())
+    monkeypatch.setattr(worker.GeoGazetteer, "from_db", _fake_from_db)
+    monkeypatch.setattr(worker, "run_pipeline_once", _stuck_boot)
+
+    sig_t0: float | None = None
+
+    async def _send_two_sigints() -> None:
+        nonlocal sig_t0
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        sig_t0 = time.monotonic()
+        os.kill(os.getpid(), signal.SIGINT)
+        await asyncio.sleep(0.15)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    sender = asyncio.create_task(_send_two_sigints())
+    try:
+        await asyncio.wait_for(
+            worker.run_daemon(run_alerts=False, stop_event=None, shutdown_drain_timeout_s=10.0),
+            timeout=2.0,
+        )
+    finally:
+        release_stuck.set()
+        await asyncio.gather(sender, return_exceptions=True)
+
+    assert sig_t0 is not None
+    assert (time.monotonic() - sig_t0) < 1.0
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_checks_stop_event_between_chunks_and_saves_dirty_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop_event stops processing after current chunk commit and persists dirty .npz cache."""
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from uuid import uuid4
+
+    processed_ids: list[Any] = []
+    cache_saved: list[Any] = []
+    stop_ev = asyncio.Event()
+    commit_calls = 0
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+    outlet = SimpleNamespace(
+        id="pa",
+        name_en="PA",
+        name_bn="পা",
+        tier=1,
+        scope="national",
+        default_language="en",
+        base_url="https://example.com",
+    )
+    articles = [
+        SimpleNamespace(
+            id=uuid4(),
+            outlet_id="pa",
+            language="en",
+            title=f"Dhaka civic meeting update {i}",
+            body=f"Officials discussed Dhaka road repairs and water supply plan item {i}.",
+            url=f"https://example.com/{i}",
+            rss_categories=[],
+            content_type="news",
+            is_wire_duplicate=False,
+            body_quality="full",
+            pipeline_status="pending",
+            processing_attempts=0,
+            update_count=0,
+            published_time=now,
+            cluster_id=None,
+            minhash_sig=b"",
+            title_clean_norm=f"dhaka civic meeting update {i}",
+            title_norm=f"dhaka civic meeting update {i}",
+            body_norm=f"officials discussed dhaka road repairs and water supply plan item {i}",
+            dense_embedding=[0.1] * 4,
+            title_embedding=[0.1] * 4,
+        )
+        for i in range(4)
+    ]
+    articles_by_id = {a.id: a for a in articles}
+    pending_rows = [(a, outlet) for a in articles]
+
+    class _FakeSess:
+        is_active = True
+
+        async def __aenter__(self) -> _FakeSess:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, stmt: Any, *_a: Any, **_kw: Any) -> Any:
+            res = MagicMock()
+            if stmt == "PENDING_STMT":
+                res.all.return_value = pending_rows
+            else:
+                res.all.return_value = []
+            res.scalars.return_value.all.return_value = []
+            res.scalar_one_or_none.return_value = None
+            return res
+
+        async def get(self, _model: Any, pk: Any) -> Any:
+            return articles_by_id.get(pk)
+
+        def expunge_all(self) -> None:
+            return None
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield self
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+    class _FakeIndex:
+        def __init__(self) -> None:
+            self._entries: dict[Any, Any] = {}
+
+        def __len__(self) -> int:
+            return 0
+
+        def is_cache_dirty(self, _stem: Any) -> bool:
+            return True
+
+        def save_cache(self, stem: Any) -> None:
+            cache_saved.append(stem)
+
+        def clear(self) -> None:
+            return None
+
+    fake_index = _FakeIndex()
+
+    async def _fake_sync_recent(*_a: Any, **_kw: Any) -> tuple[_FakeIndex, dict[str, int]]:
+        return fake_index, {"fetched": 0, "reused": 0, "removed": 0}
+
+    async def _fake_poll(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    async def _fake_process_one(_s: Any, art: Any, *_a: Any, **_kw: Any) -> None:
+        processed_ids.append(art.id)
+        art.pipeline_status = "completed"
+
+    async def _fake_commit_chunk(*_a: Any, **kw: Any) -> _FakeIndex:
+        nonlocal commit_calls
+        commit_calls += 1
+        stop_ev.set()
+        return kw["cluster_index"]
+
+    async def _fake_noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def _fake_zero_int(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    async def _fake_zero_float(*_a: Any, **_kw: Any) -> float:
+        return 0.0
+
+    fake_gaz = SimpleNamespace(districts={"BD3026": object()})
+    monkeypatch.setattr(settings, "VECTOR_INDEX_CACHE_ENABLED", True)
+    monkeypatch.setattr(worker, "_PROCESS_COMMIT_BATCH_SIZE", 2)
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSess())
+    monkeypatch.setattr(worker, "_build_pending_articles_stmt", lambda: "PENDING_STMT")
+    monkeypatch.setattr(worker, "poll_due_outlets", _fake_poll)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _fake_noop)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _fake_zero_float)
+    monkeypatch.setattr(worker, "build_pair_verifier", lambda: MagicMock())
+    monkeypatch.setattr(worker.EmbeddingCategoryClassifier, "load_default", lambda: None)
+    monkeypatch.setattr(worker, "_cleanup_filtered_clustered_articles", _fake_zero_int)
+    monkeypatch.setattr(worker, "_process_single_article", _fake_process_one)
+    monkeypatch.setattr(worker, "_commit_article_chunk", _fake_commit_chunk)
+    monkeypatch.setattr(worker.ClusterVectorIndex, "sync_recent", _fake_sync_recent)
+    monkeypatch.setattr(
+        worker, "vector_index_cache_path", lambda *_a, **_kw: Path("/tmp/fake_cache")
+    )
+
+    fake_embedder = MagicMock(active_backend="mock")
+    fake_embedder.encode_batch = MagicMock(
+        side_effect=lambda texts: [[0.1] * 4 for _ in texts]
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run_pipeline_once(
+            embedder=fake_embedder,
+            ner=MagicMock(),
+            gazetteer=fake_gaz,  # type: ignore[arg-type]
+            cluster_index=fake_index,  # type: ignore[arg-type]
+            advisory_lock_held=True,
+            stop_event=stop_ev,
+        )
+
+    assert commit_calls == 1
+    assert len(processed_ids) == 2
+    assert cache_saved == [Path("/tmp/fake_cache")]

@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rich.console import Console
@@ -1064,3 +1065,93 @@ async def test_worker_tui_bounds_live_entries_richlogs_and_ticks_table() -> None
 
         gate.set()
         await pilot.press("q")
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_quit_awaits_graceful_cleanup_before_exit() -> None:
+    """First q press waits for graceful worker cleanup before calling self.exit()."""
+    started = asyncio.Event()
+    cleanup_done = False
+    cleanup_state_at_exit: list[bool] = []
+
+    async def _worker_coro(stop_ev: asyncio.Event, _trig_ev: asyncio.Event) -> None:
+        nonlocal cleanup_done
+        started.set()
+        await stop_ev.wait()
+        await asyncio.sleep(0.4)
+        cleanup_done = True
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="daemon",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+    )
+    orig_exit = app.exit
+
+    def _spy_exit(result: Any = None, **kwargs: Any) -> None:
+        cleanup_state_at_exit.append(cleanup_done)
+        orig_exit(result, **kwargs)
+
+    app.exit = _spy_exit  # type: ignore[method-assign]
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await pilot.press("q")
+        await pilot.pause(0.6)
+
+    assert cleanup_state_at_exit
+    assert cleanup_state_at_exit[0] is True
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_second_quit_press_force_exits() -> None:
+    """Second q press during a stuck graceful drain forces immediate exit (< 1.0s)."""
+    import time
+
+    started = asyncio.Event()
+    release_hung = asyncio.Event()
+    exited_at: list[float] = []
+
+    async def _hung_coro(_stop_ev: asyncio.Event, _trig_ev: asyncio.Event) -> None:
+        started.set()
+        try:
+            await asyncio.wait_for(release_hung.wait(), timeout=5.0)
+        except asyncio.CancelledError:
+            return
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_hung_coro,
+        mode_label="daemon",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+    )
+    orig_exit = app.exit
+
+    def _spy_exit(result: Any = None, **kwargs: Any) -> None:
+        exited_at.append(time.monotonic())
+        orig_exit(result, **kwargs)
+
+    app.exit = _spy_exit  # type: ignore[method-assign]
+
+    t0 = 0.0
+    async with app.run_test(size=(120, 36)) as pilot:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        t0 = time.monotonic()
+        await pilot.press("q")
+        await asyncio.sleep(0.1)
+        await pilot.press("q")
+        for _ in range(20):
+            if exited_at:
+                break
+            await asyncio.sleep(0.05)
+        release_hung.set()
+
+    assert exited_at
+    assert (exited_at[0] - t0) < 1.0

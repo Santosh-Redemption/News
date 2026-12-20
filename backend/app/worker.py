@@ -4789,6 +4789,7 @@ async def run_pipeline_once(
     stagger_polls: bool = False,
     daemon_state: dict[str, float] | None = None,
     advisory_lock_held: bool = False,
+    stop_event: asyncio.Event | None = None,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
     if not alerts_only:
@@ -4827,6 +4828,7 @@ async def run_pipeline_once(
                         event_sync_mode=event_sync_mode,
                         stagger_polls=stagger_polls,
                         daemon_state=daemon_state,
+                        stop_event=stop_event,
                     )
             return await _run_pipeline_once_unlocked(
                 force_all=force_all,
@@ -4844,6 +4846,7 @@ async def run_pipeline_once(
                 event_sync_mode=event_sync_mode,
                 stagger_polls=stagger_polls,
                 daemon_state=daemon_state,
+                stop_event=stop_event,
             )
 
     if not advisory_lock_held:
@@ -4872,6 +4875,7 @@ async def run_pipeline_once(
                 event_sync_mode=event_sync_mode,
                 stagger_polls=stagger_polls,
                 daemon_state=daemon_state,
+                stop_event=stop_event,
             )
 
     return await _run_pipeline_once_unlocked(
@@ -4890,6 +4894,7 @@ async def run_pipeline_once(
         event_sync_mode=event_sync_mode,
         stagger_polls=stagger_polls,
         daemon_state=daemon_state,
+        stop_event=stop_event,
     )
 
 
@@ -4910,6 +4915,7 @@ async def _run_pipeline_once_unlocked(
     event_sync_mode: Literal["full", "lifecycle", "skip"] = "full",
     stagger_polls: bool = False,
     daemon_state: dict[str, float] | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> dict[str, int]:
     """Internal implementation of run_pipeline_once (caller enforces single-flight)."""
     pass_t0 = time.monotonic()
@@ -5685,6 +5691,8 @@ async def _run_pipeline_once_unlocked(
                             chunk_filtered = 0
                             chunk_dirty_clusters = {}
                             chunk_touched_ids = []
+                            if stop_event is not None and stop_event.is_set():
+                                raise asyncio.CancelledError
                     except Exception as exc:
                         logger.exception("Failed processing article %s: %s", article_id, exc)
                         if not getattr(session, "is_active", True):
@@ -6024,6 +6032,22 @@ async def _run_pipeline_once_unlocked(
                         )
 
             daily_spend = await get_today_llm_spend_usd(session)
+    except asyncio.CancelledError:
+        if (
+            cluster_index is not None
+            and not index_invalidated
+            and cache_stem is not None
+        ):
+            try:
+                if cluster_index.is_cache_dirty(cache_stem):
+                    await asyncio.to_thread(cluster_index.save_cache, cache_stem)
+            except Exception as cache_exc:
+                logger.warning(
+                    "Failed saving ClusterVectorIndex cache on cancel (%s): %s",
+                    cache_stem,
+                    cache_exc,
+                )
+        raise
     except Exception as exc:
         if caller_cluster_index is not None:
             caller_cluster_index.clear()
@@ -6123,6 +6147,7 @@ async def run_daemon(
     alerts_only: bool = False,
     stop_event: asyncio.Event | None = None,
     trigger_event: asyncio.Event | None = None,
+    shutdown_drain_timeout_s: float = 10.0,
 ) -> None:
     """Run continuous APScheduler worker loop with post-completion cooldowns."""
     scheduler = AsyncIOScheduler()
@@ -6153,6 +6178,7 @@ async def run_daemon(
             active_stop=active_stop,
             stop_event=stop_event,
             trigger_event=trigger_event,
+            shutdown_drain_timeout_s=shutdown_drain_timeout_s,
             scheduler=scheduler,
             shared_embedder=shared_embedder,
             shared_ner=shared_ner,
@@ -6172,6 +6198,7 @@ async def _run_daemon_locked(
     active_stop: asyncio.Event,
     stop_event: asyncio.Event | None,
     trigger_event: asyncio.Event | None,
+    shutdown_drain_timeout_s: float,
     scheduler: AsyncIOScheduler,
     shared_embedder: BgeM3Embedder | None,
     shared_ner: LocationNerProtocol | None,
@@ -6352,95 +6379,173 @@ async def _run_daemon_locked(
             | EVENT_JOB_MAX_INSTANCES,
         )
 
+    active_tasks: set[asyncio.Task[Any]] = set()
+    force_stop = asyncio.Event()
+    registered_signals: list[int] = []
+    loop = asyncio.get_running_loop()
+
+    def _cancel_active_tasks() -> None:
+        for task in list(active_tasks):
+            if not task.done():
+                task.cancel()
+
+    def _handle_shutdown_signal() -> None:
+        if not active_stop.is_set():
+            logger.info("Shutdown requested; cancelling active tasks and draining cleanly...")
+            active_stop.set()
+            _cancel_active_tasks()
+        else:
+            logger.warning("Second shutdown signal received; forcing immediate exit.")
+            force_stop.set()
+            _cancel_active_tasks()
+
+    async def _run_cancellable_pass(coro: Any) -> bool:
+        if active_stop.is_set():
+            if hasattr(coro, "close"):
+                coro.close()
+            return False
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        active_tasks.add(task)
+        task.add_done_callback(active_tasks.discard)
+        stop_waiter = asyncio.create_task(active_stop.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (task, stop_waiter),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                task.result()
+                return True
+            if not task.done():
+                task.cancel()
+            return False
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+            return False
+        finally:
+            stop_waiter.cancel()
+            await asyncio.gather(stop_waiter, return_exceptions=True)
+
+    async def _scheduled_news_tick(**kwargs: Any) -> None:
+        if active_stop.is_set():
+            return
+        curr = asyncio.current_task()
+        if curr is not None:
+            active_tasks.add(curr)
+        try:
+            await run_pipeline_once(**kwargs)
+        finally:
+            if curr is not None:
+                active_tasks.discard(curr)
+
+    async def _scheduled_alert_tick(**kwargs: Any) -> None:
+        if active_stop.is_set():
+            return
+        curr = asyncio.current_task()
+        if curr is not None:
+            active_tasks.add(curr)
+        try:
+            await run_alert_pipeline_once(**kwargs)
+        finally:
+            if curr is not None:
+                active_tasks.discard(curr)
+
     if stop_event is None:
-        loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, active_stop.set)
+                loop.add_signal_handler(sig, _handle_shutdown_signal)
+                registered_signals.append(sig)
             except NotImplementedError:
                 pass
 
-    # Run immediate initial pass(es) BEFORE registering interval jobs so next_run_time
-    # begins cooldown after boot finishes rather than anchoring to pre-boot startup time.
-    if (run_alerts or alerts_only) and not active_stop.is_set():
-        try:
-            await run_alert_pipeline_once(
-                force_all=False,
-                gazetteer=shared_gazetteer,
-                advisory_lock_held=True,
-            )
-        except Exception:
-            logger.exception("Initial boot alert pipeline pass failed; continuing startup.")
-    if not alerts_only and not active_stop.is_set():
-        try:
-            await run_pipeline_once(
-                force_all=False,
-                max_articles_per_outlet=10,
-                embedder=shared_embedder,
-                ner=shared_ner,
-                gazetteer=shared_gazetteer,
-                cluster_index=shared_cluster_index,
-                run_alerts=False,
-                stagger_polls=True,
-                daemon_state=daemon_state,
-                advisory_lock_held=True,
-            )
-        except Exception:
-            logger.exception("Initial boot news pipeline pass failed; continuing startup.")
-
-    if not alerts_only:
-        scheduler.add_job(
-            run_pipeline_once,
-            "interval",
-            minutes=interval_minutes,
-            id="news_pipeline_tick",
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=60,
-            kwargs={
-                "force_all": False,
-                "max_articles_per_outlet": 10,
-                "embedder": shared_embedder,
-                "ner": shared_ner,
-                "gazetteer": shared_gazetteer,
-                "cluster_index": shared_cluster_index,
-                "run_alerts": False,
-                "stagger_polls": True,
-                "daemon_state": daemon_state,
-                "advisory_lock_held": True,
-            },
-        )
-
-    if run_alerts or alerts_only:
-        scheduler.add_job(
-            run_alert_pipeline_once,
-            "interval",
-            minutes=alert_interval_minutes,
-            id="alert_pipeline_tick",
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=60,
-            kwargs={
-                "force_all": False,
-                "gazetteer": shared_gazetteer,
-                "advisory_lock_held": True,
-            },
-        )
-
     scheduler_started = False
-    if not active_stop.is_set():
-        scheduler.start()
-        scheduler_started = True
-        logger.info(
-            "Worker scheduler started (news=%dm cooldown, alerts=%dm cooldown, "
-            "run_alerts=%s, alerts_only=%s).",
-            interval_minutes,
-            alert_interval_minutes,
-            run_alerts,
-            alerts_only,
-        )
-
     try:
+        # Run immediate initial pass(es) BEFORE registering interval jobs so next_run_time
+        # begins cooldown after boot finishes rather than anchoring to pre-boot startup time.
+        if (run_alerts or alerts_only) and not active_stop.is_set():
+            try:
+                await _run_cancellable_pass(
+                    run_alert_pipeline_once(
+                        force_all=False,
+                        gazetteer=shared_gazetteer,
+                        advisory_lock_held=True,
+                    )
+                )
+            except Exception:
+                logger.exception("Initial boot alert pipeline pass failed; continuing startup.")
+        if not alerts_only and not active_stop.is_set():
+            try:
+                await _run_cancellable_pass(
+                    run_pipeline_once(
+                        force_all=False,
+                        max_articles_per_outlet=10,
+                        embedder=shared_embedder,
+                        ner=shared_ner,
+                        gazetteer=shared_gazetteer,
+                        cluster_index=shared_cluster_index,
+                        run_alerts=False,
+                        stagger_polls=True,
+                        daemon_state=daemon_state,
+                        advisory_lock_held=True,
+                        stop_event=active_stop,
+                    )
+                )
+            except Exception:
+                logger.exception("Initial boot news pipeline pass failed; continuing startup.")
+
+        if not alerts_only:
+            scheduler.add_job(
+                _scheduled_news_tick,
+                "interval",
+                minutes=interval_minutes,
+                id="news_pipeline_tick",
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=60,
+                kwargs={
+                    "force_all": False,
+                    "max_articles_per_outlet": 10,
+                    "embedder": shared_embedder,
+                    "ner": shared_ner,
+                    "gazetteer": shared_gazetteer,
+                    "cluster_index": shared_cluster_index,
+                    "run_alerts": False,
+                    "stagger_polls": True,
+                    "daemon_state": daemon_state,
+                    "advisory_lock_held": True,
+                    "stop_event": active_stop,
+                },
+            )
+
+        if run_alerts or alerts_only:
+            scheduler.add_job(
+                _scheduled_alert_tick,
+                "interval",
+                minutes=alert_interval_minutes,
+                id="alert_pipeline_tick",
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=60,
+                kwargs={
+                    "force_all": False,
+                    "gazetteer": shared_gazetteer,
+                    "advisory_lock_held": True,
+                },
+            )
+
+        if not active_stop.is_set():
+            scheduler.start()
+            scheduler_started = True
+            logger.info(
+                "Worker scheduler started (news=%dm cooldown, alerts=%dm cooldown, "
+                "run_alerts=%s, alerts_only=%s).",
+                interval_minutes,
+                alert_interval_minutes,
+                run_alerts,
+                alerts_only,
+            )
+
         while not active_stop.is_set():
             _emit_idle_countdown(scheduler, interval_minutes)
             if trigger_event is None:
@@ -6449,12 +6554,13 @@ async def _run_daemon_locked(
 
             stop_waiter = asyncio.create_task(active_stop.wait())
             trig_waiter = asyncio.create_task(trigger_event.wait())
-            done, pending = await asyncio.wait(
+            done, pending_waiters = await asyncio.wait(
                 (stop_waiter, trig_waiter),
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for p in pending:
+            for p in pending_waiters:
                 p.cancel()
+            await asyncio.gather(*pending_waiters, return_exceptions=True)
             if active_stop.is_set():
                 break
             if trig_waiter in done:
@@ -6462,39 +6568,77 @@ async def _run_daemon_locked(
                 if run_alerts or alerts_only:
                     alert_was_locked = _get_alert_pipeline_lock().locked()
                     try:
-                        await run_alert_pipeline_once(
-                            force_all=False,
-                            gazetteer=shared_gazetteer,
-                            advisory_lock_held=True,
+                        completed = await _run_cancellable_pass(
+                            run_alert_pipeline_once(
+                                force_all=False,
+                                gazetteer=shared_gazetteer,
+                                advisory_lock_held=True,
+                            )
                         )
                     except Exception:
                         logger.exception("Manual alert pipeline trigger failed.")
                     else:
-                        if scheduler_started and not alert_was_locked:
+                        if completed and scheduler_started and not alert_was_locked:
                             _reschedule_after_finish("alert_pipeline_tick")
                 if not alerts_only and not active_stop.is_set():
                     news_was_locked = _get_news_pipeline_lock().locked()
                     try:
-                        await run_pipeline_once(
-                            force_all=False,
-                            max_articles_per_outlet=10,
-                            embedder=shared_embedder,
-                            ner=shared_ner,
-                            gazetteer=shared_gazetteer,
-                            cluster_index=shared_cluster_index,
-                            run_alerts=False,
-                            stagger_polls=True,
-                            daemon_state=daemon_state,
-                            advisory_lock_held=True,
+                        completed = await _run_cancellable_pass(
+                            run_pipeline_once(
+                                force_all=False,
+                                max_articles_per_outlet=10,
+                                embedder=shared_embedder,
+                                ner=shared_ner,
+                                gazetteer=shared_gazetteer,
+                                cluster_index=shared_cluster_index,
+                                run_alerts=False,
+                                stagger_polls=True,
+                                daemon_state=daemon_state,
+                                advisory_lock_held=True,
+                                stop_event=active_stop,
+                            )
                         )
                     except Exception:
                         logger.exception("Manual news pipeline trigger failed.")
                     else:
-                        if scheduler_started and not news_was_locked:
+                        if completed and scheduler_started and not news_was_locked:
                             _reschedule_after_finish("news_pipeline_tick")
     finally:
+        if scheduler_started and hasattr(scheduler, "pause"):
+            try:
+                scheduler.pause()
+            except Exception:
+                pass
+        pending_tasks = [t for t in active_tasks if not t.done()]
+        for t in pending_tasks:
+            t.cancel()
+        if pending_tasks:
+            drain_task = asyncio.create_task(
+                asyncio.wait(pending_tasks, timeout=max(0.0, shutdown_drain_timeout_s))
+            )
+            force_waiter = asyncio.create_task(force_stop.wait())
+            try:
+                done_set, _ = await asyncio.wait(
+                    (drain_task, force_waiter),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if drain_task not in done_set:
+                    logger.warning(
+                        "Force stop triggered; aborting drain with %d task(s) still running.",
+                        sum(1 for t in pending_tasks if not t.done()),
+                    )
+            finally:
+                if not drain_task.done():
+                    drain_task.cancel()
+                force_waiter.cancel()
+                await asyncio.gather(drain_task, force_waiter, return_exceptions=True)
         if scheduler_started:
             scheduler.shutdown(wait=False)
+        for sig in registered_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

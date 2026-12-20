@@ -524,6 +524,7 @@ class WorkerTuiApp(App[SessionSummary]):
         self._paused = False
         self._is_idle = False
         self._shutting_down = False
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._is_compact = False
         self._filter_text = ""
 
@@ -1708,18 +1709,48 @@ class WorkerTuiApp(App[SessionSummary]):
         )
         self._append_live_entry(plain, rich_msg)
 
+    async def _drain_and_exit(self) -> None:
+        try:
+            if self._worker_task is not None and not self._worker_task.is_finished:
+                try:
+                    await asyncio.wait_for(self._worker_task.wait(), timeout=12.0)
+                except TimeoutError:
+                    self._worker_task.cancel()
+                    try:
+                        await asyncio.wait_for(self._worker_task.wait(), timeout=3.0)
+                    except (asyncio.CancelledError, TimeoutError, Exception):
+                        pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            self.exit(self.build_summary())
+        except asyncio.CancelledError:
+            return
+
     async def action_quit_worker(self) -> None:
+        if self._shutting_down:
+            if self._shutdown_task is not None and not self._shutdown_task.done():
+                self._shutdown_task.cancel()
+                try:
+                    await self._shutdown_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if self._worker_task is not None and not self._worker_task.is_finished:
+                self._worker_task.cancel()
+                try:
+                    await asyncio.wait_for(self._worker_task.wait(), timeout=0.5)
+                except (asyncio.CancelledError, TimeoutError, Exception):
+                    pass
+            self.exit(self.build_summary())
+            return
+
         self._shutting_down = True
         self._stop_event.set()
-        self._current_stage = "Shutting down…"
+        self._current_stage = "Shutting down cleanly… (q again to force)"
         self._refresh_header_meta()
         self._update_stage_bar(detail="Stopping")
-        if self._worker_task is not None and not self._worker_task.is_finished:
-            try:
-                await asyncio.wait_for(self._worker_task.wait(), timeout=2.0)
-            except Exception:
-                self._worker_task.cancel()
-        self.exit(self.build_summary())
+        self._shutdown_task = asyncio.create_task(self._drain_and_exit())
 
 
 def render_final_summary(
