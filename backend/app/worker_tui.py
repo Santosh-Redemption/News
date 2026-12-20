@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -57,6 +58,10 @@ __all__ = ["SessionSummary", "WorkerTuiApp", "_mask_db_target", "render_final_su
 
 _BST = ZoneInfo("Asia/Dhaka")
 logger = logging.getLogger("app.worker.tui")
+
+_MAX_LIVE_LINES = 2000
+_MAX_ISSUE_LINES = 2000
+_MAX_TICK_ROWS = 200
 
 # Bengal Forest Ops palette tokens (derived from DESIGN.md)
 BG_CANVAS = "#061410"
@@ -533,7 +538,7 @@ class WorkerTuiApp(App[SessionSummary]):
         self._active_stages: dict[str, StageEvent] = {}
         self._stage_started_mono_by_key: dict[str, float] = {}
 
-        self._live_entries: deque[_LiveEntry] = deque(maxlen=20000)
+        self._live_entries: deque[_LiveEntry] = deque(maxlen=_MAX_LIVE_LINES)
         self._issue_count = 0
         self._warning_count = 0
         self._error_count = 0
@@ -550,6 +555,7 @@ class WorkerTuiApp(App[SessionSummary]):
 
         self._alert_row_keys: set[str] = set()
         self._outlet_row_keys: set[str] = set()
+        self._tick_row_keys: deque[Any] = deque()
         self._jobs: dict[str, JobEvent] = {}
         self._job_row_keys: set[str] = set()
         self._main_thread_id = threading.get_ident()
@@ -590,7 +596,7 @@ class WorkerTuiApp(App[SessionSummary]):
                     highlight=False,
                     markup=True,
                     wrap=True,
-                    max_lines=20000,
+                    max_lines=_MAX_LIVE_LINES,
                 )
             with TabPane("Alerts & Outlets", id="tab-sources"):
                 yield Static(
@@ -631,7 +637,7 @@ class WorkerTuiApp(App[SessionSummary]):
                     highlight=False,
                     markup=True,
                     wrap=True,
-                    max_lines=20000,
+                    max_lines=_MAX_ISSUE_LINES,
                 )
             with TabPane("Tick History", id="tab-ticks"):
                 yield Static(
@@ -1241,7 +1247,7 @@ class WorkerTuiApp(App[SessionSummary]):
             )
             kind_style = SEM_INFO if event.kind == "news" else SEM_OK
             failed_cnt = int(s.get("failed", 0))
-            ticks_table.add_row(
+            row_key = ticks_table.add_row(
                 Text(_now_bst_hms(), style=INK_MUTED),
                 Text(event.kind, style=f"bold {kind_style}"),
                 Text(f"{event.duration_s:.1f}s", justify="right", style=INK_SECONDARY),
@@ -1255,6 +1261,13 @@ class WorkerTuiApp(App[SessionSummary]):
                 Text(alerts_triplet, justify="right", style=INK_PRIMARY),
                 Text(spend, justify="right", style=INK_SECONDARY),
             )
+            self._tick_row_keys.append(row_key)
+            while len(self._tick_row_keys) > _MAX_TICK_ROWS:
+                oldest_key = self._tick_row_keys.popleft()
+                try:
+                    ticks_table.remove_row(oldest_key)
+                except Exception:
+                    pass
             self.query_one("#ticks-header", Static).update(
                 f"COMPLETED TICKS  ·  {ticks_table.row_count} runs"
             )
@@ -1821,7 +1834,7 @@ def render_final_summary(
             f"• [bold {INK_PRIMARY}]{escape(o.outlet_id)}[/] "
             f"[{INK_SECONDARY}]({escape(o.feed_type)})[/]: "
             f"[{SEM_ERR}]{escape(o.error)}[/]"
-            for o in summary.failed_outlets[:50]
+            for o in islice(summary.failed_outlets, 50)
         ]
         if len(summary.failed_outlets) > 50:
             out_lines.append(
@@ -1839,7 +1852,7 @@ def render_final_summary(
 
     if summary.warnings_and_errors:
         issue_lines: list[str] = []
-        for idx, issue in enumerate(summary.warnings_and_errors[:100], start=1):
+        for idx, issue in enumerate(islice(summary.warnings_and_errors, 100), start=1):
             lvl_color = SEM_WARN if issue.level == "WARNING" else SEM_ERR
             issue_lines.append(
                 f"[{INK_MUTED}]{idx}.[/] [{INK_MUTED}]{issue.timestamp}[/] "

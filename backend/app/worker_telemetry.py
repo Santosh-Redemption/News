@@ -13,7 +13,7 @@ import threading
 import traceback as tb_mod
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -144,6 +144,21 @@ TelemetryEvent = (
 )
 
 
+_MAX_FAILED_OUTLETS = 200
+_MAX_ISSUES = 1000
+_MAX_TRACEBACK_CHARS = 4096
+
+
+def _truncate_traceback(tb_text: str, limit: int = _MAX_TRACEBACK_CHARS) -> str:
+    """Clamp traceback strings to at most ``limit`` characters including truncation notice."""
+    if len(tb_text) <= limit:
+        return tb_text
+    suffix = "\n... [truncated]"
+    if limit <= len(suffix):
+        return tb_text[:limit]
+    return tb_text[: limit - len(suffix)] + suffix
+
+
 @dataclass(slots=True)
 class SessionSummary:
     """Aggregated summary of a worker run (used for exit cards in --once/--no-tui)."""
@@ -154,8 +169,12 @@ class SessionSummary:
     elapsed_s: float = 0.0
     stats: dict[str, int] = field(default_factory=dict)
     alert_sources: dict[str, AlertSourceEvent] = field(default_factory=dict)
-    failed_outlets: list[OutletPollEvent] = field(default_factory=list)
-    warnings_and_errors: list[LogEvent] = field(default_factory=list)
+    failed_outlets: deque[OutletPollEvent] = field(
+        default_factory=lambda: deque(maxlen=_MAX_FAILED_OUTLETS)
+    )
+    warnings_and_errors: deque[LogEvent] = field(
+        default_factory=lambda: deque(maxlen=_MAX_ISSUES)
+    )
     llm_calls: int = 0
     llm_fallbacks: int = 0
     llm_errors: int = 0
@@ -231,7 +250,7 @@ def is_noisy_logger(logger_name: str) -> bool:
 class TelemetryLogHandler(logging.Handler):
     """Forward formatted logging records + tracebacks into the telemetry event bus."""
 
-    _MAX_TRACEBACK_CHARS = 32000
+    _MAX_TRACEBACK_CHARS = _MAX_TRACEBACK_CHARS
 
     def __init__(self, level: int = logging.INFO) -> None:
         super().__init__(level=level)
@@ -242,11 +261,12 @@ class TelemetryLogHandler(logging.Handler):
             message = record.getMessage()
             tb_text = ""
             if record.exc_info and any(record.exc_info):
-                tb_text = "".join(tb_mod.format_exception(*record.exc_info))
-                if len(tb_text) > self._MAX_TRACEBACK_CHARS:
-                    tb_text = tb_text[: self._MAX_TRACEBACK_CHARS] + "\n... [truncated]"
+                tb_text = _truncate_traceback(
+                    "".join(tb_mod.format_exception(*record.exc_info)),
+                    self._MAX_TRACEBACK_CHARS,
+                )
             elif record.exc_text:
-                tb_text = str(record.exc_text)
+                tb_text = _truncate_traceback(str(record.exc_text), self._MAX_TRACEBACK_CHARS)
             noise = is_noisy_logger(record.name) and record.levelno < logging.WARNING
             emit(
                 LogEvent(
@@ -303,7 +323,9 @@ def format_llm_quota_summary(llm_profile: str) -> str:
 class SummaryCollector:
     """Collects telemetry events into a SessionSummary for non-TUI --once runs."""
 
-    _MAX_ISSUES = 20000
+    _MAX_FAILED_OUTLETS = _MAX_FAILED_OUTLETS
+    _MAX_ISSUES = _MAX_ISSUES
+    _MAX_TRACEBACK_CHARS = _MAX_TRACEBACK_CHARS
 
     def __init__(
         self,
@@ -348,10 +370,14 @@ class SummaryCollector:
             if event.daily_budget_usd is not None:
                 self.summary.daily_budget_usd = event.daily_budget_usd
         elif isinstance(event, LogEvent):
-            if (
-                event.level in ("WARNING", "ERROR", "CRITICAL")
-                and len(self.summary.warnings_and_errors) < self._MAX_ISSUES
-            ):
+            if event.level in ("WARNING", "ERROR", "CRITICAL"):
+                if len(event.traceback) > self._MAX_TRACEBACK_CHARS:
+                    event = replace(
+                        event,
+                        traceback=_truncate_traceback(
+                            event.traceback, self._MAX_TRACEBACK_CHARS
+                        ),
+                    )
                 self.summary.warnings_and_errors.append(event)
 
     def build_summary(self) -> SessionSummary:

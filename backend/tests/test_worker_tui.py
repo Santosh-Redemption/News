@@ -691,8 +691,8 @@ def test_telemetry_replay_pre_mount_logs_and_raised_caps(
 ) -> None:
     assert "apscheduler" not in _NOISY_LOGGER_PREFIXES
     assert not is_noisy_logger("apscheduler.scheduler")
-    assert TelemetryLogHandler._MAX_TRACEBACK_CHARS == 32000
-    assert SummaryCollector._MAX_ISSUES == 20000
+    assert TelemetryLogHandler._MAX_TRACEBACK_CHARS == 4096
+    assert SummaryCollector._MAX_ISSUES == 1000
 
     capture_calls: list[bool] = []
     orig_capture = logging.captureWarnings
@@ -914,9 +914,9 @@ async def test_worker_tui_jobs_tab_concurrent_stages_outlets_ticks_and_verbose()
     async with app.run_test(size=(130, 40)) as pilot:
         await pilot.pause()
 
-        assert app._live_entries.maxlen == 20000
-        assert app.query_one("#live-log", RichLog).max_lines == 20000
-        assert app.query_one("#issues-log", RichLog).max_lines == 20000
+        assert app._live_entries.maxlen == 2000
+        assert app.query_one("#live-log", RichLog).max_lines == 2000
+        assert app.query_one("#issues-log", RichLog).max_lines == 2000
 
         # Jobs tab & table populated including active/total counts
         tabs = app.query_one("#main-tabs", TabbedContent)
@@ -960,6 +960,107 @@ async def test_worker_tui_jobs_tab_concurrent_stages_outlets_ticks_and_verbose()
         assert "Pre-mount debug boot" in after_lines
         assert "Hidden until verbose" in after_lines
         assert "GET 200 OK noisy" in after_lines
+
+        gate.set()
+        await pilot.press("q")
+
+
+def test_summary_collector_caps_failed_outlets_and_warnings() -> None:
+    from collections import deque
+
+    collector = SummaryCollector(mode="daemon", daily_budget_usd=2.0, log_file=None)
+    big_tb = "Traceback line\n" * 800  # > 10KB
+
+    for i in range(5000):
+        collector.on_event(
+            OutletPollEvent(
+                outlet_id=f"outlet-{i}",
+                feed_type="rss",
+                status="error",
+                error=f"HTTP 500 #{i}",
+            )
+        )
+        collector.on_event(
+            LogEvent(
+                timestamp="12:00:00",
+                level="ERROR",
+                logger_name="app.worker",
+                message=f"err-{i}",
+                traceback=big_tb,
+            )
+        )
+
+    summary = collector.build_summary()
+    assert len(summary.failed_outlets) == 200
+    assert summary.failed_outlets[-1].outlet_id == "outlet-4999"
+    assert isinstance(summary.warnings_and_errors, deque)
+    assert summary.warnings_and_errors.maxlen == 1000
+    assert len(summary.warnings_and_errors) == 1000
+    assert summary.warnings_and_errors[-1].message == "err-4999"
+    assert all(len(e.traceback) <= 4096 for e in summary.warnings_and_errors)
+    assert TelemetryLogHandler._MAX_TRACEBACK_CHARS == 4096
+
+    # TelemetryLogHandler must also truncate exc_text and exc_info to <= 4096 chars.
+    captured: list[object] = []
+    subscribe(captured.append)
+    handler = TelemetryLogHandler(level=logging.INFO)
+    try:
+        rec = logging.LogRecord("app.worker", logging.ERROR, "", 0, "huge exc_text", (), None)
+        rec.exc_text = "T" * 10000
+        handler.emit(rec)
+    finally:
+        unsubscribe(captured.append)
+    log_events = [e for e in captured if isinstance(e, LogEvent)]
+    assert len(log_events) == 1
+    assert len(log_events[0].traceback) <= 4096
+
+    # render_final_summary must work cleanly with deque fields.
+    rec_console = Console(record=True, width=120)
+    render_final_summary(summary, console=rec_console)
+    rendered = rec_console.export_text()
+    assert "Failed Outlets (200)" in rendered
+    assert "Warnings & Errors (1000)" in rendered
+
+
+@pytest.mark.asyncio
+async def test_worker_tui_bounds_live_entries_richlogs_and_ticks_table() -> None:
+    gate = asyncio.Event()
+
+    async def _worker_coro(stop_ev: asyncio.Event, trig_ev: asyncio.Event) -> None:
+        for i in range(250):
+            emit(
+                TickSummaryEvent(
+                    kind="news",
+                    stats={
+                        "ingested": i,
+                        "processed": i,
+                        "filtered": 0,
+                        "failed": 0,
+                        "consolidated": 0,
+                    },
+                    duration_s=0.1,
+                )
+            )
+        await gate.wait()
+
+    app = WorkerTuiApp(
+        worker_coro_factory=_worker_coro,
+        mode_label="daemon",
+        db_target="localhost:5433",
+        embedder_label="onnx_int8",
+        daily_budget_usd=2.0,
+        log_file=None,
+        auto_exit_on_complete=False,
+    )
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+
+        assert app._live_entries.maxlen == 2000
+        assert app.query_one("#live-log", RichLog).max_lines == 2000
+        assert app.query_one("#issues-log", RichLog).max_lines == 2000
+        ticks_table = app.query_one("#ticks-table", DataTable)
+        assert ticks_table.row_count == 200
 
         gate.set()
         await pilot.press("q")

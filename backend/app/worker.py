@@ -4178,12 +4178,47 @@ async def prune_archived_event_vectors(
     return int(res.rowcount or 0)
 
 
+_ALERT_PIPELINE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_alert_pipeline_lock() -> asyncio.Lock:
+    """Return the single-flight lock for alert pipeline runs on the active event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _ALERT_PIPELINE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ALERT_PIPELINE_LOCKS[loop] = lock
+    return lock
+
+
 async def run_alert_pipeline_once(
     *,
     force_all: bool = False,
     gazetteer: GeoGazetteer | None = None,
 ) -> dict[str, int]:
     """Execute one isolated official alert-source poll, normalization, and expiry pass."""
+    alert_lock = _get_alert_pipeline_lock()
+    if alert_lock.locked():
+        logger.warning(
+            "Skipping overlapping run_alert_pipeline_once pass; "
+            "another alert pipeline pass is already active."
+        )
+        return dict(_EMPTY_ALERT_STATS)
+    async with alert_lock:
+        return await _run_alert_pipeline_once_unlocked(
+            force_all=force_all,
+            gazetteer=gazetteer,
+        )
+
+
+async def _run_alert_pipeline_once_unlocked(
+    *,
+    force_all: bool = False,
+    gazetteer: GeoGazetteer | None = None,
+) -> dict[str, int]:
+    """Run one official alert-source poll pass while holding the alert pipeline lock."""
     t0 = time.monotonic()
     emit(StageEvent("alerts", "started"))
     emit(
@@ -5873,19 +5908,25 @@ async def run_daemon(
     # Run immediate initial pass(es) BEFORE registering interval jobs so next_run_time
     # begins cooldown after boot finishes rather than anchoring to pre-boot startup time.
     if (run_alerts or alerts_only) and not active_stop.is_set():
-        await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
+        try:
+            await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
+        except Exception:
+            logger.exception("Initial boot alert pipeline pass failed; continuing startup.")
     if not alerts_only and not active_stop.is_set():
-        await run_pipeline_once(
-            force_all=False,
-            max_articles_per_outlet=10,
-            embedder=shared_embedder,
-            ner=shared_ner,
-            gazetteer=shared_gazetteer,
-            cluster_index=shared_cluster_index,
-            run_alerts=False,
-            stagger_polls=True,
-            daemon_state=daemon_state,
-        )
+        try:
+            await run_pipeline_once(
+                force_all=False,
+                max_articles_per_outlet=10,
+                embedder=shared_embedder,
+                ner=shared_ner,
+                gazetteer=shared_gazetteer,
+                cluster_index=shared_cluster_index,
+                run_alerts=False,
+                stagger_polls=True,
+                daemon_state=daemon_state,
+            )
+        except Exception:
+            logger.exception("Initial boot news pipeline pass failed; continuing startup.")
 
     if not alerts_only:
         scheduler.add_job(
@@ -5954,23 +5995,33 @@ async def run_daemon(
             if trig_waiter in done:
                 trigger_event.clear()
                 if run_alerts or alerts_only:
-                    await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
-                    if scheduler_started:
-                        _reschedule_after_finish("alert_pipeline_tick")
+                    alert_was_locked = _get_alert_pipeline_lock().locked()
+                    try:
+                        await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
+                    except Exception:
+                        logger.exception("Manual alert pipeline trigger failed.")
+                    else:
+                        if scheduler_started and not alert_was_locked:
+                            _reschedule_after_finish("alert_pipeline_tick")
                 if not alerts_only and not active_stop.is_set():
-                    await run_pipeline_once(
-                        force_all=False,
-                        max_articles_per_outlet=10,
-                        embedder=shared_embedder,
-                        ner=shared_ner,
-                        gazetteer=shared_gazetteer,
-                        cluster_index=shared_cluster_index,
-                        run_alerts=False,
-                        stagger_polls=True,
-                        daemon_state=daemon_state,
-                    )
-                    if scheduler_started:
-                        _reschedule_after_finish("news_pipeline_tick")
+                    news_was_locked = _get_news_pipeline_lock().locked()
+                    try:
+                        await run_pipeline_once(
+                            force_all=False,
+                            max_articles_per_outlet=10,
+                            embedder=shared_embedder,
+                            ner=shared_ner,
+                            gazetteer=shared_gazetteer,
+                            cluster_index=shared_cluster_index,
+                            run_alerts=False,
+                            stagger_polls=True,
+                            daemon_state=daemon_state,
+                        )
+                    except Exception:
+                        logger.exception("Manual news pipeline trigger failed.")
+                    else:
+                        if scheduler_started and not news_was_locked:
+                            _reschedule_after_finish("news_pipeline_tick")
     finally:
         if scheduler_started:
             scheduler.shutdown(wait=False)

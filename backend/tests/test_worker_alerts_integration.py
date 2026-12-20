@@ -519,3 +519,180 @@ async def test_run_daemon_starts_scheduler_after_initial_pass_and_skips_overlapp
     first_stats = await t1
     assert first_stats["ingested"] == 1
     assert unlocked_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_survives_boot_and_trigger_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Boot and manual trigger exceptions are logged without crashing run_daemon."""
+    from app import worker
+
+    events: list[str] = []
+    modified_jobs: list[str] = []
+    stop_ev = asyncio.Event()
+    trig_ev = asyncio.Event()
+
+    class _FakeScheduler:
+        def add_job(self, func: Any, trigger: str, **kwargs: Any) -> None:
+            events.append(f"add_job:{kwargs['id']}")
+
+        def start(self) -> None:
+            events.append("scheduler.start")
+
+        def shutdown(self, wait: bool = False) -> None:
+            events.append("scheduler.shutdown")
+
+        def modify_job(self, job_id: str, **kwargs: Any) -> None:
+            modified_jobs.append(job_id)
+
+        def get_jobs(self) -> list[Any]:
+            return []
+
+    alert_calls = 0
+    news_calls = 0
+
+    async def _flaky_alerts(*args: Any, **kwargs: Any) -> dict[str, int]:
+        nonlocal alert_calls
+        alert_calls += 1
+        events.append(f"alerts:{alert_calls}")
+        if alert_calls in (1, 2):
+            raise RuntimeError(f"alerts boom {alert_calls}")
+        return {"polled_sources": 1}
+
+    async def _flaky_news(*args: Any, **kwargs: Any) -> dict[str, int]:
+        nonlocal news_calls
+        news_calls += 1
+        events.append(f"news:{news_calls}")
+        if news_calls in (1, 2):
+            raise RuntimeError(f"news boom {news_calls}")
+        return {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
+
+    monkeypatch.setattr("app.worker.BgeM3Embedder", lambda *a, **kw: object())
+    monkeypatch.setattr("app.worker.LazyTransformerLocationNer", lambda *a, **kw: object())
+    monkeypatch.setattr("app.worker.AsyncIOScheduler", _FakeScheduler)
+    monkeypatch.setattr("app.worker.run_alert_pipeline_once", _flaky_alerts)
+    monkeypatch.setattr("app.worker.run_pipeline_once", _flaky_news)
+
+    caplog.set_level("ERROR", logger="app.worker")
+    daemon_task = asyncio.create_task(
+        run_daemon(interval_minutes=5, stop_event=stop_ev, trigger_event=trig_ev)
+    )
+
+    async def _wait_for(predicate: Any) -> None:
+        for _ in range(100):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"Timed out waiting for condition; events={events}")
+
+    try:
+        # Boot passes both failed, yet scheduler still started.
+        await _wait_for(lambda: "scheduler.start" in events)
+        assert "alerts:1" in events
+        assert "news:1" in events
+
+        # Trigger #1: both raise, daemon survives.
+        modified_jobs.clear()
+        trig_ev.set()
+        await _wait_for(lambda: news_calls >= 2)
+        await asyncio.sleep(0.02)
+        assert not daemon_task.done()
+        assert "alert_pipeline_tick" not in modified_jobs
+        assert "news_pipeline_tick" not in modified_jobs
+
+        # Trigger #2: news lock already held -> skip rescheduling news_pipeline_tick.
+        modified_jobs.clear()
+        news_lock = worker._get_news_pipeline_lock()
+        await news_lock.acquire()
+        try:
+            trig_ev.set()
+            await _wait_for(lambda: news_calls >= 3)
+            await asyncio.sleep(0.02)
+        finally:
+            news_lock.release()
+        assert "alert_pipeline_tick" in modified_jobs
+        assert "news_pipeline_tick" not in modified_jobs
+
+        # Trigger #3: both succeed cleanly with unlocked news lock -> both reschedule.
+        modified_jobs.clear()
+        trig_ev.set()
+        await _wait_for(lambda: news_calls >= 4)
+        await asyncio.sleep(0.02)
+        assert "alert_pipeline_tick" in modified_jobs
+        assert "news_pipeline_tick" in modified_jobs
+    finally:
+        stop_ev.set()
+        await asyncio.wait_for(daemon_task, timeout=2.0)
+
+    assert "alerts boom 1" in caplog.text
+    assert "news boom 1" in caplog.text
+    assert "alerts boom 2" in caplog.text
+    assert "news boom 2" in caplog.text
+    assert events[-1] == "scheduler.shutdown"
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_once_skips_overlapping_call_with_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent run_alert_pipeline_once calls are serialized by _get_alert_pipeline_lock()."""
+    from app import worker
+
+    assert hasattr(worker, "_get_alert_pipeline_lock")
+
+    class _FakeSession:
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    async def _fake_hydrate(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def _fake_spend(*args: Any, **kwargs: Any) -> float:
+        return 0.0
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    poll_calls = 0
+
+    async def _slow_poll(*args: Any, **kwargs: Any) -> dict[str, int]:
+        nonlocal poll_calls
+        poll_calls += 1
+        entered.set()
+        await release.wait()
+        return {
+            "polled_sources": 2,
+            "succeeded_sources": 2,
+            "failed_sources": 0,
+            "not_modified_sources": 0,
+            "upserted_alerts": 3,
+            "changed_alerts": 1,
+            "expired_alerts": 0,
+        }
+
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _fake_hydrate)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _fake_spend)
+    monkeypatch.setattr(worker, "poll_due_alert_sources", _slow_poll)
+
+    t1 = asyncio.create_task(worker.run_alert_pipeline_once())
+    await entered.wait()
+    overlap_stats = await worker.run_alert_pipeline_once()
+    assert overlap_stats["polled_sources"] == 0
+    assert overlap_stats["upserted_alerts"] == 0
+
+    release.set()
+    first_stats = await t1
+    assert first_stats["polled_sources"] == 2
+    assert first_stats["upserted_alerts"] == 3
+    assert poll_calls == 1
