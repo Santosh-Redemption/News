@@ -1622,8 +1622,9 @@ async def test_worker_standalone_non_news_flush_and_rollback_safety(
         async def _fail_first_process_commit(self):
             nonlocal commit_calls
             commit_calls += 1
-            # Call 1 is poll_due_outlets commit; call 2 is first chunk commit (art_fail).
-            if commit_calls == 2:
+            # Call 1 is orphan recovery commit; call 2 is poll_due_outlets commit;
+            # call 3 is first chunk commit (art_fail).
+            if commit_calls == 3:
                 raise RuntimeError("simulated chunk commit failure")
             return await real_session_commit(self)
 

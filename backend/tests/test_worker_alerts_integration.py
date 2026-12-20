@@ -426,7 +426,11 @@ async def test_run_daemon_registers_independent_alert_pipeline_tick(
     async def _noop_news(*args: Any, **kwargs: Any) -> dict[str, int]:
         return {"ingested": 0, "processed": 0, "failed": 0, "consolidated": 0}
 
+    alert_calls = 0
+
     async def _noop_alerts(*args: Any, **kwargs: Any) -> dict[str, int]:
+        nonlocal alert_calls
+        alert_calls += 1
         return {"polled_sources": 0}
 
     async def _immediate_wait(self: asyncio.Event) -> bool:
@@ -446,7 +450,11 @@ async def test_run_daemon_registers_independent_alert_pipeline_tick(
 
     assert "news_pipeline_tick" in recorded_jobs
     assert "alert_pipeline_tick" in recorded_jobs
-    assert recorded_jobs["alert_pipeline_tick"]["func"] is _noop_alerts
+    alert_calls_before_sched = alert_calls
+    await recorded_jobs["alert_pipeline_tick"]["func"](
+        **recorded_jobs["alert_pipeline_tick"]["kwargs"]
+    )
+    assert alert_calls == alert_calls_before_sched + 1
     assert recorded_jobs["news_pipeline_tick"]["kwargs"]["run_alerts"] is False
     assert recorded_jobs["news_pipeline_tick"]["misfire_grace_time"] == 60
     assert recorded_jobs["alert_pipeline_tick"]["misfire_grace_time"] == 60

@@ -3116,15 +3116,25 @@ async def _run_coalesced_llm_summaries(
                                         and cluster.location_precision is None
                                         else cluster.district_id
                                     )
-                                    batch_revs = (
-                                        revs_by_cid.get(item.cluster_id, [])
-                                        if can_bulk_db
-                                        else await list_cluster_revisions(
-                                            session, item.cluster_id
-                                        )
+                                    need_batch_meta = (
+                                        meta.get("max_cls_conf") is None
+                                        or not (meta.get("trigger_article_ids") or [])
                                     )
-                                    batch_originals = originals_by_cid.get(item.cluster_id)
-                                    if not batch_originals:
+                                    batch_revs: Sequence[Any] = (
+                                        (
+                                            revs_by_cid.get(item.cluster_id, [])
+                                            if can_bulk_db
+                                            else await list_cluster_revisions(
+                                                session, item.cluster_id
+                                            )
+                                        )
+                                        if need_batch_meta
+                                        else ()
+                                    )
+                                    batch_originals: Sequence[Any] = (
+                                        originals_by_cid.get(item.cluster_id) or ()
+                                    )
+                                    if not batch_originals and need_batch_meta:
                                         batch_all = (
                                             articles_by_cid.get(item.cluster_id, [])
                                             if can_bulk_db
@@ -3135,9 +3145,11 @@ async def _run_coalesced_llm_summaries(
                                             )
                                         )
                                         batch_originals = [
-                                            (art, outlet)
-                                            for art, outlet in batch_all
-                                            if not getattr(art, "is_wire_duplicate", False)
+                                            pair
+                                            for pair in batch_all
+                                            if isinstance(pair, tuple)
+                                            and len(pair) == 2
+                                            and not getattr(pair[0], "is_wire_duplicate", False)
                                         ]
                                     cls_conf = _recover_resumed_cls_conf(meta, batch_originals)
                                     ambig_upazilas: list[str] | None = (
@@ -3621,8 +3633,14 @@ async def _run_coalesced_llm_summaries(
                             else ()
                         )
                     )
-                    seq_originals_for_meta = originals_by_cid.get(survivor_id)
-                    if not seq_originals_for_meta:
+                    need_seq_originals = (
+                        meta.get("max_cls_conf") is None
+                        or not (meta.get("trigger_article_ids") or [])
+                    )
+                    seq_originals_for_meta: Sequence[Any] = (
+                        originals_by_cid.get(survivor_id) or ()
+                    )
+                    if not seq_originals_for_meta and need_seq_originals:
                         seq_all = (
                             seq_articles_pre
                             if seq_articles_pre is not None
@@ -3637,9 +3655,11 @@ async def _run_coalesced_llm_summaries(
                             )
                         )
                         seq_originals_for_meta = [
-                            (art, outlet)
-                            for art, outlet in seq_all
-                            if not getattr(art, "is_wire_duplicate", False)
+                            pair
+                            for pair in seq_all
+                            if isinstance(pair, tuple)
+                            and len(pair) == 2
+                            and not getattr(pair[0], "is_wire_duplicate", False)
                         ]
                     if seq_replace_initial is not None:
                         should_replace_seq = seq_replace_initial
@@ -5131,10 +5151,13 @@ async def _run_pipeline_once_unlocked(
 
     if run_alerts or alerts_only:
         try:
-            alert_stats = await run_alert_pipeline_once(
-                force_all=force_all,
-                gazetteer=shared_gazetteer,
-            )
+            alert_call_kwargs: dict[str, Any] = {
+                "force_all": force_all,
+                "gazetteer": shared_gazetteer,
+            }
+            if alerts_only:
+                alert_call_kwargs["advisory_lock_held"] = True
+            alert_stats = await run_alert_pipeline_once(**alert_call_kwargs)
         except Exception:
             logger.exception("Alert polling wrapper failed; continuing news pipeline.")
             alert_stats = dict(_EMPTY_ALERT_STATS)
