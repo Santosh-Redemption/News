@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +17,13 @@ _BN_DIGIT_TRANS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 def _norm(text: str) -> str:
     return normalize_bangla(text)
+
+
+def _norm_preserve_lines(text: str) -> str:
+    """Normalize each line with normalize_bangla while preserving newline boundaries."""
+    if not text:
+        return ""
+    return "\n".join(normalize_bangla(line) for line in text.splitlines())
 
 
 @dataclass(frozen=True)
@@ -36,6 +44,7 @@ class _DateMatch:
     sent_idx: int
     is_future: bool = False
     is_today_only: bool = False
+    is_yesterday: bool = False
     is_weekday_without_modifier: bool = False
     relative_dt: datetime | None = None
 
@@ -860,24 +869,40 @@ _SCHEDULE_PROGRAM_CUE_RE = re.compile(
 # normalize_bangla + digit translation so offsets into `combined` stay exact).
 _BOILERPLATE_EN_PUB_RE = re.compile(
     r"\b(?:Published|Updated|Last\s+Updated)\s*:\s*"
-    r"(?:\d{1,2}[ \t]+[A-Za-z]{3,9}[ \t]+\d{4}|\d{4}-\d{2}-\d{2})"
-    r"(?:[ \t]*,?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?)?",
+    r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[A-Za-z]*\.?[ \t]*,?[ \t]*)?"
+    r"(?:\d{1,2}[ \t]+(?:"
+    + _EN_GREG_MONTH_ALT
+    + r")\.?[ \t]+\d{4}"
+    r"|(?:"
+    + _EN_GREG_MONTH_ALT
+    + r")\.?[ \t]+\d{1,2},?[ \t]+\d{4}"
+    r"|\d{4}-\d{2}-\d{2})"
+    r"(?:[ \t]*(?:,|at|\|)?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?"
+    r"(?:[ \t]*(?:BST|UTC|GMT|\+06:?00))?)?",
     re.IGNORECASE,
 )
 _BOILERPLATE_EN_BARE_PUB_RE = re.compile(
-    r"(?:\b\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[A-Za-z]*[ \t]+\d{4}"
-    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[A-Za-z]*[ \t]+\d{1,2},?[ \t]+\d{4})"
-    r"[ \t]*,?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?",
+    r"^[ \t\n]*(?:\d{1,2}[ \t]+(?:"
+    + _EN_GREG_MONTH_ALT
+    + r")\.?[ \t]+\d{4}"
+    r"|(?:"
+    + _EN_GREG_MONTH_ALT
+    + r")\.?[ \t]+\d{1,2},?[ \t]+\d{4})"
+    r"[ \t]*,?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:a\.?m\.?|p\.?m\.?))?"
+    r"(?:[ \t]*(?:BST|UTC|GMT|\+06:?00))?",
     re.IGNORECASE,
 )
 _BOILERPLATE_BN_PUB_RE = re.compile(
     r"(?<![\u0980-\u09FF])"
-    + _norm(r"(?:প্রকাশিত|আপডেট(?:েড)?)")
-    + r"\s*:\s*\d{1,2}[ \t]+(?:"
+    + _norm(r"(?:প্রকাশিত|প্রকাশ|আপডেট(?:েড)?)")
+    + r"\s*:\s*(?:\d{1,2}[ \t]+(?:"
     + _BN_GREG_MONTH_ALT
-    + r")[ \t]+\d{4}(?:[ \t]*\|[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:"
+    + r")|(?:"
+    + _BN_GREG_MONTH_ALT
+    + r")[ \t]+\d{1,2},?)[ \t]+\d{4}"
+    r"(?:[ \t]*[|,–—\-]?[ \t]*\d{1,2}:\d{2}(?:[ \t]*(?:"
     + _norm("পিএম|এএম")
-    + r"|a\.?m\.?|p\.?m\.?))?)?",
+    + r"|a\.?m\.?|p\.?m\.?))?(?:[ \t]*(?:BST|UTC|GMT|\+06:?00))?)?",
     re.UNICODE | re.IGNORECASE,
 )
 _BOILERPLATE_JAGO_TAIL_RE = re.compile(
@@ -902,10 +927,6 @@ _BOILERPLATE_EPAPER_RE = re.compile(
 )
 _BOILERPLATE_BBC_READ_RE = re.compile(
     _norm(r"(?:-\s*)?পড়ার\s*সময়\s*:\s*\d+\s*মিনিট"),
-    re.UNICODE,
-)
-_BOILERPLATE_TICKER_BULLET_RE = re.compile(
-    r"●[^●\n]{0,220}",
     re.UNICODE,
 )
 
@@ -1026,17 +1047,18 @@ def _mask_boilerplate(text: str) -> str:
     masked = _BOILERPLATE_BN_PUB_RE.sub(_spaces, masked)
     masked = _BOILERPLATE_EPAPER_RE.sub(_spaces, masked)
     masked = _BOILERPLATE_BBC_READ_RE.sub(_spaces, masked)
-    # Mask New Age style leading '●' breaking-news ticker segments.
-    if nl_pos != -1 and "●" in masked[nl_pos : nl_pos + 900]:
-        first_bullet = masked.find("●", nl_pos)
-        last_bullet = masked.rfind("●", nl_pos, nl_pos + 900)
-        if first_bullet != -1 and last_bullet != -1:
-            # Mask from after '\n' up through the last leading bullet item.
-            masked = (
-                masked[: nl_pos + 1]
-                + " " * (first_bullet - (nl_pos + 1))
-                + _BOILERPLATE_TICKER_BULLET_RE.sub(_spaces, masked[first_bullet:])
-            )
+    # Mask New Age style leading '●' breaking-news ticker lines strictly when
+    # bullet_indices[0] <= 2 (matching normalize.strip_article_boilerplate).
+    if nl_pos != -1:
+        body_part = masked[nl_pos + 1 :]
+        body_lines = body_part.splitlines(keepends=True)
+        bullet_indices = [idx for idx, ln in enumerate(body_lines[:15]) if "●" in ln]
+        if bullet_indices and bullet_indices[0] <= 2:
+            last_bullet = bullet_indices[-1]
+            prefix = "".join(body_lines[: last_bullet + 1])
+            rest = "".join(body_lines[last_bullet + 1 :])
+            masked_prefix = "".join("\n" if ch == "\n" else " " for ch in prefix)
+            masked = masked[: nl_pos + 1] + masked_prefix + rest
     return masked
 
 
@@ -1169,6 +1191,14 @@ def _resolve_gregorian_date(
     return resolved, is_future
 
 
+def _bn_month_max_days(month_name: str, greg_year: int) -> int:
+    """Return days in Revised Bangladesh Bangla Calendar month (Falgun: 30 leap / 29 common)."""
+    start_month, _, default_max = _BN_CALENDAR_MONTHS[month_name]
+    if start_month == 2:
+        return 30 if calendar.isleap(greg_year) else 29
+    return default_max
+
+
 def _resolve_bangla_calendar_date(
     bn_day: int,
     month_name: str,
@@ -1180,25 +1210,33 @@ def _resolve_bangla_calendar_date(
     spec = _BN_CALENDAR_MONTHS.get(month_name)
     if spec is None:
         return None
-    start_month, start_day, max_days = spec
-    if not (1 <= bn_day <= max_days):
+    start_month, start_day, _ = spec
+    if bn_day < 1:
         return None
 
     pub_date = published_bst.date()
 
     if bangla_year is not None:
-        if not (1300 <= bangla_year <= 1600):
+        if 1300 <= bangla_year <= 1600:
+            base_year = bangla_year + (593 if start_month >= 4 else 594)
+        elif 1900 <= bangla_year <= 2100:
+            base_year = bangla_year
+        else:
             return None
-        base_year = bangla_year + (593 if start_month >= 4 else 594)
+        if bn_day > _bn_month_max_days(month_name, base_year):
+            return None
         resolved = date(base_year, start_month, start_day) + timedelta(days=bn_day - 1)
         is_future = resolved > pub_date or modifier == _norm("আগামী")
         return resolved, is_future
 
-    # Pick the candidate year closest to published_bst.date()
+    # Pick the candidate year closest to published_bst.date() where bn_day is valid.
     options: list[date] = [
         date(y, start_month, start_day) + timedelta(days=bn_day - 1)
         for y in (pub_date.year - 1, pub_date.year, pub_date.year + 1)
+        if bn_day <= _bn_month_max_days(month_name, y)
     ]
+    if not options:
+        return None
     if modifier == _norm("গত"):
         past = [d for d in options if d <= pub_date]
         resolved = max(past) if past else min(options, key=lambda d: abs((d - pub_date).days))
@@ -1441,7 +1479,11 @@ def _collect_date_matches(
         elif tok.startswith(_norm("গতকাল")):
             _add(
                 _DateMatch(
-                    m.start(), m.end(), pub_date - timedelta(days=1), s_idx
+                    m.start(),
+                    m.end(),
+                    pub_date - timedelta(days=1),
+                    s_idx,
+                    is_yesterday=True,
                 )
             )
         elif _norm("পরশু") in tok:
@@ -1528,7 +1570,11 @@ def _collect_date_matches(
         elif tok in ("yesterday", "last night"):
             _add(
                 _DateMatch(
-                    m.start(), m.end(), pub_date - timedelta(days=1), s_idx
+                    m.start(),
+                    m.end(),
+                    pub_date - timedelta(days=1),
+                    s_idx,
+                    is_yesterday=True,
                 )
             )
         elif tok == "tomorrow":
@@ -1704,11 +1750,13 @@ def _build_datetime_with_date(
     assoc_date: _DateMatch | None,
     *,
     force_previous_day: bool = False,
+    is_night_midnight: bool = False,
 ) -> tuple[datetime, bool]:
     """Combine hour:minute with an associated date (or published_bst with rollback).
 
     Returns (resolved_datetime, is_future_timestamp).
     """
+    max_allowed = published_bst + timedelta(minutes=15)
     if force_previous_day:
         if assoc_date is not None and not assoc_date.is_today_only:
             base_dt = datetime(
@@ -1719,9 +1767,15 @@ def _build_datetime_with_date(
                 minute,
                 tzinfo=BST,
             )
-            return base_dt, assoc_date.is_future or base_dt > published_bst + timedelta(minutes=5)
+            if (
+                is_night_midnight
+                and assoc_date.is_yesterday
+                and base_dt + timedelta(days=1) <= max_allowed
+            ):
+                base_dt = base_dt + timedelta(days=1)
+            return base_dt, assoc_date.is_future or base_dt > max_allowed
         candidate = published_bst.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if 0 <= hour < 4 and published_bst.hour >= 5:
+        if 0 <= hour < 4 and candidate <= max_allowed:
             return candidate, False
         return _apply_future_rollback(candidate, published_bst, force_previous_day=True), False
 
@@ -1734,16 +1788,19 @@ def _build_datetime_with_date(
             minute,
             tzinfo=BST,
         )
+        if (
+            is_night_midnight
+            and assoc_date.is_yesterday
+            and base_dt + timedelta(days=1) <= max_allowed
+        ):
+            return base_dt + timedelta(days=1), False
         if assoc_date.is_future:
             return base_dt, True
-        if base_dt > published_bst + timedelta(minutes=5):
+        if base_dt > max_allowed:
             if assoc_date.is_weekday_without_modifier:
-                if (
-                    base_dt.date() == published_bst.date()
-                    and (base_dt - published_bst) <= timedelta(hours=18)
-                ):
-                    return base_dt, False
-                # Weekday matched today, but clock time is >18h ahead -> previous week.
+                # Hard-news guard: never emit a same-day future weekday (> +15m).
+                if base_dt.date() == published_bst.date():
+                    return base_dt, True
                 return base_dt - timedelta(days=7), False
             return base_dt, True
         return base_dt, False
@@ -1822,6 +1879,7 @@ def _collect_all_candidates(
         base_score: float,
         *,
         force_previous_day: bool = False,
+        is_night_midnight: bool = False,
     ) -> None:
         occupied_time_spans.append((start, end))
         s_start, s_end, s_idx = _locate_sentence(start, sentences)
@@ -1834,6 +1892,7 @@ def _collect_all_candidates(
             published_bst,
             assoc_date,
             force_previous_day=force_previous_day,
+            is_night_midnight=is_night_midnight,
         )
         span_start, span_end = _merge_span(start, end, assoc_date, scan_text)
         if assoc_date is not None and span_start == assoc_date.start:
@@ -1863,7 +1922,10 @@ def _collect_all_candidates(
         anchor = _canonical_anchor(raw_period)
         force_prev = bool(raw_period and _norm("গত") in raw_period)
         base_hour = 1 if _norm("দে") in m.group(2) else 2
-        hour = _apply_period_anchor(base_hour, anchor)
+        if anchor is None and published_bst.hour >= 13:
+            hour = base_hour + 12
+        else:
+            hour = _apply_period_anchor(base_hour, anchor)
         base_score = 44.0 if anchor is not None else 38.0
         _register_time(
             m.start(),
@@ -1873,6 +1935,9 @@ def _collect_all_candidates(
             "high",
             base_score,
             force_previous_day=force_prev,
+            is_night_midnight=(
+                anchor in (_norm("রাত"), _norm("মধ্যরাত")) and 0 <= hour < 4
+            ),
         )
 
     # 2. Bangla fractional modifiers: সাড়ে Xটা / সোয়া Xটা / পৌনে Xটা
@@ -1895,7 +1960,10 @@ def _collect_all_candidates(
         else:  # পৌনে
             minute = 45
             adj_hour = 12 if raw_hour == 1 else (raw_hour - 1 if raw_hour > 0 else 23)
-        hour = _apply_period_anchor(adj_hour, anchor)
+        if anchor is None and published_bst.hour >= 13 and 1 <= adj_hour <= 6:
+            hour = adj_hour + 12
+        else:
+            hour = _apply_period_anchor(adj_hour, anchor)
         base_score = 44.0 if anchor is not None else 38.0
         _register_time(
             m.start(),
@@ -1905,6 +1973,9 @@ def _collect_all_candidates(
             "high",
             base_score,
             force_previous_day=force_prev,
+            is_night_midnight=(
+                anchor in (_norm("রাত"), _norm("মধ্যরাত")) and 0 <= hour < 4
+            ),
         )
 
     # 3. Bangla period + explicit clock: "রাত ১১টায়", "সকাল ১০টা ১৫ মিনিটে"
@@ -1928,6 +1999,9 @@ def _collect_all_candidates(
             "high",
             44.0,
             force_previous_day=force_prev,
+            is_night_midnight=(
+                anchor in (_norm("রাত"), _norm("মধ্যরাত")) and 0 <= hour < 4
+            ),
         )
 
     # 4. English explicit clock times: "7:15 AM", "10:15 p.m.", "14:30"
@@ -1968,7 +2042,12 @@ def _collect_all_candidates(
             anchor = _canonical_anchor(m_pre.group(1))
             adj_hour = _apply_period_anchor(raw_hour, anchor)
             force_prev = _norm("গত") in m_pre.group(1)
+        elif published_bst.hour >= 13 and 1 <= raw_hour <= 6:
+            anchor = None
+            adj_hour = raw_hour + 12
+            force_prev = False
         else:
+            anchor = None
             adj_hour = raw_hour
             force_prev = False
         _register_time(
@@ -1979,6 +2058,9 @@ def _collect_all_candidates(
             "high",
             36.0,
             force_previous_day=force_prev,
+            is_night_midnight=(
+                anchor in (_norm("রাত"), _norm("মধ্যরাত")) and 0 <= adj_hour < 4
+            ),
         )
 
     # 6. Period-of-day anchors (Bangla & English) -> medium confidence
@@ -1999,6 +2081,7 @@ def _collect_all_candidates(
             "medium",
             22.0,
             force_previous_day=force_prev,
+            is_night_midnight=(anchor == _norm("মধ্যরাত")),
         )
 
     for m in _EN_ANCHOR_RE.finditer(scan_text):
@@ -2086,7 +2169,7 @@ def extract_event_time_detailed(
     """
     published_bst = _to_bst(published_time)
     norm_title = normalize_bangla(title)
-    norm_body = normalize_bangla(body)
+    norm_body = _norm_preserve_lines(body)
     combined, sentences = _build_sentences(norm_title, norm_body)
     if not combined:
         return EventTimeResult(
@@ -2102,7 +2185,12 @@ def extract_event_time_detailed(
     )
     candidates = _collect_all_candidates(scan_text, sentences, published_bst)
 
-    valid = [c for c in candidates if c.score > _MIN_ACCEPT_SCORE]
+    max_allowed = published_bst + timedelta(minutes=15)
+    valid = [
+        c
+        for c in candidates
+        if c.score > _MIN_ACCEPT_SCORE and c.event_time <= max_allowed
+    ]
     if not valid:
         return EventTimeResult(
             event_time=published_bst,
@@ -2136,40 +2224,75 @@ def extract_event_time(
 
 
 def resolve_cluster_event_time(
-    candidates: Sequence[tuple[datetime, str, str | None, str]],
+    candidates: Sequence[
+        tuple[datetime, str, str | None, str]
+        | tuple[datetime, str, str | None, str, str | None]
+    ],
 ) -> tuple[datetime, str, str | None]:
-    """Resolve cluster-level event_time across articles (§2.4 consensus).
+    """Resolve cluster-level event_time across articles (§2.4 modal consensus).
 
-    Each candidate is ``(event_time, confidence, evidence, outlet_id)``.
-    Highest confidence wins; among equal confidence, prefer the earliest
-    candidate agreed upon by >=2 distinct outlets within ±30 minutes,
-    otherwise return the earliest candidate.
+    Each candidate is ``(event_time, confidence, evidence, outlet_id)`` or
+    ``(event_time, confidence, evidence, outlet_id, body_quality)``.
+    Highest confidence wins; among equal confidence, prefer the largest
+    agreeing modal cluster (±30 minutes, >=2 distinct outlets). Ties break
+    by count of agreeing ``full``-body outlets, then earliest representative;
+    within any cluster, ``full``-body evidence beats ``snippet``.
     """
     if not candidates:
         raise ValueError("candidates must not be empty")
 
-    normalized = [
-        (_to_bst(dt), conf, evidence, outlet_id)
-        for dt, conf, evidence, outlet_id in candidates
-    ]
-    max_rank = max(_CONFIDENCE_RANK.get(conf, -1) for _, conf, _, _ in normalized)
+    normalized: list[tuple[datetime, str, str | None, str, str]] = []
+    for item in candidates:
+        if len(item) == 5:
+            dt, conf, evidence, outlet_id, body_quality = item
+            bq = body_quality or "full"
+        else:
+            dt, conf, evidence, outlet_id = item
+            bq = "full"
+        normalized.append((_to_bst(dt), conf, evidence, outlet_id, bq))
+
+    max_rank = max(_CONFIDENCE_RANK.get(conf, -1) for _, conf, _, _, _ in normalized)
     top = [
         item
         for item in normalized
         if _CONFIDENCE_RANK.get(item[1], -1) == max_rank
     ]
-    # Sort earliest first; on exact timestamp ties prefer non-None evidence.
-    top.sort(key=lambda item: (item[0], item[2] is None))
+    # Sort earliest first; prefer full-body and non-None evidence on ties.
+    top.sort(key=lambda item: (item[0], item[4] != "full", item[2] is None))
 
     window_seconds = 30 * 60
-    for dt_i, conf_i, ev_i, _ in top:
-        agreeing_outlets = {
-            outlet_j
-            for dt_j, _, _, outlet_j in top
-            if abs((dt_j - dt_i).total_seconds()) <= window_seconds
-        }
-        if len(agreeing_outlets) >= 2:
-            return dt_i, conf_i, ev_i
+    best_key: tuple[int, int, int, float] | None = None
+    best_rep: tuple[datetime, str, str | None] | None = None
 
-    first_dt, first_conf, first_ev, _ = top[0]
-    return first_dt, first_conf, first_ev
+    for dt_i, _conf_i, _ev_i, _outlet_i, _bq_i in top:
+        cluster_members = [
+            member
+            for member in top
+            if abs((member[0] - dt_i).total_seconds()) <= window_seconds
+        ]
+        agreeing_outlets = {m[3] for m in cluster_members}
+        if len(agreeing_outlets) < 2:
+            continue
+        full_outlets = {m[3] for m in cluster_members if m[4] == "full"}
+        rep = min(
+            cluster_members,
+            key=lambda m: (m[4] != "full", m[2] is None, m[0]),
+        )
+        key = (
+            len(agreeing_outlets),
+            len(full_outlets),
+            1 if rep[4] == "full" else 0,
+            -rep[0].timestamp(),
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_rep = (rep[0], rep[1], rep[2])
+
+    if best_rep is not None:
+        return best_rep
+
+    best_single = min(
+        top,
+        key=lambda m: (m[4] != "full", m[2] is None, m[0]),
+    )
+    return best_single[0], best_single[1], best_single[2]

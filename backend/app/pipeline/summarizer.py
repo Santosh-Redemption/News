@@ -2128,9 +2128,14 @@ async def apply_cluster_summary_and_emit(
 
     affected_dates = compute_affected_dates(previous_event_time, cluster.event_time)
 
+    # Contract v2.1 §2: Map SSE emits factual news only (opinion/editorial stay portal-only).
+    is_news_event = getattr(cluster, "content_type", "news") == "news"
+    if not emit_outbox:
+        return diff_detected
+
     # Ghost-pin guard (Contract v2.1 §2.5): emit cluster_removed FIRST if a localized cluster
     # transitioned to National, moved to a different district, became non-news,
-    # OR moved to a different BST event_time date.
+    # OR dropped any affected BST date (including D+1 lookback for 22:00-23:59 BST).
     was_localized = (
         previous_location_precision is not None
         and previous_location_precision != "National"
@@ -2154,34 +2159,64 @@ async def apply_cluster_summary_and_emit(
         if previous_event_time is not None
         else curr_evt_bst
     )
-    date_changed = (
-        previous_event_time is not None
-        and prev_evt_bst.date() != curr_evt_bst.date()
+    old_dates = (
+        set(compute_affected_dates(previous_event_time))
+        if previous_event_time is not None
+        else set()
     )
-    is_news_event = getattr(cluster, "content_type", "news") == "news"
-    if (
+    new_dates = set(compute_affected_dates(cluster.event_time))
+    removed_dates = sorted(old_dates - new_dates)
+    location_or_scope_removed = (
         was_localized
         and (
             cluster.location_precision == "National"
             or district_changed
-            or date_changed
             or not is_news_event
         )
-    ) or (district_changed and previous_location_precision != "National"):
-        await insert_outbox_event(
-            session,
-            event_type="cluster_removed",
-            district_id=previous_district_id,
-            affected_dates=affected_dates,
-            payload={
-                "id": str(cluster.id),
-                "merged_into_id": None,
-                "date": prev_evt_bst.strftime("%Y-%m-%d"),
-            },
-        )
+    ) or (district_changed and previous_location_precision != "National")
 
-    # Contract v2.1 §2: Map SSE emits factual news only (opinion/editorial stay portal-only).
-    if not is_news_event or not emit_outbox:
+    emitted_removed_dates: set[str] = set()
+    if location_or_scope_removed:
+        remove_targets = (
+            sorted(old_dates) if old_dates else [prev_evt_bst.strftime("%Y-%m-%d")]
+        )
+        for d_str in remove_targets:
+            await insert_outbox_event(
+                session,
+                event_type="cluster_removed",
+                district_id=previous_district_id,
+                affected_dates=affected_dates,
+                payload={
+                    "id": str(cluster.id),
+                    "merged_into_id": None,
+                    "date": d_str,
+                },
+            )
+            emitted_removed_dates.add(d_str)
+
+    if was_localized and removed_dates:
+        remove_district = (
+            previous_district_id
+            if previous_district_id is not None
+            else cluster.district_id
+        )
+        for d_str in removed_dates:
+            if d_str in emitted_removed_dates:
+                continue
+            await insert_outbox_event(
+                session,
+                event_type="cluster_removed",
+                district_id=remove_district,
+                affected_dates=affected_dates,
+                payload={
+                    "id": str(cluster.id),
+                    "merged_into_id": None,
+                    "date": d_str,
+                },
+            )
+            emitted_removed_dates.add(d_str)
+
+    if not is_news_event:
         return diff_detected
 
     event_type, payload = await _build_outbox_payload(

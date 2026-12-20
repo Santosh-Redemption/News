@@ -1,6 +1,6 @@
 """Unit tests for Bangla/English Asia/Dhaka event_time extraction."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -542,15 +542,16 @@ def test_bangla_pm_and_bare_weekday_suppression_and_same_day_rollover() -> None:
     )
     assert res_speech.confidence == "fallback"
 
-    # Early morning Saturday article mentioning "শনিবার সকাল ৯টা" -> same day, not 7d prior.
+    # Early morning Saturday article mentioning "শনিবার সকাল ৯টা" (future scheduled outage +8.5h):
+    # hard-news no-future guard must NOT emit a future same-day weekday as confidence="high".
     pub_early_sat = datetime(2026, 12, 5, 0, 26, tzinfo=BST)
     res_sat = extract_event_time_detailed(
         "শনিবার ৪ ঘণ্টা বিদ্যুৎ থাকবে না যেসব এলাকায়",
         "শনিবার সকাল ৯টা থেকে দুপুর ১টা পর্যন্ত বিদ্যুৎ সরবরাহ বন্ধ থাকবে।",
         pub_early_sat,
     )
-    assert res_sat.confidence == "high"
-    assert res_sat.event_time == datetime(2026, 12, 5, 9, 0, tzinfo=BST)
+    assert res_sat.confidence == "fallback"
+    assert res_sat.event_time <= pub_early_sat + timedelta(minutes=15)
 
 
 def test_batch2_event_time_calibration_regressions() -> None:
@@ -597,4 +598,178 @@ def test_batch2_event_time_calibration_regressions() -> None:
         pub,
     )
     assert res_bmd.confidence == "fallback"
+
+
+def test_event_time_blocks_same_day_future_weekday_and_fixes_midnight_and_pm_clocks() -> None:
+    """Enforce hard-news +15m guard, 'গতকাল রাত ১২টা' -> D 00:00, and afternoon bare clocks."""
+    pub = datetime(2026, 12, 16, 9, 0, tzinfo=BST)  # Wednesday 09:00 BST
+    res = extract_event_time_detailed("বুধবার রাত ৮টায় সমাবেশ", "", pub)
+    assert res.confidence == "fallback"
+    assert res.event_time <= pub + timedelta(minutes=15)
+
+    res_mid = extract_event_time_detailed("গতকাল রাত ১২টায় আগুন লাগে", "", pub)
+    assert res_mid.confidence == "high"
+    assert res_mid.event_time == datetime(2026, 12, 16, 0, 0, tzinfo=BST)
+    assert res_mid.event_time.astimezone(BST).date() == date(2026, 12, 16)
+
+    # Unanchored bare clocks resolve to afternoon when published_bst.hour >= 13.
+    pub_pm = datetime(2026, 12, 16, 16, 0, tzinfo=BST)
+    res_der = extract_event_time_detailed("দুর্ঘটনা", "দেড়টার দিকে বাস উল্টে যায়।", pub_pm)
+    assert res_der.confidence == "high"
+    assert (res_der.event_time.hour, res_der.event_time.minute) == (13, 30)
+
+    res_three = extract_event_time_detailed("সংঘর্ষ", "৩টার দিকে সংঘর্ষ শুরু হয়।", pub_pm)
+    assert res_three.confidence == "high"
+    assert (res_three.event_time.hour, res_three.event_time.minute) == (15, 0)
+
+    # Morning publication keeps bare "দেড়টা" in AM.
+    res_der_am = extract_event_time_detailed("দুর্ঘটনা", "দেড়টার দিকে বাস উল্টে যায়।", pub)
+    assert res_der_am.confidence == "high"
+    assert (res_der_am.event_time.hour, res_der_am.event_time.minute) == (1, 30)
+
+
+def test_bullet_masking_restricted_to_top_three_body_lines() -> None:
+    """Only leading '●' tickers starting at body line index <= 2 are masked."""
+    pub = datetime(2026, 12, 16, 12, 0, tzinfo=BST)
+
+    # Leading ticker at body line 0 must be masked.
+    res_ticker = extract_event_time_detailed(
+        "Policy note",
+        "● Breaking alert at 8:00 AM\nOfficials discussed policy guidelines.",
+        pub,
+    )
+    assert res_ticker.confidence == "fallback"
+
+    # Bullet takeaway starting at body line 3 (index 3 > 2) must NOT be masked.
+    res_deep = extract_event_time_detailed(
+        "Factory fire",
+        (
+            "Firefighters rushed to the scene.\n"
+            "Local residents helped evacuate workers.\n"
+            "Police cordoned off the area.\n"
+            "● Fire broke out at 8:15 AM in the warehouse."
+        ),
+        pub,
+    )
+    assert res_deep.confidence == "high"
+    assert res_deep.event_time == datetime(2026, 12, 16, 8, 15, tzinfo=BST)
+
+
+def test_mdy_and_bangla_publish_header_masking() -> None:
+    """Mask English MDY and comma-separated/MDY Bangla publish headers without hurting prose."""
+    pub = datetime(2026, 12, 5, 16, 0, tzinfo=BST)
+
+    res_en_mdy = extract_event_time_detailed(
+        "Policy statement",
+        "Published: Dec 05, 2026, 03:49 PM\nOfficial comments on national security.",
+        pub,
+    )
+    assert res_en_mdy.confidence == "fallback"
+
+    res_bn_comma = extract_event_time_detailed(
+        "নীতিমালা নিয়ে আলোচনা",
+        "প্রকাশিত: ৫ ডিসেম্বর ২০২৬, ৩:২২ পিএম\nকর্মকর্তারা নতুন নির্দেশনা দেন।",
+        pub,
+    )
+    assert res_bn_comma.confidence == "fallback"
+
+    res_bn_mdy = extract_event_time_detailed(
+        "নীতিমালা নিয়ে আলোচনা",
+        "প্রকাশ: ডিসেম্বর ৫, ২০২৬, ৩:২২ পিএম\nকর্মকর্তারা নতুন নির্দেশনা দেন।",
+        pub,
+    )
+    assert res_bn_mdy.confidence == "fallback"
+
+    # Real event timestamp embedded in prose (not leading bare header) must survive.
+    res_prose = extract_event_time_detailed(
+        "Warehouse fire",
+        "The attack happened on Dec 5, 2026, 10:00 AM near the port.",
+        pub,
+    )
+    assert res_prose.confidence == "high"
+    assert res_prose.event_time == datetime(2026, 12, 5, 10, 0, tzinfo=BST)
+
+
+def test_falgun_leap_year_and_bangla_month_with_gregorian_year() -> None:
+    """Compute Falgun 29 vs 30 dynamically and parse Bangla month + Gregorian year."""
+    pub_2026 = datetime(2026, 3, 20, 12, 0, tzinfo=BST)
+
+    # 2026 (1432 BS) is non-leap: Falgun has 29 days only.
+    res_29_2026 = extract_event_time_detailed(
+        "ঘটনা", "২৯ ফাল্গুন ২০২৬ সকালে আগুন লাগে।", pub_2026
+    )
+    assert res_29_2026.confidence == "medium"
+    assert res_29_2026.event_time.date() == date(2026, 3, 14)
+
+    res_30_1432 = extract_event_time_detailed(
+        "ঘটনা", "৩০ ফাল্গুন ১৪৩২ তারিখে দুর্ঘটনা ঘটে।", pub_2026
+    )
+    assert res_30_1432.confidence == "fallback"
+
+    res_30_2026 = extract_event_time_detailed(
+        "ঘটনা", "৩০ ফাল্গুন ২০২৬ তারিখে দুর্ঘটনা ঘটে।", pub_2026
+    )
+    assert res_30_2026.confidence == "fallback"
+
+    # 2024 (1430 BS) is leap: Falgun has 30 days (30 Falgun = 2024-03-14).
+    pub_2024 = datetime(2024, 3, 20, 12, 0, tzinfo=BST)
+    res_30_1430 = extract_event_time_detailed(
+        "ঘটনা", "৩০ ফাল্গুন ১৪৩০ তারিখে দুর্ঘটনা ঘটে।", pub_2024
+    )
+    assert res_30_1430.confidence == "medium"
+    assert res_30_1430.event_time.date() == date(2024, 3, 14)
+
+    res_30_2024 = extract_event_time_detailed(
+        "ঘটনা", "৩০ ফাল্গুন ২০২৪ তারিখে দুর্ঘটনা ঘটে।", pub_2024
+    )
+    assert res_30_2024.confidence == "medium"
+    assert res_30_2024.event_time.date() == date(2024, 3, 14)
+
+    # Bangla calendar month paired with explicit Gregorian year.
+    pub_nov = datetime(2026, 11, 28, 12, 0, tzinfo=BST)
+    res_greg_yr = extract_event_time_detailed(
+        "ঘটনা", "১১ অগ্রহায়ণ ২০২৬ তারিখে সংঘর্ষ ঘটে।", pub_nov
+    )
+    assert res_greg_yr.confidence == "medium"
+    assert res_greg_yr.event_time.date() == date(2026, 11, 26)
+
+
+def test_resolve_cluster_event_time_modal_consensus_and_full_body_priority() -> None:
+    """Largest agreeing modal cluster wins; ties and reps prefer full-body over snippet."""
+    # 3 distinct outlets near 09:00 beat an earlier 2-outlet pair near 06:00.
+    dt, conf, ev = resolve_cluster_event_time(
+        [
+            (datetime(2026, 12, 16, 6, 0, tzinfo=BST), "high", "ভোর ৬টায়", "outlet-a", "full"),
+            (datetime(2026, 12, 16, 6, 10, tzinfo=BST), "high", "ভোর ৬টা ১০", "outlet-b", "full"),
+            (datetime(2026, 12, 16, 9, 0, tzinfo=BST), "high", "সকাল ৯টায়", "outlet-c", "full"),
+            (datetime(2026, 12, 16, 9, 15, tzinfo=BST), "high", "সকাল ৯টা ১৫", "outlet-d", "full"),
+            (datetime(2026, 12, 16, 9, 20, tzinfo=BST), "high", "সকাল ৯টা ২০", "outlet-e", "snippet"),
+        ]
+    )
+    assert dt == datetime(2026, 12, 16, 9, 0, tzinfo=BST)
+    assert conf == "high"
+    assert ev == "সকাল ৯টায়"
+
+    # Tie (2 vs 2): full-body modal cluster beats snippet-only modal cluster.
+    dt2, conf2, ev2 = resolve_cluster_event_time(
+        [
+            (datetime(2026, 12, 16, 6, 0, tzinfo=BST), "high", "ভোর ৬টায়", "outlet-a", "snippet"),
+            (datetime(2026, 12, 16, 6, 5, tzinfo=BST), "high", "ভোর ৬টা ৫", "outlet-b", "snippet"),
+            (datetime(2026, 12, 16, 9, 0, tzinfo=BST), "high", "সকাল ৯টায়", "outlet-c", "full"),
+            (datetime(2026, 12, 16, 9, 10, tzinfo=BST), "high", "সকাল ৯টা ১০", "outlet-d", "full"),
+        ]
+    )
+    assert dt2 == datetime(2026, 12, 16, 9, 0, tzinfo=BST)
+    assert conf2 == "high"
+    assert ev2 == "সকাল ৯টায়"
+
+    # Inside one agreeing cluster, full-body representative beats earlier snippet.
+    dt3, _, ev3 = resolve_cluster_event_time(
+        [
+            (datetime(2026, 12, 16, 8, 30, tzinfo=BST), "high", "সকাল ৮টা ৩০", "outlet-a", "snippet"),
+            (datetime(2026, 12, 16, 8, 45, tzinfo=BST), "high", "সকাল ৮টা ৪৫", "outlet-b", "full"),
+        ]
+    )
+    assert dt3 == datetime(2026, 12, 16, 8, 45, tzinfo=BST)
+    assert ev3 == "সকাল ৮টা ৪৫"
 

@@ -755,3 +755,165 @@ def test_build_synthesis_result_supporting_quotes_alias_fallback_and_norm_match(
     assert "১৪" in quote
     assert "পরে পুলিশ" not in quote
 
+
+@pytest.mark.asyncio
+async def test_cluster_removed_emits_for_next_day_lookback_on_late_bst_shift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shifting 22:30 BST -> 18:00 BST emits cluster_removed for D+1 and respects emit_outbox."""
+    from app.pipeline import summarizer as summarizer_mod
+    from app.pipeline.summarizer import SummarySynthesisResult
+
+    emitted: list[dict[str, object]] = []
+
+    async def _fake_insert_outbox(
+        _session: object,
+        *,
+        event_type: str,
+        district_id: str | None,
+        affected_dates: list[str],
+        payload: dict[str, object],
+    ) -> None:
+        emitted.append(
+            {
+                "event_type": event_type,
+                "district_id": district_id,
+                "affected_dates": list(affected_dates),
+                "payload": dict(payload),
+            }
+        )
+
+    class _FakeSession:
+        def add(self, _obj: object) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(summarizer_mod, "insert_outbox_event", _fake_insert_outbox)
+
+    t_late = datetime(2026, 12, 16, 22, 30, tzinfo=BST)
+    t_early = datetime(2026, 12, 16, 18, 0, tzinfo=BST)
+    assert compute_affected_dates(t_late) == ["2026-12-16", "2026-12-17"]
+    assert compute_affected_dates(t_early) == ["2026-12-16"]
+
+    cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="transport",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=t_early,
+        event_time_confidence="high",
+        published_time=t_late,
+        headline_en="Road jam",
+        headline_bn="যানজট",
+        summary_en="Summary [Prothom Alo].",
+        summary_bn="সারসংক্ষেপ [প্রথম আলো]।",
+        corroboration_index=Decimal("30.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    art = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="prothom-alo",
+        url="https://example.org/late-shift",
+        title="Road jam",
+        body="Jam reported at 6 PM.",
+        language="en",
+        published_time=t_late,
+        is_wire_duplicate=False,
+        update_count=0,
+        body_quality="full",
+    )
+    outlet = SimpleNamespace(
+        id="prothom-alo",
+        name_en="Prothom Alo",
+        name_bn="প্রথম আলো",
+        scope="national",
+    )
+    synth = SummarySynthesisResult(
+        headline_en="Road jam",
+        headline_bn="যানজট",
+        summary_en="Jam reported [Prothom Alo].",
+        summary_bn="যানজট হয়েছে [প্রথম আলো]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[],
+        used_llm=False,
+    )
+
+    # 1. emit_outbox=False must suppress BOTH cluster_removed and cluster_upserted.
+    await apply_cluster_summary_and_emit(
+        _FakeSession(),  # type: ignore[arg-type]
+        cluster,
+        trigger_article_ids=[art.id],
+        previous_event_time=t_late,
+        previous_location_precision="District-wide",
+        previous_district_id="BD3026",
+        force_revision=True,
+        precomputed_synthesis=synth,
+        preloaded_articles=[(art, outlet)],
+        preloaded_revisions=[],
+        emit_outbox=False,
+    )
+    assert emitted == []
+
+    # 2. emit_outbox=True must emit cluster_removed for D+1 (2026-12-17) BEFORE upsert.
+    await apply_cluster_summary_and_emit(
+        _FakeSession(),  # type: ignore[arg-type]
+        cluster,
+        trigger_article_ids=[art.id],
+        previous_event_time=t_late,
+        previous_location_precision="District-wide",
+        previous_district_id="BD3026",
+        force_revision=True,
+        precomputed_synthesis=synth,
+        preloaded_articles=[(art, outlet)],
+        preloaded_revisions=[],
+        emit_outbox=True,
+    )
+    assert [ev["event_type"] for ev in emitted] == ["cluster_removed", "cluster_upserted"]
+    assert emitted[0]["district_id"] == "BD3026"
+    assert emitted[0]["payload"] == {
+        "id": str(cluster.id),
+        "merged_into_id": None,
+        "date": "2026-12-17",
+    }
+    assert "2026-12-16" in emitted[0]["affected_dates"]  # type: ignore[operator]
+    assert "2026-12-17" in emitted[0]["affected_dates"]  # type: ignore[operator]
+
+    # 3. Generalizing a 22:30 BST cluster to National must emit cluster_removed for BOTH D and D+1.
+    emitted.clear()
+    cluster.location_precision = "National"
+    cluster.district_id = None
+    cluster.geom = None
+    await apply_cluster_summary_and_emit(
+        _FakeSession(),  # type: ignore[arg-type]
+        cluster,
+        trigger_article_ids=[art.id],
+        previous_event_time=t_late,
+        previous_location_precision="District-wide",
+        previous_district_id="BD3026",
+        force_revision=True,
+        precomputed_synthesis=synth,
+        preloaded_articles=[(art, outlet)],
+        preloaded_revisions=[],
+        emit_outbox=True,
+    )
+    assert [ev["event_type"] for ev in emitted] == [
+        "cluster_removed",
+        "cluster_removed",
+        "national_cluster_upserted",
+    ]
+    assert [ev["payload"]["date"] for ev in emitted[:2]] == [  # type: ignore[index]
+        "2026-12-16",
+        "2026-12-17",
+    ]
+

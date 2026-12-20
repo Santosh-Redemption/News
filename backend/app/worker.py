@@ -771,6 +771,7 @@ async def _recompute_cluster_consensus(
             art.extracted_time_conf or "fallback",
             art.extracted_event_time_evidence,
             art.outlet_id,
+            getattr(art, "body_quality", "full"),
         )
         for art, _ in originals
     ]
@@ -950,22 +951,19 @@ async def _mark_article_filtered(
                     old_cluster.content_type == "news"
                     and old_cluster.location_precision != "National"
                 ):
-                    evt_bst = (
-                        old_cluster.event_time.astimezone(BST)
-                        if old_cluster.event_time.tzinfo
-                        else old_cluster.event_time.replace(tzinfo=BST)
-                    )
-                    await insert_outbox_event(
-                        session,
-                        event_type="cluster_removed",
-                        district_id=old_cluster.district_id,
-                        affected_dates=compute_affected_dates(old_cluster.event_time),
-                        payload={
-                            "id": str(old_cluster.id),
-                            "merged_into_id": None,
-                            "date": evt_bst.strftime("%Y-%m-%d"),
-                        },
-                    )
+                    removed_dates = compute_affected_dates(old_cluster.event_time)
+                    for d_str in removed_dates:
+                        await insert_outbox_event(
+                            session,
+                            event_type="cluster_removed",
+                            district_id=old_cluster.district_id,
+                            affected_dates=removed_dates,
+                            payload={
+                                "id": str(old_cluster.id),
+                                "merged_into_id": None,
+                                "date": d_str,
+                            },
+                        )
                 await retire_incident_alerts_for_refs(
                     session,
                     [f"cluster:{old_cluster_id}"],
@@ -3677,17 +3675,20 @@ async def consolidate_recent_clusters(
                 await record_cluster_merge(session, absorbed_id, older.id)
 
                 # 4. Emit Contract v2.1 cluster_removed for absorbed BEFORE upserting survivor.
-                await insert_outbox_event(
-                    session,
-                    event_type="cluster_removed",
-                    district_id=absorbed_district_id,
-                    affected_dates=absorbed_affected_dates,
-                    payload={
-                        "id": str(absorbed_id),
-                        "merged_into_id": str(older.id),
-                        "date": absorbed_evt_bst.strftime("%Y-%m-%d"),
-                    },
-                )
+                for d_str in (
+                    absorbed_affected_dates or [absorbed_evt_bst.strftime("%Y-%m-%d")]
+                ):
+                    await insert_outbox_event(
+                        session,
+                        event_type="cluster_removed",
+                        district_id=absorbed_district_id,
+                        affected_dates=absorbed_affected_dates,
+                        payload={
+                            "id": str(absorbed_id),
+                            "merged_into_id": str(older.id),
+                            "date": d_str,
+                        },
+                    )
 
                 await retire_incident_alerts_for_refs(
                     session,
