@@ -3310,6 +3310,517 @@ async def test_poll_due_outlets_ignores_backoff_exhausted_and_inactive_frontier_
     assert html_calls == []
 
 
+def test_compute_html_fetch_timeout_scales_with_batch_and_rpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compute_html_fetch_timeout_s scales base timeout by mandatory per-article pacing."""
+    from app.pipeline.ingest import _compute_html_fetch_timeout_s
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 45.0)
+    assert _compute_html_fetch_timeout_s(1, 6) == pytest.approx(45.0)
+    assert _compute_html_fetch_timeout_s(10, 6) == pytest.approx(135.0)
+    assert _compute_html_fetch_timeout_s(10, 8) == pytest.approx(112.5)
+    assert _compute_html_fetch_timeout_s(10, 10) == pytest.approx(99.0)
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 10.0)
+    assert _compute_html_fetch_timeout_s(1, 6) == pytest.approx(10.0)
+    assert _compute_html_fetch_timeout_s(3, 60) == pytest.approx(12.0)
+
+
+def test_compute_feed_poll_timeout_scales_for_gnews_queue_and_sitemap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compute_feed_poll_timeout_s adds queue pacing for gnews_rss and sub-sitemap pacing."""
+    from app.pipeline.ingest import _compute_feed_poll_timeout_s
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 45.0)
+    monkeypatch.setattr(ingest, "_GNEWS_RPM", 30)
+    monkeypatch.setattr(ingest, "_GNEWS_JITTER_MAX_S", 0.35)
+
+    rss_outlet = _make_outlet(outlet_id="rss-o", feed_type="rss")
+    rss_outlet.rate_limit_rpm = 6
+    assert _compute_feed_poll_timeout_s(rss_outlet, gnews_due_count=30) == pytest.approx(45.0)
+
+    gnews_outlet = _make_outlet(
+        outlet_id="gnews-o",
+        feed_type="gnews_rss",
+        feed_url="https://news.google.com/rss/search?q=site:example.com",
+    )
+    assert _compute_feed_poll_timeout_s(gnews_outlet, gnews_due_count=1) == pytest.approx(45.0)
+    assert _compute_feed_poll_timeout_s(gnews_outlet, gnews_due_count=30) == pytest.approx(
+        45.0 + 29 * (60.0 / 30.0 + 0.35)
+    )
+
+    sitemap_outlet = _make_outlet(outlet_id="sm-o", feed_type="sitemap")
+    sitemap_outlet.rate_limit_rpm = 6
+    assert _compute_feed_poll_timeout_s(sitemap_outlet, gnews_due_count=30) == pytest.approx(
+        45.0 + 5 * 10.0
+    )
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(ingest, "_GNEWS_RPM", 60)
+    monkeypatch.setattr(ingest, "_GNEWS_JITTER_MAX_S", 0.5)
+    assert _compute_feed_poll_timeout_s(gnews_outlet, gnews_due_count=5) == pytest.approx(
+        10.0 + 4 * 1.5
+    )
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_html_fetch_partial_timeout_salvages_completed_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timeout in Phase 2 HTML fetch salvages completed articles and retries only pending rows."""
+    from app.db.models import FeedFrontier
+    from app.db.repositories import hash_url
+
+    now_utc = datetime.now(UTC)
+    outlet = _make_outlet(outlet_id="partial-to-outlet", feed_type="rss")
+    outlet.poll_interval_minutes = 30
+    outlet.rate_limit_rpm = 60000
+    outlet.last_polled_at = now_utc
+
+    urls = [
+        "https://example.com/bangladesh/fast-1",
+        "https://example.com/bangladesh/slow-hang",
+        "https://example.com/bangladesh/fast-2",
+    ]
+    rows = [
+        FeedFrontier(
+            url_hash=hash_url(url),
+            outlet_id=outlet.id,
+            url=url,
+            title=f"Dhaka traffic story {idx}",
+            published_hint=now_utc - timedelta(minutes=idx),
+            status="queued",
+            attempts=0,
+            discovered_at=now_utc - timedelta(minutes=10),
+            next_retry_at=now_utc - timedelta(seconds=1),
+        )
+        for idx, url in enumerate(urls, start=1)
+    ]
+    hash_by_url = {url: hash_url(url) for url in urls}
+    inserted_ids_by_url = {url: uuid4() for url in urls}
+    fetched_hashes_seen: list[bytes] = []
+    retried_hashes_seen: list[bytes] = []
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 0.08)
+
+    async def _fake_fetch_article(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        cand: _FeedCandidate,
+        **_kwargs: Any,
+    ) -> ingest._FetchedArticle:
+        if "slow-hang" in cand.url:
+            await asyncio.sleep(5.0)
+        body = f"Full Dhaka news report body for {cand.url}. " * 4
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            title_clean_norm=cand.title.lower(),
+            body=body,
+            body_norm=body.lower(),
+            raw_html_zstd=None,
+            language="en",
+            published_time=cand.published_time,
+            minhash_sig=compute_minhash_bytes(cand.title.lower(), body.lower()),
+            body_quality="full",
+            rss_categories=[],
+        )
+
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch_article)
+
+    class _FakeResult:
+        def __init__(self, data: list[Any], *, rowcount: int = 0) -> None:
+            self._data = data
+            self.rowcount = rowcount
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return self._data
+
+    async def _fake_execute(stmt: Any) -> _FakeResult:
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        sql_str = str(compiled)
+        params = compiled.params
+        if "FROM outlets" in sql_str:
+            return _FakeResult([outlet])
+        if "SELECT DISTINCT feed_frontier.outlet_id" in sql_str:
+            return _FakeResult([outlet.id])
+        if "FROM feed_frontier" in sql_str:
+            return _FakeResult(rows)
+        if "UPDATE feed_frontier" in sql_str:
+            url_hashes: list[bytes] = []
+            for key, val in params.items():
+                if key.startswith("url_hash_") and isinstance(val, (list, tuple)):
+                    url_hashes.extend(val)
+            if "attempts=(feed_frontier.attempts + " in sql_str or "attempts =" in sql_str:
+                retried_hashes_seen.extend(url_hashes)
+            elif params.get("status") == "fetched":
+                fetched_hashes_seen.extend(url_hashes)
+            return _FakeResult([], rowcount=len(url_hashes))
+        if "INSERT INTO news_articles" in sql_str:
+            out_pairs: list[tuple[UUID, str]] = []
+            for key, val in params.items():
+                if key.startswith("url_") and isinstance(val, str) and val in inserted_ids_by_url:
+                    out_pairs.append((inserted_ids_by_url[val], val))
+                elif key == "url" and isinstance(val, str) and val in inserted_ids_by_url:
+                    out_pairs.append((inserted_ids_by_url[val], val))
+            return _FakeResult(out_pairs)
+        if "INSERT INTO seen_urls" in sql_str:
+            return _FakeResult([])
+        raise AssertionError(f"Unexpected SQL: {sql_str}")
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
+    session.in_transaction = MagicMock(return_value=False)
+
+    with caplog.at_level(logging.WARNING, logger="app.pipeline.ingest"):
+        new_ids = await poll_due_outlets(session, force_all=False, max_articles_per_outlet=10)
+
+    assert len(new_ids) == 2
+    assert set(fetched_hashes_seen) == {hash_by_url[urls[0]], hash_by_url[urls[2]]}
+    assert set(retried_hashes_seen) == {hash_by_url[urls[1]]}
+    assert any(
+        "HTML fetch timed out" in rec.message and "2/3 completed, 1 timed out" in rec.message
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_slow_rpm_batch_does_not_timeout_at_base_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Rate-limited HTML batch exceeding base timeout succeeds under scaled timeout."""
+    from app.db.models import FeedFrontier
+    from app.db.repositories import hash_url
+
+    now_utc = datetime.now(UTC)
+    outlet = _make_outlet(outlet_id="slow-rpm-outlet", feed_type="rss")
+    outlet.poll_interval_minutes = 30
+    outlet.rate_limit_rpm = 1200  # 0.05s spacing -> 4 rows need ~0.15s > 0.08s base
+    outlet.last_polled_at = now_utc
+
+    urls = [f"https://example.com/bangladesh/paced-{i}" for i in range(1, 5)]
+    rows = [
+        FeedFrontier(
+            url_hash=hash_url(url),
+            outlet_id=outlet.id,
+            url=url,
+            title=f"Dhaka metro update {i}",
+            published_hint=now_utc - timedelta(minutes=i),
+            status="queued",
+            attempts=0,
+            discovered_at=now_utc - timedelta(minutes=10),
+            next_retry_at=now_utc - timedelta(seconds=1),
+        )
+        for i, url in enumerate(urls, start=1)
+    ]
+    inserted_ids_by_url = {url: uuid4() for url in urls}
+    fetched_hashes_seen: list[bytes] = []
+    retried_hashes_seen: list[bytes] = []
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 0.08)
+
+    async def _fake_fetch_article(
+        _client: Any,
+        limiter: _DomainRateLimiter,
+        out: Outlet,
+        cand: _FeedCandidate,
+        *,
+        effective_rpm: int | None = None,
+    ) -> ingest._FetchedArticle:
+        permit = await limiter.acquire(cand.url, effective_rpm or out.rate_limit_rpm)
+        permit.release()
+        body = f"Full Dhaka metro news report body for {cand.url}. " * 4
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            title_clean_norm=cand.title.lower(),
+            body=body,
+            body_norm=body.lower(),
+            raw_html_zstd=None,
+            language="en",
+            published_time=cand.published_time,
+            minhash_sig=compute_minhash_bytes(cand.title.lower(), body.lower()),
+            body_quality="full",
+            rss_categories=[],
+        )
+
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch_article)
+
+    class _FakeResult:
+        def __init__(self, data: list[Any], *, rowcount: int = 0) -> None:
+            self._data = data
+            self.rowcount = rowcount
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return self._data
+
+    async def _fake_execute(stmt: Any) -> _FakeResult:
+        compiled = stmt.compile(dialect=postgresql.dialect())
+        sql_str = str(compiled)
+        params = compiled.params
+        if "FROM outlets" in sql_str:
+            return _FakeResult([outlet])
+        if "SELECT DISTINCT feed_frontier.outlet_id" in sql_str:
+            return _FakeResult([outlet.id])
+        if "FROM feed_frontier" in sql_str:
+            return _FakeResult(rows)
+        if "UPDATE feed_frontier" in sql_str:
+            url_hashes: list[bytes] = []
+            for key, val in params.items():
+                if key.startswith("url_hash_") and isinstance(val, (list, tuple)):
+                    url_hashes.extend(val)
+            if "attempts=(feed_frontier.attempts + " in sql_str or "attempts =" in sql_str:
+                retried_hashes_seen.extend(url_hashes)
+            elif params.get("status") == "fetched":
+                fetched_hashes_seen.extend(url_hashes)
+            return _FakeResult([], rowcount=len(url_hashes))
+        if "INSERT INTO news_articles" in sql_str:
+            out_pairs: list[tuple[UUID, str]] = []
+            for key, val in params.items():
+                if key.startswith("url_") and isinstance(val, str) and val in inserted_ids_by_url:
+                    out_pairs.append((inserted_ids_by_url[val], val))
+                elif key == "url" and isinstance(val, str) and val in inserted_ids_by_url:
+                    out_pairs.append((inserted_ids_by_url[val], val))
+            return _FakeResult(out_pairs)
+        if "INSERT INTO seen_urls" in sql_str:
+            return _FakeResult([])
+        raise AssertionError(f"Unexpected SQL: {sql_str}")
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
+    session.in_transaction = MagicMock(return_value=False)
+
+    with caplog.at_level(logging.WARNING, logger="app.pipeline.ingest"):
+        new_ids = await poll_due_outlets(session, force_all=False, max_articles_per_outlet=10)
+
+    assert len(new_ids) == 4
+    assert len(fetched_hashes_seen) == 4
+    assert retried_hashes_seen == []
+    assert not any("HTML fetch timed out" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_gnews_queue_does_not_timeout_at_base_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Serialized Google News RSS queue exceeding base timeout succeeds under scaled timeout."""
+    outlets = [
+        _make_outlet(
+            outlet_id=f"gnews-q-{i}",
+            feed_type="gnews_rss",
+            feed_url=f"https://news.google.com/rss/search?q=site:o{i}.example.com",
+        )
+        for i in range(1, 5)
+    ]
+    for out in outlets:
+        out.last_polled_at = None
+        out.consecutive_failures = 0
+
+    monkeypatch.setattr(ingest, "_OUTLET_POLL_TIMEOUT_S", 0.08)
+    monkeypatch.setattr(ingest, "_GNEWS_RPM", 1200)  # 0.05s spacing -> 4 outlets need ~0.15s
+    monkeypatch.setattr(ingest, "_GNEWS_JITTER_MAX_S", 0.0)
+
+    async def _fake_collect(
+        _client: Any,
+        limiter: _DomainRateLimiter,
+        outlet: Outlet,
+        _max_candidates: int,
+        **_kwargs: Any,
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        permit = await limiter.acquire(outlet.feed_url, outlet.rate_limit_rpm)
+        permit.release()
+        return (True, None, None, [])
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fake_collect)
+
+    class _FakeResult:
+        def __init__(self, data: list[Any]) -> None:
+            self._data = data
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return self._data
+
+    async def _fake_execute(stmt: Any) -> _FakeResult:
+        sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+        if "FROM outlets" in sql_str:
+            return _FakeResult(outlets)
+        if "FROM feed_frontier" in sql_str:
+            return _FakeResult([])
+        raise AssertionError(f"Unexpected SQL: {sql_str}")
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
+    session.in_transaction = MagicMock(return_value=False)
+
+    with caplog.at_level(logging.WARNING, logger="app.pipeline.ingest"):
+        await poll_due_outlets(session, force_all=True, max_articles_per_outlet=5)
+
+    assert all(out.consecutive_failures == 0 for out in outlets)
+    assert all(out.last_polled_at is not None for out in outlets)
+    assert not any("Feed poll timed out" in rec.message for rec in caplog.records)
+
+
+def test_extract_html_sync_empty_and_whitespace_skips_parsers_without_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Empty, whitespace, or BOM/NUL HTML skips trafilatura and newspaper with zero errors."""
+    import newspaper
+    import trafilatura
+
+    calls = {"bare": 0, "extract": 0, "newspaper": 0}
+    orig_bare = trafilatura.bare_extraction
+    orig_extract = trafilatura.extract
+    orig_article = newspaper.Article
+
+    def _spy_bare(*args: Any, **kwargs: Any) -> Any:
+        calls["bare"] += 1
+        return orig_bare(*args, **kwargs)
+
+    def _spy_extract(*args: Any, **kwargs: Any) -> Any:
+        calls["extract"] += 1
+        return orig_extract(*args, **kwargs)
+
+    def _spy_article(*args: Any, **kwargs: Any) -> Any:
+        calls["newspaper"] += 1
+        return orig_article(*args, **kwargs)
+
+    monkeypatch.setattr(trafilatura, "bare_extraction", _spy_bare)
+    monkeypatch.setattr(trafilatura, "extract", _spy_extract)
+    monkeypatch.setattr(newspaper, "Article", _spy_article)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="trafilatura"),
+        caplog.at_level(logging.WARNING, logger="newspaper"),
+    ):
+        for payload in ("", "   \r\n\t ", "\ufeff \x00 "):
+            assert _extract_html_sync(payload, "https://www.dainikcoxsbazar.com/public/blog") == (
+                None,
+                None,
+                None,
+            )
+
+    assert calls == {"bare": 0, "extract": 0, "newspaper": 0}
+    assert [
+        rec
+        for rec in caplog.records
+        if rec.name.startswith(("trafilatura", "newspaper")) and rec.levelno >= logging.WARNING
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_build_article_empty_200_skips_extraction_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Empty HTTP 200 body skips _extract_html_sync; sitemap returns None, rss uses snippet."""
+    extract_calls = 0
+
+    def _spy_extract(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal extract_calls
+        extract_calls += 1
+        raise AssertionError("should not call _extract_html_sync on empty HTML")
+
+    monkeypatch.setattr(ingest, "_extract_html_sync", _spy_extract)
+
+    limiter = _DomainRateLimiter(max_concurrency=4)
+    now_utc = datetime.now(UTC)
+
+    sitemap_outlet = _make_outlet(
+        outlet_id="dainik-cox-s-bazar",
+        feed_type="sitemap",
+        feed_url="https://dainikcoxsbazar.com/sitemap.xml",
+    )
+    rss_outlet = _make_outlet(
+        outlet_id="empty-rss-outlet",
+        feed_type="rss",
+        feed_url="https://example.com/rss.xml",
+    )
+
+    with (
+        caplog.at_level(logging.WARNING, logger="trafilatura"),
+        caplog.at_level(logging.WARNING, logger="newspaper"),
+    ):
+        for raw_bytes in (b"", b"  \r\n\xef\xbb\xbf "):
+            blog_url = "https://www.dainikcoxsbazar.com/public/blog"
+            client = MagicMock()
+            client.get = AsyncMock(
+                return_value=httpx.Response(
+                    200,
+                    content=raw_bytes,
+                    request=httpx.Request("GET", blog_url),
+                )
+            )
+            sitemap_cand = _FeedCandidate(
+                url=blog_url,
+                title="",
+                published_time=now_utc,
+                rss_snippet="",
+                has_feed_date=False,
+            )
+            assert (
+                await _fetch_and_build_article(client, limiter, sitemap_outlet, sitemap_cand)
+                is None
+            )
+
+        rss_url = "https://example.com/bangladesh/dhaka-traffic-empty-200"
+        rss_client = MagicMock()
+        rss_client.get = AsyncMock(
+            return_value=httpx.Response(
+                200,
+                content=b"",
+                request=httpx.Request("GET", rss_url),
+            )
+        )
+        rss_cand = _FeedCandidate(
+            url=rss_url,
+            title="Dhaka traffic update after morning rain",
+            published_time=now_utc,
+            rss_snippet=(
+                "Heavy morning rain caused severe traffic congestion across several major "
+                "intersections in Dhaka today according to police."
+            ),
+            has_feed_date=True,
+        )
+        art = await _fetch_and_build_article(rss_client, limiter, rss_outlet, rss_cand)
+
+    assert art is not None
+    assert art.body_quality == "snippet"
+    assert art.raw_html_zstd is None
+    assert extract_calls == 0
+    assert [
+        rec
+        for rec in caplog.records
+        if rec.name.startswith(("trafilatura", "newspaper")) and rec.levelno >= logging.WARNING
+    ] == []
+
+
+
 
 
 

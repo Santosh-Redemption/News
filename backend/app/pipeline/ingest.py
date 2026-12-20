@@ -112,6 +112,8 @@ _DATE_IN_URL_RE = re.compile(r"(20\d{2})[-_/]?(\d{2})?(?:[-_/]?(\d{2}))?")
 _URL_DEDUP_BATCH_SIZE = 500
 _ARTICLE_INSERT_BATCH_SIZE = 200
 _OUTLET_POLL_TIMEOUT_S = 45.0
+_SITEMAP_SUB_FETCH_LIMIT = 5
+_EMPTY_HTML_STRIP_CHARS = " \t\r\n\x00\ufeff"
 _FAILED_FEED_RETRY_MINUTES = 10
 _FUTURE_TIMESTAMP_TOLERANCE = timedelta(minutes=15)
 MAX_EDIT_RECHECKS_PER_OUTLET = 2
@@ -233,15 +235,21 @@ class _DomainRateLimiter:
         max_concurrency: int = 4,
         max_global_concurrency: int = 20,
         *,
-        gnews_rpm: int = _GNEWS_RPM,
-        gnews_max_concurrency: int = _GNEWS_MAX_CONCURRENCY,
-        gnews_jitter_max_s: float = _GNEWS_JITTER_MAX_S,
+        gnews_rpm: int | None = None,
+        gnews_max_concurrency: int | None = None,
+        gnews_jitter_max_s: float | None = None,
     ) -> None:
         self._max_concurrency = max_concurrency
         self._max_global_concurrency = max_global_concurrency
-        self._gnews_rpm = gnews_rpm
-        self._gnews_max_concurrency = max(1, gnews_max_concurrency)
-        self._gnews_jitter_max_s = max(0.0, float(gnews_jitter_max_s))
+        self._gnews_rpm = _GNEWS_RPM if gnews_rpm is None else gnews_rpm
+        self._gnews_max_concurrency = max(
+            1,
+            _GNEWS_MAX_CONCURRENCY if gnews_max_concurrency is None else gnews_max_concurrency,
+        )
+        self._gnews_jitter_max_s = max(
+            0.0,
+            float(_GNEWS_JITTER_MAX_S if gnews_jitter_max_s is None else gnews_jitter_max_s),
+        )
         self._global_semaphore = asyncio.Semaphore(max_global_concurrency)
         self._semaphores: dict[str, asyncio.Semaphore] = {}
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -470,6 +478,9 @@ def _extract_html_sync(
     html_text: str, url: str
 ) -> tuple[str | None, str | None, datetime | None]:
     """Extract title, body, and publish date using Trafilatura with Newspaper4k fallback."""
+    if not html_text or not html_text.strip(_EMPTY_HTML_STRIP_CHARS):
+        return None, None, None
+
     extracted_title: str | None = None
     extracted_body: str | None = None
     extracted_date_raw: object = None
@@ -905,7 +916,7 @@ async def _collect_outlet_candidates(
                 reverse=True,
             )
             seen_sub_urls: set[str] = set()
-            for _idx, (sub_url, _sub_lastmod, _, _) in scored[:5]:
+            for _idx, (sub_url, _sub_lastmod, _, _) in scored[:_SITEMAP_SUB_FETCH_LIMIT]:
                 try:
                     sub_resp = await _rate_limited_get(
                         client,
@@ -1166,16 +1177,19 @@ async def _fetch_and_build_article(
             else:
                 html_bytes = resp.content
                 html_text = resp.text
-                extracted_title, extracted_body, extracted_date = await asyncio.to_thread(
-                    _extract_html_sync,
-                    html_text,
-                    str(resp.url),
-                )
-                if _is_js_gate_or_block(extracted_title, extracted_body, html_text):
+                if not html_bytes or not html_text.strip(_EMPTY_HTML_STRIP_CHARS):
                     blocked_or_failed = True
-                    extracted_title = None
-                    extracted_body = None
-                    extracted_date = None
+                else:
+                    extracted_title, extracted_body, extracted_date = await asyncio.to_thread(
+                        _extract_html_sync,
+                        html_text,
+                        str(resp.url),
+                    )
+                    if _is_js_gate_or_block(extracted_title, extracted_body, html_text):
+                        blocked_or_failed = True
+                        extracted_title = None
+                        extracted_body = None
+                        extracted_date = None
         except Exception as exc:
             logger.debug(
                 "Article fetch error for %s (%s): %s",
@@ -1595,6 +1609,43 @@ def _align_polled_timestamp(
     return datetime.fromtimestamp(epoch_s - offset_s, tz=UTC)
 
 
+def _compute_feed_poll_timeout_s(
+    outlet: Outlet,
+    *,
+    gnews_due_count: int = 1,
+    base_timeout_s: float | None = None,
+) -> float:
+    """Compute per-outlet Phase 1 feed poll deadline including shared/sitemap pacing."""
+    base = _OUTLET_POLL_TIMEOUT_S if base_timeout_s is None else float(base_timeout_s)
+    is_gnews = (
+        outlet.feed_type == "gnews_rss"
+        or urlparse(outlet.feed_url).netloc.lower() == _GNEWS_DOMAIN
+    )
+    if is_gnews:
+        gnews_slot_s = (60.0 / float(max(1, _GNEWS_RPM))) + _GNEWS_JITTER_MAX_S
+        return base + max(0, gnews_due_count - 1) * gnews_slot_s
+    if outlet.feed_type == "sitemap":
+        sitemap_pacing_s = _SITEMAP_SUB_FETCH_LIMIT * (
+            60.0 / float(max(1, outlet.rate_limit_rpm))
+        )
+        return base + sitemap_pacing_s
+    return base
+
+
+def _compute_html_fetch_timeout_s(
+    row_count: int,
+    effective_rpm: int,
+    *,
+    base_timeout_s: float | None = None,
+) -> float:
+    """Compute per-outlet Phase 2 HTML fetch deadline including mandatory rate-limit pacing."""
+    base = _OUTLET_POLL_TIMEOUT_S if base_timeout_s is None else float(base_timeout_s)
+    if row_count <= 1:
+        return base
+    pacing_s = (row_count - 1) * (60.0 / float(max(1, effective_rpm)))
+    return base + pacing_s
+
+
 async def poll_due_outlets(
     session: AsyncSession,
     force_all: bool = False,
@@ -1694,9 +1745,19 @@ async def poll_due_outlets(
         timeout=_HTTP_TIMEOUT,
         follow_redirects=True,
     ) as client:
-        # Phase 1: Fetch feed candidates concurrently across all due outlets (45s cap each).
+        # Phase 1: Fetch feed candidates concurrently across all due outlets.
+        gnews_due_count = sum(
+            1
+            for o in due_sources
+            if o.feed_type == "gnews_rss"
+            or urlparse(o.feed_url).netloc.lower() == _GNEWS_DOMAIN
+        )
+
         async def _collect_one(outlet: Outlet) -> _OutletFeedFetch:
             nonlocal collected_done
+            feed_timeout_s = _compute_feed_poll_timeout_s(
+                outlet, gnews_due_count=gnews_due_count
+            )
             try:
                 ok, new_etag, new_last_mod, candidates = await asyncio.wait_for(
                     _collect_outlet_candidates(
@@ -1706,12 +1767,12 @@ async def poll_due_outlets(
                         candidate_cap,
                         bypass_conditional=bypass_conditional,
                     ),
-                    timeout=_OUTLET_POLL_TIMEOUT_S,
+                    timeout=feed_timeout_s,
                 )
             except TimeoutError:
                 logger.warning(
                     "Feed poll timed out after %.1fs for outlet %s (%s)",
-                    _OUTLET_POLL_TIMEOUT_S,
+                    feed_timeout_s,
                     outlet.id,
                     outlet.feed_url,
                 )
@@ -1953,9 +2014,11 @@ async def poll_due_outlets(
                     for row in rows
                 ]
 
-                async def _fetch_all_rows() -> list[Any]:
-                    return await asyncio.gather(
-                        *(
+                html_timeout_s = _compute_html_fetch_timeout_s(len(row_pairs), effective_rpm)
+                task_pairs: list[tuple[FeedFrontier, asyncio.Task[Any]]] = [
+                    (
+                        row,
+                        asyncio.create_task(
                             _fetch_and_build_article(
                                 client,
                                 limiter,
@@ -1963,39 +2026,47 @@ async def poll_due_outlets(
                                 cand,
                                 effective_rpm=effective_rpm,
                             )
-                            for _row, cand in row_pairs
                         ),
-                        return_exceptions=True,
                     )
-
+                    for row, cand in row_pairs
+                ]
+                all_tasks = [task for _, task in task_pairs]
                 try:
-                    fetched_results = await asyncio.wait_for(
-                        _fetch_all_rows(),
-                        timeout=_OUTLET_POLL_TIMEOUT_S,
-                    )
-                except TimeoutError:
+                    done, pending = await asyncio.wait(all_tasks, timeout=html_timeout_s)
+                except BaseException:
+                    for task in all_tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*all_tasks, return_exceptions=True)
+                    raise
+
+                if pending:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
                     logger.warning(
-                        "HTML fetch timed out after %.1fs for outlet %s",
-                        _OUTLET_POLL_TIMEOUT_S,
+                        "HTML fetch timed out after %.1fs for outlet %s "
+                        "(%d/%d completed, %d timed out)",
+                        html_timeout_s,
                         outlet.id,
-                    )
-                    return _OutletPollResult(
-                        outlet_id=outlet.id,
-                        succeeded=True,
-                        new_etag=feed_res.new_etag,
-                        new_last_modified=feed_res.new_last_modified,
-                        articles=[],
-                        failed_frontier_hashes=[row.url_hash for row, _ in row_pairs],
+                        len(done),
+                        len(task_pairs),
+                        len(pending),
                     )
 
                 articles: list[_FetchedArticle] = []
                 fetched_hashes: list[bytes] = []
                 failed_hashes: list[bytes] = []
-                for (row, _cand), item in zip(row_pairs, fetched_results, strict=False):
-                    if isinstance(item, Exception):
-                        logger.debug("Unhandled fetch task error for %s: %s", outlet.id, item)
+                for row, task in task_pairs:
+                    if task in pending or task.cancelled():
                         failed_hashes.append(row.url_hash)
                         continue
+                    exc = task.exception()
+                    if exc is not None:
+                        logger.debug("Unhandled fetch task error for %s: %s", outlet.id, exc)
+                        failed_hashes.append(row.url_hash)
+                        continue
+                    item = task.result()
                     if item is None:
                         failed_hashes.append(row.url_hash)
                         continue
