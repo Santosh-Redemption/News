@@ -21,6 +21,7 @@ from app.db.repositories import (
     expire_stale_alerts,
     insert_outbox_event,
     list_active_alert_sources,
+    retire_cancelled_alerts,
     upsert_alert,
 )
 from app.pipeline.alerts import (
@@ -32,12 +33,12 @@ from app.pipeline.alerts import (
 )
 from app.pipeline.alerts.news_extractor import extract_news_incident_alerts
 from app.pipeline.alerts.normalizer import (
+    _payload_needs_translation,
     maybe_translate_alert_batch,
     normalize_and_geocode_alert,
 )
 from app.pipeline.geocoder import GeoGazetteer
 from app.pipeline.llm_profiles import get_llm_profile
-from app.pipeline.llm_utils import hydrate_model_quota_state
 from app.worker_telemetry import AlertSourceEvent, JobEvent, StageEvent, emit
 
 logger = logging.getLogger(__name__)
@@ -200,12 +201,6 @@ async def poll_due_alert_sources(
     client_factory: Callable[..., httpx.AsyncClient] | None = None,
 ) -> dict[str, int]:
     """Poll active due alert sources, upsert alerts, emit outbox events, and expire stale rows."""
-    hydrate_session = session if isinstance(session, AsyncSession) else None
-    await hydrate_model_quota_state(
-        hydrate_session,
-        profile_name=settings.LLM_PROFILE,
-        api_key=settings.LLM_API_KEY,
-    )
     now_utc = datetime.now(UTC)
     stats: dict[str, int] = {
         "polled_sources": 0,
@@ -337,15 +332,28 @@ async def poll_due_alert_sources(
                     if fetch_exc is not None:
                         raise fetch_exc
                     assert fetch_res is not None
+                    translation_failed_flag: list[bool] = []
                     if fetch_res.not_modified:
                         stats["not_modified_sources"] += 1
                     else:
+                        cancelled_ids = {
+                            ref.identifier
+                            for ref in fetch_res.cancelled_references
+                            if ref.identifier
+                        }
+                        filtered_items = [
+                            item
+                            for item in fetch_res.items
+                            if item.external_id not in cancelled_ids
+                            and item.external_id.split(":", 1)[0] not in cancelled_ids
+                        ]
                         prepared, existing_by_ext_id = (
                             await _prepare_source_items_with_existing(
                                 session,
                                 source,
-                                fetch_res.items,
+                                filtered_items,
                                 active_gazetteer,
+                                translation_failed_out=translation_failed_flag,
                             )
                         )
                         async with session.begin_nested():
@@ -355,12 +363,31 @@ async def poll_due_alert_sources(
                                 stats=stats,
                                 existing_by_ext_id=existing_by_ext_id,
                             )
+                            if cancelled_ids:
+                                retired = await retire_cancelled_alerts(
+                                    session,
+                                    source_id=source.id,
+                                    identifiers=sorted(cancelled_ids),
+                                    now_utc=now_utc,
+                                )
+                                for ret_alert in retired:
+                                    stats["expired_alerts"] += 1
+                                    await insert_outbox_event(
+                                        session,
+                                        event_type="alert_expired",
+                                        district_id=ret_alert.primary_district_id,
+                                        affected_dates=_compute_affected_dates(
+                                            ret_alert.issued_at, ret_alert.expires_at
+                                        ),
+                                        payload=_build_expired_outbox_payload(ret_alert),
+                                    )
                     source.last_polled_at = now_utc
                     source.consecutive_failures = 0
-                    if fetch_res.etag:
-                        source.last_etag = fetch_res.etag
-                    if fetch_res.last_modified:
-                        source.last_modified = fetch_res.last_modified
+                    if not any(translation_failed_flag):
+                        if fetch_res.etag:
+                            source.last_etag = fetch_res.etag
+                        if fetch_res.last_modified:
+                            source.last_modified = fetch_res.last_modified
                     stats["succeeded_sources"] += 1
                     emit(
                         AlertSourceEvent(
@@ -475,6 +502,7 @@ async def _prepare_source_items_with_existing(
     gazetteer: GeoGazetteer,
     *,
     max_backfill_translations: int | None = None,
+    translation_failed_out: list[bool] | None = None,
 ) -> tuple[
     list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]],
     dict[str, Alert] | None,
@@ -496,8 +524,10 @@ async def _prepare_source_items_with_existing(
 
     src_hl = "headline_bn" if source.language == "bn" else "headline_en"
     src_sum = "summary_bn" if source.language == "bn" else "summary_en"
+    src_instr = "instruction_bn" if source.language == "bn" else "instruction_en"
     tgt_hl = "headline_en" if source.language == "bn" else "headline_bn"
     tgt_sum = "summary_en" if source.language == "bn" else "summary_bn"
+    tgt_instr = "instruction_en" if source.language == "bn" else "instruction_bn"
 
     can_bulk_alert_db = (
         isinstance(session, AsyncSession) and upsert_alert is _DEFAULT_UPSERT_ALERT
@@ -537,6 +567,8 @@ async def _prepare_source_items_with_existing(
                     ex_alert.headline_bn,
                     ex_alert.summary_en,
                     ex_alert.summary_bn,
+                    ex_alert.instruction_en,
+                    ex_alert.instruction_bn,
                 )
                 if ex_alert is not None
                 else None
@@ -550,6 +582,8 @@ async def _prepare_source_items_with_existing(
                         Alert.headline_bn,
                         Alert.summary_en,
                         Alert.summary_bn,
+                        Alert.instruction_en,
+                        Alert.instruction_bn,
                     ).where(
                         Alert.source_id == source.id,
                         Alert.external_id == payload["external_id"],
@@ -574,11 +608,19 @@ async def _prepare_source_items_with_existing(
                 and stored_tgt_sum != stored_sum
             ):
                 payload[tgt_sum] = stored_tgt_sum
+            if len(existing_row) >= 7:
+                stored_instr = existing_row[6] if source.language == "bn" else existing_row[5]
+                stored_tgt_instr = existing_row[5] if source.language == "bn" else existing_row[6]
+                if (
+                    payload.get(src_instr)
+                    and payload.get(src_instr) == stored_instr
+                    and payload.get(tgt_instr) == payload.get(src_instr)
+                    and stored_tgt_instr
+                    and stored_tgt_instr != stored_instr
+                ):
+                    payload[tgt_instr] = stored_tgt_instr
 
-        needs_translation = (
-            payload["headline_en"] == payload["headline_bn"]
-            or payload["summary_en"] == payload["summary_bn"]
-        )
+        needs_translation = _payload_needs_translation(payload)
         if llm_enabled and payload["is_active"] and needs_translation:
             if existing_was_active is None:
                 to_translate.append(payload)
@@ -594,6 +636,10 @@ async def _prepare_source_items_with_existing(
             to_translate,
             source_language=source.language,
         )
+        if translation_failed_out is not None:
+            translation_failed_out.append(
+                any(_payload_needs_translation(p) for p in to_translate)
+            )
 
     return prepared, existing_by_ext_id
 

@@ -573,6 +573,7 @@ async def test_cirt_html_and_bilingual_cap_and_xxe_safety() -> None:
 <alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
   <identifier>BMD-BILINGUAL-01</identifier>
   <sent>2026-12-08T06:00:00+06:00</sent>
+  <status>Actual</status>
   <info>
     <language>en</language>
     <urgency>Expected</urgency>
@@ -807,6 +808,7 @@ async def test_poller_error_isolation_idempotency_and_expiry() -> None:
 <alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
   <identifier>CAP-POLL-001</identifier>
   <sent>2026-12-08T05:00:00Z</sent>
+  <status>Actual</status>
   <info>
     <urgency>Immediate</urgency>
     <severity>Extreme</severity>
@@ -822,6 +824,7 @@ async def test_poller_error_isolation_idempotency_and_expiry() -> None:
 <alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
   <identifier>CAP-POLL-002</identifier>
   <sent>2026-12-08T05:10:00Z</sent>
+  <status>Actual</status>
   <info>
     <urgency>Expected</urgency>
     <severity>Moderate</severity>
@@ -1325,3 +1328,712 @@ async def test_json_api_adapter_parses_payload_cms_lexical_and_url_template() ->
     )
     assert item.source_url == "https://rumorscanner.com/gias-hummam-quader-chowdhury-claim"
     assert item.issued_at == datetime(2026, 12, 15, 11, 40, 27, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_cap_xml_drops_exercise_test_and_handles_cancel() -> None:
+    """CAP v1.2 accepts only status=Actual, retries sub-doc fetch, and retires Cancel targets."""
+    from app.pipeline.alerts import CancelledReference
+    from app.pipeline.alerts.cap_xml import CapXmlAdapter, parse_cap_xml
+
+    source = _make_source(
+        source_id="bmd-cap",
+        adapter_type="cap_xml",
+        alert_category="weather_cyclone",
+        source_url="https://cap.bmd.gov.bd/api/cap/rss.xml",
+        adapter_config={"feed_mode": "rss_cap_links", "max_items": 10},
+    )
+
+    for non_actual in ("Exercise", "Test", "Draft", "System"):
+        xml_non_actual = f"""<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>BMD-CAP-{non_actual}</identifier>
+  <sender>bmd@bmd.gov.bd</sender>
+  <sent>2026-12-08T06:00:00+06:00</sent>
+  <status>{non_actual}</status>
+  <msgType>Alert</msgType>
+  <info>
+    <severity>Extreme</severity>
+    <headline>{non_actual} Cyclone Drill</headline>
+    <description>Must not surface as an active hazard.</description>
+  </info>
+</alert>
+"""
+        assert parse_cap_xml(xml_non_actual.encode("utf-8"), source) == []
+
+    missing_status_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>BMD-CAP-NOSTATUS</identifier>
+  <sent>2026-12-08T06:00:00+06:00</sent>
+  <info>
+    <severity>Extreme</severity>
+    <headline>Missing status</headline>
+    <description>Should not be accepted as Actual.</description>
+  </info>
+</alert>
+"""
+    assert parse_cap_xml(missing_status_xml.encode("utf-8"), source) == []
+
+    # Actual without <expires> gets issued_at + 24h fallback
+    actual_no_expires = """<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>BMD-CAP-ACTUAL-NOEXP</identifier>
+  <sender>bmd@bmd.gov.bd</sender>
+  <sent>2026-12-08T06:00:00+06:00</sent>
+  <status>Actual</status>
+  <msgType>Alert</msgType>
+  <info>
+    <severity>Severe</severity>
+    <headline>Squall Warning</headline>
+    <description>Squally wind over coastal belt.</description>
+    <area><areaDesc>Chattogram</areaDesc></area>
+  </info>
+</alert>
+"""
+    actual_items = parse_cap_xml(actual_no_expires.encode("utf-8"), source)
+    assert len(actual_items) == 1
+    assert actual_items[0].issued_at == datetime(2026, 12, 8, 0, 0, tzinfo=UTC)
+    assert actual_items[0].expires_at == datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
+
+    # Cancel with <references> emits cancellation targets, never active alerts
+    cancel_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>BMD-CAP-CANCEL-01</identifier>
+  <sender>bmd@bmd.gov.bd</sender>
+  <sent>2026-12-08T12:00:00+06:00</sent>
+  <status>Actual</status>
+  <msgType>Cancel</msgType>
+  <references>
+    bmd@bmd.gov.bd,BMD-CAP-TARGET-1,2026-12-08T06:00:00+06:00
+    bmd@bmd.gov.bd,BMD-CAP-TARGET-2,2026-12-08T07:00:00+06:00
+  </references>
+  <info>
+    <severity>Minor</severity>
+    <headline>Warning Cancelled</headline>
+    <description>Earlier cyclone warning is cancelled.</description>
+  </info>
+</alert>
+"""
+    cancelled_out: list[CancelledReference] = []
+    cancel_items = parse_cap_xml(
+        cancel_xml.encode("utf-8"), source, cancelled_out=cancelled_out
+    )
+    assert cancel_items == []
+    assert [c.identifier for c in cancelled_out] == [
+        "BMD-CAP-TARGET-1",
+        "BMD-CAP-TARGET-2",
+    ]
+    assert cancelled_out[0].sender == "bmd@bmd.gov.bd"
+
+    # RSS CAP links mode retries transient ReadTimeout on sub-doc fetch and propagates cancellations
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>CAP</title>
+  <item><link>https://cap.bmd.gov.bd/api/cap/cancel.xml</link></item>
+  <item><link>https://cap.bmd.gov.bd/api/cap/exercise.xml</link></item>
+</channel></rss>
+"""
+    cancel_attempts = {"n": 0}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/rss.xml"):
+            return httpx.Response(200, text=rss_xml, request=req)
+        if url.endswith("/cancel.xml"):
+            cancel_attempts["n"] += 1
+            if cancel_attempts["n"] == 1:
+                raise httpx.ReadTimeout("timeout", request=req)
+            return httpx.Response(200, text=cancel_xml, request=req)
+        if url.endswith("/exercise.xml"):
+            exercise_xml = actual_no_expires.replace(
+                "<status>Actual</status>", "<status>Exercise</status>"
+            )
+            return httpx.Response(200, text=exercise_xml, request=req)
+        return httpx.Response(404, request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        res = await CapXmlAdapter().fetch_result(client, source)
+    assert cancel_attempts["n"] == 2
+    assert res.items == []
+    assert [c.identifier for c in res.cancelled_references] == [
+        "BMD-CAP-TARGET-1",
+        "BMD-CAP-TARGET-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cap_cancel_retires_active_db_alert_via_poller() -> None:
+    """Poller retires matching active alerts when a CAP Cancel message arrives."""
+    now = datetime.now(UTC)
+    src_id = f"cap-cancel-src-{uuid4().hex[:8]}"
+    target_ext_id = f"CAP-ORIG-{uuid4().hex[:8]}"
+
+    cancel_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>CAP-CANCEL-99</identifier>
+  <sender>bmd@bmd.gov.bd</sender>
+  <sent>{now.strftime("%Y-%m-%dT%H:%M:%SZ")}</sent>
+  <status>Actual</status>
+  <msgType>Cancel</msgType>
+  <references>bmd@bmd.gov.bd,{target_ext_id},2026-12-08T05:00:00Z</references>
+</alert>
+"""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=cancel_xml, request=req)
+
+    transport = httpx.MockTransport(handler)
+    gazetteer = GeoGazetteer.from_json()
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(update(AlertSource).values(is_active=False))
+                await session.execute(update(Alert).values(is_active=False))
+                src = _make_source(
+                    source_id=src_id,
+                    adapter_type="cap_xml",
+                    source_url="https://cap.bmd.gov.bd/cancel.xml",
+                )
+                session.add(src)
+                await session.flush()
+                orig_alert = Alert(
+                    id=uuid4(),
+                    source_id=src_id,
+                    external_id=target_ext_id,
+                    alert_category="weather_cyclone",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Active Warning",
+                    headline_bn="সক্রিয় সতর্কতা",
+                    summary_en="Active summary",
+                    summary_bn="সক্রিয় সারাংশ",
+                    affected_district_ids=["BD2015"],
+                    primary_district_id="BD2015",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(91.7832 22.3569)",
+                    issued_at=now - timedelta(hours=1),
+                    expires_at=now + timedelta(hours=12),
+                    is_active=True,
+                    raw_payload={"sender": "bmd@bmd.gov.bd"},
+                )
+                session.add(orig_alert)
+                await session.flush()
+
+                before_seq = int(
+                    (
+                        await session.execute(
+                            select(RealtimeOutbox.seq).order_by(RealtimeOutbox.seq.desc()).limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    or 0
+                )
+
+                stats = await poll_due_alert_sources(
+                    session,
+                    gazetteer=gazetteer,
+                    force_all=True,
+                    client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+                )
+                assert stats["expired_alerts"] >= 1
+                await session.refresh(orig_alert)
+                assert orig_alert.is_active is False
+
+                outbox = (
+                    await session.execute(
+                        select(RealtimeOutbox)
+                        .where(RealtimeOutbox.seq > before_seq)
+                        .order_by(RealtimeOutbox.seq.asc())
+                    )
+                ).scalars().all()
+                assert any(
+                    r.event_type == "alert_expired" and r.payload.get("id") == str(orig_alert.id)
+                    for r in outbox
+                )
+                assert not any(r.event_type == "alert_upserted" for r in outbox)
+                await session.rollback()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rss_and_json_adapters_enforce_fallback_ttl_when_expires_missing() -> None:
+    """All adapters emit deterministic hazard-tiered non-null expires_at and seed TTLs exist."""
+    import json
+    from pathlib import Path
+
+    from app.pipeline.alerts.html_bulletin import HtmlBulletinAdapter
+    from app.pipeline.alerts.json_api import JsonApiAdapter
+    from app.pipeline.alerts.rss_alert import parse_rss_alert_entries
+
+    seed_path = Path(__file__).resolve().parents[1] / "seed" / "alert_sources.json"
+    seed_by_id = {row["id"]: row for row in json.loads(seed_path.read_text(encoding="utf-8"))}
+    assert seed_by_id["usgs-bd-quakes"]["adapter_config"]["ttl_hours"] == 24
+    assert seed_by_id["dmp-traffic-alerts"]["adapter_config"]["ttl_hours"] == 12
+    assert seed_by_id["cirt-cyber-alerts"]["adapter_config"]["ttl_days"] == 14
+    assert seed_by_id["rumor-scanner"]["adapter_config"]["ttl_days"] == 14
+    assert seed_by_id["dismislab"]["adapter_config"]["ttl_days"] == 14
+    assert seed_by_id["fact-watch"]["adapter_config"]["ttl_days"] == 14
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    pub_rfc = now.strftime("%a, %d %b %Y %H:%M:%S +0000")
+
+    # RSS sources omitting <expires> and without explicit ttl_hours/ttl_days in adapter_config
+    for src_id, cat, expected_delta in (
+        ("dmp-traffic-alerts", "transport", timedelta(hours=12)),
+        ("dismislab", "fact_check", timedelta(days=14)),
+        ("fact-watch", "fact_check", timedelta(days=14)),
+    ):
+        rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>{src_id}</title>
+  <item>
+    <guid>{src_id}-1</guid>
+    <title>Advisory item</title>
+    <description>Advisory summary</description>
+    <pubDate>{pub_rfc}</pubDate>
+  </item>
+</channel></rss>
+""".encode()
+        src = _make_source(source_id=src_id, adapter_type="rss_alert", alert_category=cat)
+        items = parse_rss_alert_entries(rss_xml, src)
+        assert len(items) == 1
+        assert items[0].expires_at == items[0].issued_at + expected_delta
+
+    # USGS GeoJSON without ttl_hours in adapter_config -> 24h fallback
+    usgs_payload = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "us-ttl-1",
+                "properties": {
+                    "mag": 4.2,
+                    "place": "Sylhet, Bangladesh",
+                    "time": int(now.timestamp() * 1000),
+                    "title": "M 4.2 - Sylhet",
+                },
+                "geometry": {"type": "Point", "coordinates": [91.87, 24.89, 10.0]},
+            }
+        ],
+    }
+    usgs_src = _make_source(
+        source_id="usgs-bd-quakes",
+        adapter_type="json_api",
+        alert_category="earthquake",
+        adapter_config={"preset": "usgs_geojson"},
+    )
+    rumor_payload = {
+        "docs": [
+            {
+                "id": "rs-1",
+                "title": "Fact check claim",
+                "slug": "fact-check-claim",
+                "publishedAt": now.isoformat(),
+                "content": "Claim is false.",
+            }
+        ]
+    }
+    cirt_date = now.strftime("%d-%b-%Y %H:%M:%S")
+    cirt_html = f"""<html><body>
+<div class="post-item">
+  <a class="post-title" href="/alerts/1">CVE Advisory</a>
+  <div class="post-subtitle">Patch now</div>
+  <div class="post-time">{cirt_date}</div>
+</div></body></html>"""
+    cirt_src = _make_source(
+        source_id="cirt-cyber-alerts",
+        adapter_type="html_bulletin",
+        alert_category="cyber",
+        source_url="https://www.cirt.gov.bd/alerts",
+        adapter_config={
+            "item_xpath": "//div[contains(@class,'post-item')]",
+            "title_xpath": ".//a[contains(@class,'post-title')]",
+            "summary_xpath": ".//div[contains(@class,'post-subtitle')]",
+            "date_xpath": ".//div[contains(@class,'post-time')]",
+            "link_xpath": ".//a[contains(@class,'post-title')]/@href",
+            "date_format": "%d-%b-%Y %H:%M:%S",
+        },
+    )
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if "usgs" in str(req.url) or req.url.host == "example.gov.bd":
+            return httpx.Response(200, json=usgs_payload, request=req)
+        if "cirt.gov.bd" in str(req.url):
+            return httpx.Response(200, text=cirt_html, request=req)
+        return httpx.Response(200, json=rumor_payload, request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        usgs_items = await JsonApiAdapter().fetch(client, usgs_src)
+        rumor_src_url = _make_source(
+            source_id="rumor-scanner",
+            adapter_type="json_api",
+            alert_category="fact_check",
+            source_url="https://rumorscanner.com/api/posts",
+            adapter_config={"items_path": "docs", "issued_at_path": "publishedAt"},
+        )
+        rumor_items = await JsonApiAdapter().fetch(client, rumor_src_url)
+        cirt_items = await HtmlBulletinAdapter().fetch(client, cirt_src)
+
+    assert len(usgs_items) == 1
+    assert usgs_items[0].expires_at == usgs_items[0].issued_at + timedelta(hours=24)
+    assert len(rumor_items) == 1
+    assert rumor_items[0].expires_at == rumor_items[0].issued_at + timedelta(days=14)
+    assert len(cirt_items) == 1
+    assert cirt_items[0].expires_at == cirt_items[0].issued_at + timedelta(days=14)
+
+
+@pytest.mark.asyncio
+async def test_repositories_alert_change_fields_and_legacy_null_expiry_sweep() -> None:
+    """upsert_alert detects geom/issued_at changes; expire_stale_alerts sweeps >14d null rows."""
+    from app.db.repositories import expire_stale_alerts, upsert_alert
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    src_id = f"repo-ttl-src-{uuid4().hex[:8]}"
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                src = _make_source(source_id=src_id)
+                session.add(src)
+                await session.flush()
+
+                base_payload: dict[str, Any] = {
+                    "source_id": src_id,
+                    "external_id": "geom-issued-1",
+                    "alert_category": "weather_cyclone",
+                    "severity": "moderate",
+                    "urgency": "expected",
+                    "certainty": "observed",
+                    "is_high_priority": True,
+                    "headline_en": "Headline",
+                    "headline_bn": "শিরোনাম",
+                    "summary_en": "Summary",
+                    "summary_bn": "সারাংশ",
+                    "instruction_en": None,
+                    "instruction_bn": None,
+                    "source_url": "https://example.gov.bd/1",
+                    "affected_district_ids": ["BD6091"],
+                    "primary_district_id": "BD6091",
+                    "location_precision": "District-wide",
+                    "geom": "SRID=4326;POINT(91.8687 24.8949)",
+                    "issued_at": now - timedelta(hours=2),
+                    "expires_at": now + timedelta(hours=22),
+                    "is_active": True,
+                    "raw_payload": {},
+                }
+                alert, created = await upsert_alert(session, dict(base_payload))
+                assert created is True
+
+                # Identical payload (WKBElement vs EWKT POINT) must remain idempotent
+                _, changed_same = await upsert_alert(session, dict(base_payload), existing=alert)
+                assert changed_same is False
+
+                # Changing geom must mark changed=True
+                geom_changed = dict(base_payload, geom="SRID=4326;POINT(91.7832 22.3569)")
+                _, changed_geom = await upsert_alert(session, geom_changed, existing=alert)
+                assert changed_geom is True
+
+                # Changing issued_at must mark changed=True
+                issued_changed = dict(geom_changed, issued_at=now - timedelta(hours=1))
+                _, changed_issued = await upsert_alert(session, issued_changed, existing=alert)
+                assert changed_issued is True
+
+                # Legacy expires_at IS NULL rows: >14d expires, <14d stays active
+                old_null = Alert(
+                    id=uuid4(),
+                    source_id=src_id,
+                    external_id="legacy-old-null",
+                    alert_category="cyber",
+                    severity="moderate",
+                    urgency="unknown",
+                    certainty="observed",
+                    is_high_priority=False,
+                    headline_en="Old null",
+                    headline_bn="Old null",
+                    summary_en="Old null",
+                    summary_bn="Old null",
+                    affected_district_ids=[],
+                    primary_district_id=None,
+                    location_precision="National",
+                    issued_at=now - timedelta(days=15),
+                    expires_at=None,
+                    is_active=True,
+                    raw_payload={},
+                )
+                recent_null = Alert(
+                    id=uuid4(),
+                    source_id=src_id,
+                    external_id="legacy-recent-null",
+                    alert_category="cyber",
+                    severity="moderate",
+                    urgency="unknown",
+                    certainty="observed",
+                    is_high_priority=False,
+                    headline_en="Recent null",
+                    headline_bn="Recent null",
+                    summary_en="Recent null",
+                    summary_bn="Recent null",
+                    affected_district_ids=[],
+                    primary_district_id=None,
+                    location_precision="National",
+                    issued_at=now - timedelta(days=2),
+                    expires_at=None,
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add_all([old_null, recent_null])
+                await session.flush()
+
+                expired = await expire_stale_alerts(session, now)
+                expired_ids = {a.id for a in expired}
+                assert old_null.id in expired_ids
+                assert recent_null.id not in expired_ids
+                await session.rollback()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_html_bulletin_max_age_before_slice_skip_expired_and_canonical_link() -> None:
+    """HTML adapter filters max_age_days before max_items, skips expired, hashes link."""
+    from app.pipeline.alerts import sha256_external_id
+    from app.pipeline.alerts.html_bulletin import HtmlBulletinAdapter
+
+    now = datetime.now(UTC)
+    stale_1 = (now - timedelta(days=30)).strftime("%d.%m.%Y")
+    stale_2 = (now - timedelta(days=20)).strftime("%d.%m.%Y")
+    fresh_1 = (now - timedelta(days=1)).strftime("%d.%m.%Y")
+    fresh_2 = (now - timedelta(days=2)).strftime("%d.%m.%Y")
+
+    index_html = f"""<html><body><table class="table"><tbody>
+      <tr><td>Old Bulletin 1 ({stale_1})</td><td><a href="/page/old-1">View</a></td></tr>
+      <tr><td>Old Bulletin 2 ({stale_2})</td><td><a href="/page/old-2">View</a></td></tr>
+      <tr><td>Fresh Bulletin 1 ({fresh_1})</td><td><a href="/page/fresh-1">View</a></td></tr>
+      <tr><td>Fresh Bulletin 2 ({fresh_2})</td><td><a href="/page/fresh-2">View</a></td></tr>
+      <tr><td>Undated Bulletin</td><td><a href="/page/undated">View</a></td></tr>
+    </tbody></table></body></html>"""
+
+    detail_title = {"val": "Original Detail Title"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/alerts/"):
+            return httpx.Response(200, text=index_html, request=req)
+        if "/page/fresh-" in url:
+            return httpx.Response(
+                200,
+                text=f"<html><body><h1>{detail_title['val']}</h1><p>Body</p></body></html>",
+                request=req,
+            )
+        if url.endswith("/page/undated"):
+            return httpx.Response(
+                200, text="<html><body><h1>No date</h1></body></html>", request=req
+            )
+        raise AssertionError(f"Stale URL should not be fetched: {url}")
+
+    source = _make_source(
+        source_id="bamis-ag-alerts",
+        adapter_type="html_bulletin",
+        alert_category="agriculture",
+        source_url="https://www.bamis.gov.bd/alerts/",
+        adapter_config={
+            "item_xpath": "//table[contains(@class,'table')]//tbody//tr",
+            "title_xpath": "./td[1]",
+            "link_xpath": "./td[2]//a/@href",
+            "detail_title_xpath": "//h1",
+            "date_regex": r"(\d{2}\.\d{2}\.\d{4})",
+            "date_format": "%d.%m.%Y",
+            "ttl_days": 14,
+            "max_age_days": 14,
+            "require_date": True,
+            "max_items": 2,
+        },
+    )
+
+    adapter = HtmlBulletinAdapter()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        first_run = await adapter.fetch(client, source)
+        detail_title["val"] = "Edited Detail Title"
+        second_run = await adapter.fetch(client, source)
+
+    assert len(first_run) == 2
+    assert [i.source_url for i in first_run] == [
+        "https://www.bamis.gov.bd/page/fresh-1",
+        "https://www.bamis.gov.bd/page/fresh-2",
+    ]
+    assert first_run[0].external_id == sha256_external_id(
+        "bamis-ag-alerts", "https://www.bamis.gov.bd/page/fresh-1"
+    )
+    assert first_run[0].external_id == second_run[0].external_id
+
+
+@pytest.mark.asyncio
+async def test_json_api_usf_bmd_isolation_global_sort_pcode_and_lexical_strip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """USF BMD isolates param failures, sorts globally, validates pcodes, strips Lexical AST."""
+    import asyncio
+
+    from app.pipeline.alerts.json_api import JsonApiAdapter, _parse_usf_bmd_records
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    # 1. pcode validation
+    usf_src = _make_source(
+        source_id="bmd-usf-weather",
+        adapter_type="json_api",
+        alert_category="weather_cyclone",
+        source_url="https://usf.bmd.gov.bd/api/common/instantalert/weatheralert",
+        adapter_config={
+            "preset": "usf_bmd",
+            "params": [1, 9],
+            "min_alert_level": 2,
+            "max_items": 1,
+        },
+    )
+    pcode_items = _parse_usf_bmd_records(
+        1,
+        {
+            "result": [
+                {
+                    "ADM2_PCODE": "BD6058",
+                    "district": "Maulvibazar",
+                    "alert": 3,
+                    "category": "Moderate",
+                },
+                {
+                    "ADM2_PCODE": "6091",
+                    "district": "Sylhet",
+                    "alert": 3,
+                    "category": "Moderate",
+                },
+                {
+                    "ADM2_PCODE": "99",
+                    "district": "BadShort",
+                    "alert": 3,
+                    "category": "Moderate",
+                },
+                {
+                    "ADM2_PCODE": "BD12345",
+                    "district": "BadLong",
+                    "alert": 3,
+                    "category": "Moderate",
+                },
+            ]
+        },
+        usf_src,
+        min_alert_level=2,
+        max_items=10,
+    )
+    by_dist = {i.area_names[0]: i.raw_payload.get("explicit_district_id") for i in pcode_items}
+    assert by_dist["Maulvibazar"] == "BD6058"
+    assert by_dist["Sylhet"] == "BD6091"
+    assert by_dist["BadShort"] is None
+    assert by_dist["BadLong"] is None
+
+    # 2. per-param isolation + retry + global severity sort before [:max_items]
+    attempts = {"1": 0, "21": 0, "9": 0}
+
+    def _usf_handler(req: httpx.Request) -> httpx.Response:
+        param = str(req.url).rstrip("/").split("/")[-2]
+        attempts[param] = attempts.get(param, 0) + 1
+        if param == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "ADM2_PCODE": "1004",
+                            "district": "Barguna",
+                            "alert": 2,
+                            "category": "Mild",
+                        }
+                    ]
+                },
+                request=req,
+            )
+        if param == "21":
+            return httpx.Response(503, request=req)
+        if param == "9":
+            if attempts["9"] == 1:
+                raise httpx.ReadTimeout("timeout", request=req)
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "ADM2_PCODE": "2022",
+                            "district": "Cox's Bazar",
+                            "alert": 5,
+                            "category": "Extreme",
+                        }
+                    ]
+                },
+                request=req,
+            )
+        return httpx.Response(404, request=req)
+
+    usf_src_multi = _make_source(
+        source_id="bmd-usf-weather",
+        adapter_type="json_api",
+        alert_category="weather_cyclone",
+        source_url="https://usf.bmd.gov.bd/api/common/instantalert/weatheralert",
+        adapter_config={
+            "preset": "usf_bmd",
+            "params": [1, 21, 9],
+            "min_alert_level": 2,
+            "max_items": 1,
+        },
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_usf_handler)) as client:
+        res = await JsonApiAdapter().fetch_result(client, usf_src_multi)
+    assert attempts["9"] == 2
+    assert len(res.items) == 1
+    assert res.items[0].severity == "extreme"
+    assert res.items[0].area_names == ["Cox's Bazar"]
+
+    # 3. rumor-scanner strips full Lexical AST from raw_payload
+    rumor_doc = {
+        "id": 999,
+        "title": "Test rumor",
+        "slug": "test-rumor",
+        "publishedAt": "2026-12-15T11:40:27.000Z",
+        "content": {
+            "root": {
+                "type": "root",
+                "children": [
+                    {"type": "paragraph", "children": [{"text": "Compact claim summary."}]}
+                ],
+            }
+        },
+    }
+    rumor_src = _make_source(
+        source_id="rumor-scanner",
+        adapter_type="json_api",
+        alert_category="fact_check",
+        source_url="https://rumorscanner.com/api/posts",
+        adapter_config={
+            "items_path": "docs",
+            "id_path": "id",
+            "title_path": "title",
+            "summary_path": "content",
+            "url_path": "slug",
+            "url_template": "https://rumorscanner.com/{value}",
+            "issued_at_path": "publishedAt",
+        },
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"docs": [rumor_doc]}, request=req)
+        )
+    ) as client:
+        rs_items = await JsonApiAdapter().fetch(client, rumor_src)
+    assert len(rs_items) == 1
+    assert "root" in rumor_doc["content"]  # input dict untouched
+    assert "children" not in rs_items[0].raw_payload["content"]
+    assert "root" not in rs_items[0].raw_payload["content"]
+    assert rs_items[0].raw_payload["content"]["format"] == "lexical_stripped"
+    assert "Compact claim summary." in rs_items[0].raw_payload["content"]["snippet"]

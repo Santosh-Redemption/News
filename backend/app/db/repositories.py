@@ -5,7 +5,9 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, text, update
+from geoalchemy2.elements import WKBElement, WKTElement
+from geoalchemy2.shape import to_shape
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -88,6 +90,8 @@ _ALERT_CHANGE_FIELDS = (
     "affected_district_ids",
     "primary_district_id",
     "location_precision",
+    "geom",
+    "issued_at",
     "expires_at",
     "is_active",
 )
@@ -114,8 +118,32 @@ def _format_alert_row(row: Any) -> tuple[Alert, AlertSource, float | None, float
     )
 
 
+def _normalize_geom_for_compare(val: Any) -> tuple[float, float] | str | None:
+    """Normalize WKBElement/WKTElement/EWKT point strings for idempotent field comparison."""
+    if val is None:
+        return None
+    if isinstance(val, WKBElement):
+        pt = to_shape(val)
+        return (round(float(pt.x), 6), round(float(pt.y), 6))
+    text_val = val.desc if isinstance(val, WKTElement) else str(val)
+    idx = text_val.find("POINT(")
+    if idx != -1:
+        inner = text_val[idx + 6 :].rstrip(")")
+        parts = inner.split()
+        if len(parts) >= 2:
+            try:
+                return (round(float(parts[0]), 6), round(float(parts[1]), 6))
+            except ValueError:
+                pass
+    return text_val
+
+
 def _alert_field_changed(existing_val: Any, new_val: Any) -> bool:
-    """Compare stored vs incoming alert fields normalizing tz-aware datetimes and lists."""
+    """Compare stored vs incoming alert fields normalizing tz-aware datetimes, lists, and geom."""
+    if isinstance(existing_val, WKBElement | WKTElement) or (
+        isinstance(new_val, str) and "POINT(" in new_val
+    ):
+        return _normalize_geom_for_compare(existing_val) != _normalize_geom_for_compare(new_val)
     if isinstance(existing_val, datetime) and isinstance(new_val, datetime):
         ex_utc = (
             existing_val if existing_val.tzinfo else existing_val.replace(tzinfo=UTC)
@@ -236,13 +264,16 @@ async def upsert_alert(
 async def expire_stale_alerts(
     session: AsyncSession, now_utc: datetime
 ) -> list[Alert]:
-    """Deactivate active alerts with expires_at <= now_utc and return expired rows."""
+    """Deactivate active alerts past expires_at or legacy null-expiry rows older than 14d."""
+    legacy_cutoff = now_utc - timedelta(days=14)
     stmt = (
         update(Alert)
         .where(
             Alert.is_active.is_(True),
-            Alert.expires_at.is_not(None),
-            Alert.expires_at <= now_utc,
+            or_(
+                and_(Alert.expires_at.is_not(None), Alert.expires_at <= now_utc),
+                and_(Alert.expires_at.is_(None), Alert.issued_at <= legacy_cutoff),
+            ),
         )
         .values(is_active=False, updated_at=now_utc)
         .returning(Alert)
@@ -252,6 +283,41 @@ async def expire_stale_alerts(
     expired = list(result.scalars().all())
     await session.flush()
     return expired
+
+
+async def retire_cancelled_alerts(
+    session: AsyncSession,
+    *,
+    source_id: str,
+    identifiers: Sequence[str],
+    now_utc: datetime,
+) -> list[Alert]:
+    """Deactivate active alerts matching CAP <references> identifiers for a source."""
+    unique_ids = [ident.strip() for ident in dict.fromkeys(identifiers) if ident and ident.strip()]
+    if not unique_ids:
+        return []
+
+    id_clauses = []
+    for ident in unique_ids:
+        escaped = ident.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        id_clauses.append(Alert.external_id == ident)
+        id_clauses.append(Alert.external_id.like(f"{escaped}:%", escape="\\"))
+
+    stmt = (
+        update(Alert)
+        .where(
+            Alert.source_id == source_id,
+            Alert.is_active.is_(True),
+            or_(*id_clauses),
+        )
+        .values(is_active=False, updated_at=now_utc)
+        .returning(Alert)
+        .execution_options(populate_existing=True)
+    )
+    result = await session.execute(stmt)
+    retired = list(result.scalars().all())
+    await session.flush()
+    return retired
 
 
 async def get_cluster_by_id(

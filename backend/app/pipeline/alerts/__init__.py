@@ -63,6 +63,15 @@ class RawAlertItem:
 
 
 @dataclass(slots=True)
+class CancelledReference:
+    """Reference to an earlier alert cancelled by an OASIS CAP Cancel message."""
+
+    sender: str
+    identifier: str
+    sent: str | None = None
+
+
+@dataclass(slots=True)
 class AdapterFetchResult:
     """Adapter fetch output including HTTP conditional caching metadata."""
 
@@ -70,6 +79,7 @@ class AdapterFetchResult:
     etag: str | None = None
     last_modified: str | None = None
     not_modified: bool = False
+    cancelled_references: list[CancelledReference] = field(default_factory=list)
 
 
 class AlertAdapterProtocol(Protocol):
@@ -200,6 +210,44 @@ def normalize_certainty(raw: str | None, default: str = "unknown") -> str:
     return default if default in VALID_CERTAINTIES else "unknown"
 
 
+_CATEGORY_DEFAULT_TTL: dict[str, timedelta] = {
+    "earthquake": timedelta(hours=24),
+    "transport": timedelta(hours=12),
+    "weather_cyclone": timedelta(hours=24),
+    "flood": timedelta(hours=24),
+    "multi_hazard": timedelta(hours=24),
+    "power": timedelta(hours=24),
+    "agriculture": timedelta(days=14),
+    "health": timedelta(days=14),
+    "cyber": timedelta(days=14),
+    "fact_check": timedelta(days=14),
+}
+
+_SOURCE_DEFAULT_TTL: dict[str, timedelta] = {
+    "usgs-bd-quakes": timedelta(hours=24),
+    "dmp-traffic-alerts": timedelta(hours=12),
+    "cirt-cyber-alerts": timedelta(days=14),
+    "rumor-scanner": timedelta(days=14),
+    "dismislab": timedelta(days=14),
+    "fact-watch": timedelta(days=14),
+    "bamis-ag-alerts": timedelta(days=14),
+    "bmd-cap": timedelta(hours=24),
+}
+
+
+def resolve_default_ttl(source: AlertSource) -> timedelta:
+    """Return configured or hazard-tiered default TTL for an alert source."""
+    cfg = source.adapter_config or {}
+    if cfg.get("ttl_hours") is not None:
+        return timedelta(hours=max(0.01, float(cfg["ttl_hours"])))
+    if cfg.get("ttl_days") is not None:
+        return timedelta(days=max(0.01, float(cfg["ttl_days"])))
+    if source.id in _SOURCE_DEFAULT_TTL:
+        return _SOURCE_DEFAULT_TTL[source.id]
+    category = (source.alert_category or "").strip().lower()
+    return _CATEGORY_DEFAULT_TTL.get(category, timedelta(days=14))
+
+
 def sha256_external_id(*parts: str) -> str:
     """Build deterministic SHA-256 hex digest from normalized string parts."""
     joined = "|".join(normalize_bangla(p) if p else "" for p in parts)
@@ -273,6 +321,7 @@ __all__ = [
     "AdapterFetchResult",
     "AlertAdapterProtocol",
     "BST",
+    "CancelledReference",
     "DEFAULT_REQUEST_HEADERS",
     "RawAlertItem",
     "VALID_CERTAINTIES",
@@ -285,6 +334,7 @@ __all__ = [
     "normalize_severity",
     "normalize_urgency",
     "parse_datetime_utc",
+    "resolve_default_ttl",
     "sha256_external_id",
     "strip_html_and_normalize",
 ]

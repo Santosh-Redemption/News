@@ -123,7 +123,8 @@
     "rate_limit_rpm": 12,
     "is_active": true,
     "adapter_config": {
-      "preset": "usgs_geojson"
+      "preset": "usgs_geojson",
+      "ttl_hours": 24
     },
     "notes": "Verified USGS FDSNWS GeoJSON bounding box covering Bangladesh (20.0-27.0N, 87.5-93.5E, M>=3.5)."
   },
@@ -150,6 +151,7 @@
       "date_xpath": ".//div[contains(@class,'post-time')]",
       "link_xpath": ".//a[contains(@class,'post-title')]/@href",
       "date_format": "%d-%b-%Y %H:%M:%S",
+      "ttl_days": 14,
       "max_items": 10
     },
     "notes": "Verified server-rendered HTML list at /alerts with .post-item cards (.post-title, .post-subtitle, .post-time)."
@@ -184,6 +186,7 @@
         "diversion",
         "notice"
       ],
+      "ttl_hours": 12,
       "max_items": 15
     },
     "notes": "Verified active WordPress RSS feed (application/rss+xml); keyword filter isolates traffic diversions, road closures, and public notices."
@@ -212,6 +215,7 @@
       "url_path": "slug",
       "url_template": "https://rumorscanner.com/{value}",
       "issued_at_path": "publishedAt",
+      "ttl_days": 14,
       "max_items": 10
     },
     "notes": "Live Payload CMS JSON API filtered to /fact-check posts (replaces retired WordPress /feed/ RSS)."
@@ -233,6 +237,7 @@
     "rate_limit_rpm": 6,
     "is_active": true,
     "adapter_config": {
+      "ttl_days": 14,
       "max_items": 10
     },
     "notes": "Verified active WordPress RSS feed for misinformation investigations and fact-checks."
@@ -254,6 +259,7 @@
     "rate_limit_rpm": 6,
     "is_active": true,
     "adapter_config": {
+      "ttl_days": 14,
       "max_items": 10
     },
     "notes": "Verified active WordPress RSS feed for ULAB FactWatch misinformation debunks."

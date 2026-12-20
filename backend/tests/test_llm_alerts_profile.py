@@ -430,12 +430,16 @@ async def test_poller_uses_profile_alert_backfill_cap(
     assert translated_count == expected_cap
 
 
-async def test_poller_hydrates_quota_state_on_poll_due_alert_sources(
+async def test_poller_does_not_duplicate_quota_hydration_while_worker_hydrates_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """poll_due_alert_sources invokes hydrate_model_quota_state before polling."""
+    """poll_due_alert_sources avoids duplicate hydration; run_alert_pipeline_once hydrates once."""
+    from app import worker as app_worker
+
     monkeypatch.setattr(alert_poller.settings, "LLM_PROFILE", "free")
     monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "free-key")
+    monkeypatch.setattr(app_worker.settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(app_worker.settings, "LLM_API_KEY", "free-key")
 
     hydrated: list[tuple[str, str]] = []
 
@@ -449,12 +453,307 @@ async def test_poller_hydrates_quota_state_on_poll_due_alert_sources(
         return []
 
     class _DummySession:
+        async def __aenter__(self) -> _DummySession:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> bool:
+            return False
+
         async def flush(self) -> None:
             return None
 
-    monkeypatch.setattr(alert_poller, "hydrate_model_quota_state", _fake_hydrate)
+        async def commit(self) -> None:
+            return None
+
+    monkeypatch.setattr(llm_utils, "hydrate_model_quota_state", _fake_hydrate)
+    monkeypatch.setattr(app_worker, "hydrate_model_quota_state", _fake_hydrate)
+    if hasattr(alert_poller, "hydrate_model_quota_state"):
+        monkeypatch.setattr(alert_poller, "hydrate_model_quota_state", _fake_hydrate)
     monkeypatch.setattr(alert_poller, "list_active_alert_sources", _no_sources)
     monkeypatch.setattr(alert_poller, "expire_stale_alerts", _no_expired)
+    monkeypatch.setattr(app_worker, "AsyncSessionLocal", lambda: _DummySession())
+    monkeypatch.setattr(app_worker, "get_today_llm_spend_usd", lambda _s: _async_zero())
 
     await alert_poller.poll_due_alert_sources(_DummySession())  # type: ignore[arg-type]
+    assert hydrated == []
+
+    await app_worker.run_alert_pipeline_once()
     assert hydrated == [("free", "free-key")]
+
+
+async def _async_zero() -> float:
+    return 0.0
+
+
+async def test_alert_batch_zero_item_response_fails_closed_and_preserves_sub_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0-item LLM batch responses fail closed, preserve sub_pending, and spill to fallback."""
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "free-key")
+
+    async def _fake_record(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(alert_normalizer, "record_llm_usage", _fake_record)
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0)
+
+    def _custom_select(
+        *_args: Any, exclude_models: set[str] | None = None, **_kw: Any
+    ) -> list[str]:
+        excluded = exclude_models or set()
+        return [
+            m
+            for m in ("gemini/gemma-4-31b-it", "gemini/gemma-4-26b-a4b-it")
+            if m not in excluded
+        ]
+
+    monkeypatch.setattr(alert_normalizer, "select_candidates_for_task", _custom_select)
+
+    calls: list[str] = []
+
+    async def _fake_create(**kwargs: Any) -> tuple[Any, Any]:
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "gemini/gemma-4-31b-it":
+            return alert_normalizer._TranslatedAlertBatch(items=[]), _dummy_usage()
+        items_in = json.loads(kwargs["messages"][1]["content"])
+        return (
+            alert_normalizer._TranslatedAlertBatch(
+                items=[
+                    alert_normalizer._TranslatedAlertItem(
+                        id=item["id"],
+                        headline=f"BN:{item['headline']}",
+                        summary=f"BN:{item['summary']}",
+                    )
+                    for item in items_in
+                ]
+            ),
+            _dummy_usage(),
+        )
+
+    import instructor
+
+    monkeypatch.setattr(
+        instructor,
+        "from_litellm",
+        lambda _fn: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create_with_completion=_fake_create)
+            )
+        ),
+    )
+
+    payloads = _make_en_alerts(4)
+    await alert_normalizer.maybe_translate_alert_batch(
+        object(),  # type: ignore[arg-type]
+        payloads,
+        source_language="en",
+    )
+    assert calls == ["gemini/gemma-4-31b-it", "gemini/gemma-4-26b-a4b-it"]
+    assert all(p["headline_bn"].startswith("BN:Alert Headline ") for p in payloads)
+
+
+def test_detect_translation_direction_requires_majority_bangla() -> None:
+    """Single Bangla place token inside English alert does not invert translation direction."""
+    en_with_bn_token = {
+        "headline_en": "Heavy Rainfall Warning for Sylhet (সিলেট)",
+        "headline_bn": "Heavy Rainfall Warning for Sylhet (সিলেট)",
+        "summary_en": "Heavy rainfall expected across Sylhet division over next 24 hours.",
+        "summary_bn": "Heavy rainfall expected across Sylhet division over next 24 hours.",
+    }
+    assert alert_normalizer._detect_translation_direction(en_with_bn_token, "en") == ("en", "bn")
+
+    en_on_bn_source = {
+        "headline_en": "Traffic diversion around Shahbagh intersection",
+        "headline_bn": "Traffic diversion around Shahbagh intersection",
+        "summary_en": "Commuters are advised to use alternative routes today.",
+        "summary_bn": "Commuters are advised to use alternative routes today.",
+    }
+    assert alert_normalizer._detect_translation_direction(en_on_bn_source, "bn") == ("en", "bn")
+
+    bn_with_en_acronym = {
+        "headline_en": "ঢাকায় DMP ট্রাফিক নির্দেশনা",
+        "headline_bn": "ঢাকায় DMP ট্রাফিক নির্দেশনা",
+        "summary_en": "শাহবাগ এলাকায় যান চলাচল নিয়ন্ত্রণ করা হয়েছে।",
+        "summary_bn": "শাহবাগ এলাকায় যান চলাচল নিয়ন্ত্রণ করা হয়েছে।",
+    }
+    assert alert_normalizer._detect_translation_direction(bn_with_en_acronym, "en") == ("bn", "en")
+
+
+async def test_normalizer_record_llm_usage_uses_savepoint_and_poller_instruction_reuse_and_etag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """record_llm_usage uses begin_nested(); poller reuses instruction and holds ETag on fail."""
+    from contextlib import asynccontextmanager
+
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "free-key")
+    monkeypatch.setattr(alert_poller.settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "free-key")
+
+    nested_state = {"depth": 0, "record_in_savepoint": False}
+
+    class _SavepointSession:
+        @asynccontextmanager
+        async def begin_nested(self):
+            nested_state["depth"] += 1
+            try:
+                yield
+            finally:
+                nested_state["depth"] -= 1
+
+    async def _failing_record(*_args: Any, **_kwargs: Any) -> None:
+        nested_state["record_in_savepoint"] = nested_state["depth"] > 0
+        raise RuntimeError("DB ledger failure")
+
+    monkeypatch.setattr(alert_normalizer, "record_llm_usage", _failing_record)
+    monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0)
+    import instructor
+
+    fake_client = _make_translator_client([])
+    monkeypatch.setattr(instructor, "from_litellm", lambda _fn: fake_client)
+    payloads = _make_en_alerts(1)
+    await alert_normalizer.maybe_translate_alert_batch(
+        _SavepointSession(),  # type: ignore[arg-type]
+        payloads,
+        source_language="en",
+    )
+    assert nested_state["record_in_savepoint"] is True
+    assert nested_state["depth"] == 0
+    assert payloads[0]["headline_bn"].startswith("BN:")
+
+    # Poller instruction reuse & ETag holdback when translation fails
+    source = SimpleNamespace(
+        id="bmd-test",
+        name_en="BMD",
+        name_bn="বিএমডি",
+        source_url="https://example.org/alerts",
+        adapter_type="cap_xml",
+        language="en",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="severe",
+        adapter_config={},
+        last_polled_at=None,
+        last_etag=None,
+        last_modified=None,
+        consecutive_failures=0,
+        poll_interval_minutes=10,
+    )
+
+    class _FakeGazetteer:
+        districts: dict[str, Any] = {}
+
+        def geocode(self, *_args: Any, **_kwargs: Any) -> GeocodeResult:
+            return GeocodeResult(
+                location_precision="National",
+                district_id=None,
+                upazila_id=None,
+                landmark_id=None,
+                resolved_landmark=None,
+                coordinates=None,
+                extracted_district_ids=[],
+            )
+
+    # 1) Instruction reuse: DB already has instruction_bn != instruction_en -> 0 LLM calls
+    class _ReuseSession:
+        async def execute(self, _stmt: Any) -> Any:
+            row = (
+                True,
+                "Storm Alert",
+                "ঝড় সতর্কতা",
+                "Stay safe.",
+                "নিরাপদ থাকুন।",
+                "Evacuate coast.",
+                "উপকূল থেকে সরে যান।",
+            )
+            return SimpleNamespace(first=lambda r=row: r)
+
+    translate_calls: list[Any] = []
+
+    async def _track_translate(
+        _sess: Any, batch: list[dict[str, Any]], **_kw: Any
+    ) -> list[dict[str, Any]]:
+        translate_calls.append(list(batch))
+        return batch
+
+    monkeypatch.setattr(alert_poller, "maybe_translate_alert_batch", _track_translate)
+
+    prep, _ = await alert_poller._prepare_source_items_with_existing(
+        _ReuseSession(),  # type: ignore[arg-type]
+        source,  # type: ignore[arg-type]
+        [
+            RawAlertItem(
+                external_id="reuse-1",
+                title="Storm Alert",
+                summary="Stay safe.",
+                instruction="Evacuate coast.",
+            )
+        ],
+        _FakeGazetteer(),  # type: ignore[arg-type]
+    )
+    assert prep[0][0]["instruction_bn"] == "উপকূল থেকে সরে যান।"
+    assert translate_calls == []
+
+    # 2) ETag holdback when translation fails on active untranslated alert
+    class _HoldbackSession:
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, _stmt: Any) -> Any:
+            return SimpleNamespace(first=lambda: None)
+
+        async def flush(self) -> None:
+            return None
+
+    async def _noop_upsert(_sess: Any, payload: dict[str, Any], **_kw: Any) -> tuple[Any, bool]:
+        return SimpleNamespace(**payload, id="00000000-0000-0000-0000-000000000001"), False
+
+    class _FakeAdapter:
+        async def fetch_result(self, _client: Any, _src: Any) -> Any:
+            from app.pipeline.alerts import AdapterFetchResult
+
+            return AdapterFetchResult(
+                items=[
+                    RawAlertItem(
+                        external_id="new-1",
+                        title="Cyclone Alert",
+                        summary="Severe cyclone approaching.",
+                    )
+                ],
+                etag='"etag-holdback"',
+                last_modified="Wed, 09 Dec 2026 00:00:00 GMT",
+                not_modified=False,
+            )
+
+    monkeypatch.setattr(alert_poller, "list_active_alert_sources", lambda _s: _async_val([source]))
+    monkeypatch.setattr(alert_poller, "expire_stale_alerts", lambda _s, _n: _async_val([]))
+    monkeypatch.setattr(alert_poller, "get_adapter", lambda _t: _FakeAdapter())
+    monkeypatch.setattr(alert_poller, "upsert_alert", _noop_upsert)
+    if hasattr(alert_poller, "hydrate_model_quota_state"):
+        monkeypatch.setattr(
+            alert_poller, "hydrate_model_quota_state", lambda *_a, **_k: _async_val(None)
+        )
+
+    await alert_poller.poll_due_alert_sources(
+        _HoldbackSession(),  # type: ignore[arg-type]
+        gazetteer=_FakeGazetteer(),  # type: ignore[arg-type]
+        force_all=True,
+        client_factory=lambda **_kw: _DummyAsyncClient(),
+    )
+    assert source.last_etag is None
+    assert source.last_modified is None
+
+
+async def _async_val(val: Any) -> Any:
+    return val
+
+
+class _DummyAsyncClient:
+    async def __aenter__(self) -> _DummyAsyncClient:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> bool:
+        return False

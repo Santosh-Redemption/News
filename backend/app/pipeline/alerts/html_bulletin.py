@@ -27,6 +27,7 @@ from app.pipeline.alerts import (
     normalize_severity,
     normalize_urgency,
     parse_datetime_utc,
+    resolve_default_ttl,
     sha256_external_id,
     strip_html_and_normalize,
 )
@@ -411,7 +412,7 @@ class HtmlBulletinAdapter:
         date_regex = str(cfg["date_regex"]) if cfg.get("date_regex") else None
         date_format = str(cfg["date_format"]) if cfg.get("date_format") else None
         default_area = strip_html_and_normalize(str(cfg.get("default_area_name") or ""))
-        ttl_days = int(cfg["ttl_days"]) if cfg.get("ttl_days") else None
+        default_ttl = resolve_default_ttl(source)
         max_age_days = int(cfg["max_age_days"]) if cfg.get("max_age_days") else None
         require_date = bool(cfg.get("require_date", False))
 
@@ -446,6 +447,8 @@ class HtmlBulletinAdapter:
                 date_regex=date_regex,
                 date_format=date_format,
             )
+            if age_cutoff is not None and row_issued_at is not None and row_issued_at < age_cutoff:
+                continue
 
             extracted_rows.append(
                 {
@@ -586,18 +589,20 @@ class HtmlBulletinAdapter:
                     date_anchor = issued_at.astimezone(BST).strftime("%Y-%m-%d")
 
             has_explicit_date = issued_at is not None
+            if require_date and not has_explicit_date:
+                continue
             if issued_at is None:
                 issued_at = now_utc
+            if age_cutoff is not None and issued_at < age_cutoff:
+                continue
 
-            expires_at: datetime | None = None
-            if require_date and not has_explicit_date:
-                expires_at = now_utc - timedelta(seconds=1)
-            elif ttl_days is not None:
-                expires_at = issued_at + timedelta(days=ttl_days)
+            expires_at = issued_at + default_ttl
+            if expires_at <= now_utc:
+                continue
 
             link = row["link"]
             if link:
-                ext_id = sha256_external_id(source.id, link, title)
+                ext_id = sha256_external_id(source.id, link)
             else:
                 ext_id = sha256_external_id(source.id, title, date_anchor or summary[:120])
 

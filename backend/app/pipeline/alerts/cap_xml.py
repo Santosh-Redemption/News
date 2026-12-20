@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin
 
@@ -16,6 +16,7 @@ from lxml import etree
 from app.db.models import AlertSource
 from app.pipeline.alerts import (
     AdapterFetchResult,
+    CancelledReference,
     RawAlertItem,
     fetch_source_response,
     local_tag_name,
@@ -96,11 +97,29 @@ def _extract_cap_areas(info_el: etree._Element) -> tuple[list[str], tuple[float,
     return area_names, coords
 
 
+def _parse_cap_references(raw_refs: str) -> list[CancelledReference]:
+    """Parse OASIS CAP <references> whitespace-separated 'sender,identifier,sent' triplets."""
+    refs: list[CancelledReference] = []
+    for token in raw_refs.split():
+        parts = [p.strip() for p in token.split(",")]
+        if len(parts) >= 2:
+            sender, identifier = parts[0], parts[1]
+            sent = parts[2] if len(parts) >= 3 and parts[2] else None
+        elif len(parts) == 1 and parts[0]:
+            sender, identifier, sent = "", parts[0], None
+        else:
+            continue
+        if identifier:
+            refs.append(CancelledReference(sender=sender, identifier=identifier, sent=sent))
+    return refs
+
+
 def parse_cap_xml(
     content: bytes,
     source: AlertSource,
     *,
     fallback_url: str | None = None,
+    cancelled_out: list[CancelledReference] | None = None,
 ) -> list[RawAlertItem]:
     """Parse OASIS CAP 1.1/1.2 XML bytes into RawAlertItem list using hardened XMLParser."""
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
@@ -109,11 +128,22 @@ def parse_cap_xml(
         return []
 
     identifier = _child_text(root, "identifier")
+    sender = _child_text(root, "sender")
     sent_raw = _child_text(root, "sent")
     status = _child_text(root, "status")
     msg_type = _child_text(root, "msgtype")
 
-    if status.lower() in {"draft", "system"}:
+    if status.strip().lower() != "actual":
+        return []
+
+    msg_type_lower = msg_type.strip().lower()
+    if msg_type_lower == "cancel":
+        if cancelled_out is not None:
+            refs_raw = _child_text(root, "references")
+            if refs_raw:
+                cancelled_out.extend(_parse_cap_references(refs_raw))
+        return []
+    if msg_type_lower in {"ack", "error"}:
         return []
 
     info_nodes = [child for child in root if local_tag_name(child.tag) == "info"]
@@ -138,7 +168,7 @@ def parse_cap_xml(
         )
         expires_raw = _child_text(info_el, "expires")
         issued_at = parse_datetime_utc(issued_raw) or datetime.now(UTC)
-        expires_at = parse_datetime_utc(expires_raw)
+        expires_at = parse_datetime_utc(expires_raw) or (issued_at + timedelta(hours=24))
         area_names, coords = _extract_cap_areas(info_el)
 
         if not headline and not description:
@@ -195,6 +225,7 @@ def parse_cap_xml(
         )
         raw_payload: dict[str, Any] = {
             "identifier": identifier,
+            "sender": sender,
             "status": status,
             "msg_type": msg_type,
             "sent": sent_raw,
@@ -240,6 +271,7 @@ def parse_cap_xml(
                 coordinates=entry["coordinates"],
                 raw_payload={
                     "identifier": identifier,
+                    "sender": sender,
                     "status": status,
                     "msg_type": msg_type,
                     "sent": sent_raw,
@@ -249,6 +281,23 @@ def parse_cap_xml(
             )
         )
     return items
+
+
+def parse_cap_xml_document(
+    content: bytes,
+    source: AlertSource,
+    *,
+    fallback_url: str | None = None,
+) -> tuple[list[RawAlertItem], list[CancelledReference]]:
+    """Parse OASIS CAP XML returning ``(active_items, cancelled_references)``."""
+    cancelled_refs: list[CancelledReference] = []
+    items = parse_cap_xml(
+        content,
+        source,
+        fallback_url=fallback_url,
+        cancelled_out=cancelled_refs,
+    )
+    return items, cancelled_refs
 
 
 class CapXmlAdapter:
@@ -282,12 +331,13 @@ class CapXmlAdapter:
                 raise
 
         if root_tag == "alert":
-            items = parse_cap_xml(resp.content, source)
+            items, cancelled_refs = parse_cap_xml_document(resp.content, source)
             return AdapterFetchResult(
                 items=items[:max_items],
                 etag=new_etag,
                 last_modified=new_last_mod,
                 not_modified=False,
+                cancelled_references=cancelled_refs,
             )
 
         if feed_mode == "rss_cap_links" or root_tag in {"rss", "feed", "rdf"}:
@@ -316,12 +366,34 @@ class CapXmlAdapter:
                 )
 
             sem = asyncio.Semaphore(_MAX_LINK_CONCURRENCY)
+            timeout_raw = cfg.get("timeout_seconds")
+            read_s = max(1.0, float(timeout_raw)) if timeout_raw is not None else 15.0
+            cap_timeout = httpx.Timeout(
+                connect=min(10.0, read_s),
+                read=read_s,
+                write=10.0,
+                pool=10.0,
+            )
 
-            async def _fetch_cap_doc(cap_url: str) -> list[RawAlertItem]:
+            async def _fetch_cap_doc(
+                cap_url: str,
+            ) -> tuple[list[RawAlertItem], list[CancelledReference]]:
                 async with sem:
-                    sub_resp = await client.get(cap_url)
+                    sub_resp: httpx.Response | None = None
+                    for attempt in range(2):
+                        try:
+                            sub_resp = await client.get(cap_url, timeout=cap_timeout)
+                            break
+                        except httpx.TransportError:
+                            if attempt == 0:
+                                await asyncio.sleep(1.0)
+                                continue
+                            raise
+                    assert sub_resp is not None
                     sub_resp.raise_for_status()
-                    return parse_cap_xml(sub_resp.content, source, fallback_url=cap_url)
+                    return parse_cap_xml_document(
+                        sub_resp.content, source, fallback_url=cap_url
+                    )
 
             results = await asyncio.gather(
                 *(_fetch_cap_doc(u) for u in cap_urls),
@@ -329,6 +401,7 @@ class CapXmlAdapter:
             )
 
             collected: list[RawAlertItem] = []
+            cancelled_refs: list[CancelledReference] = []
             first_exc: Exception | None = None
             success_count = 0
             for cap_url, res in zip(cap_urls, results, strict=True):
@@ -343,7 +416,9 @@ class CapXmlAdapter:
                     )
                     continue
                 success_count += 1
-                collected.extend(res)
+                doc_items, doc_cancelled = res
+                collected.extend(doc_items)
+                cancelled_refs.extend(doc_cancelled)
 
             if success_count == 0 and first_exc is not None:
                 raise first_exc
@@ -353,14 +428,16 @@ class CapXmlAdapter:
                 etag=new_etag,
                 last_modified=new_last_mod,
                 not_modified=False,
+                cancelled_references=cancelled_refs,
             )
 
-        items = parse_cap_xml(resp.content, source)
+        items, cancelled_refs = parse_cap_xml_document(resp.content, source)
         return AdapterFetchResult(
             items=items[:max_items],
             etag=new_etag,
             last_modified=new_last_mod,
             not_modified=False,
+            cancelled_references=cancelled_refs,
         )
 
     async def fetch(

@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SELECT_CANDIDATES_FOR_TASK = select_candidates_for_task
 
 _BANGLA_SCRIPT_RE = re.compile(r"[\u0980-\u09ff]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 _HAOR_DISTRICT_IDS: tuple[str, ...] = (
     "BD6090",  # Sunamganj
     "BD6091",  # Sylhet
@@ -393,10 +394,14 @@ def _render_deterministic_alert_bn(
 
 
 def _payload_needs_translation(payload: dict[str, Any]) -> bool:
-    """Return True when headline or summary fields are still mirrored single-language text."""
+    """Return True when headline, summary, or instruction fields are mirrored text."""
     return (
         payload["headline_en"] == payload["headline_bn"]
         or payload["summary_en"] == payload["summary_bn"]
+        or (
+            bool(payload.get("instruction_en"))
+            and payload.get("instruction_en") == payload.get("instruction_bn")
+        )
     )
 
 
@@ -404,11 +409,29 @@ def _detect_translation_direction(
     payload: dict[str, Any],
     default_source_language: str,
 ) -> tuple[str, str]:
-    """Return ``(src_lang, target_lang)`` for one untranslated alert payload."""
-    has_bangla = bool(
-        _BANGLA_SCRIPT_RE.search(f"{payload['headline_en']} {payload['summary_en']}")
+    """Return ``(src_lang, target_lang)`` using majority Bangla script count."""
+    sample_parts: list[str] = []
+    if payload.get("headline_en") == payload.get("headline_bn"):
+        sample_parts.append(str(payload.get("headline_en") or ""))
+    if payload.get("summary_en") == payload.get("summary_bn"):
+        sample_parts.append(str(payload.get("summary_en") or ""))
+    if (
+        payload.get("instruction_en")
+        and payload.get("instruction_en") == payload.get("instruction_bn")
+    ):
+        sample_parts.append(str(payload.get("instruction_en") or ""))
+    sample = " ".join(sample_parts) or (
+        f"{payload.get('headline_en', '')} {payload.get('summary_en', '')}"
     )
-    src_lang = "bn" if (has_bangla or default_source_language == "bn") else "en"
+
+    bn_count = len(_BANGLA_SCRIPT_RE.findall(sample))
+    latin_count = len(_LATIN_LETTER_RE.findall(sample))
+    if bn_count > latin_count:
+        src_lang = "bn"
+    elif latin_count > bn_count:
+        src_lang = "en"
+    else:
+        src_lang = "bn" if default_source_language == "bn" else "en"
     target_lang = "en" if src_lang == "bn" else "bn"
     return src_lang, target_lang
 
@@ -513,8 +536,9 @@ def _apply_translated_batch(
     *,
     src_lang: str,
     target_lang: str,
-) -> None:
-    """Apply translated alert fields in place for each matched item ID."""
+) -> set[str]:
+    """Apply translated alert fields in place and return matched item IDs."""
+    applied_ids: set[str] = set()
     for tr_item in getattr(parsed, "items", []) or []:
         item_id = str(getattr(tr_item, "id", "") or "").strip()
         target_payload = by_id.get(item_id)
@@ -524,12 +548,19 @@ def _apply_translated_batch(
         tr_summary = normalize_bangla(str(getattr(tr_item, "summary", "") or ""))
         tr_instr_raw = getattr(tr_item, "instruction", None)
         tr_instr = normalize_bangla(str(tr_instr_raw)) if tr_instr_raw else None
+        applied_field = False
         if tr_headline:
             target_payload[f"headline_{target_lang}"] = tr_headline
+            applied_field = True
         if tr_summary:
             target_payload[f"summary_{target_lang}"] = tr_summary
+            applied_field = True
         if target_payload.get(f"instruction_{src_lang}") and tr_instr:
             target_payload[f"instruction_{target_lang}"] = tr_instr
+            applied_field = True
+        if applied_field:
+            applied_ids.add(item_id)
+    return applied_ids
 
 
 async def maybe_translate_alert_payload(
@@ -720,12 +751,25 @@ async def maybe_translate_alert_payload(
                 (prompt_tokens * _FALLBACK_INPUT_PRICE_PER_1M)
                 + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
             ) / 1_000_000.0
-        await record_llm_usage(
-            session,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cost_usd=cost_usd,
-        )
+        try:
+            begin_nested = getattr(session, "begin_nested", None)
+            if callable(begin_nested):
+                async with begin_nested():
+                    await record_llm_usage(
+                        session,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost_usd,
+                    )
+            else:
+                await record_llm_usage(
+                    session,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                )
+        except Exception as exc:
+            logger.warning("Failed to record alert translation usage: %s", exc)
         emit(
             LlmCallEvent(
                 caller="alert_bilingual",
@@ -856,7 +900,7 @@ async def maybe_translate_alert_batch(
         src_lang: str,
         target_lang: str,
         target_name: str,
-    ) -> tuple[bool, Exception | None]:
+    ) -> tuple[bool, set[str], Exception | None]:
         spec = get_model_spec(candidate_model, profile)
         by_id, batch_inputs, messages = _build_batch_messages(
             chunk, src_lang=src_lang, target_name=target_name
@@ -867,7 +911,7 @@ async def maybe_translate_alert_batch(
             spec=spec,
             estimated_tokens=estimated_tokens,
         ):
-            return False, None
+            return False, set(), None
 
         llm_kwargs = build_llm_request_kwargs(
             candidate_model,
@@ -916,10 +960,44 @@ async def maybe_translate_alert_batch(
                 candidate_model,
                 exc,
             )
-            return False, exc
+            return False, set(), exc
 
-        if parsed is None:
-            return False, None
+        if parsed is None or not getattr(parsed, "items", None):
+            err = RuntimeError("Alert batch translation returned 0 items")
+            emit(
+                LlmCallEvent(
+                    caller="alert_batch",
+                    model=candidate_model,
+                    status="error",
+                    items=len(batch_inputs),
+                    detail="empty_translation_response",
+                )
+            )
+            logger.warning(
+                "Alert batch translation returned 0 items for %s; failing closed",
+                candidate_model,
+            )
+            return False, set(), err
+
+        applied_ids = _apply_translated_batch(
+            parsed, by_id, src_lang=src_lang, target_lang=target_lang
+        )
+        if not applied_ids:
+            err = RuntimeError("Alert batch translation matched 0 batch items")
+            emit(
+                LlmCallEvent(
+                    caller="alert_batch",
+                    model=candidate_model,
+                    status="error",
+                    items=len(batch_inputs),
+                    detail="unmatched_translation_response",
+                )
+            )
+            logger.warning(
+                "Alert batch translation matched 0 items for %s; failing closed",
+                candidate_model,
+            )
+            return False, set(), err
 
         usage = getattr(raw_completion, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -945,12 +1023,22 @@ async def maybe_translate_alert_batch(
                 + (completion_tokens * _FALLBACK_OUTPUT_PRICE_PER_1M)
             ) / 1_000_000.0
         try:
-            await record_llm_usage(
-                session,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                cost_usd=cost_usd,
-            )
+            begin_nested = getattr(session, "begin_nested", None)
+            if callable(begin_nested):
+                async with begin_nested():
+                    await record_llm_usage(
+                        session,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost_usd,
+                    )
+            else:
+                await record_llm_usage(
+                    session,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                )
         except Exception as exc:
             logger.warning("Failed to record batch alert translation usage: %s", exc)
         emit(
@@ -958,14 +1046,13 @@ async def maybe_translate_alert_batch(
                 caller="alert_batch",
                 model=candidate_model,
                 status="ok",
-                items=len(batch_inputs),
+                items=len(applied_ids),
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 cost_usd=cost_usd,
             )
         )
-        _apply_translated_batch(parsed, by_id, src_lang=src_lang, target_lang=target_lang)
-        return True, None
+        return True, applied_ids, None
 
     for (src_lang, target_lang), group_items in grouped.items():
         target_name = "English" if target_lang == "en" else "Bangla"
@@ -1017,7 +1104,7 @@ async def maybe_translate_alert_batch(
                     chunk, sub_overflow = _slice_alert_batch(
                         sub_pending, src_lang, max_items=cand_items, max_chars=cand_chars
                     )
-                    ok, exc = await _call_candidate_on_chunk(
+                    ok, applied_ids, exc = await _call_candidate_on_chunk(
                         cand,
                         chunk,
                         src_lang=src_lang,
@@ -1025,7 +1112,10 @@ async def maybe_translate_alert_batch(
                         target_name=target_name,
                     )
                     if ok:
-                        sub_pending = sub_overflow
+                        unapplied = [
+                            p for idx, p in enumerate(chunk) if str(idx) not in applied_ids
+                        ]
+                        sub_pending = unapplied + sub_overflow
                         progressed = True
                         break
                     if exc is not None:

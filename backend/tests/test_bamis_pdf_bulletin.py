@@ -153,12 +153,12 @@ async def test_bamis_fresh_pdf_extracted_and_stale_rows_expire() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         items = await HtmlBulletinAdapter().fetch(client, source)
 
-    assert len(items) == 3
-    # Stale row /page/338 must be skipped from detail/PDF downloads
+    assert len(items) == 1
+    # Stale row /page/338 and expired /old.pdf must be skipped from detail/PDF downloads & output
     assert not any(u.endswith("/page/338") for u in requested_urls)
     assert not any(u.endswith("/old.pdf") for u in requested_urls)
 
-    fresh_item, stale_item, undated_old_item = items
+    fresh_item = items[0]
 
     assert "harvest mature paddy" in fresh_item.summary
     assert fresh_item.expires_at is not None
@@ -166,14 +166,3 @@ async def test_bamis_fresh_pdf_extracted_and_stale_rows_expire() -> None:
     fresh_norm = normalize_and_geocode_alert(fresh_item, source, gazetteer)
     assert fresh_norm["is_active"] is True
     assert "BD6091" in fresh_norm["affected_district_ids"]
-
-    assert stale_item.expires_at is not None
-    assert stale_item.expires_at <= datetime.now(UTC)
-    stale_norm = normalize_and_geocode_alert(stale_item, source, gazetteer)
-    assert stale_norm["is_active"] is False
-
-    # Undated row recovered real date from /YYYY/MM/DD/ PDF path and expired
-    assert undated_old_item.expires_at is not None
-    assert undated_old_item.expires_at <= datetime.now(UTC)
-    undated_norm = normalize_and_geocode_alert(undated_old_item, source, gazetteer)
-    assert undated_norm["is_active"] is False

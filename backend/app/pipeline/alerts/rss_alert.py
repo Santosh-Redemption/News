@@ -15,6 +15,7 @@ from app.pipeline.alerts import (
     RawAlertItem,
     fetch_source_response,
     parse_datetime_utc,
+    resolve_default_ttl,
     sha256_external_id,
     strip_html_and_normalize,
 )
@@ -81,6 +82,7 @@ def parse_rss_alert_entries(content: bytes, source: AlertSource) -> list[RawAler
         if str(kw).strip()
     ]
     default_area = strip_html_and_normalize(str(cfg.get("default_area_name") or ""))
+    default_ttl = resolve_default_ttl(source)
 
     parsed = feedparser.parse(content)
     items: list[RawAlertItem] = []
@@ -132,7 +134,7 @@ def parse_rss_alert_entries(content: bytes, source: AlertSource) -> list[RawAler
                 instruction=None,
                 source_url=link or source.source_url,
                 issued_at=issued_at,
-                expires_at=None,
+                expires_at=issued_at + default_ttl,
                 severity=source.default_severity,
                 urgency="expected" if source.priority_tier == 1 else "unknown",
                 certainty="observed",

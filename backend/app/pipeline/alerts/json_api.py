@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -18,9 +21,20 @@ from app.pipeline.alerts import (
     normalize_severity,
     normalize_urgency,
     parse_datetime_utc,
+    resolve_default_ttl,
     sha256_external_id,
     strip_html_and_normalize,
 )
+
+logger = logging.getLogger(__name__)
+
+_BD_PCODE_RE = re.compile(r"^(?:BD)?(\d{4})$", re.IGNORECASE)
+_SEVERITY_RANK: dict[str, int] = {
+    "extreme": 0,
+    "severe": 1,
+    "moderate": 2,
+    "minor": 3,
+}
 
 _USF_PARAM_LABELS: dict[int, str] = {
     1: "Rainfall",
@@ -74,7 +88,7 @@ def _parse_usgs_features(data: dict[str, Any], source: AlertSource) -> list[RawA
     max_items = max(1, int(cfg.get("max_items", 50)))
     min_mag = cfg.get("min_magnitude")
     bbox = cfg.get("bbox")  # optional [min_lon, min_lat, max_lon, max_lat]
-    ttl_hours = cfg.get("ttl_hours")
+    default_ttl = resolve_default_ttl(source)
 
     features = data.get("features")
     if not isinstance(features, list):
@@ -128,11 +142,7 @@ def _parse_usgs_features(data: dict[str, Any], source: AlertSource) -> list[RawA
             summary = title
 
         issued_at = parse_datetime_utc(props.get("time")) or datetime.now(UTC)
-        expires_at = (
-            issued_at + timedelta(hours=float(ttl_hours))
-            if ttl_hours is not None
-            else None
-        )
+        expires_at = issued_at + default_ttl
         severity = _parse_usgs_severity(
             mag_val, str(props.get("alert") or ""), source.default_severity
         )
@@ -250,6 +260,7 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
     coords_path = cfg.get("coordinates_path") or "coordinates"
     lat_path = cfg.get("lat_path")
     lon_path = cfg.get("lon_path")
+    default_ttl = resolve_default_ttl(source)
 
     parsed: list[RawAlertItem] = []
     for rec in records:
@@ -291,8 +302,9 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
             or _get_by_path(rec, "date")
         )
         issued_at = parse_datetime_utc(issued_raw, date_format=date_format) or datetime.now(UTC)
-        expires_at = parse_datetime_utc(
-            _get_by_path(rec, expires_path), date_format=date_format
+        expires_at = (
+            parse_datetime_utc(_get_by_path(rec, expires_path), date_format=date_format)
+            or (issued_at + default_ttl)
         )
 
         severity = normalize_severity(
@@ -333,6 +345,14 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
             lon_path=str(lon_path) if lon_path else None,
         )
 
+        raw_rec = dict(rec)
+        for key, val in list(raw_rec.items()):
+            if isinstance(val, dict) and ("root" in val or "children" in val):
+                raw_rec[key] = {
+                    "format": "lexical_stripped",
+                    "snippet": _extract_lexical_text(val, max_chars=240),
+                }
+
         parsed.append(
             RawAlertItem(
                 external_id=ext_id,
@@ -347,7 +367,7 @@ def _parse_generic_json(data: Any, source: AlertSource) -> list[RawAlertItem]:
                 certainty=certainty,
                 area_names=area_names,
                 coordinates=coords,
-                raw_payload=rec,
+                raw_payload=raw_rec,
             )
         )
         if len(parsed) >= max_items:
@@ -398,7 +418,8 @@ def _parse_usf_bmd_records(
 
         district = strip_html_and_normalize(str(rec.get("district") or ""))
         pcode_raw = str(rec.get("ADM2_PCODE") or "").strip()
-        explicit_district_id = f"BD{pcode_raw.zfill(4)}" if pcode_raw.isdigit() else None
+        pcode_match = _BD_PCODE_RE.match(pcode_raw)
+        explicit_district_id = f"BD{pcode_match.group(1)}" if pcode_match else None
         forecast_date = str(rec.get("forecast_date") or datetime.now(BST).date().isoformat())
         step_start = str(rec.get("step_start") or forecast_date)
         step_end = str(rec.get("step_end") or step_start)
@@ -466,7 +487,9 @@ def _parse_usf_bmd_records(
         if len(items) >= max_items:
             break
 
-    items.sort(key=lambda item: (item.severity != "extreme", item.severity != "severe", item.title))
+    items.sort(
+        key=lambda item: (_SEVERITY_RANK.get(item.severity or "minor", 4), item.title)
+    )
     return items
 
 
@@ -483,28 +506,74 @@ class JsonApiAdapter:
         min_alert_level = int(cfg.get("min_alert_level", 2))
         max_items = max(1, int(cfg.get("max_items", 200)))
         today_bst = datetime.now(BST).date().isoformat()
+        timeout_raw = cfg.get("timeout_seconds")
+        read_s = max(1.0, float(timeout_raw)) if timeout_raw is not None else 15.0
+        req_timeout = httpx.Timeout(
+            connect=min(10.0, read_s),
+            read=read_s,
+            write=10.0,
+            pool=10.0,
+        )
 
         base = source.source_url.rstrip("/")
         for suffix in ("/{param}/{date}", "/{param}"):
             if base.endswith(suffix):
                 base = base[: -len(suffix)]
 
-        collected: list[RawAlertItem] = []
-        for param_id in params:
+        async def _fetch_param(param_id: int) -> list[RawAlertItem]:
             url = f"{base}/{param_id}/{today_bst}"
-            resp = await client.get(url, headers=DEFAULT_REQUEST_HEADERS)
+            resp: httpx.Response | None = None
+            for attempt in range(2):
+                try:
+                    resp = await client.get(
+                        url, headers=DEFAULT_REQUEST_HEADERS, timeout=req_timeout
+                    )
+                    break
+                except httpx.TransportError:
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
+            assert resp is not None
             resp.raise_for_status()
             data = resp.json()
-            if isinstance(data, dict):
-                collected.extend(
-                    _parse_usf_bmd_records(
-                        param_id,
-                        data,
-                        source,
-                        min_alert_level=min_alert_level,
-                        max_items=max_items,
-                    )
+            if not isinstance(data, dict):
+                return []
+            return _parse_usf_bmd_records(
+                param_id,
+                data,
+                source,
+                min_alert_level=min_alert_level,
+                max_items=max_items,
+            )
+
+        results = await asyncio.gather(
+            *(_fetch_param(param_id) for param_id in params),
+            return_exceptions=True,
+        )
+        collected: list[RawAlertItem] = []
+        first_exc: Exception | None = None
+        success_count = 0
+        for param_id, res in zip(params, results, strict=True):
+            if isinstance(res, Exception):
+                if first_exc is None:
+                    first_exc = res
+                logger.warning(
+                    "USF BMD fetch failed for %s param=%s: %s",
+                    source.id,
+                    param_id,
+                    res,
                 )
+                continue
+            success_count += 1
+            collected.extend(res)
+
+        if success_count == 0 and first_exc is not None:
+            raise first_exc
+
+        collected.sort(
+            key=lambda item: (_SEVERITY_RANK.get(item.severity or "minor", 4), item.title)
+        )
         return AdapterFetchResult(items=collected[:max_items], not_modified=False)
 
     async def fetch_result(
