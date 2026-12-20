@@ -3050,7 +3050,7 @@ async def test_coalesced_concurrent_cancelled_error_cancels_tasks_and_releases_c
 
     assert cancelled_batch_count == 2
     assert released and set(released[0][0]) == {cid_1, cid_2}
-    assert released[0][1] == "retry_or_fail"
+    assert released[0][1] == "requeue_cancelled"
 
 
 @pytest.mark.asyncio
@@ -3258,6 +3258,416 @@ async def test_coalesced_sequential_llm_releases_transaction_before_llm_call(
     assert sess.events.index("llm") < sess.events.index("for_update")
     assert sess.for_update_calls == 2
     assert sess.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_mark_summary_outcome_requeue_cancelled_restores_attempts_without_failing(
+    seeded_db: None,
+) -> None:
+    """requeue_cancelled restores in_progress attempts and clears error timestamp."""
+    from sqlalchemy import delete, select
+
+    from app.db.models import NewsCluster
+    from app.db.session import AsyncSessionLocal
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    c_in_prog = _make_national_db_cluster(
+        updated_at=now,
+        summary_status="in_progress",
+        summary_attempts=3,
+        summary_last_error_at=now,
+    )
+    c_pending = _make_national_db_cluster(
+        updated_at=now,
+        summary_status="pending_llm",
+        summary_attempts=2,
+        summary_last_error_at=now,
+    )
+    all_ids = [c_in_prog.id, c_pending.id]
+    try:
+        async with AsyncSessionLocal() as setup_session:
+            setup_session.add_all([c_in_prog, c_pending])
+            await setup_session.commit()
+
+        async with AsyncSessionLocal() as sess:
+            await worker._mark_summary_outcome_db(
+                sess,
+                c_in_prog.id,
+                outcome="requeue_cancelled",
+                now_utc=now,
+            )
+            await worker._mark_summary_outcome_db(
+                sess,
+                c_pending.id,
+                outcome="requeue_cancelled",
+                now_utc=now,
+            )
+            await sess.commit()
+
+        async with AsyncSessionLocal() as verify_session:
+            rows = {
+                row.id: row
+                for row in (
+                    await verify_session.execute(
+                        select(NewsCluster).where(NewsCluster.id.in_(all_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            }
+        assert rows[c_in_prog.id].summary_status == "pending_llm"
+        assert rows[c_in_prog.id].summary_attempts == 2
+        assert rows[c_in_prog.id].summary_last_error_at is None
+
+        assert rows[c_pending.id].summary_status == "pending_llm"
+        assert rows[c_pending.id].summary_attempts == 2
+        assert rows[c_pending.id].summary_last_error_at is None
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_coalesced_sequential_cancelled_error_releases_unsettled_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sequential coalesced run releases unsettled claims with requeue_cancelled on cancel."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 1)
+    monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 1)
+
+    cid_1, cid_2 = uuid4(), uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    started = asyncio.Event()
+    never_finish = asyncio.Event()
+    released: list[tuple[list[UUID], str]] = []
+
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    clusters = {
+        cid: SimpleNamespace(
+            id=cid,
+            content_type="news",
+            summary_en="",
+            summary_status="in_progress",
+            summary_attempts=1,
+            updated_at=now,
+            cluster_languages=["en"],
+        )
+        for cid in (cid_1, cid_2)
+    }
+    articles = [
+        (
+            SimpleNamespace(
+                id=uuid4(),
+                outlet_id="pa",
+                language="en",
+                title="Headline A",
+                body="Body A",
+                url="https://example.com/a",
+                published_time=now,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+            ),
+            outlet_a,
+        ),
+        (
+            SimpleNamespace(
+                id=uuid4(),
+                outlet_id="ds",
+                language="en",
+                title="Headline B",
+                body="Body B",
+                url="https://example.com/b",
+                published_time=now,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+            ),
+            outlet_b,
+        ),
+    ]
+
+    class _SeqCancelSess(AsyncSession):
+        def __init__(self) -> None:
+            self._in_txn = True
+            self.rollbacks = 0
+
+        @property
+        def is_active(self) -> bool:  # type: ignore[override]
+            return True
+
+        def in_transaction(self) -> bool:
+            return self._in_txn
+
+        def expunge_all(self) -> None:
+            return None
+
+        async def get(self, _model: Any, pk: UUID) -> Any:
+            return clusters.get(pk)
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self._in_txn = False
+
+        async def commit(self) -> None:
+            self._in_txn = False
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return [cid_1, cid_2]
+
+    async def _fake_list_arts(*_a: Any, **_kw: Any) -> list[Any]:
+        return articles
+
+    async def _fake_list_revs(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    async def _hanging_batch(
+        _batch: Any, **_kw: Any
+    ) -> tuple[dict[Any, Any], list[Any], list[Any]]:
+        started.set()
+        await never_finish.wait()
+        return {}, [], []
+
+    async def _fake_release(_s: Any, cids: list[UUID], *, outcome: str, **_kw: Any) -> None:
+        released.append((list(cids), outcome))
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _hanging_batch)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _fake_release)
+
+    task = asyncio.create_task(
+        worker._run_coalesced_llm_summaries(
+            _SeqCancelSess(),
+            {cid_1: {"trigger_article_ids": []}, cid_2: {"trigger_article_ids": []}},
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+
+    assert len(released) == 1
+    assert set(released[0][0]) == {cid_1, cid_2}
+    assert released[0][1] == "requeue_cancelled"
+
+
+@pytest.mark.asyncio
+async def test_release_summary_outcomes_safe_falls_back_to_fresh_session_on_closed_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_release_summary_outcomes_safe falls back to AsyncSessionLocal when primary session fails."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    cid = uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    events: list[str] = []
+    marked: list[tuple[UUID, str]] = []
+
+    class _ClosedSess(AsyncSession):
+        @property
+        def is_active(self) -> bool:  # type: ignore[override]
+            return False
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            raise RuntimeError("closed")
+            yield self  # pragma: no cover
+
+        async def rollback(self) -> None:
+            events.append("primary_rollback")
+
+    class _FreshSess(AsyncSession):
+        @asynccontextmanager
+        async def begin_nested(self):
+            events.append("fresh_nested")
+            yield self
+
+        async def commit(self) -> None:
+            events.append("fresh_commit")
+
+    fresh = _FreshSess()
+
+    @asynccontextmanager
+    async def _fake_session_factory():
+        events.append("fresh_open")
+        yield fresh
+
+    async def _fake_mark(sess: Any, cluster_id: UUID, *, outcome: str, **_kw: Any) -> None:
+        assert sess is fresh
+        marked.append((cluster_id, outcome))
+
+    monkeypatch.setattr(worker, "AsyncSessionLocal", _fake_session_factory)
+    monkeypatch.setattr(worker, "_mark_summary_outcome_db", _fake_mark)
+
+    await worker._release_summary_outcomes_safe(
+        _ClosedSess(),
+        [cid],
+        outcome="requeue_cancelled",
+        now_utc=now,
+    )
+
+    assert marked == [(cid, "requeue_cancelled")]
+    assert "fresh_open" in events
+    assert "fresh_commit" in events
+
+
+@pytest.mark.asyncio
+async def test_claim_pending_summary_clusters_fails_stale_attempt_exhausted_and_reclaims_retryable(
+    seeded_db: None,
+) -> None:
+    """Stale exhausted in_progress row fails while retryable stale row is reclaimed."""
+    from datetime import timedelta
+
+    from sqlalchemy import delete, select
+
+    from app.db.models import NewsCluster
+    from app.db.repositories import claim_pending_summary_clusters
+    from app.db.session import AsyncSessionLocal
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    c_exhausted_stale = _make_national_db_cluster(
+        updated_at=now - timedelta(hours=2),
+        summary_status="in_progress",
+        summary_attempts=3,
+        summary_last_error_at=now - timedelta(minutes=20),
+    )
+    c_retryable_stale = _make_national_db_cluster(
+        updated_at=now - timedelta(hours=1),
+        summary_status="in_progress",
+        summary_attempts=2,
+        summary_last_error_at=now - timedelta(minutes=20),
+    )
+    all_ids = [c_exhausted_stale.id, c_retryable_stale.id]
+    try:
+        async with AsyncSessionLocal() as setup_session:
+            setup_session.add_all([c_exhausted_stale, c_retryable_stale])
+            await setup_session.commit()
+
+        async with AsyncSessionLocal() as claimer_session:
+            claimed_ids = await claim_pending_summary_clusters(
+                claimer_session,
+                limit=10,
+                max_attempts=3,
+                stale_minutes=10,
+                now_utc=now,
+            )
+            await claimer_session.commit()
+
+        assert c_exhausted_stale.id not in claimed_ids
+        assert c_retryable_stale.id in claimed_ids
+
+        async with AsyncSessionLocal() as verify_session:
+            rows = {
+                row.id: row
+                for row in (
+                    await verify_session.execute(
+                        select(NewsCluster).where(NewsCluster.id.in_(all_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            }
+        assert rows[c_exhausted_stale.id].summary_status == "failed"
+        assert rows[c_exhausted_stale.id].summary_attempts == 3
+
+        assert rows[c_retryable_stale.id].summary_status == "in_progress"
+        assert rows[c_retryable_stale.id].summary_attempts == 3
+        assert rows[c_retryable_stale.id].summary_last_error_at == now
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_release_orphaned_in_progress_summaries_restores_all_in_progress(
+    seeded_db: None,
+) -> None:
+    """release_orphaned_in_progress_summaries resets all in_progress rows to pending_llm."""
+    from sqlalchemy import delete, select
+
+    from app.db.models import NewsCluster
+    from app.db.repositories import release_orphaned_in_progress_summaries
+    from app.db.session import AsyncSessionLocal
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    c_att1 = _make_national_db_cluster(
+        updated_at=now,
+        summary_status="in_progress",
+        summary_attempts=1,
+        summary_last_error_at=now,
+    )
+    c_att3 = _make_national_db_cluster(
+        updated_at=now,
+        summary_status="in_progress",
+        summary_attempts=3,
+        summary_last_error_at=now,
+    )
+    c_ready = _make_national_db_cluster(
+        updated_at=now,
+        summary_status="llm_ready",
+        summary_attempts=0,
+        summary_last_error_at=None,
+    )
+    all_ids = [c_att1.id, c_att3.id, c_ready.id]
+    try:
+        async with AsyncSessionLocal() as setup_session:
+            setup_session.add_all([c_att1, c_att3, c_ready])
+            await setup_session.commit()
+
+        async with AsyncSessionLocal() as rec_session:
+            recovered = await release_orphaned_in_progress_summaries(
+                rec_session, max_attempts=3
+            )
+            await rec_session.commit()
+
+        assert recovered == 2
+
+        async with AsyncSessionLocal() as verify_session:
+            rows = {
+                row.id: row
+                for row in (
+                    await verify_session.execute(
+                        select(NewsCluster).where(NewsCluster.id.in_(all_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            }
+        assert rows[c_att1.id].summary_status == "pending_llm"
+        assert rows[c_att1.id].summary_attempts == 0
+        assert rows[c_att1.id].summary_last_error_at is None
+
+        assert rows[c_att3.id].summary_status == "pending_llm"
+        assert rows[c_att3.id].summary_attempts == 2
+        assert rows[c_att3.id].summary_last_error_at is None
+
+        assert rows[c_ready.id].summary_status == "llm_ready"
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
+            await cleanup.commit()
 
 
 

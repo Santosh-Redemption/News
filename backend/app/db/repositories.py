@@ -758,6 +758,18 @@ async def claim_pending_summary_clusters(
         now = now.replace(tzinfo=UTC)
     stale_cutoff = now - timedelta(minutes=stale_minutes)
 
+    await session.execute(
+        update(NewsCluster)
+        .where(
+            NewsCluster.summary_status == "in_progress",
+            NewsCluster.summary_last_error_at.is_not(None),
+            NewsCluster.summary_last_error_at < stale_cutoff,
+            NewsCluster.summary_attempts >= max_attempts,
+        )
+        .values(summary_status="failed")
+    )
+    await session.flush()
+
     stmt = (
         select(NewsCluster.id)
         .where(
@@ -828,6 +840,27 @@ async def release_summary_claim(
         update(NewsCluster).where(NewsCluster.id == cluster_id).values(**values)
     )
     await session.flush()
+
+
+async def release_orphaned_in_progress_summaries(
+    session: AsyncSession,
+    *,
+    max_attempts: int = 3,
+) -> int:
+    """Reset orphaned 'in_progress' summary rows back to 'pending_llm' without burning retries."""
+    res = await session.execute(
+        update(NewsCluster)
+        .where(NewsCluster.summary_status == "in_progress")
+        .values(
+            summary_status="pending_llm",
+            summary_attempts=func.greatest(
+                0, func.least(NewsCluster.summary_attempts, max_attempts) - 1
+            ),
+            summary_last_error_at=None,
+        )
+    )
+    await session.flush()
+    return int(res.rowcount or 0)
 
 
 async def resolve_merged_cluster_id(

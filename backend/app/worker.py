@@ -2251,7 +2251,9 @@ async def _mark_summary_outcome_db(
     session: AsyncSession,
     cluster_id: UUID,
     *,
-    outcome: Literal["llm_ready", "retry_or_fail", "budget_skip", "extractive_only"],
+    outcome: Literal[
+        "llm_ready", "retry_or_fail", "budget_skip", "extractive_only", "requeue_cancelled"
+    ],
     attempts_override: int | None = None,
     allow_from_pending: bool = False,
     max_attempts: int = _SUMMARY_MAX_ATTEMPTS,
@@ -2314,6 +2316,23 @@ async def _mark_summary_outcome_db(
             await session.flush()
         return
 
+    if outcome == "requeue_cancelled":
+        if curr_status in ("in_progress", "pending_llm"):
+            restored_attempts = (
+                max(0, curr_attempts - 1) if curr_status == "in_progress" else curr_attempts
+            )
+            await session.execute(
+                update(NewsCluster)
+                .where(NewsCluster.id == cluster_id)
+                .values(
+                    summary_status="pending_llm",
+                    summary_attempts=restored_attempts,
+                    summary_last_error_at=None,
+                )
+            )
+            await session.flush()
+        return
+
     # outcome == "retry_or_fail"
     if attempts_override is not None:
         effective_attempts = int(attempts_override)
@@ -2340,7 +2359,7 @@ async def _release_summary_outcomes_safe(
     session: AsyncSession,
     cluster_ids: Sequence[UUID],
     *,
-    outcome: Literal["retry_or_fail", "budget_skip", "extractive_only"],
+    outcome: Literal["retry_or_fail", "budget_skip", "extractive_only", "requeue_cancelled"],
     attempts_by_cid: dict[UUID, int] | None = None,
     max_attempts: int = _SUMMARY_MAX_ATTEMPTS,
     now_utc: datetime | None = None,
@@ -2363,10 +2382,41 @@ async def _release_summary_outcomes_safe(
                     now_utc=now_utc,
                 )
         await session.commit()
+        return
     except Exception as exc:
-        if not getattr(session, "is_active", True):
-            await session.rollback()
-        logger.warning("Failed to persist summary queue outcome (%s): %s", outcome, exc)
+        try:
+            if not getattr(session, "is_active", True):
+                await session.rollback()
+        except Exception:
+            pass
+        logger.warning(
+            "Primary session failed persisting summary queue outcome (%s): %s; "
+            "retrying on fresh session.",
+            outcome,
+            exc,
+        )
+    try:
+        async with AsyncSessionLocal() as fresh_session:
+            async with fresh_session.begin_nested():
+                for cid in cluster_ids:
+                    override = (
+                        attempts_by_cid.get(cid) if attempts_by_cid is not None else None
+                    )
+                    await _mark_summary_outcome_db(
+                        fresh_session,
+                        cid,
+                        outcome=outcome,
+                        attempts_override=override,
+                        max_attempts=max_attempts,
+                        now_utc=now_utc,
+                    )
+            await fresh_session.commit()
+    except Exception as fallback_exc:
+        logger.warning(
+            "Failed to persist summary queue outcome (%s) on fallback session: %s",
+            outcome,
+            fallback_exc,
+        )
 
 
 async def _persist_llm_ledger_isolated(
@@ -3188,11 +3238,13 @@ async def _run_coalesced_llm_summaries(
                 try:
                     if session.in_transaction():
                         await session.rollback()
+                except Exception:
+                    pass
+                try:
                     await _release_summary_outcomes_safe(
                         session,
                         unsettled_cids,
-                        outcome="retry_or_fail",
-                        attempts_by_cid=attempts_by_cid,
+                        outcome="requeue_cancelled",
                         now_utc=now_utc,
                     )
                 except Exception as rel_exc:
@@ -3223,163 +3275,315 @@ async def _run_coalesced_llm_summaries(
         )
         return summarized
 
-    for idx, (survivor_id, meta) in enumerate(eligible, start=1):
-        try:
-            updated = False
-            was_requeued = False
-            pre_synth: SummarySynthesisResult | None = None
-            seq_articles_pre: list[tuple[Any, Any]] | None = None
-            seq_revs_pre: list[Any] | None = None
-            seq_use_precomputed = apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY
-            seq_budget_exceeded = False
-
-            if seq_use_precomputed:
-                # Short read snapshot (no FOR UPDATE held) before external LLM call.
-                snap_cluster = (
-                    clusters_by_id.get(survivor_id)
-                    if can_bulk_db
-                    else await session.get(NewsCluster, survivor_id)
+    settled_seq_cids: set[UUID] = set()
+    try:
+        for idx, (survivor_id, meta) in enumerate(eligible, start=1):
+            try:
+                updated = False
+                was_requeued = False
+                pre_synth: SummarySynthesisResult | None = None
+                seq_articles_pre: list[tuple[Any, Any]] | None = None
+                seq_revs_pre: list[Any] | None = None
+                seq_use_precomputed = (
+                    apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY
                 )
-                if snap_cluster is None or getattr(snap_cluster, "content_type", "news") != "news":
-                    continue
-                seq_articles_pre = (
-                    articles_by_cid.get(survivor_id, [])
-                    if can_bulk_db
-                    else await list_cluster_articles(
-                        session,
-                        survivor_id,
-                        include_wire_duplicates=True,
-                        include_embeddings=False,
+                seq_budget_exceeded = False
+
+                if seq_use_precomputed:
+                    # Short read snapshot (no FOR UPDATE held) before external LLM call.
+                    snap_cluster = (
+                        clusters_by_id.get(survivor_id)
+                        if can_bulk_db
+                        else await session.get(NewsCluster, survivor_id)
                     )
-                )
-                if not seq_articles_pre:
-                    continue
-                seq_revs_pre = (
-                    revs_by_cid.get(survivor_id, [])
-                    if can_bulk_db
-                    else await list_cluster_revisions(session, survivor_id)
-                )
-                is_new_cluster = len(seq_revs_pre) == 0
-                should_replace_initial = (
-                    bool(meta.get("initial_extractive_rev"))
-                    and len(seq_revs_pre) == 1
-                    and int(seq_revs_pre[0].revision_no) == 1
-                )
-                treat_as_initial = is_new_cluster or should_replace_initial
-                existing_summary_en = None if treat_as_initial else snap_cluster.summary_en
-                originals_for_elig = [
-                    art for art, _ in seq_articles_pre if not art.is_wire_duplicate
-                ]
-                distinct_outlets_for_elig = {str(art.outlet_id) for art in originals_for_elig}
-                allow_single_outlet = (
-                    should_replace_initial
-                    and len(distinct_outlets_for_elig) < 2
-                    and len(originals_for_elig) >= 2
-                )
-                use_batch_single = (
-                    _summarizer.synthesize_cluster_summary is _DEFAULT_SYNTHESIZE_CLUSTER_SUMMARY
-                    and bool(api_key)
-                )
-                if use_batch_single and active_profile.enforce_usd_budget:
-                    today_spend = await get_today_llm_spend_usd(session)
-                    if today_spend >= settings.DAILY_LLM_BUDGET_USD:
-                        seq_budget_exceeded = True
-                        logger.info(
-                            "Daily LLM budget reached (%.4f >= %.4f); "
-                            "skipping coalesced summary for cluster %s.",
-                            today_spend,
-                            settings.DAILY_LLM_BUDGET_USD,
-                            survivor_id,
-                        )
-                seq_item = (
-                    ClusterSummaryInput(
-                        cluster_id=survivor_id,
-                        sources=snapshot_cluster_sources(seq_articles_pre),
-                        existing_summary_en=existing_summary_en,
-                        is_update=not treat_as_initial,
-                        allow_single_outlet_multi_article=(
-                            should_replace_initial
-                            or bool(allow_single_outlet_by_cid.get(survivor_id))
-                        ),
-                    )
-                    if use_batch_single and not seq_budget_exceeded
-                    else None
-                )
-
-                # Release read transaction before running external LLM HTTP call.
-                if isinstance(session, AsyncSession) and session.in_transaction():
-                    session.expunge_all()
-                    await session.rollback()
-
-                if seq_budget_exceeded:
-                    failed += 1
-                    if isinstance(session, AsyncSession):
-                        await _release_summary_outcomes_safe(
+                    if (
+                        snap_cluster is None
+                        or getattr(snap_cluster, "content_type", "news") != "news"
+                    ):
+                        continue
+                    seq_articles_pre = (
+                        articles_by_cid.get(survivor_id, [])
+                        if can_bulk_db
+                        else await list_cluster_articles(
                             session,
-                            [survivor_id],
-                            outcome="budget_skip",
+                            survivor_id,
+                            include_wire_duplicates=True,
+                            include_embeddings=False,
+                        )
+                    )
+                    if not seq_articles_pre:
+                        continue
+                    seq_revs_pre = (
+                        revs_by_cid.get(survivor_id, [])
+                        if can_bulk_db
+                        else await list_cluster_revisions(session, survivor_id)
+                    )
+                    is_new_cluster = len(seq_revs_pre) == 0
+                    should_replace_initial = (
+                        bool(meta.get("initial_extractive_rev"))
+                        and len(seq_revs_pre) == 1
+                        and int(seq_revs_pre[0].revision_no) == 1
+                    )
+                    treat_as_initial = is_new_cluster or should_replace_initial
+                    existing_summary_en = None if treat_as_initial else snap_cluster.summary_en
+                    originals_for_elig = [
+                        art for art, _ in seq_articles_pre if not art.is_wire_duplicate
+                    ]
+                    distinct_outlets_for_elig = {str(art.outlet_id) for art in originals_for_elig}
+                    allow_single_outlet = (
+                        should_replace_initial
+                        and len(distinct_outlets_for_elig) < 2
+                        and len(originals_for_elig) >= 2
+                    )
+                    use_batch_single = (
+                        _summarizer.synthesize_cluster_summary
+                        is _DEFAULT_SYNTHESIZE_CLUSTER_SUMMARY
+                        and bool(api_key)
+                    )
+                    if use_batch_single and active_profile.enforce_usd_budget:
+                        today_spend = await get_today_llm_spend_usd(session)
+                        if today_spend >= settings.DAILY_LLM_BUDGET_USD:
+                            seq_budget_exceeded = True
+                            logger.info(
+                                "Daily LLM budget reached (%.4f >= %.4f); "
+                                "skipping coalesced summary for cluster %s.",
+                                today_spend,
+                                settings.DAILY_LLM_BUDGET_USD,
+                                survivor_id,
+                            )
+                    seq_item = (
+                        ClusterSummaryInput(
+                            cluster_id=survivor_id,
+                            sources=snapshot_cluster_sources(seq_articles_pre),
+                            existing_summary_en=existing_summary_en,
+                            is_update=not treat_as_initial,
+                            allow_single_outlet_multi_article=(
+                                should_replace_initial
+                                or bool(allow_single_outlet_by_cid.get(survivor_id))
+                            ),
+                        )
+                        if use_batch_single and not seq_budget_exceeded
+                        else None
+                    )
+
+                    # Release read transaction before running external LLM HTTP call.
+                    if isinstance(session, AsyncSession) and session.in_transaction():
+                        session.expunge_all()
+                        await session.rollback()
+
+                    if seq_budget_exceeded:
+                        failed += 1
+                        if isinstance(session, AsyncSession):
+                            await _release_summary_outcomes_safe(
+                                session,
+                                [survivor_id],
+                                outcome="budget_skip",
+                                now_utc=now_utc,
+                            )
+                        settled_seq_cids.add(survivor_id)
+                        emit(
+                            StageEvent(
+                                stage="summarize",
+                                status="progress",
+                                current=idx,
+                                total=total,
+                                detail=f"ok={summarized} fail={failed}",
+                                elapsed_s=time.monotonic() - sum_t0,
+                            )
+                        )
+                        continue
+
+                    if seq_item is not None:
+                        res_map, seq_usage_recs, seq_exh_list = await synthesize_cluster_batch_llm(
+                            [seq_item],
+                            profile=active_profile,
+                            api_key=api_key,
+                            cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
+                        )
+                        pre_synth = res_map.get(survivor_id)
+                        if seq_usage_recs or seq_exh_list:
+                            try:
+                                await _persist_llm_ledger_isolated(
+                                    session,
+                                    profile_name=active_profile.name,
+                                    api_key=api_key,
+                                    usage_recs=seq_usage_recs,
+                                    exh_list=seq_exh_list,
+                                )
+                            except Exception as ledger_exc:
+                                if not getattr(session, "is_active", True):
+                                    await session.rollback()
+                                    clusters_by_id.clear()
+                                    articles_by_cid.clear()
+                                    originals_by_cid.clear()
+                                    revs_by_cid.clear()
+                                    coords_by_cid.clear()
+                                    can_bulk_db = False
+                                logger.warning(
+                                    "Failed to persist sequential LLM usage for %s: %s",
+                                    survivor_id,
+                                    ledger_exc,
+                                )
+                    elif (
+                        _summarizer.synthesize_cluster_summary
+                        is not _DEFAULT_SYNTHESIZE_CLUSTER_SUMMARY
+                    ):
+                        extra_seq_synth: dict[str, Any] = {}
+                        if allow_single_outlet:
+                            extra_seq_synth["allow_single_outlet_multi_article"] = True
+                        pre_synth = await _summarizer.synthesize_cluster_summary(
+                            session,
+                            seq_articles_pre,
+                            is_update=not treat_as_initial,
+                            existing_summary_en=existing_summary_en,
+                            allow_llm=True,
+                            **extra_seq_synth,
+                        )
+
+                    if pre_synth is None or not pre_synth.used_llm:
+                        failed += 1
+                        if isinstance(session, AsyncSession):
+                            await _release_summary_outcomes_safe(
+                                session,
+                                [survivor_id],
+                                outcome="retry_or_fail",
+                                attempts_by_cid=attempts_by_cid,
+                                now_utc=now_utc,
+                            )
+                        settled_seq_cids.add(survivor_id)
+                        emit(
+                            StageEvent(
+                                stage="summarize",
+                                status="progress",
+                                current=idx,
+                                total=total,
+                                detail=f"ok={summarized} fail={failed}",
+                                elapsed_s=time.monotonic() - sum_t0,
+                            )
+                        )
+                        continue
+
+                async with session.begin_nested():
+                    cluster = await session.get(NewsCluster, survivor_id)
+                    if cluster is None or getattr(cluster, "content_type", "news") != "news":
+                        continue
+                    if isinstance(session, AsyncSession):
+                        locked_row = (
+                            await session.execute(
+                                select(NewsCluster.summary_status, NewsCluster.updated_at)
+                                .where(NewsCluster.id == cluster.id)
+                                .with_for_update()
+                            )
+                        ).first()
+                        if locked_row is not None:
+                            locked_status, locked_updated_at = locked_row
+                            if cluster.id in claimed_set:
+                                was_requeued = locked_status == "pending_llm"
+                            else:
+                                prev_upd = pre_updated_at_by_cid.get(cluster.id)
+                                was_requeued = (
+                                    locked_status == "pending_llm"
+                                    and prev_upd is not None
+                                    and locked_updated_at is not None
+                                    and locked_updated_at > prev_upd
+                                )
+                            if was_requeued:
+                                cluster.summary_status = "pending_llm"
+                    pre_event_time = (
+                        meta.get("previous_event_time")
+                        if cluster.event_time is None
+                        else cluster.event_time
+                    )
+                    pre_precision = (
+                        meta.get("previous_location_precision")
+                        if cluster.location_precision is None
+                        else cluster.location_precision
+                    )
+                    pre_district_id = (
+                        meta.get("previous_district_id")
+                        if cluster.district_id is None and cluster.location_precision is None
+                        else cluster.district_id
+                    )
+                    cls_conf = (
+                        float(meta["max_cls_conf"])
+                        if meta.get("max_cls_conf") is not None
+                        else 0.0
+                    )
+                    ambig_upazilas: list[str] | None = meta.get("ambiguous_upazilas") or None
+                    rep_lang = (
+                        meta.get("language")
+                        or (cluster.cluster_languages[0] if cluster.cluster_languages else None)
+                        or "bn"
+                    )
+                    trigger_ids: list[UUID] = list(meta.get("trigger_article_ids") or [])
+
+                    def _verify_on_coalesced(
+                        synth: SummarySynthesisResult,
+                        *,
+                        _cluster: NewsCluster = cluster,
+                        _gaz: GeoGazetteer = gazetteer,
+                        _conf: float = cls_conf,
+                        _ambig: list[str] | None = ambig_upazilas,
+                        _lang: str = rep_lang,
+                        _bq: str = str(meta.get("body_quality") or "full"),
+                        _foreign: bool = bool(meta.get("is_foreign_subject", False)),
+                        _sources: Sequence[Any] | None = originals_by_cid.get(survivor_id),
+                    ) -> None:
+                        apply_llm_low_confidence_verification(
+                            _cluster,
+                            synth,
+                            gazetteer=_gaz,
+                            cls_confidence=_conf,
+                            ambiguous_upazilas=_ambig,
+                            language=_lang,
+                            body_quality=_bq,
+                            is_foreign_subject=_foreign,
+                            source_articles=_sources,
+                        )
+
+                    seq_summary_kwargs: dict[str, Any] = {}
+                    if (
+                        bool(meta.get("initial_extractive_rev"))
+                        and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
+                    ):
+                        seq_summary_kwargs["replace_initial_revision"] = True
+                    if was_requeued:
+                        seq_summary_kwargs["preserve_pending_llm"] = True
+                    if pre_synth is not None:
+                        seq_summary_kwargs["precomputed_synthesis"] = pre_synth
+                        if not isinstance(session, AsyncSession):
+                            if seq_articles_pre is not None:
+                                seq_summary_kwargs["preloaded_articles"] = seq_articles_pre
+                            if seq_revs_pre is not None:
+                                seq_summary_kwargs["preloaded_revisions"] = seq_revs_pre
+
+                    updated = await apply_cluster_summary_and_emit(
+                        session,
+                        cluster,
+                        trigger_article_ids=trigger_ids,
+                        previous_event_time=pre_event_time,
+                        previous_location_precision=pre_precision,
+                        previous_district_id=pre_district_id,
+                        force_revision=True,
+                        allow_llm=True,
+                        require_llm=True,
+                        on_synthesis=_verify_on_coalesced,
+                        **seq_summary_kwargs,
+                    )
+                    if updated and not was_requeued and isinstance(session, AsyncSession):
+                        await _mark_summary_outcome_db(
+                            session,
+                            cluster.id,
+                            outcome="llm_ready",
+                            allow_from_pending=(cluster.id not in claimed_set),
                             now_utc=now_utc,
                         )
-                    emit(
-                        StageEvent(
-                            stage="summarize",
-                            status="progress",
-                            current=idx,
-                            total=total,
-                            detail=f"ok={summarized} fail={failed}",
-                            elapsed_s=time.monotonic() - sum_t0,
-                        )
-                    )
-                    continue
-
-                if seq_item is not None:
-                    res_map, seq_usage_recs, seq_exh_list = await synthesize_cluster_batch_llm(
-                        [seq_item],
-                        profile=active_profile,
-                        api_key=api_key,
-                        cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
-                    )
-                    pre_synth = res_map.get(survivor_id)
-                    if seq_usage_recs or seq_exh_list:
-                        try:
-                            await _persist_llm_ledger_isolated(
-                                session,
-                                profile_name=active_profile.name,
-                                api_key=api_key,
-                                usage_recs=seq_usage_recs,
-                                exh_list=seq_exh_list,
-                            )
-                        except Exception as ledger_exc:
-                            if not getattr(session, "is_active", True):
-                                await session.rollback()
-                                clusters_by_id.clear()
-                                articles_by_cid.clear()
-                                originals_by_cid.clear()
-                                revs_by_cid.clear()
-                                coords_by_cid.clear()
-                                can_bulk_db = False
-                            logger.warning(
-                                "Failed to persist sequential LLM usage for %s: %s",
-                                survivor_id,
-                                ledger_exc,
-                            )
-                elif (
-                    _summarizer.synthesize_cluster_summary
-                    is not _DEFAULT_SYNTHESIZE_CLUSTER_SUMMARY
-                ):
-                    extra_seq_synth: dict[str, Any] = {}
-                    if allow_single_outlet:
-                        extra_seq_synth["allow_single_outlet_multi_article"] = True
-                    pre_synth = await _summarizer.synthesize_cluster_summary(
-                        session,
-                        seq_articles_pre,
-                        is_update=not treat_as_initial,
-                        existing_summary_en=existing_summary_en,
-                        allow_llm=True,
-                        **extra_seq_synth,
-                    )
-
-                if pre_synth is None or not pre_synth.used_llm:
+                await session.commit()
+                if updated:
+                    summarized += 1
+                    if cluster_index is not None and cluster is not None:
+                        cluster_index.upsert(cluster, preserve_existing_vectors=True)
+                else:
                     failed += 1
                     if isinstance(session, AsyncSession):
                         await _release_summary_outcomes_safe(
@@ -3389,139 +3593,10 @@ async def _run_coalesced_llm_summaries(
                             attempts_by_cid=attempts_by_cid,
                             now_utc=now_utc,
                         )
-                    emit(
-                        StageEvent(
-                            stage="summarize",
-                            status="progress",
-                            current=idx,
-                            total=total,
-                            detail=f"ok={summarized} fail={failed}",
-                            elapsed_s=time.monotonic() - sum_t0,
-                        )
-                    )
-                    continue
-
-            async with session.begin_nested():
-                cluster = await session.get(NewsCluster, survivor_id)
-                if cluster is None or getattr(cluster, "content_type", "news") != "news":
-                    continue
-                if isinstance(session, AsyncSession):
-                    locked_row = (
-                        await session.execute(
-                            select(NewsCluster.summary_status, NewsCluster.updated_at)
-                            .where(NewsCluster.id == cluster.id)
-                            .with_for_update()
-                        )
-                    ).first()
-                    if locked_row is not None:
-                        locked_status, locked_updated_at = locked_row
-                        if cluster.id in claimed_set:
-                            was_requeued = locked_status == "pending_llm"
-                        else:
-                            prev_upd = pre_updated_at_by_cid.get(cluster.id)
-                            was_requeued = (
-                                locked_status == "pending_llm"
-                                and prev_upd is not None
-                                and locked_updated_at is not None
-                                and locked_updated_at > prev_upd
-                            )
-                        if was_requeued:
-                            cluster.summary_status = "pending_llm"
-                pre_event_time = (
-                    meta.get("previous_event_time")
-                    if cluster.event_time is None
-                    else cluster.event_time
-                )
-                pre_precision = (
-                    meta.get("previous_location_precision")
-                    if cluster.location_precision is None
-                    else cluster.location_precision
-                )
-                pre_district_id = (
-                    meta.get("previous_district_id")
-                    if cluster.district_id is None and cluster.location_precision is None
-                    else cluster.district_id
-                )
-                cls_conf = (
-                    float(meta["max_cls_conf"])
-                    if meta.get("max_cls_conf") is not None
-                    else 0.0
-                )
-                ambig_upazilas: list[str] | None = meta.get("ambiguous_upazilas") or None
-                rep_lang = (
-                    meta.get("language")
-                    or (cluster.cluster_languages[0] if cluster.cluster_languages else None)
-                    or "bn"
-                )
-                trigger_ids: list[UUID] = list(meta.get("trigger_article_ids") or [])
-
-                def _verify_on_coalesced(
-                    synth: SummarySynthesisResult,
-                    *,
-                    _cluster: NewsCluster = cluster,
-                    _gaz: GeoGazetteer = gazetteer,
-                    _conf: float = cls_conf,
-                    _ambig: list[str] | None = ambig_upazilas,
-                    _lang: str = rep_lang,
-                    _bq: str = str(meta.get("body_quality") or "full"),
-                    _foreign: bool = bool(meta.get("is_foreign_subject", False)),
-                    _sources: Sequence[Any] | None = originals_by_cid.get(survivor_id),
-                ) -> None:
-                    apply_llm_low_confidence_verification(
-                        _cluster,
-                        synth,
-                        gazetteer=_gaz,
-                        cls_confidence=_conf,
-                        ambiguous_upazilas=_ambig,
-                        language=_lang,
-                        body_quality=_bq,
-                        is_foreign_subject=_foreign,
-                        source_articles=_sources,
-                    )
-
-                seq_summary_kwargs: dict[str, Any] = {}
-                if (
-                    bool(meta.get("initial_extractive_rev"))
-                    and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
-                ):
-                    seq_summary_kwargs["replace_initial_revision"] = True
-                if was_requeued:
-                    seq_summary_kwargs["preserve_pending_llm"] = True
-                if pre_synth is not None:
-                    seq_summary_kwargs["precomputed_synthesis"] = pre_synth
-                    if not isinstance(session, AsyncSession):
-                        if seq_articles_pre is not None:
-                            seq_summary_kwargs["preloaded_articles"] = seq_articles_pre
-                        if seq_revs_pre is not None:
-                            seq_summary_kwargs["preloaded_revisions"] = seq_revs_pre
-
-                updated = await apply_cluster_summary_and_emit(
-                    session,
-                    cluster,
-                    trigger_article_ids=trigger_ids,
-                    previous_event_time=pre_event_time,
-                    previous_location_precision=pre_precision,
-                    previous_district_id=pre_district_id,
-                    force_revision=True,
-                    allow_llm=True,
-                    require_llm=True,
-                    on_synthesis=_verify_on_coalesced,
-                    **seq_summary_kwargs,
-                )
-                if updated and not was_requeued and isinstance(session, AsyncSession):
-                    await _mark_summary_outcome_db(
-                        session,
-                        cluster.id,
-                        outcome="llm_ready",
-                        allow_from_pending=(cluster.id not in claimed_set),
-                        now_utc=now_utc,
-                    )
-            await session.commit()
-            if updated:
-                summarized += 1
-                if cluster_index is not None and cluster is not None:
-                    cluster_index.upsert(cluster, preserve_existing_vectors=True)
-            else:
+                settled_seq_cids.add(survivor_id)
+            except Exception as exc:
+                await session.rollback()
+                originals_by_cid.clear()
                 failed += 1
                 if isinstance(session, AsyncSession):
                     await _release_summary_outcomes_safe(
@@ -3531,34 +3606,51 @@ async def _run_coalesced_llm_summaries(
                         attempts_by_cid=attempts_by_cid,
                         now_utc=now_utc,
                     )
-        except Exception as exc:
-            await session.rollback()
-            originals_by_cid.clear()
-            failed += 1
-            if isinstance(session, AsyncSession):
+                settled_seq_cids.add(survivor_id)
+                logger.exception(
+                    "Coalesced LLM summarization failed for cluster %s: %s",
+                    survivor_id,
+                    exc,
+                )
+
+            emit(
+                StageEvent(
+                    stage="summarize",
+                    status="progress",
+                    current=idx,
+                    total=total,
+                    detail=f"ok={summarized} fail={failed}" if failed else f"ok={summarized}",
+                    elapsed_s=time.monotonic() - sum_t0,
+                )
+            )
+    except asyncio.CancelledError:
+        unsettled_cids = [
+            cid for cid, _ in eligible if cid not in settled_seq_cids
+        ]
+        if unsettled_cids and isinstance(session, AsyncSession):
+            try:
+                if session.in_transaction():
+                    await session.rollback()
+            except Exception:
+                pass
+            try:
                 await _release_summary_outcomes_safe(
                     session,
-                    [survivor_id],
-                    outcome="retry_or_fail",
-                    attempts_by_cid=attempts_by_cid,
+                    unsettled_cids,
+                    outcome="requeue_cancelled",
                     now_utc=now_utc,
                 )
-            logger.exception(
-                "Coalesced LLM summarization failed for cluster %s: %s",
-                survivor_id,
-                exc,
-            )
-
-        emit(
-            StageEvent(
-                stage="summarize",
-                status="progress",
-                current=idx,
-                total=total,
-                detail=f"ok={summarized} fail={failed}" if failed else f"ok={summarized}",
-                elapsed_s=time.monotonic() - sum_t0,
-            )
+            except Exception as rel_exc:
+                logger.warning(
+                    "Failed releasing %d cancelled sequential summary claims: %s",
+                    len(unsettled_cids),
+                    rel_exc,
+                )
+        logger.warning(
+            "Sequential coalesced summary run cancelled; released %d unsettled cluster(s).",
+            len(unsettled_cids),
         )
+        raise
 
     emit(
         StageEvent(
