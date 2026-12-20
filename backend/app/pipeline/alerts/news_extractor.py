@@ -174,7 +174,7 @@ _SEVERE_INCIDENT_RE = re.compile(
     normalize_bangla(
         r"(?<![\u0980-\u09FF])(?:কারফিউ|১৪৪\s*ধারা|সংঘর্ষ|অগ্নিসংযোগ|ককটেল|গোলাগুলি|বন্দুকযুদ্ধ|"
         r"জিম্মি|নিহত|রেল\s*যোগাযোগ\s*(?:বন্ধ|বিচ্ছিন্ন)|মহাসড়ক\s*(?:অবরোধ|বন্ধ)|মেট্রোরেল\s*বন্ধ)"
-        r"|\b(?:curfew|section\s+144|clash|clashes|arson|gunfight|hostage|killed|stabbed|"
+        r"|\b(?:curfew|section\s+144|clash|clashes|arson|gunfight|shootout|hostage|killed|stabbed|"
         r"highway\s*(?:blocked|blockade|closed)|(?:metro\s*rail|train|ferry)\s*(?:suspended|halted|closed))\b"
     ),
     re.IGNORECASE,
@@ -222,7 +222,7 @@ def classify_news_incident_alert(
     """Classify a verified news cluster into (alert_category, severity, urgency, certainty).
 
     Returns None when the story is not an actionable travel, unrest, or law-enforcement alert,
-    or when it is a non-Bangladesh international story without local district context.
+    or when it mentions a foreign location.
     """
     headlines = normalize_bangla(f"{headline_en or ''}\n{headline_bn or ''}")
     lead_summary = normalize_bangla(f"{(summary_en or '')[:280]}\n{(summary_bn or '')[:280]}")
@@ -230,7 +230,7 @@ def classify_news_incident_alert(
 
     if _FOREIGN_PLACE_RE.search(combined):
         return None
-    if _NON_HAZARD_EXCLUSION_RE.search(combined):
+    if _NON_HAZARD_EXCLUSION_RE.search(headlines):
         return None
 
     alert_category: str | None = None

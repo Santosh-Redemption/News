@@ -731,6 +731,83 @@ def test_news_extractor_ignores_non_hazard_police_items_and_foreign_bangla_token
     assert crash_blockade[0] == "transport"
 
 
+def test_non_hazard_exclusion_scoped_to_headlines_and_shootout_severity() -> None:
+    """Summary mentions of medical aid/warrants/phones must not suppress real incidents."""
+    clash_with_aid = classify_news_incident_alert(
+        "Violent clash erupts between rival groups in Sylhet",
+        "সিলেটে দুই পক্ষের সংঘর্ষে আহত ১৫",
+        "Police intervened and medical aid provided to injured bystanders.",
+        "আহতদের হাসপাতালে চিকিৎসা সহায়তা দেওয়া হয়েছে।",
+        category="politics",
+        is_travel_alert=False,
+        corroboration_index=72.0,
+        district_id="BD6091",
+        location_precision="District-wide",
+    )
+    assert clash_with_aid is not None
+    assert clash_with_aid[0] == "unrest"
+    assert clash_with_aid[1] == "severe"
+
+    raid_shootout = classify_news_incident_alert(
+        "Police raid leads to shootout in Cumilla",
+        "কুমিল্লায় পুলিশের অভিযানে গোলাগুলি",
+        "Officers executed an arrest warrant; mobile phones recovered after the gun battle.",
+        "গ্রেপ্তারি পরোয়ানা তামিলের সময় গোলাগুলি হয় এবং মোবাইল উদ্ধার করা হয়।",
+        category="crime",
+        is_travel_alert=False,
+        corroboration_index=60.0,
+        district_id="BD2019",
+        location_precision="District-wide",
+    )
+    assert raid_shootout is not None
+    assert raid_shootout[0] == "law_enforcement"
+    assert raid_shootout[1] == "severe"
+
+    # Non-hazard headlines stay suppressed
+    assert (
+        classify_news_incident_alert(
+            "Arrest warrant issued against suspect in fraud case",
+            "প্রতারণা মামলায় গ্রেপ্তারি পরোয়ানা জারি",
+            "Court issued the warrant on Monday.",
+            "আদালত পরোয়ানা জারি করেছেন।",
+            category="crime",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+    assert (
+        classify_news_incident_alert(
+            "Police distribute financial aid to retired officers",
+            "অবসরপ্রাপ্ত কর্মকর্তাদের মাঝে আর্থিক সহায়তা প্রদান",
+            "Welfare cheque handed over at headquarters.",
+            "সদর দপ্তরে অনুদান প্রদান করা হয়।",
+            category="civic",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+    assert (
+        classify_news_incident_alert(
+            "Lost mobile phones recovered by DB police",
+            "হারানো মোবাইল ফোন উদ্ধার করেছে ডিবি পুলিশ",
+            "Phones were returned to owners.",
+            "ফোনগুলো মালিকদের ফিরিয়ে দেওয়া হয়েছে।",
+            category="crime",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+
+
 async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> None:
     """retire_incident_alerts_for_refs and event/cluster archival immediately expire alerts."""
     from sqlalchemy import delete

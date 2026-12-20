@@ -712,7 +712,7 @@ async def test_lifecycle_transitions_and_operator_locks_respected(seeded_db: Non
 
 
 def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
-    """Vectorized Step A2 helper matches _cluster_matches_active_event across geo/national gates."""
+    """Vectorized Step A2 helper matches _cluster_matches_active_event across full 13-tuples."""
     from app.pipeline.developing_events import (
         _cluster_matches_active_event,
         _match_unattached_clusters_to_events_sync,
@@ -740,6 +740,7 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
     c_national.centroid_embedding = _unit_vec(5)
 
     c_no_entity = _make_memory_cluster(
+        category="transport",
         district_id="BD2003",
         location_precision="District-wide",
         headline_en="Unrelated local report",
@@ -748,11 +749,51 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
     )
     c_no_entity.centroid_embedding = _unit_vec(1)
 
+    c_cat_mismatch = _make_memory_cluster(
+        category="sports",
+        district_id="BD2003",
+        location_precision="District-wide",
+        headline_en="Gas explosion in Chattogram factory",
+        summary_en="Chattogram factory gas explosion injured workers.",
+        event_time=now,
+    )
+    c_cat_mismatch.centroid_embedding = _unit_vec(1, 2, 0.2)
+
+    c_root_drift = _make_memory_cluster(
+        category="transport",
+        district_id="BD2003",
+        location_precision="District-wide",
+        headline_en="Gas explosion in Chattogram port",
+        summary_en="Chattogram port gas explosion update.",
+        event_time=now,
+    )
+    c_root_drift.centroid_embedding = _unit_vec(8, 9, 0.2)
+
+    c_stale_decay = _make_memory_cluster(
+        category="transport",
+        district_id="BD2003",
+        location_precision="District-wide",
+        headline_en="Gas explosion in Chattogram depot",
+        summary_en="Chattogram depot gas explosion follow-up.",
+        event_time=now,
+    )
+    c_stale_decay.centroid_embedding = _unit_vec(11, 12, 0.45)
+
+    root_id_overlap = uuid.uuid4()
+    root_id_drift = uuid.uuid4()
+    root_id_stale = uuid.uuid4()
+    centroid_by_cluster_id: dict[uuid.UUID, list[float]] = {
+        root_id_overlap: _unit_vec(1),
+        root_id_drift: _unit_vec(9),  # cos with _unit_vec(8, 9, 0.2) ~= 0.196 < 0.70
+        root_id_stale: _unit_vec(11),
+    }
+
     ev_overlap = DevelopingEvent(
         id=uuid.uuid4(),
         status="developing",
         sensitivity_tier="crisis",
         primary_category="transport",
+        primary_district_id="BD2003",
         title_en="Chattogram blast",
         title_bn="চট্টগ্রাম বিস্ফোরণ",
         situation_summary_en="Summary",
@@ -761,6 +802,7 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
         affected_district_ids=["BD2003"],
         started_at=now,
         last_development_at=now,
+        root_cluster_id=root_id_overlap,
         centroid_embedding=_unit_vec(1),
         entity_anchors=["chattogram", "gas"],
     )
@@ -769,6 +811,7 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
         status="developing",
         sensitivity_tier="trending",
         primary_category="economy",
+        primary_district_id=None,
         title_en="BB rate",
         title_bn="ব্যাংক হার",
         situation_summary_en="Summary",
@@ -777,19 +820,70 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
         affected_district_ids=[],
         started_at=now,
         last_development_at=now,
+        root_cluster_id=None,
         centroid_embedding=_unit_vec(5),
         entity_anchors=["bank", "policy"],
     )
+    ev_drift = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="crisis",
+        primary_category="transport",
+        primary_district_id="BD2003",
+        title_en="Chattogram port gas blast",
+        title_bn="চট্টগ্রাম বন্দরে গ্যাস বিস্ফোরণ",
+        situation_summary_en="Summary",
+        situation_summary_bn="সারাংশ",
+        fact_attributions=[],
+        affected_district_ids=["BD2003"],
+        started_at=now,
+        last_development_at=now,
+        root_cluster_id=root_id_drift,
+        centroid_embedding=_unit_vec(8, 9, 0.2),
+        entity_anchors=["chattogram", "gas"],
+    )
+    ev_stale = DevelopingEvent(
+        id=uuid.uuid4(),
+        status="developing",
+        sensitivity_tier="crisis",
+        primary_category="transport",
+        primary_district_id="BD2003",
+        title_en="Chattogram depot gas blast",
+        title_bn="চট্টগ্রাম ডিপোতে গ্যাস বিস্ফোরণ",
+        situation_summary_en="Summary",
+        situation_summary_bn="সারাংশ",
+        fact_attributions=[],
+        affected_district_ids=["BD2003"],
+        started_at=now - timedelta(days=12),
+        last_development_at=now - timedelta(days=10),
+        root_cluster_id=root_id_stale,
+        centroid_embedding=_unit_vec(11),
+        entity_anchors=["chattogram", "gas"],
+    )
 
-    clusters = [c_overlap, c_national, c_no_entity]
-    events = [ev_overlap, ev_national]
+    clusters = [
+        c_overlap,
+        c_national,
+        c_no_entity,
+        c_cat_mismatch,
+        c_root_drift,
+        c_stale_decay,
+    ]
+    events = [ev_overlap, ev_national, ev_drift, ev_stale]
 
     expected: list[tuple[int, int]] = []
     for c_idx, c in enumerate(clusters):
         best_ev_idx: int | None = None
         best_sim = -1.0
         for ev_idx, ev in enumerate(events):
-            sim = _cluster_matches_active_event(c, ev)
+            root_vec = (
+                centroid_by_cluster_id.get(ev.root_cluster_id)
+                if ev.root_cluster_id is not None
+                else None
+            )
+            sim = _cluster_matches_active_event(
+                c, ev, root_medoid_embedding=root_vec
+            )
             if sim is not None and sim > best_sim:
                 best_sim = sim
                 best_ev_idx = ev_idx
@@ -802,8 +896,15 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
             c.centroid_embedding,
             {d for d in [c.district_id, *(c.mentioned_district_ids or [])] if d},
             (c.location_precision == "National") or (c.district_id == "BD3026"),
-            f"{c.headline_en} {c.headline_bn}",
-            f"{c.summary_en} {c.summary_bn}",
+            c.headline_en or "",
+            c.headline_bn or "",
+            c.summary_en or "",
+            c.summary_bn or "",
+            c.subcategory or "",
+            c.category or "",
+            c.event_time,
+            c.district_id,
+            tuple(c.mentioned_district_ids or ()),
         )
         for idx, c in enumerate(clusters)
     ]
@@ -813,6 +914,19 @@ def test_vectorized_step_a2_matches_scalar_cluster_matching() -> None:
             ev.centroid_embedding,
             set(ev.affected_district_ids or []),
             set(ev.entity_anchors or []),
+            ev.sensitivity_tier or "",
+            ev.primary_category or "",
+            ev.last_development_at,
+            (
+                centroid_by_cluster_id.get(ev.root_cluster_id)
+                if ev.root_cluster_id is not None
+                else None
+            ),
+            ev.title_en or "",
+            ev.title_bn or "",
+            ev.situation_summary_en or "",
+            ev.situation_summary_bn or "",
+            ev.primary_district_id,
         )
         for ev_idx, ev in enumerate(events)
     ]
@@ -1676,15 +1790,15 @@ def test_step_a2_frozen_medoid_diameter_and_time_decay() -> None:
 
 
 def test_multi_cluster_crisis_requires_corroboration_floor() -> None:
-    """Two single-outlet (corr=25) police arrest clusters must not promote to 'crisis'."""
+    """Two single-outlet (corr=25) security raid clusters must not promote to 'crisis'."""
     t0 = datetime(2026, 4, 2, 10, 0, tzinfo=UTC)
     c1 = _make_memory_cluster(
         category="crime",
         event_time=t0,
-        headline_en="Police arrest suspect in Cumilla robbery",
-        headline_bn="কুমিল্লায় ডাকাতি মামলায় একজন গ্রেপ্তার",
-        summary_en="Police arrested one suspect [Daily A].",
-        summary_bn="পুলিশ একজনকে গ্রেপ্তার করেছে [দৈনিক ক]।",
+        headline_en="Armed raid and shootout by police in Cumilla",
+        headline_bn="কুমিল্লায় পুলিশের অভিযানে গোলাগুলি ও অস্ত্র উদ্ধার",
+        summary_en="Police conducted an armed raid with shootout in Cumilla [Daily A].",
+        summary_bn="কুমিল্লায় পুলিশের অভিযানে গোলাগুলি ও অস্ত্র উদ্ধার হয়েছে [দৈনিক ক]।",
         corroboration_index=25.0,
         unique_original_count=1,
     )
@@ -1692,10 +1806,10 @@ def test_multi_cluster_crisis_requires_corroboration_floor() -> None:
         parent_cluster_id=c1.id,
         category="crime",
         event_time=t0 + timedelta(hours=3),
-        headline_en="Police arrest second suspect in Cumilla",
-        headline_bn="কুমিল্লায় আরও একজন গ্রেপ্তার",
-        summary_en="Police arrested another suspect [Daily B].",
-        summary_bn="পুলিশ আরেকজনকে গ্রেপ্তার করেছে [দৈনিক খ]।",
+        headline_en="Second joint forces raid with arms seizure in Cumilla",
+        headline_bn="কুমিল্লায় যৌথ বাহিনীর অভিযানে অস্ত্র উদ্ধার",
+        summary_en="Joint forces seized arms in a follow-up raid in Cumilla [Daily B].",
+        summary_bn="কুমিল্লায় যৌথ বাহিনীর অভিযানে অস্ত্র উদ্ধার হয়েছে [দৈনিক খ]।",
         corroboration_index=25.0,
         unique_original_count=1,
     )
