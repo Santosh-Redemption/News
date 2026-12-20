@@ -1030,3 +1030,84 @@ def test_scope_filter_keeps_bd_casualties_aqi_dengue_and_drops_foreign_without_t
     )
     assert non_bd_cand_alert.in_scope is False
     assert non_bd_cand_alert.reason == "travel:non_bd"
+
+
+def test_backtest_false_positive_regressions_and_negative_controls() -> None:
+    """Verified backtest false positives stay in scope while foreign/health junk drops."""
+    from app.pipeline.classifier import ClassificationResult
+
+    # BD figures / bilateral terms in headline without literal 'বাংলাদেশ'
+    for title in (
+        "শেখ হাসিনাকে ভারতের অন্য রাজ্যে সরানোর পরিকল্পনা",
+        "হাসিনা ও গঙ্গার পানি, আলোচনায় প্রধানমন্ত্রীর ভারত সফর",
+        "ভারতীয় গুজবকে নাকচ করে দেশে ফিরলেন সেনাপ্রধান",
+    ):
+        dec = check_article_scope(
+            title,
+            "বিস্তারিত প্রতিবেদনে ভারতের প্রসঙ্গ এসেছে।",
+            url="https://www.example.com/politics/123",
+        )
+        assert dec.in_scope is True, (title, dec)
+
+    # Upazila-only highway blockade travel alert
+    upazila_alert = check_article_scope(
+        "চৌদ্দগ্রামে মহাসড়ক অবরোধের চেষ্টা, নিষিদ্ধ সংগঠনের ৬ নেতাকর্মী আটক",
+        "স্থানীয় পুলিশ ঘটনাস্থলে উপস্থিত রয়েছে।",
+        url="https://news.google.com/rss/articles/opaque-token",
+    )
+    assert upazila_alert.in_scope is True, upazila_alert
+
+    # Post-embedding category='health' on political/civic stories
+    health_cls = ClassificationResult(
+        category="health",
+        subcategory=None,
+        content_type="news",
+        confidence=0.6,
+        is_travel_alert=False,
+    )
+    for title in (
+        "দেশের উন্নয়নের স্বার্থে সকলকে ঐক্যবদ্ধ থাকতে হবে-ডাঃ তাহের",
+        "আমীরে হেফাজতকে দেখতে হাসপাতালে প্রধানমন্ত্রী",
+    ):
+        dec = check_article_scope(
+            title,
+            "নেতাকর্মীরা উপস্থিত ছিলেন।",
+            url="https://www.example.com/national/456",
+            classification=health_cls,
+        )
+        assert dec.in_scope is True, (title, dec)
+
+    # Negative controls must remain filtered
+    foreign_pm = check_article_scope(
+        "ভারতের প্রধানমন্ত্রী নরেন্দ্র মোদি নতুন নীতি ঘোষণা করেছেন",
+        "নয়াদিল্লিতে এক সংবাদ সম্মেলনে তিনি এ কথা বলেন।",
+        url="https://www.example.com/world/789",
+    )
+    assert foreign_pm.in_scope is False
+    assert foreign_pm.reason in ("international:non_bd", "section:international_non_bd")
+
+    crimea = check_article_scope(
+        "Crimea bridge closed after attack, traffic halted",
+        "Russian authorities suspended crossings across the strait.",
+        url="https://www.example.com/world/crimea",
+    )
+    assert crimea.in_scope is False
+    assert crimea.reason == "travel:non_bd"
+
+    health_tips = check_article_scope(
+        "ওজন কমাতে ও রোগ প্রতিরোধে ভিটামিন ডি এর উপকারিতা",
+        "দৈনন্দিন ডায়েট ও স্বাস্থ্য টিপস।",
+        url="https://www.example.com/national/tips",
+        classification=health_cls,
+    )
+    assert health_tips.in_scope is False
+    assert health_tips.reason == "category:health"
+
+    health_section = check_article_scope(
+        "আমীরে হেফাজতকে দেখতে হাসপাতালে প্রধানমন্ত্রী",
+        "নেতাকর্মীরা উপস্থিত ছিলেন।",
+        url="https://www.example.com/health/999",
+        classification=health_cls,
+    )
+    assert health_section.in_scope is False
+    assert health_section.reason == "section:health"

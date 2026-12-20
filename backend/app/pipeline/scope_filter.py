@@ -13,9 +13,11 @@ domains, commercial PR fluff, and junk/utility/lifestyle/trivia pages across pre
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse
 
@@ -211,6 +213,20 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "ডিএমপি",
         "স্বাস্থ্য অধিদপ্তর",
         "আবহাওয়া অধিদপ্তর",
+        "শেখ হাসিনা",
+        "হাসিনা",
+        "তারেক রহমান",
+        "খালেদা জিয়া",
+        "প্রধান উপদেষ্টা",
+        "অন্তর্বর্তী সরকার",
+        "স্বরাষ্ট্রমন্ত্রী",
+        "পররাষ্ট্রমন্ত্রী",
+        "সেনাপ্রধান",
+        "গঙ্গার পানি",
+        "তিস্তা",
+        "ফারাক্কা",
+        "ঢাকা-দিল্লি",
+        "বাংলাদেশ-ভারত",
         "bangladesh",
         "bangladeshi",
         "dhaka",
@@ -310,6 +326,15 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "bcs",
         "dmp",
         "rab",
+        "sheikh hasina",
+        "tarique rahman",
+        "khaleda zia",
+        "chief adviser",
+        "interim government",
+        "ganges treaty",
+        "ganges water",
+        "teesta",
+        "dhaka-delhi",
     )
 )
 
@@ -365,8 +390,80 @@ _BD_SPORTS_MARKERS: tuple[str, ...] = tuple(
     )
 )
 
-_ASCII_BD_MARKERS = tuple(m for m in _BD_NEXUS_MARKERS if m.isascii())
-_BN_BD_MARKERS = tuple(m for m in _BD_NEXUS_MARKERS if not m.isascii())
+_UPAZILA_COLLISION_BLOCKLIST: frozenset[str] = frozenset(
+    normalize_bangla(tok).lower()
+    for tok in (
+        "sadar",
+        "bazar",
+        "port",
+        "city",
+        "north",
+        "south",
+        "east",
+        "west",
+        "model",
+        "kotwali",
+        "new market",
+        "mirpur",
+        "sadarghat",
+        "সদর",
+        "বাজার",
+        "বন্দর",
+        "কোতোয়ালি",
+        "কোতোয়ালী",
+        "উত্তর",
+        "দক্ষিণ",
+        "পূর্ব",
+        "পশ্চিম",
+        "মডেল",
+        "মিরপুর",
+    )
+)
+
+_UPAZILA_SUFFIX_EN_RE = re.compile(
+    r"\s+(?:sadar|upazila|city corporation)$",
+    re.IGNORECASE,
+)
+_UPAZILA_SUFFIX_BN_RE = re.compile(
+    r"\s+(?:সদর|উপজেলা|সিটি কর্পোরেশন|সিটি করপোরেশন)$",
+    re.UNICODE,
+)
+
+
+def _load_bd_upazila_markers() -> tuple[str, ...]:
+    """Load unambiguous Bangladesh upazila names from seed/geo_codes.json."""
+    geo_path = Path(__file__).resolve().parents[2] / "seed" / "geo_codes.json"
+    if not geo_path.is_file():
+        return ()
+    try:
+        data = json.loads(geo_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ()
+
+    seen: set[str] = set()
+    markers: list[str] = []
+    for row in data.get("upazilas", ()):
+        for key, suffix_re in (
+            ("name_bn", _UPAZILA_SUFFIX_BN_RE),
+            ("name_en", _UPAZILA_SUFFIX_EN_RE),
+        ):
+            raw = row.get(key)
+            if not isinstance(raw, str):
+                continue
+            cleaned = suffix_re.sub("", normalize_bangla(raw).strip().lower()).strip()
+            if len(cleaned) < 4 or cleaned in _UPAZILA_COLLISION_BLOCKLIST or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            markers.append(cleaned)
+    return tuple(markers)
+
+
+_ALL_BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
+    dict.fromkeys((*_BD_NEXUS_MARKERS, *_load_bd_upazila_markers()))
+)
+
+_ASCII_BD_MARKERS = tuple(m for m in _ALL_BD_NEXUS_MARKERS if m.isascii())
+_BN_BD_MARKERS = tuple(m for m in _ALL_BD_NEXUS_MARKERS if not m.isascii())
 
 _BD_ASCII_RE = re.compile(
     r"(?<![a-z0-9])(?:" + "|".join(re.escape(m) for m in _ASCII_BD_MARKERS) + r")(?![a-z0-9])",
@@ -748,6 +845,37 @@ def _is_bd_defense_security_story(
     return _has_bangladesh_nexus(title, body, url=url)
 
 
+_HEALTH_ADVICE_TITLE_RE = re.compile(
+    normalize_bangla(
+        r"(?:চিকিৎসা\s+টিপস|উপকারিতা|ডায়েট|ওজন\s+কমাতে|ত্বকের\s+যত্ন|ভিটামিন|"
+        r"রোগ\s+প্রতিরোধ|"
+        r"\b(?:health\s+tips|benefits\s+of|weight\s+loss|diet|skin\s+care)\b)"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+_POLITICAL_CIVIC_TITLE_RE = re.compile(
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:"
+        r"প্রধানমন্ত্রী|মন্ত্রী|উপদেষ্টা|আমীর|চেয়ারম্যান|মহাসচিব|এমপি|সংসদ|"
+        r"বিএনপি|জামায়াত|হেফাজত|আওয়ামী\s+লীগ|ঐক্যবদ্ধ|সমাবেশ|বিক্ষোভ"
+        r")(?![\u0980-\u09FF])"
+        r"|\b(?:prime\s+minister|minister|adviser|bnp|jamaat|hefazat|awami\s+league)\b"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def _is_political_or_civic_not_health(title: str) -> bool:
+    """Exempt political/civic news misclassified as health due to titles like 'ডাঃ' or 'হাসপাতালে'."""
+    t_norm = normalize_bangla(title or "")
+    if not t_norm:
+        return False
+    if _OFF_SCOPE_TITLE_RE.search(t_norm) or _HEALTH_ADVICE_TITLE_RE.search(t_norm):
+        return False
+    return bool(_POLITICAL_CIVIC_TITLE_RE.search(t_norm))
+
+
 def _is_bd_public_health_or_hazard_story(
     title: str, body: str = "", *, url: str | None = None
 ) -> bool:
@@ -1006,8 +1134,10 @@ def check_article_scope(
     ) and not _has_bangladesh_nexus(title, body, url=url):
         return ScopeDecision(False, "section:international_non_bd")
 
-    if cls_res.category == "health" and not _is_bd_public_health_or_hazard_story(
-        title, body, url=url
+    if (
+        cls_res.category == "health"
+        and not _is_bd_public_health_or_hazard_story(title, body, url=url)
+        and not _is_political_or_civic_not_health(title)
     ):
         return ScopeDecision(False, "category:health")
     if (
