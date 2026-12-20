@@ -752,18 +752,18 @@ def test_osm_landmarks_seed_integrity_and_resolution(gazetteer: GeoGazetteer) ->
 def test_local_outlet_district_prior_fallback_only_when_no_text_place_matched(
     gazetteer: GeoGazetteer,
 ) -> None:
-    """Apply soft district prior only when no text location or foreign title matched."""
-    # 1. Generic headline with zero location mentions -> uses Tangail prior
+    """outlet_district_id is tie-breaker-only and never invents a District-wide pin."""
+    # 1. Generic headline with zero location mentions -> stays National despite Tangail prior
     res_prior = gazetteer.geocode(
         "বাজারে নিত্যপণ্যের দাম বৃদ্ধি, ক্রেতাদের ভোগান্তি",
         "ব্যবসায়ীরা জানিয়েছেন সরবরাহ কম থাকায় দাম বেড়েছে।",
         language="bn",
         outlet_district_id="BD3093",
     )
-    assert res_prior.location_precision == "District-wide"
-    assert res_prior.district_id == "BD3093"
-    assert res_prior.extracted_district_ids == ["BD3093"]
-    assert res_prior.coordinates == gazetteer.districts["BD3093"].dc_coordinates
+    assert res_prior.location_precision == "National"
+    assert res_prior.district_id is None
+    assert res_prior.extracted_district_ids == []
+    assert res_prior.coordinates is None
 
     # 2. Explicit different district in text MUST override local outlet prior
     res_explicit = gazetteer.geocode(
@@ -1103,3 +1103,200 @@ def test_foreign_subject_detection_prevents_local_prior_override() -> None:
     )
     assert res.location_precision == "National"
     assert res.district_id is None
+
+
+def test_geocoder_campus_word_boundary_and_outlet_prior_tiebreaker_only(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Bangla হল boundary, tie-breaker-only outlet prior, and shared landmark disambiguation."""
+    # "হলে"/"হলো"/"টহল"/"মহল" must NOT disable _AFFILIATION_STOP_PHRASES on "ঢাকা শিক্ষা বোর্ড"
+    for cue_word in ("হলে", "হলো", "টহল", "মহল"):
+        res_stop = gazetteer.geocode(
+            f"নির্বাচন {cue_word} ঢাকা শিক্ষা বোর্ড ও ঢাকা ওয়াসার নীতিমালা বদলাবে",
+            "",
+        )
+        assert res_stop.location_precision == "National", cue_word
+
+    # Local Bogura outlet running a macro story with ZERO place mentions must stay National
+    res_macro = gazetteer.geocode(
+        "স্বর্ণের দাম বেড়েছে, নতুন নীতিমালা প্রকাশ",
+        "বাংলাদেশ ব্যাংকের বিজ্ঞপ্তিতে বলা হয়েছে...",
+        outlet_district_id="BD5010",
+    )
+    assert res_macro.location_precision == "National"
+    assert res_macro.district_id is None
+    assert res_macro.extracted_district_ids == []
+
+    # Shared landmark alias 'united hospital' with Dhaka context resolves to BD3026, not BD4041
+    res_lm = gazetteer.geocode("Fire breaks out at United Hospital in Dhaka", "")
+    assert res_lm.location_precision == "Exact"
+    assert res_lm.district_id == "BD3026"
+
+
+def test_bangla_additional_suffixes_match_districts(gazetteer: GeoGazetteer) -> None:
+    """Additional Bangla inflections/clitics match their parent districts."""
+    cases = [
+        ("ঢাকাতেই আজ বৈঠক", "BD3026"),
+        ("সিলেটেই বৃষ্টি শুরু", "BD6091"),
+        ("সিলেটেও যানজট", "BD6091"),
+        ("খুলনাই এবার শীর্ষে", "BD4047"),
+        ("খুলনাও প্রস্তুত", "BD4047"),
+        ("ঢাকাস্থ দূতাবাসে সভা", "BD3026"),
+        ("বগুড়াবাসী বিক্ষোভে নেমেছে", "BD5010"),
+        ("চট্টগ্রামবাসীর দাবি আদায়", "BD2015"),
+        ("সিলেটএতে পানিবন্দি মানুষ", "BD6091"),
+    ]
+    for title, expected_dist in cases:
+        res = gazetteer.geocode(title, "", ner=NullLocationNer())
+        assert res.district_id == expected_dist, (title, res)
+
+
+def test_ambiguous_sadar_records_all_matching_upazilas(gazetteer: GeoGazetteer) -> None:
+    """Bare 'সদর উপজেলায়' without district context records all matching Sadar upazilas."""
+    res = gazetteer.geocode("সদর উপজেলায় সড়ক দুর্ঘটনায় নিহত ২", "", ner=NullLocationNer())
+    assert len(res.ambiguous_upazilas) > 1
+    assert any("tangail sadar" in name.lower() for name in res.ambiguous_upazilas)
+    assert any("bogura sadar" in name.lower() for name in res.ambiguous_upazilas)
+
+
+def test_hospital_referral_suppressed_by_upazila_inferred_district(
+    gazetteer: GeoGazetteer,
+) -> None:
+    """Hospital referral suppression includes districts inferred from upazila mentions."""
+    res = gazetteer.geocode(
+        "গোয়াইনঘাটে সড়ক দুর্ঘটনায় আহত ৩",
+        "আহতদের ঢাকা মেডিকেল কলেজ হাসপাতালে পাঠানো হয়েছে।",
+        ner=NullLocationNer(),
+    )
+    assert res.location_precision == "Upazila"
+    assert res.district_id == "BD6091"
+    assert res.upazila_id == "BD60910041"
+
+
+def test_lazy_ner_failure_sentinel_and_isolated_rajdhani_guard(
+    gazetteer: GeoGazetteer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LazyTransformerLocationNer stops retrying after load failure and skips bare রাজধানী."""
+    boom = MagicMock(side_effect=RuntimeError("no weights"))
+    fake_gliner = SimpleNamespace(GLiNER=SimpleNamespace(from_pretrained=boom))
+    monkeypatch.setitem(sys.modules, "gliner", fake_gliner)
+
+    ner = LazyTransformerLocationNer()
+    assert ner.extract_locations("Dhaka traffic", "en") == []
+    assert ner.extract_locations("Sylhet rain", "en") == []
+    assert boom.call_count == 1
+
+    # NER returning bare 'রাজধানী' on a foreign-capital story must NOT pin Dhaka.
+    fake_ner = SimpleNamespace(extract_locations=lambda _t, _l: ["রাজধানী"])
+    res = gazetteer.geocode(
+        "তেহরানে না, বরং বিদেশি সম্মেলনে নতুন সিদ্ধান্ত",
+        "ভারতের রাজধানী দিল্লিতে পররাষ্ট্রমন্ত্রীদের বৈঠক হয়েছে।",
+        language="bn",
+        ner=fake_ner,
+    )
+    assert res.location_precision == "National"
+    assert res.district_id is None
+
+
+def test_worker_ner_default_and_location_consensus_helpers() -> None:
+    """Worker defaults to NullLocationNer, keeps district weights, and aligns location upgrades."""
+    from app import worker
+    from app.pipeline.geocoder import GeocodeResult
+
+    assert worker._ner_fallback_enabled() is False
+
+    # Weighted mentions preserve dominant locus (>=2x) vs unweighted 1:1:1
+    cluster_dw = SimpleNamespace(
+        location_precision="District-wide",
+        district_id="BD3026",
+        upazila_id=None,
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        locality_name_en=None,
+        locality_name_bn=None,
+    )
+    assert (
+        worker._should_generalize_cluster_to_national(
+            cluster_dw, {"BD3026": 6, "BD2015": 1, "BD6091": 1}
+        )
+        is False
+    )
+    assert (
+        worker._should_generalize_cluster_to_national(
+            cluster_dw, ["BD3026", "BD2015", "BD6091"]
+        )
+        is True
+    )
+
+    # _upgrade_cluster_location aligns with snapshot: upgrades National -> Upazila
+    cluster_nat = SimpleNamespace(
+        location_precision="National",
+        district_id=None,
+        upazila_id=None,
+        resolved_landmark=None,
+        geom=None,
+        locality_name_en=None,
+        locality_name_bn=None,
+    )
+    worker._upgrade_cluster_location(
+        cluster_nat,
+        GeocodeResult(
+            location_precision="Upazila",
+            district_id="BD3026",
+            upazila_id="BD302601",
+            landmark_id=None,
+            resolved_landmark=None,
+            coordinates=(90.4, 23.8),
+            locality_name_en="Mirpur",
+            locality_name_bn="মিরপুর",
+        ),
+    )
+    assert cluster_nat.location_precision == "Upazila"
+    assert cluster_nat.district_id == "BD3026"
+    assert cluster_nat.locality_name_en == "Mirpur"
+
+    # Locality backfill requires matching upazila_id
+    cluster_upz = SimpleNamespace(
+        location_precision="Upazila",
+        district_id="BD3026",
+        upazila_id="BD302601",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4 23.8)",
+        locality_name_en=None,
+        locality_name_bn=None,
+    )
+    worker._upgrade_cluster_location(
+        cluster_upz,
+        GeocodeResult(
+            location_precision="Upazila",
+            district_id="BD3026",
+            upazila_id="BD302699",
+            landmark_id=None,
+            resolved_landmark=None,
+            coordinates=(90.5, 23.9),
+            locality_name_en="Uttara",
+            locality_name_bn="উত্তরা",
+        ),
+    )
+    assert cluster_upz.locality_name_en is None
+
+    # Upazila -> Exact clears stale locality when landmark has None
+    cluster_upz.locality_name_en = "Mirpur"
+    cluster_upz.locality_name_bn = "মিরপুর"
+    worker._upgrade_cluster_location(
+        cluster_upz,
+        GeocodeResult(
+            location_precision="Exact",
+            district_id="BD3026",
+            upazila_id="BD302602",
+            landmark_id=None,
+            resolved_landmark="TSC",
+            coordinates=(90.395, 23.732),
+            locality_name_en=None,
+            locality_name_bn=None,
+        ),
+    )
+    assert cluster_upz.location_precision == "Exact"
+    assert cluster_upz.locality_name_en is None
+    assert cluster_upz.locality_name_bn is None

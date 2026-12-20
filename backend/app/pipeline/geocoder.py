@@ -60,14 +60,23 @@ ADMIN_CUE_MULTIPLIER = 3
 _BN_SUFFIXES: tuple[str, ...] = (
     "গুলোতে",
     "গুলোর",
+    "বাসীর",
+    "বাসী",
+    "তেই",
+    "এতে",
+    "স্থ",
     "য়ে",
     "য়ে",
+    "েই",
+    "েও",
     "তে",
     "ের",
     "কে",
     "য়",
     "র",
     "ে",
+    "ই",
+    "ও",
 )
 
 # Leading dateline patterns (Dhaka bureau / correspondent bylines).
@@ -616,7 +625,6 @@ _CAMPUS_EVENT_CUE_RE = re.compile(
         for w in (
             "ক্যাম্পাস",
             "ভর্তি পরীক্ষা",
-            "হল",
             "বিক্ষোভ",
             "সমাবেশ",
             "সংঘর্ষ",
@@ -631,6 +639,9 @@ _CAMPUS_EVENT_CUE_RE = re.compile(
             "ফেস্ট",
         )
     )
+    + r"|(?<![\u0980-\u09FF])"
+    + re.escape(_bn_relaxed_key(normalize_bangla("হল")))
+    + r"(?![\u0980-\u09FF])"
     + r"|\b(?:campus|admission|hall|demonstration|protest|iba|bncc|olympiad|fest|"
     r"migratory\s+birds|raju\s+sculpture)\b)",
     re.IGNORECASE | re.UNICODE,
@@ -923,6 +934,8 @@ class LazyTransformerLocationNer:
     def __init__(self) -> None:
         self._gliner_model: object | None = None
         self._bn_pipeline: object | None = None
+        self._bn_failed: bool = False
+        self._gliner_failed: bool = False
 
     def _load_bn_pipeline(self) -> object:
         """Load Bangla NER pipeline from local cache first, falling back to Hub on miss."""
@@ -968,16 +981,28 @@ class LazyTransformerLocationNer:
             return []
         try:
             if language == "bn":
+                if self._bn_failed:
+                    return []
                 if self._bn_pipeline is None:
-                    self._bn_pipeline = self._load_bn_pipeline()
+                    try:
+                        self._bn_pipeline = self._load_bn_pipeline()
+                    except Exception:
+                        self._bn_failed = True
+                        return []
                 preds = self._bn_pipeline(snippet)  # type: ignore[operator]
                 return [
                     str(p["word"]).strip()
                     for p in preds
                     if "LOC" in str(p.get("entity_group", ""))
                 ]
+            if self._gliner_failed:
+                return []
             if self._gliner_model is None:
-                self._gliner_model = self._load_gliner_model()
+                try:
+                    self._gliner_model = self._load_gliner_model()
+                except Exception:
+                    self._gliner_failed = True
+                    return []
             entities = self._gliner_model.predict_entities(  # type: ignore[attr-defined]
                 snippet, ["location", "city", "district", "bridge"]
             )
@@ -1090,7 +1115,7 @@ class _ZoneScanResult:
     thana_hits: list[tuple[list[int], int, str | None, tuple[int, int, int]]] = field(
         default_factory=list
     )
-    landmark_hits: list[tuple[int, int, int, int]] = field(default_factory=list)
+    landmark_hits: list[tuple[list[int], int, int, int]] = field(default_factory=list)
     landmark_spans: list[tuple[int, int, int]] = field(default_factory=list)
     union_hits: list[
         tuple[list[UnionEntry], int, str | None, tuple[int, int, int], bool]
@@ -1342,12 +1367,11 @@ class GeoGazetteer:
                 _AcPayload("thana", pat.isascii(), thana_indices, len(pat)),
             )
 
-        # 5. Landmarks
+        # 5. Landmarks (store full candidate list so shared aliases disambiguate in context)
         for pat, lm_indices in self._landmark_by_alias.items():
-            # Prefer first registered landmark if an alias is shared (longest-alias wins via span).
             ac.add(
                 pat,
-                _AcPayload("landmark", pat.isascii(), lm_indices[0], len(pat)),
+                _AcPayload("landmark", pat.isascii(), list(lm_indices), len(pat)),
             )
 
         # 6. ADM4 Unions
@@ -1572,6 +1596,9 @@ class GeoGazetteer:
             if valid_end is None:
                 continue
             if payload.kind == "district" and pat == _RAJDHANI_KEY:
+                # Isolated NER spans (zone_idx == 3) lack prefix context, so never pin bare রাজধানী.
+                if zone_idx == 3:
+                    continue
                 prefix = text_relaxed[max(0, start - 32) : start]
                 if _FOREIGN_COUNTRY_PREFIX_RE.search(prefix):
                     continue
@@ -1589,26 +1616,37 @@ class GeoGazetteer:
                 and cue != "subadmin"
             ):
                 continue
+            cand_value = payload.value
             if payload.kind == "landmark" and zone_idx > 0:
-                lm = self.landmarks[payload.value]
-                lm_low = lm.name_en.lower()
-                if (
-                    "university" in lm_low
-                    or "buet" in lm_low
-                    or normalize_bangla("বিশ্ববিদ্যালয়") in normalize_bangla(lm.name_bn)
-                ) and "tsc" not in lm_low and "sculpture" not in lm_low:
-                    after_win = text_relaxed[valid_end : valid_end + 64]
-                    if _FORMER_AFFIL_RE.search(after_win) or (
+                after_win = text_relaxed[valid_end : valid_end + 64]
+                is_affil_ctx = bool(
+                    _FORMER_AFFIL_RE.search(after_win)
+                    or (
                         _EXPERT_AFFIL_RE.search(after_win)
                         and not _CAMPUS_EVENT_CUE_RE.search(after_win)
-                    ):
+                    )
+                )
+                if is_affil_ctx:
+                    kept_indices = []
+                    for idx_cand in payload.value:
+                        lm = self.landmarks[idx_cand]
+                        lm_low = lm.name_en.lower()
+                        is_univ = (
+                            "university" in lm_low
+                            or "buet" in lm_low
+                            or normalize_bangla("বিশ্ববিদ্যালয়") in normalize_bangla(lm.name_bn)
+                        ) and "tsc" not in lm_low and "sculpture" not in lm_low
+                        if not is_univ:
+                            kept_indices.append(idx_cand)
+                    if not kept_indices:
                         continue
+                    cand_value = kept_indices
             by_kind[payload.kind].append(
                 (
                     start,
                     valid_end,
                     payload.pattern_len,
-                    payload.value,
+                    cand_value,
                     cue,
                     payload.is_common_word,
                 )
@@ -1642,12 +1680,12 @@ class GeoGazetteer:
                 (thana_indices, zone_weight * mult, cue, (zone_idx, start, end))
             )
 
-        for idx, (start, end, plen, lm_idx, cue, _cw) in enumerate(
+        for idx, (start, end, plen, lm_indices, cue, _cw) in enumerate(
             _select_non_overlapping(by_kind["landmark"])
         ):
             mult = ADMIN_CUE_MULTIPLIER if _cue_applies_to_kind(cue, "landmark") else 1
             res.landmark_hits.append(
-                (lm_idx, zone_weight * mult, plen, order_offset + idx)
+                (lm_indices, zone_weight * mult, plen, order_offset + idx)
             )
             res.landmark_spans.append((zone_idx, start, end))
 
@@ -1666,11 +1704,11 @@ class GeoGazetteer:
         scan = self._scan_zone(text_norm_lower, zone_idx=0, zone_weight=1)
         if not scan.landmark_hits:
             return None
-        best_lm_idx, _, _, _ = max(
+        best_lm_indices, _, _, _ = max(
             scan.landmark_hits,
             key=lambda item: (item[2], item[1], -item[3]),
         )
-        return self.landmarks[best_lm_idx]
+        return self.landmarks[best_lm_indices[0]]
 
     def _scan_tokens_and_phrases(
         self, text_norm_lower: str
@@ -1706,7 +1744,7 @@ class GeoGazetteer:
             tuple[list[UpazilaEntry], int, str | None, tuple[int, int, int], bool]
         ] = []
         thana_hits: list[tuple[list[int], int, str | None, tuple[int, int, int]]] = []
-        landmark_hits: list[tuple[int, int, int, int]] = []
+        landmark_hits: list[tuple[list[int], int, int, int]] = []
         landmark_spans: set[tuple[int, int, int]] = set()
         union_hits: list[
             tuple[list[UnionEntry], int, str | None, tuple[int, int, int], bool]
@@ -1784,19 +1822,47 @@ class GeoGazetteer:
             else:
                 ner_spans = []
             if ner_spans:
-                ner_text = strip_institutional_phrases(
-                    apply_english_exonyms(normalize_bangla(" ".join(ner_spans)).lower())
+                combined_relaxed = _bn_relaxed_key(
+                    apply_english_exonyms(normalize_bangla(combined).lower())
                 )
-                ner_scan = self._scan_zone(
-                    ner_text, zone_idx=3, zone_weight=BODY_WEIGHT, order_offset=order_offset
-                )
-                division_scores.update(ner_scan.division_scores)
-                base_district_scores.update(ner_scan.district_scores)
-                upazila_hits.extend(ner_scan.upazila_hits)
-                thana_hits.extend(ner_scan.thana_hits)
-                landmark_hits.extend(ner_scan.landmark_hits)
-                landmark_spans.update(ner_scan.landmark_spans)
-                union_hits.extend(ner_scan.union_hits)
+                safe_spans: list[str] = []
+                for raw_span in ner_spans:
+                    span_norm = normalize_bangla(raw_span).lower().strip()
+                    if not span_norm:
+                        continue
+                    span_relaxed = _bn_relaxed_key(apply_english_exonyms(span_norm))
+                    if span_relaxed == _RAJDHANI_KEY:
+                        continue
+                    # Drop spans that only appear immediately after a foreign country prefix.
+                    occurrences = [
+                        m.start()
+                        for m in re.finditer(re.escape(span_relaxed), combined_relaxed)
+                    ]
+                    if occurrences and all(
+                        _FOREIGN_COUNTRY_PREFIX_RE.search(
+                            combined_relaxed[max(0, pos - 32) : pos]
+                        )
+                        for pos in occurrences
+                    ):
+                        continue
+                    safe_spans.append(span_norm)
+                if safe_spans:
+                    ner_text = strip_institutional_phrases(
+                        apply_english_exonyms("\n".join(safe_spans))
+                    )
+                    ner_scan = self._scan_zone(
+                        ner_text,
+                        zone_idx=3,
+                        zone_weight=BODY_WEIGHT,
+                        order_offset=order_offset,
+                    )
+                    division_scores.update(ner_scan.division_scores)
+                    base_district_scores.update(ner_scan.district_scores)
+                    upazila_hits.extend(ner_scan.upazila_hits)
+                    thana_hits.extend(ner_scan.thana_hits)
+                    landmark_hits.extend(ner_scan.landmark_hits)
+                    landmark_spans.update(ner_scan.landmark_spans)
+                    union_hits.extend(ner_scan.union_hits)
 
         # Resolve spans that matched BOTH an upazila and a metro thana (e.g. Mirpur, Mohammadpur).
         upz_by_span = {h[3]: h for h in upazila_hits}
@@ -1902,9 +1968,11 @@ class GeoGazetteer:
                             resolved_upazilas[prior_matches[0].id] += weight
                             district_scores[prior_matches[0].district_id] += weight
                         else:
-                            _record_ambiguous(entries[0].name_en)
+                            for entry in entries:
+                                _record_ambiguous(entry.name_en)
                     else:
-                        _record_ambiguous(entries[0].name_en)
+                        for entry in entries:
+                            _record_ambiguous(entry.name_en)
 
         # Disambiguate metro thana hits.
         resolved_thanas: Counter[int] = Counter()
@@ -2001,34 +2069,66 @@ class GeoGazetteer:
         # Aggregate landmark scores and add their weighted contributions to district_scores.
         # Medical landmarks (hospitals) frequently act as secondary referral destinations for
         # incidents in another district; suppress them when a competing outside district
-        # already appears in title/lead (base_score >= 2) or outweighs the hospital's district.
-        max_base_dist_score = max(base_district_scores.values(), default=0)
+        # (direct or inferred from upazila/thana/union) appears in title/lead or outweighs it.
+        context_district_scores: Counter[str] = Counter(district_scores)
+        max_ctx_dist_score = max(context_district_scores.values(), default=0)
         landmark_scores: Counter[int] = Counter()
         landmark_max_alias_len: dict[int, int] = {}
         landmark_first_order: dict[int, int] = {}
-        for lm_idx, weight, plen, order in landmark_hits:
-            lm = self.landmarks[lm_idx]
-            is_hospital = (
-                "hospital" in lm.name_en.lower()
-                or normalize_bangla("মেডিকেল") in normalize_bangla(lm.name_bn)
-                or normalize_bangla("হাসপাতাল") in normalize_bangla(lm.name_bn)
-            )
-            if is_hospital and base_district_scores:
-                other_dist_score = max(
-                    (sc for d_id, sc in base_district_scores.items() if d_id != lm.district_id),
-                    default=0,
+        for lm_indices, weight, plen, order in landmark_hits:
+            surviving: list[int] = []
+            for lm_idx in lm_indices:
+                lm = self.landmarks[lm_idx]
+                is_hospital = (
+                    "hospital" in lm.name_en.lower()
+                    or normalize_bangla("মেডিকেল") in normalize_bangla(lm.name_bn)
+                    or normalize_bangla("হাসপাতাল") in normalize_bangla(lm.name_bn)
                 )
-                own_dist_score = base_district_scores.get(lm.district_id, 0)
-                if other_dist_score >= 2 and other_dist_score >= own_dist_score:
-                    continue
-                if other_dist_score > 0 and max_base_dist_score > own_dist_score:
-                    continue
-            landmark_scores[lm_idx] += weight
-            if plen > landmark_max_alias_len.get(lm_idx, 0):
-                landmark_max_alias_len[lm_idx] = plen
-            if lm_idx not in landmark_first_order:
-                landmark_first_order[lm_idx] = order
-            district_scores[lm.district_id] += weight
+                if is_hospital and context_district_scores:
+                    other_dist_score = max(
+                        (
+                            sc
+                            for d_id, sc in context_district_scores.items()
+                            if d_id != lm.district_id
+                        ),
+                        default=0,
+                    )
+                    own_dist_score = context_district_scores.get(lm.district_id, 0)
+                    if other_dist_score >= 2 and other_dist_score >= own_dist_score:
+                        continue
+                    if other_dist_score > 0 and max_ctx_dist_score > own_dist_score:
+                        continue
+                surviving.append(lm_idx)
+            if not surviving:
+                continue
+            chosen_candidates = surviving
+            if len(surviving) > 1:
+                ctx_hits = [
+                    i
+                    for i in surviving
+                    if context_district_scores.get(self.landmarks[i].district_id, 0) > 0
+                ]
+                if ctx_hits:
+                    chosen_candidates = ctx_hits
+                elif valid_prior is not None:
+                    prior_hits = [
+                        i
+                        for i in surviving
+                        if self.landmarks[i].district_id == valid_prior
+                    ]
+                    if prior_hits:
+                        chosen_candidates = prior_hits
+            credited_districts: set[str] = set()
+            for lm_idx in chosen_candidates:
+                lm = self.landmarks[lm_idx]
+                landmark_scores[lm_idx] += weight
+                if plen > landmark_max_alias_len.get(lm_idx, 0):
+                    landmark_max_alias_len[lm_idx] = plen
+                if lm_idx not in landmark_first_order:
+                    landmark_first_order[lm_idx] = order
+                if lm.district_id not in credited_districts:
+                    district_scores[lm.district_id] += weight
+                    credited_districts.add(lm.district_id)
 
         # Multi-district nationwide guard before sub-district localization when title has no BD hit.
         if not title_had_bd_hit and len(base_district_scores) >= 3:
@@ -2045,55 +2145,74 @@ class GeoGazetteer:
                     ambiguous_upazilas=ambiguous_upazilas,
                 )
 
-        all_district_ids = [d_id for d_id, _ in district_scores.most_common()]
+        all_district_ids = [
+            d_id
+            for d_id, _ in sorted(
+                district_scores.items(),
+                key=lambda kv: (
+                    -kv[1],
+                    0 if (valid_prior and kv[0] == valid_prior) else 1,
+                ),
+            )
+        ]
         top_dist_score = district_scores[all_district_ids[0]] if all_district_ids else 0
 
-        # 1. Competing Landmark resolution (§3.3): only return Exact when landmark's
-        # district agrees with top-scored district (no conflicting district strictly
-        # outscores it) and no conflicting sub-district locality strictly outscores it.
+        # 1. Competing Landmark resolution (§3.3): pick best_lm per winning district
+        # and exclude thanas that lie inside best_lm.upazila_id.
         if landmark_scores:
-            best_lm_idx = max(
-                landmark_scores,
-                key=lambda i: (
-                    landmark_scores[i],
-                    landmark_max_alias_len[i],
-                    1
-                    if (
-                        valid_prior
-                        and not base_district_scores
-                        and self.landmarks[i].district_id == valid_prior
-                    )
-                    else 0,
-                    -landmark_first_order[i],
-                ),
-            )
-            best_lm = self.landmarks[best_lm_idx]
-            best_lm_score = landmark_scores[best_lm_idx]
-            lm_dist_score = district_scores.get(best_lm.district_id, 0)
-            district_agrees = lm_dist_score >= top_dist_score
-
-            max_conflicting_upz = max(
-                (
-                    sc
-                    for upz_id, sc in resolved_upazilas.items()
-                    if upz_id != best_lm.upazila_id
-                ),
-                default=0,
-            )
-            max_thana_score = max(resolved_thanas.values(), default=0)
-            sub_agrees = max(max_conflicting_upz, max_thana_score) <= best_lm_score
-
-            if district_agrees and sub_agrees:
-                return GeocodeResult(
-                    location_precision="Exact",
-                    district_id=best_lm.district_id,
-                    upazila_id=best_lm.upazila_id,
-                    landmark_id=best_lm.id,
-                    resolved_landmark=best_lm.name_en,
-                    coordinates=best_lm.coordinates,
-                    extracted_district_ids=all_district_ids,
-                    ambiguous_upazilas=ambiguous_upazilas,
+            top_dist_ids = {
+                d_id for d_id, sc in district_scores.items() if sc == top_dist_score
+            }
+            winning_lm_indices = [
+                i
+                for i in landmark_scores
+                if self.landmarks[i].district_id in top_dist_ids
+            ]
+            if winning_lm_indices:
+                best_lm_idx = max(
+                    winning_lm_indices,
+                    key=lambda i: (
+                        landmark_scores[i],
+                        landmark_max_alias_len[i],
+                        1
+                        if (valid_prior and self.landmarks[i].district_id == valid_prior)
+                        else 0,
+                        -landmark_first_order[i],
+                    ),
                 )
+                best_lm = self.landmarks[best_lm_idx]
+                best_lm_score = landmark_scores[best_lm_idx]
+
+                max_conflicting_upz = max(
+                    (
+                        sc
+                        for upz_id, sc in resolved_upazilas.items()
+                        if upz_id != best_lm.upazila_id
+                    ),
+                    default=0,
+                )
+                max_conflicting_thana = max(
+                    (
+                        sc
+                        for t_idx, sc in resolved_thanas.items()
+                        if best_lm.upazila_id is None
+                        or self.thanas[t_idx].upazila_id != best_lm.upazila_id
+                    ),
+                    default=0,
+                )
+                sub_agrees = max(max_conflicting_upz, max_conflicting_thana) <= best_lm_score
+
+                if sub_agrees:
+                    return GeocodeResult(
+                        location_precision="Exact",
+                        district_id=best_lm.district_id,
+                        upazila_id=best_lm.upazila_id,
+                        landmark_id=best_lm.id,
+                        resolved_landmark=best_lm.name_en,
+                        coordinates=best_lm.coordinates,
+                        extracted_district_ids=all_district_ids,
+                        ambiguous_upazilas=ambiguous_upazilas,
+                    )
 
         # 2. Upazila / Metro Thana resolution (must agree with top-scored district).
         qualifying_thanas = [
@@ -2201,21 +2320,7 @@ class GeoGazetteer:
                 ambiguous_upazilas=ambiguous_upazilas,
             )
 
-        # 5. Soft local-outlet district prior before National fallback
-        if outlet_district_id and outlet_district_id in self.districts:
-            prior_dist = self.districts[outlet_district_id]
-            return GeocodeResult(
-                location_precision="District-wide",
-                district_id=prior_dist.id,
-                upazila_id=None,
-                landmark_id=None,
-                resolved_landmark=None,
-                coordinates=prior_dist.dc_coordinates,
-                extracted_district_ids=[prior_dist.id],
-                ambiguous_upazilas=ambiguous_upazilas,
-            )
-
-        # 6. National fallback (no localized place outside dateline)
+        # 5. National fallback (outlet_district_id is tie-breaker-only, never invents a pin)
         return GeocodeResult(
             location_precision="National",
             district_id=None,

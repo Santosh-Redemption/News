@@ -62,9 +62,11 @@ async def list_unions(session: AsyncSession) -> list[UnionArea]:
 
 
 async def list_landmarks(session: AsyncSession) -> list[GazetteerLandmark]:
-    """Return all gazetteer landmarks ordered by name_en."""
+    """Return all gazetteer landmarks ordered deterministically by name_en and id."""
     result = await session.execute(
-        select(GazetteerLandmark).order_by(GazetteerLandmark.name_en)
+        select(GazetteerLandmark).order_by(
+            GazetteerLandmark.name_en, GazetteerLandmark.id
+        )
     )
     return list(result.scalars().all())
 

@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -96,6 +97,7 @@ from app.pipeline.geocoder import (
     GeoGazetteer,
     LazyTransformerLocationNer,
     LocationNerProtocol,
+    NullLocationNer,
 )
 from app.pipeline.ingest import poll_due_outlets
 from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
@@ -234,9 +236,17 @@ async def _run_tracked_thread(
     return res
 
 
+def _ner_fallback_enabled() -> bool:
+    """Return True only when optional transformer NER fallback is explicitly enabled."""
+    if bool(getattr(settings, "GEOCODER_NER_FALLBACK_ENABLED", False)):
+        return True
+    env_val = os.environ.get("GEOCODER_NER_FALLBACK_ENABLED", "").strip().lower()
+    return env_val in ("1", "true", "yes")
+
+
 def _should_generalize_cluster_to_national(
     cluster: NewsCluster,
-    district_mentions: list[str],
+    district_mentions: list[str] | Mapping[str, int],
 ) -> bool:
     """Return True if non-Exact cluster spans >=3 districts with no single dominant locus."""
     if cluster.location_precision in ("National", "Exact"):
@@ -506,39 +516,18 @@ def _upgrade_cluster_location(
     geo_res: GeocodeResult,
 ) -> None:
     """Refine cluster precision and sub-upazila locality when a joining article is more specific."""
-    if geo_res.district_id != cluster.district_id:
-        return
-
-    if cluster.location_precision == "District-wide" and geo_res.location_precision in (
-        "Exact",
-        "Upazila",
-    ):
-        cluster.location_precision = geo_res.location_precision
-        cluster.upazila_id = geo_res.upazila_id
-        cluster.resolved_landmark = geo_res.resolved_landmark
-        cluster.geom = _point_wkt(geo_res.coordinates)
-        cluster.locality_name_en = geo_res.locality_name_en
-        cluster.locality_name_bn = geo_res.locality_name_bn
-        return
-
-    if cluster.location_precision == "Upazila" and geo_res.location_precision == "Exact":
-        cluster.location_precision = "Exact"
-        if geo_res.upazila_id is not None:
-            cluster.upazila_id = geo_res.upazila_id
-        cluster.resolved_landmark = geo_res.resolved_landmark
-        cluster.geom = _point_wkt(geo_res.coordinates)
-        if geo_res.locality_name_en is not None:
-            cluster.locality_name_en = geo_res.locality_name_en
-            cluster.locality_name_bn = geo_res.locality_name_bn
-        return
-
-    if (
-        cluster.location_precision in ("Upazila", "Exact")
-        and cluster.locality_name_en is None
-        and geo_res.locality_name_en is not None
-    ):
-        cluster.locality_name_en = geo_res.locality_name_en
-        cluster.locality_name_bn = geo_res.locality_name_bn
+    _upgrade_cluster_location_from_snapshot(
+        cluster,
+        (
+            geo_res.location_precision,
+            geo_res.district_id,
+            geo_res.upazila_id,
+            geo_res.resolved_landmark,
+            _point_wkt(geo_res.coordinates),
+            geo_res.locality_name_en,
+            geo_res.locality_name_bn,
+        ),
+    )
 
 
 def _maybe_fuse_embedding_cls(
@@ -677,17 +666,21 @@ def _upgrade_cluster_location_from_snapshot(
     if cluster.district_id != dist_id:
         return
     if _PRECISION_RANK.get(precision, 0) > _PRECISION_RANK.get(cluster.location_precision, 0):
+        prev_precision = cluster.location_precision
         cluster.location_precision = precision
-        cluster.upazila_id = upz_id
+        if upz_id is not None or prev_precision != "Upazila":
+            cluster.upazila_id = upz_id
         cluster.resolved_landmark = landmark
         cluster.geom = geom
-        if loc_en is not None:
-            cluster.locality_name_en = loc_en
-            cluster.locality_name_bn = loc_bn
+        cluster.locality_name_en = loc_en
+        cluster.locality_name_bn = loc_bn
     elif (
         cluster.location_precision in ("Upazila", "Exact")
         and cluster.locality_name_en is None
         and loc_en is not None
+        and cluster.upazila_id is not None
+        and upz_id is not None
+        and cluster.upazila_id == upz_id
     ):
         cluster.locality_name_en = loc_en
         cluster.locality_name_bn = loc_bn
@@ -852,12 +845,19 @@ async def _recompute_cluster_consensus(
     else:
         cluster.is_travel_alert = False
 
-    all_mentions: list[str] = []
+    weighted_mentions: Counter[str] = Counter()
     for art, _ in originals:
-        if art.extracted_district_ids:
-            all_mentions.extend(art.extracted_district_ids)
+        seen_art: set[str] = set()
+        for d in art.extracted_district_ids or ():
+            if d:
+                weighted_mentions[d] += 1
+                seen_art.add(d)
+        if art.primary_district_id:
+            weighted_mentions[art.primary_district_id] += (
+                1 if art.primary_district_id in seen_art else 2
+            )
 
-    if _should_generalize_cluster_to_national(cluster, all_mentions):
+    if _should_generalize_cluster_to_national(cluster, weighted_mentions):
         cluster.location_precision = "National"
         cluster.district_id = None
         cluster.upazila_id = None
@@ -4403,7 +4403,13 @@ async def _run_pipeline_once_unlocked(
         try:
             active_embedder: EmbedderProtocol = embedder or BgeM3Embedder()
             active_ner: LocationNerProtocol = (
-                ner if ner is not None else LazyTransformerLocationNer()
+                ner
+                if ner is not None
+                else (
+                    LazyTransformerLocationNer()
+                    if _ner_fallback_enabled()
+                    else NullLocationNer()
+                )
             )
             active_verifier: ClusterPairVerifierProtocol = (
                 verifier if verifier is not None else build_pair_verifier()
@@ -5462,7 +5468,7 @@ async def run_daemon(
     """Run continuous APScheduler worker loop with post-completion cooldowns."""
     scheduler = AsyncIOScheduler()
     shared_embedder: BgeM3Embedder | None = None
-    shared_ner: LazyTransformerLocationNer | None = None
+    shared_ner: LocationNerProtocol | None = None
     shared_gazetteer: GeoGazetteer | None = None
     shared_cluster_index = ClusterVectorIndex()
     daemon_state: dict[str, float] = {}
@@ -5519,7 +5525,11 @@ async def run_daemon(
         )
         try:
             shared_embedder = BgeM3Embedder()
-            shared_ner = LazyTransformerLocationNer()
+            shared_ner = (
+                LazyTransformerLocationNer()
+                if _ner_fallback_enabled()
+                else NullLocationNer()
+            )
         except Exception as exc:
             emit(
                 JobEvent(
