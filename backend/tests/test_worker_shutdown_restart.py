@@ -796,3 +796,130 @@ async def test_run_pipeline_once_checks_stop_event_between_chunks_and_saves_dirt
     assert commit_calls == 1
     assert len(processed_ids) == 2
     assert cache_saved == [Path("/tmp/fake_cache")]
+
+
+@pytest.mark.asyncio
+async def test_boot_pass_runs_recent_cluster_consolidation_when_touched_empty(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Boot pass consolidates recent non-mock news clusters when touched is empty, once."""
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from sqlalchemy import delete
+
+    from app.db.models import NewsCluster
+    from app.db.session import AsyncSessionLocal
+
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    def _mk_cluster(*, updated_at: datetime, is_mock: bool = False) -> NewsCluster:
+        return NewsCluster(
+            id=uuid4(),
+            location_precision="National",
+            category="civic",
+            event_time=updated_at,
+            event_time_confidence="fallback",
+            published_time=updated_at,
+            headline_en="Boot consolidation cluster",
+            headline_bn="বুট ক্লাস্টার",
+            summary_en="Summary placeholder.",
+            summary_bn="সারাংশ।",
+            corroboration_index=Decimal("0.50"),
+            coverage_breakdown={"unique_original_count": 1},
+            fact_attributions=[],
+            current_revision_no=1,
+            summary_status="llm_ready",
+            summary_attempts=0,
+            is_seeded_mock=is_mock,
+            content_type="news",
+            updated_at=updated_at,
+        )
+
+    c_recent_1 = _mk_cluster(updated_at=now - timedelta(minutes=15))
+    c_recent_2 = _mk_cluster(updated_at=now - timedelta(minutes=45))
+    c_old = _mk_cluster(updated_at=now - timedelta(hours=5))
+    c_mock = _mk_cluster(updated_at=now - timedelta(minutes=10), is_mock=True)
+    all_ids = [c_recent_1.id, c_recent_2.id, c_old.id, c_mock.id]
+    consolidation_anchors: list[list[Any]] = []
+
+    async def _fake_poll(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    async def _fake_consolidate(*_a: Any, **kw: Any) -> int:
+        consolidation_anchors.append(list(kw.get("anchor_cluster_ids") or []))
+        return 0
+
+    async def _fake_noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def _fake_zero_int(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    async def _fake_zero_float(*_a: Any, **_kw: Any) -> float:
+        return 0.0
+
+    async def _fake_prune(*_a: Any, **_kw: Any) -> dict[str, int]:
+        return {
+            "cleared_html": 0,
+            "pruned_articles": 0,
+            "deleted_outbox": 0,
+            "pruned_cluster_vectors": 0,
+            "deleted_filtered": 0,
+        }
+
+    async def _fake_sync(*_a: Any, **_kw: Any) -> dict[str, int]:
+        return {
+            "attached_clusters": 0,
+            "promoted_events": 0,
+            "updated_events": 0,
+            "retired_events": 0,
+        }
+
+    monkeypatch.setattr(worker, "poll_due_outlets", _fake_poll)
+    monkeypatch.setattr(worker, "consolidate_recent_clusters", _fake_consolidate)
+    monkeypatch.setattr(worker, "sync_developing_events", _fake_sync)
+    monkeypatch.setattr(worker, "prune_stale_storage", _fake_prune)
+    monkeypatch.setattr(worker, "prune_archived_event_vectors", _fake_zero_int)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _fake_noop)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _fake_zero_float)
+    monkeypatch.setattr(worker, "build_pair_verifier", lambda: MagicMock())
+    monkeypatch.setattr(worker.EmbeddingCategoryClassifier, "load_default", lambda: None)
+
+    fake_gaz = SimpleNamespace(districts={"BD3026": object()})
+    daemon_state: dict[str, float] = {}
+    try:
+        async with AsyncSessionLocal() as setup_sess:
+            setup_sess.add_all([c_recent_1, c_recent_2, c_old, c_mock])
+            await setup_sess.commit()
+
+        # Tick 1 (boot) with 0 pending articles should anchor consolidation on recent clusters.
+        await worker.run_pipeline_once(
+            embedder=MagicMock(active_backend="mock"),
+            ner=MagicMock(),
+            gazetteer=fake_gaz,  # type: ignore[arg-type]
+            daemon_state=daemon_state,
+            advisory_lock_held=True,
+        )
+        assert len(consolidation_anchors) == 1
+        assert c_recent_1.id in consolidation_anchors[0]
+        assert c_recent_2.id in consolidation_anchors[0]
+        assert c_old.id not in consolidation_anchors[0]
+        assert c_mock.id not in consolidation_anchors[0]
+        assert daemon_state.get("boot_consolidation_done")
+
+        # Tick 2 with 0 pending articles must skip consolidation.
+        await worker.run_pipeline_once(
+            embedder=MagicMock(active_backend="mock"),
+            ner=MagicMock(),
+            gazetteer=fake_gaz,  # type: ignore[arg-type]
+            daemon_state=daemon_state,
+            advisory_lock_held=True,
+        )
+        assert len(consolidation_anchors) == 1
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
+            await cleanup.commit()

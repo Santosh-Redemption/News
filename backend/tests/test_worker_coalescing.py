@@ -3087,6 +3087,9 @@ async def test_coalesced_sequential_llm_releases_transaction_before_llm_call(
         updated_at=now,
         location_precision="National",
         district_id=None,
+        mentioned_district_ids=[],
+        is_travel_alert=False,
+        subcategory=None,
         event_time=now,
         cluster_languages=["en"],
     )
@@ -3668,6 +3671,551 @@ async def test_release_orphaned_in_progress_summaries_restores_all_in_progress(
         async with AsyncSessionLocal() as cleanup:
             await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
             await cleanup.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,concurrency,batch_items", [("batch", 2, 4), ("seq", 1, 1)])
+async def test_db_resumed_pending_llm_recovers_cls_conf_and_blocks_category_override(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    concurrency: int,
+    batch_items: int,
+) -> None:
+    """DB-resumed pending_llm cluster recovers article_cls_confidence=0.95 and blocks override."""
+    from app.pipeline import summarizer
+
+    orig_verify = worker.apply_llm_low_confidence_verification
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: concurrency
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (batch_items, 24_000),
+    )
+
+    cid = uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    cluster = SimpleNamespace(
+        id=cid,
+        content_type="news",
+        category="politics",
+        headline_en="Election commission update",
+        headline_bn="নির্বাচন কমিশন আপডেট",
+        summary_en="Updated summary incorporating 2 original reporting outlets.",
+        summary_bn="সারাংশ",
+        coverage_breakdown={},
+        corroboration_index=None,
+        fact_attributions=[],
+        last_revised_max_update_count=0,
+        summary_status="in_progress",
+        current_revision_no=1,
+        summary_attempts=1,
+        updated_at=now,
+        location_precision="National",
+        district_id=None,
+        mentioned_district_ids=[],
+        is_travel_alert=False,
+        subcategory=None,
+        event_time=now,
+        cluster_languages=["en"],
+    )
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    articles = [
+        (
+            SimpleNamespace(
+                id=uuid4(),
+                outlet_id="pa",
+                language="en",
+                title="Election commission meeting",
+                body="Officials discussed schedule.",
+                url="https://example.com/1",
+                published_time=now,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+                article_cls_confidence=0.95,
+            ),
+            outlet_a,
+        ),
+        (
+            SimpleNamespace(
+                id=uuid4(),
+                outlet_id="ds",
+                language="en",
+                title="EC schedule talks",
+                body="Parties met with EC.",
+                url="https://example.com/2",
+                published_time=now,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+                article_cls_confidence=0.80,
+            ),
+            outlet_b,
+        ),
+    ]
+    revs = [
+        SimpleNamespace(
+            revision_no=1,
+            what_changed_en="Updated summary incorporating 2 original reporting outlets.",
+            trigger_article_ids=[],
+        )
+    ]
+    seen_cls_confs: list[float] = []
+
+    class _Sess(_FakeAsyncSession):
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        def add(self, _obj: Any) -> None:
+            return None
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    def _spy_verify(cl: Any, synth: Any, **kwargs: Any) -> None:
+        seen_cls_confs.append(float(kwargs["cls_confidence"]))
+        orig_verify(cl, synth, **kwargs)
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return [cid]
+
+    async def _fake_list_arts(*_a: Any, **_kw: Any) -> list[Any]:
+        return articles
+
+    async def _fake_list_revs(*_a: Any, **_kw: Any) -> list[Any]:
+        return revs
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        return (
+            {
+                item.cluster_id: SummarySynthesisResult(
+                    headline_en="EC headline",
+                    headline_bn="শিরোনাম",
+                    summary_en="Summary [PA, DS].",
+                    summary_bn="সারাংশ [পা, ডিস]।",
+                    what_changed_en="Updated",
+                    what_changed_bn="হালনাগাদ",
+                    fact_attributions=[],
+                    used_llm=True,
+                    suggested_category="crime",
+                )
+                for item in batch
+            },
+            [],
+            [],
+        )
+
+    async def _fake_build_payload(
+        _s: Any, cl: Any, *_a: Any, **_kw: Any
+    ) -> tuple[str, dict[str, Any]]:
+        return "cluster_upserted", {"id": str(cl.id)}
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(summarizer, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_build_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _noop)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", _spy_verify)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        _Sess({cid: cluster}),
+        {},  # DB-resumed with empty dirty_summary_clusters
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 1, f"mode={mode}"
+    assert seen_cls_confs == [pytest.approx(0.95)]
+    assert cluster.category == "politics"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,concurrency,batch_items", [("batch", 2, 4), ("seq", 1, 1)])
+async def test_db_resumed_pending_llm_replaces_same_tick_extractive_rev1_but_appends_after_single_outlet_rev1(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    concurrency: int,
+    batch_items: int,
+) -> None:
+    """Same-tick extractive rev 1 replaces in place; single-outlet rev 1 appends rev 2."""
+    from app.pipeline import summarizer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: concurrency
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (batch_items, 24_000),
+    )
+
+    cid_same_tick, cid_cross_tick = uuid4(), uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    clusters = {
+        cid: SimpleNamespace(
+            id=cid,
+            content_type="news",
+            category="civic",
+            headline_en="Headline",
+            headline_bn="শিরোনাম",
+            summary_en="Prior summary.",
+            summary_bn="পূর্ববর্তী সারাংশ।",
+            coverage_breakdown={},
+            corroboration_index=None,
+            fact_attributions=[],
+            last_revised_max_update_count=0,
+            summary_status="in_progress",
+            current_revision_no=1,
+            summary_attempts=1,
+            updated_at=now,
+            location_precision="National",
+            district_id=None,
+            event_time=now,
+            cluster_languages=["en"],
+        )
+        for cid in (cid_same_tick, cid_cross_tick)
+    }
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    revs_map = {
+        cid_same_tick: [
+            SimpleNamespace(
+                revision_no=1,
+                what_changed_en="Updated summary incorporating 2 original reporting outlets.",
+                what_changed_bn="",
+                headline_en="Old H",
+                headline_bn="পুরনো",
+                summary_en="Old S",
+                summary_bn="পুরনো",
+                trigger_article_ids=[],
+                fact_attributions=[],
+                coverage_breakdown={},
+            )
+        ],
+        cid_cross_tick: [
+            SimpleNamespace(
+                revision_no=1,
+                what_changed_en="Initial report captured from Outlet A.",
+                what_changed_bn="",
+                headline_en="Old H",
+                headline_bn="পুরনো",
+                summary_en="Old S",
+                summary_bn="পুরনো",
+                trigger_article_ids=[],
+                fact_attributions=[],
+                coverage_breakdown={},
+            )
+        ],
+    }
+    llm_inputs: dict[UUID, bool] = {}
+
+    class _Sess(_FakeAsyncSession):
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        def add(self, _obj: Any) -> None:
+            return None
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return [cid_same_tick, cid_cross_tick]
+
+    async def _fake_list_arts(*_a: Any, **_kw: Any) -> list[Any]:
+        return [
+            (
+                SimpleNamespace(
+                    id=uuid4(),
+                    outlet_id="pa",
+                    language="en",
+                    title="Headline A",
+                    body="Body A",
+                    url="https://example.com/a",
+                    published_time=now,
+                    content_updated_at=None,
+                    update_count=0,
+                    is_wire_duplicate=False,
+                    body_quality="full",
+                    article_cls_confidence=0.8,
+                ),
+                outlet_a,
+            ),
+            (
+                SimpleNamespace(
+                    id=uuid4(),
+                    outlet_id="ds",
+                    language="en",
+                    title="Headline B",
+                    body="Body B",
+                    url="https://example.com/b",
+                    published_time=now,
+                    content_updated_at=None,
+                    update_count=0,
+                    is_wire_duplicate=False,
+                    body_quality="full",
+                    article_cls_confidence=0.8,
+                ),
+                outlet_b,
+            ),
+        ]
+
+    async def _fake_list_revs(_s: Any, cid: UUID) -> list[Any]:
+        return revs_map[cid]
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        for item in batch:
+            llm_inputs[item.cluster_id] = item.is_update
+        return (
+            {
+                item.cluster_id: SummarySynthesisResult(
+                    headline_en="LLM headline",
+                    headline_bn="শিরোনাম",
+                    summary_en="Summary [PA, DS].",
+                    summary_bn="সারাংশ [পা, ডিস]।",
+                    what_changed_en="LLM",
+                    what_changed_bn="এলএলএম",
+                    fact_attributions=[],
+                    used_llm=True,
+                )
+                for item in batch
+            },
+            [],
+            [],
+        )
+
+    async def _fake_build_payload(
+        _s: Any, cl: Any, *_a: Any, **_kw: Any
+    ) -> tuple[str, dict[str, Any]]:
+        return "cluster_upserted", {"id": str(cl.id)}
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(summarizer, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_build_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _noop)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        _Sess(clusters),
+        {},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 2, f"mode={mode}"
+    assert llm_inputs[cid_same_tick] is False
+    assert clusters[cid_same_tick].current_revision_no == 1
+
+    assert llm_inputs[cid_cross_tick] is True
+    assert clusters[cid_cross_tick].current_revision_no == 2
+
+
+@pytest.mark.asyncio
+async def test_db_resumed_pending_llm_recovers_missing_trigger_article_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resumed cluster diffs cluster originals against rev 1 trigger_article_ids."""
+    from app.pipeline import summarizer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (4, 24_000),
+    )
+
+    cid = uuid4()
+    art1_id, art2_id = uuid4(), uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    cluster = SimpleNamespace(
+        id=cid,
+        content_type="news",
+        category="civic",
+        headline_en="Headline",
+        headline_bn="শিরোনাম",
+        summary_en="Prior summary.",
+        summary_bn="পূর্ববর্তী সারাংশ।",
+        coverage_breakdown={},
+        corroboration_index=None,
+        fact_attributions=[],
+        last_revised_max_update_count=0,
+        summary_status="in_progress",
+        current_revision_no=1,
+        summary_attempts=1,
+        updated_at=now,
+        location_precision="National",
+        district_id=None,
+        mentioned_district_ids=[],
+        is_travel_alert=False,
+        subcategory=None,
+        event_time=now,
+        cluster_languages=["en"],
+    )
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    added_revs: list[Any] = []
+
+    class _Sess(_FakeAsyncSession):
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        def add(self, obj: Any) -> None:
+            added_revs.append(obj)
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return [cid]
+
+    async def _fake_list_arts(*_a: Any, **_kw: Any) -> list[Any]:
+        return [
+            (
+                SimpleNamespace(
+                    id=art1_id,
+                    outlet_id="pa",
+                    language="en",
+                    title="Headline A",
+                    body="Body A",
+                    url="https://example.com/a",
+                    published_time=now,
+                    content_updated_at=None,
+                    update_count=0,
+                    is_wire_duplicate=False,
+                    body_quality="full",
+                    article_cls_confidence=0.8,
+                ),
+                outlet_a,
+            ),
+            (
+                SimpleNamespace(
+                    id=art2_id,
+                    outlet_id="ds",
+                    language="en",
+                    title="Headline B",
+                    body="Body B",
+                    url="https://example.com/b",
+                    published_time=now,
+                    content_updated_at=None,
+                    update_count=0,
+                    is_wire_duplicate=False,
+                    body_quality="full",
+                    article_cls_confidence=0.8,
+                ),
+                outlet_b,
+            ),
+        ]
+
+    async def _fake_list_revs(*_a: Any, **_kw: Any) -> list[Any]:
+        return [
+            SimpleNamespace(
+                revision_no=1,
+                what_changed_en="Initial report captured from Outlet A.",
+                trigger_article_ids=[art1_id],
+            )
+        ]
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        return (
+            {
+                item.cluster_id: SummarySynthesisResult(
+                    headline_en="LLM headline",
+                    headline_bn="শিরোনাম",
+                    summary_en="Summary [PA, DS].",
+                    summary_bn="সারাংশ [পা, ডিস]।",
+                    what_changed_en="Updated",
+                    what_changed_bn="হালনাগাদ",
+                    fact_attributions=[],
+                    used_llm=True,
+                )
+                for item in batch
+            },
+            [],
+            [],
+        )
+
+    async def _fake_build_payload(
+        _s: Any, cl: Any, *_a: Any, **_kw: Any
+    ) -> tuple[str, dict[str, Any]]:
+        return "cluster_upserted", {"id": str(cl.id)}
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(summarizer, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_build_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _noop)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        _Sess({cid: cluster}),
+        {},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 1
+    assert len(added_revs) == 1
+    assert list(added_revs[0].trigger_article_ids) == [art2_id]
 
 
 

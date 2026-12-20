@@ -2250,6 +2250,66 @@ def _extractive_replace_kwargs(
     return {}
 
 
+def _is_same_tick_extractive_rev1(existing_revs: Sequence[Any]) -> bool:
+    """Return True if the sole rev 1 is a same-tick multi-article extractive summary."""
+    return (
+        len(existing_revs) == 1
+        and int(getattr(existing_revs[0], "revision_no", 0) or 0) == 1
+        and str(getattr(existing_revs[0], "what_changed_en", "") or "").startswith(
+            "Updated summary incorporating "
+        )
+    )
+
+
+def _recover_resumed_cls_conf(
+    meta: Mapping[str, Any],
+    originals: Sequence[tuple[Any, Any]],
+) -> float:
+    """Recover max article classification confidence from tick metadata or DB originals."""
+    if meta.get("max_cls_conf") is not None:
+        return float(meta["max_cls_conf"])
+    return max(
+        (
+            float(art.article_cls_confidence)
+            for art, _ in originals
+            if getattr(art, "article_cls_confidence", None) is not None
+        ),
+        default=0.0,
+    )
+
+
+def _recover_resumed_trigger_ids(
+    meta: Mapping[str, Any],
+    originals: Sequence[tuple[Any, Any]],
+    existing_revs: Sequence[Any],
+    *,
+    replacing_initial: bool,
+) -> list[UUID]:
+    """Recover trigger_article_ids from tick metadata, or diff against the latest revision."""
+    raw_triggers = meta.get("trigger_article_ids") or []
+    if raw_triggers:
+        return list(raw_triggers)
+    original_ids = [art.id for art, _ in originals]
+    if replacing_initial:
+        return original_ids
+    recorded_ids: set[UUID] = set()
+    if existing_revs:
+        last_rev = max(
+            existing_revs,
+            key=lambda r: int(getattr(r, "revision_no", 0) or 0),
+        )
+        for raw_id in getattr(last_rev, "trigger_article_ids", None) or ():
+            if isinstance(raw_id, UUID):
+                recorded_ids.add(raw_id)
+            else:
+                try:
+                    recorded_ids.add(UUID(str(raw_id)))
+                except (TypeError, ValueError):
+                    continue
+    diff_ids = [aid for aid in original_ids if aid not in recorded_ids]
+    return diff_ids if diff_ids else original_ids
+
+
 async def _mark_summary_outcome_db(
     session: AsyncSession,
     cluster_id: UUID,
@@ -2827,7 +2887,11 @@ async def _run_coalesced_llm_summaries(
             )
             is_new_cluster = len(existing_revs) == 0
             should_replace_initial = (
-                bool(meta.get("initial_extractive_rev"))
+                (
+                    bool(meta["initial_extractive_rev"])
+                    if "initial_extractive_rev" in meta
+                    else _is_same_tick_extractive_rev1(existing_revs)
+                )
                 and len(existing_revs) == 1
                 and int(existing_revs[0].revision_no) == 1
             )
@@ -3052,11 +3116,30 @@ async def _run_coalesced_llm_summaries(
                                         and cluster.location_precision is None
                                         else cluster.district_id
                                     )
-                                    cls_conf = (
-                                        float(meta["max_cls_conf"])
-                                        if meta.get("max_cls_conf") is not None
-                                        else 0.0
+                                    batch_revs = (
+                                        revs_by_cid.get(item.cluster_id, [])
+                                        if can_bulk_db
+                                        else await list_cluster_revisions(
+                                            session, item.cluster_id
+                                        )
                                     )
+                                    batch_originals = originals_by_cid.get(item.cluster_id)
+                                    if not batch_originals:
+                                        batch_all = (
+                                            articles_by_cid.get(item.cluster_id, [])
+                                            if can_bulk_db
+                                            else await list_cluster_articles(
+                                                session,
+                                                item.cluster_id,
+                                                include_wire_duplicates=False,
+                                            )
+                                        )
+                                        batch_originals = [
+                                            (art, outlet)
+                                            for art, outlet in batch_all
+                                            if not getattr(art, "is_wire_duplicate", False)
+                                        ]
+                                    cls_conf = _recover_resumed_cls_conf(meta, batch_originals)
                                     ambig_upazilas: list[str] | None = (
                                         meta.get("ambiguous_upazilas") or None
                                     )
@@ -3069,8 +3152,13 @@ async def _run_coalesced_llm_summaries(
                                         )
                                         or "bn"
                                     )
-                                    trigger_ids: list[UUID] = list(
-                                        meta.get("trigger_article_ids") or []
+                                    trigger_ids = _recover_resumed_trigger_ids(
+                                        meta,
+                                        batch_originals,
+                                        batch_revs,
+                                        replacing_initial=(
+                                            item.cluster_id in replace_initial_ids
+                                        ),
                                     )
 
                                     def _verify_on_batched(
@@ -3287,6 +3375,7 @@ async def _run_coalesced_llm_summaries(
                 pre_synth: SummarySynthesisResult | None = None
                 seq_articles_pre: list[tuple[Any, Any]] | None = None
                 seq_revs_pre: list[Any] | None = None
+                seq_replace_initial: bool | None = None
                 seq_use_precomputed = (
                     apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY
                 )
@@ -3323,10 +3412,15 @@ async def _run_coalesced_llm_summaries(
                     )
                     is_new_cluster = len(seq_revs_pre) == 0
                     should_replace_initial = (
-                        bool(meta.get("initial_extractive_rev"))
+                        (
+                            bool(meta["initial_extractive_rev"])
+                            if "initial_extractive_rev" in meta
+                            else _is_same_tick_extractive_rev1(seq_revs_pre)
+                        )
                         and len(seq_revs_pre) == 1
                         and int(seq_revs_pre[0].revision_no) == 1
                     )
+                    seq_replace_initial = should_replace_initial
                     treat_as_initial = is_new_cluster or should_replace_initial
                     existing_summary_en = None if treat_as_initial else snap_cluster.summary_en
                     originals_for_elig = [
@@ -3507,18 +3601,71 @@ async def _run_coalesced_llm_summaries(
                         if cluster.district_id is None and cluster.location_precision is None
                         else cluster.district_id
                     )
-                    cls_conf = (
-                        float(meta["max_cls_conf"])
-                        if meta.get("max_cls_conf") is not None
-                        else 0.0
+                    need_seq_revs = (
+                        seq_revs_pre is None
+                        and (
+                            (seq_replace_initial is None and "initial_extractive_rev" not in meta)
+                            or not (meta.get("trigger_article_ids") or [])
+                        )
                     )
+                    seq_revs_for_meta: Sequence[Any] = (
+                        seq_revs_pre
+                        if seq_revs_pre is not None
+                        else (
+                            (
+                                revs_by_cid.get(survivor_id, [])
+                                if can_bulk_db
+                                else await list_cluster_revisions(session, survivor_id)
+                            )
+                            if need_seq_revs
+                            else ()
+                        )
+                    )
+                    seq_originals_for_meta = originals_by_cid.get(survivor_id)
+                    if not seq_originals_for_meta:
+                        seq_all = (
+                            seq_articles_pre
+                            if seq_articles_pre is not None
+                            else (
+                                articles_by_cid.get(survivor_id, [])
+                                if can_bulk_db
+                                else await list_cluster_articles(
+                                    session,
+                                    survivor_id,
+                                    include_wire_duplicates=False,
+                                )
+                            )
+                        )
+                        seq_originals_for_meta = [
+                            (art, outlet)
+                            for art, outlet in seq_all
+                            if not getattr(art, "is_wire_duplicate", False)
+                        ]
+                    if seq_replace_initial is not None:
+                        should_replace_seq = seq_replace_initial
+                    else:
+                        should_replace_seq = (
+                            (
+                                bool(meta["initial_extractive_rev"])
+                                if "initial_extractive_rev" in meta
+                                else _is_same_tick_extractive_rev1(seq_revs_for_meta)
+                            )
+                            and len(seq_revs_for_meta) == 1
+                            and int(seq_revs_for_meta[0].revision_no) == 1
+                        )
+                    cls_conf = _recover_resumed_cls_conf(meta, seq_originals_for_meta)
                     ambig_upazilas: list[str] | None = meta.get("ambiguous_upazilas") or None
                     rep_lang = (
                         meta.get("language")
                         or (cluster.cluster_languages[0] if cluster.cluster_languages else None)
                         or "bn"
                     )
-                    trigger_ids: list[UUID] = list(meta.get("trigger_article_ids") or [])
+                    trigger_ids = _recover_resumed_trigger_ids(
+                        meta,
+                        seq_originals_for_meta,
+                        seq_revs_for_meta,
+                        replacing_initial=should_replace_seq,
+                    )
 
                     def _verify_on_coalesced(
                         synth: SummarySynthesisResult,
@@ -3546,7 +3693,7 @@ async def _run_coalesced_llm_summaries(
 
                     seq_summary_kwargs: dict[str, Any] = {}
                     if (
-                        bool(meta.get("initial_extractive_rev"))
+                        should_replace_seq
                         and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
                     ):
                         seq_summary_kwargs["replace_initial_revision"] = True
@@ -5778,7 +5925,32 @@ async def _run_pipeline_once_unlocked(
             else:
                 emit(StageEvent("process", "done", current=0, total=0, detail="0 pending"))
 
-            if touched_cluster_ids:
+            consolidation_anchor_ids: list[UUID] = list(touched_cluster_ids)
+            should_mark_boot_consolidation = False
+            if (
+                not consolidation_anchor_ids
+                and daemon_state is not None
+                and not daemon_state.get("boot_consolidation_done")
+                and target_date is None
+                and isinstance(session, AsyncSession)
+            ):
+                should_mark_boot_consolidation = True
+                recent_cutoff = datetime.now(UTC) - timedelta(hours=2)
+                recent_stmt = (
+                    select(NewsCluster.id)
+                    .where(
+                        NewsCluster.is_seeded_mock.is_(False),
+                        NewsCluster.content_type == "news",
+                        NewsCluster.updated_at >= recent_cutoff,
+                    )
+                    .order_by(NewsCluster.updated_at.desc(), NewsCluster.id.asc())
+                    .limit(200)
+                )
+                consolidation_anchor_ids = list(
+                    (await session.execute(recent_stmt)).scalars().all()
+                )
+
+            if consolidation_anchor_ids:
                 con_t0 = time.monotonic()
                 emit(StageEvent("consolidate", "started"))
                 con_merged_into: dict[UUID, UUID] = {}
@@ -5789,7 +5961,7 @@ async def _run_pipeline_once_unlocked(
                         gazetteer=gazetteer,
                         verifier=active_verifier,
                         emb_classifier=active_emb_cls,
-                        anchor_cluster_ids=touched_cluster_ids,
+                        anchor_cluster_ids=consolidation_anchor_ids,
                         allow_llm_summary=allow_llm_summary,
                         merged_into=con_merged_into if coalesce_summaries else None,
                         dirty_summary_clusters=con_dirty if coalesce_summaries else None,
@@ -5801,6 +5973,8 @@ async def _run_pipeline_once_unlocked(
                         cluster_index=cluster_index,
                     )
                     await session.commit()
+                    if daemon_state is not None and should_mark_boot_consolidation:
+                        daemon_state["boot_consolidation_done"] = 1.0
                     if coalesce_summaries:
                         merged_into.update(con_merged_into)
                         for cid, entry in con_dirty.items():
@@ -5829,6 +6003,8 @@ async def _run_pipeline_once_unlocked(
                     )
                     logger.exception("End-of-tick cluster consolidation failed.")
             else:
+                if daemon_state is not None and should_mark_boot_consolidation:
+                    daemon_state["boot_consolidation_done"] = 1.0
                 emit(
                     StageEvent(
                         stage="consolidate",
