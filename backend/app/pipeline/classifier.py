@@ -44,7 +44,12 @@ _BN_SUFFIXES: tuple[str, ...] = tuple(
     for suffix in (
         "গুলোতে",
         "গুলোর",
+        "গুলো",
+        "টির",
+        "দের",
         "য়ে",
+        "কে",
+        "টি",
         "য়",
         "তে",
         "ের",
@@ -56,7 +61,6 @@ _BN_SUFFIXES: tuple[str, ...] = tuple(
 # Tokenizes into Bangla word runs, ASCII word runs (matching \b semantics),
 # or punctuation barrier tokens so phrases only match whitespace-adjacent words.
 _TOKEN_STREAM_RE = re.compile(r"[\u0980-\u09FF]+|[a-z0-9_]+|[^\s\u0980-\u09FFa-z0-9_]+")
-_WORD_TOKEN_RE = re.compile(r"[\u0980-\u09FF]+|[a-z0-9_]+")
 
 _RAW_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "transport": (
@@ -872,7 +876,7 @@ def _build_keyword_index(keyword_map: dict[str, tuple[str, ...]]) -> _KeywordInd
 
     for label, keywords in keyword_map.items():
         for kw in keywords:
-            toks = tuple(_WORD_TOKEN_RE.findall(kw))
+            toks = tuple(_TOKEN_STREAM_RE.findall(kw))
             if not toks:
                 continue
             entry = (label, kw)
@@ -988,7 +992,7 @@ _SPORTS_TITLE_RE = re.compile(
 
 _EDITORIAL_HEURISTIC_TITLE_RE = re.compile(
     normalize_bangla(
-        r"(?:জরুরি(?:\|\d+)?\s*$|\bmust\s+(?:mend|ensure|act|stop|curb)\b|^protecting\s+trust\s+in\b)"
+        r"(?:\bmust\s+(?:mend|ensure|act|stop|curb)\b|^protecting\s+trust\s+in\b)"
     ),
     re.IGNORECASE,
 )
@@ -1340,6 +1344,54 @@ def _score_index_tokens_weighted(
     }
 
 
+_NON_INFLECTED_EN_WORDS: frozenset[str] = frozenset(
+    {
+        "news",
+        "this",
+        "his",
+        "its",
+        "has",
+        "was",
+        "yes",
+        "bus",
+        "gas",
+        "plus",
+        "thus",
+        "series",
+        "species",
+    }
+)
+
+
+def _stem_en_token(token: str) -> tuple[str, ...]:
+    """Return raw ASCII token plus conservative English plural/inflection stems."""
+    if len(token) <= 3 or token in _NON_INFLECTED_EN_WORDS:
+        return (token,)
+    candidates: list[str] = [token]
+    if token.endswith("ies") and len(token) > 4:
+        candidates.append(f"{token[:-3]}y")
+    elif token.endswith(("ches", "shes", "xes", "zes", "sses", "oes")) and len(token) > 4:
+        candidates.append(token[:-2])
+    elif token.endswith("ses") and len(token) > 4:
+        candidates.append(token[:-1])
+        candidates.append(token[:-2])
+    elif token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        candidates.append(token[:-1])
+    elif token.endswith("ed") and len(token) > 4:
+        base = token[:-2]
+        candidates.append(base)
+        candidates.append(token[:-1])
+        if len(base) >= 3 and base[-1] == base[-2]:
+            candidates.append(base[:-1])
+    elif token.endswith("ing") and len(token) > 5:
+        base = token[:-3]
+        candidates.append(base)
+        candidates.append(f"{base}e")
+        if len(base) >= 3 and base[-1] == base[-2]:
+            candidates.append(base[:-1])
+    return tuple(candidates)
+
+
 def _collect_index_matches(
     tokens: Sequence[str],
     index: _KeywordIndex,
@@ -1350,19 +1402,27 @@ def _collect_index_matches(
 
     for i, tok in enumerate(tokens):
         if _is_ascii_word(tok):
-            single_hits = index.single_en.get(tok)
-            if single_hits:
-                for label, kw in single_hits:
-                    matched[label].add(kw)
+            for stem in _stem_en_token(tok):
+                single_hits = index.single_en.get(stem)
+                if single_hits:
+                    for label, kw in single_hits:
+                        matched[label].add(kw)
 
             for plen in index.phrase_en_lengths:
                 end = i + plen
                 if end <= n_tokens:
-                    phrase = tuple(tokens[i:end])
-                    phrase_hits = index.phrase_en.get(phrase)
+                    window = tokens[i:end]
+                    phrase_hits = index.phrase_en.get(tuple(window))
                     if phrase_hits:
                         for label, kw in phrase_hits:
                             matched[label].add(kw)
+                    elif _is_ascii_word(window[-1]):
+                        prefix = tuple(window[:-1])
+                        for last_stem in _stem_en_token(window[-1])[1:]:
+                            stem_hits = index.phrase_en.get((*prefix, last_stem))
+                            if stem_hits:
+                                for label, kw in stem_hits:
+                                    matched[label].add(kw)
 
         elif _is_bangla_token(tok):
             for stem in _strip_bn_suffixes(tok):
@@ -1375,7 +1435,7 @@ def _collect_index_matches(
                 end = i + plen
                 if end <= n_tokens:
                     window = tokens[i:end]
-                    if all(_is_bangla_token(t) for t in window):
+                    if _is_bangla_token(window[-1]):
                         prefix = tuple(window[:-1])
                         for last_stem in _strip_bn_suffixes(window[-1]):
                             phrase_hits = index.phrase_bn.get((*prefix, last_stem))
@@ -1873,7 +1933,7 @@ class EmbeddingCategoryClassifier:
         sample_weight_mode: str = "balanced",
         include_bias: bool = False,
         min_emb_conf: float = 0.45,
-        override_high_lex_conf: float = 0.72,
+        override_high_lex_conf: float = 0.70,
     ) -> None:
         if alpha <= 0.0:
             raise ValueError("alpha must be > 0")
@@ -2044,7 +2104,7 @@ class EmbeddingCategoryClassifier:
             override_high_lex_conf = (
                 float(data["override_high_lex_conf"][0])
                 if "override_high_lex_conf" in data
-                else 0.72
+                else 0.70
             )
             sample_weight_mode = (
                 str(data["sample_weight_mode"][0])
@@ -2077,18 +2137,23 @@ def fuse_lexical_and_embedding(
     emb_probs: dict[str, float],
     *,
     min_emb_conf: float = 0.45,
-    override_high_lex_conf: float = 0.72,
+    override_high_lex_conf: float = 0.70,
 ) -> ClassificationResult:
     """Fuse deterministic lexical/URL rules with calibrated embedding class probabilities."""
     if not emb_probs:
         return lex
-    if lex.source == "url_section" and (
-        lex.category != "other" or lex.subcategory in ("sports", "entertainment")
+    if lex.subcategory == "travel":
+        return lex
+    if lex.subcategory == "sports" and lex.category == "other":
+        return lex
+    if lex.source in ("url_section", "rss_section") and (
+        lex.category != "other" or lex.subcategory in ("sports", "entertainment", "travel")
     ):
         return lex
 
     emb_cat = max(emb_probs, key=lambda lbl: (emb_probs[lbl], lbl != "other"))
     emb_conf = round(float(emb_probs[emb_cat]), 4)
+    effective_override_cap = min(override_high_lex_conf, 0.70)
 
     def _upgraded(cat: str, conf: float) -> ClassificationResult:
         sub = lex.subcategory
@@ -2113,7 +2178,7 @@ def fuse_lexical_and_embedding(
 
     if (
         lex.category != "other"
-        and lex.confidence < override_high_lex_conf
+        and lex.confidence < effective_override_cap
         and emb_cat != lex.category
         and emb_conf >= max(min_emb_conf + 0.12, lex.confidence + 0.08)
     ):

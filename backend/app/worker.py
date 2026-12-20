@@ -749,6 +749,15 @@ async def _ensure_parent_link_causal(
     return True
 
 
+def _persist_article_cls(article: NewsArticle, cls_res: ClassificationResult) -> None:
+    """Persist per-article classification onto NewsArticle columns for consensus."""
+    article.content_type = cls_res.content_type
+    article.subcategory = cls_res.subcategory
+    article.article_category = cls_res.category
+    article.article_subcategory = cls_res.subcategory
+    article.article_cls_confidence = float(cls_res.confidence)
+
+
 async def _recompute_cluster_consensus(
     cluster: NewsCluster,
     originals: Sequence[tuple[NewsArticle, Outlet]],
@@ -778,19 +787,26 @@ async def _recompute_cluster_consensus(
         cluster.event_time_confidence = c_conf
         cluster.event_time_evidence = c_ev
 
-    cls_votes: list[tuple[str, str | None, str, int, float]] = []
+    cls_votes: list[tuple[str, str | None, str, float]] = []
     max_cls_conf = current_cls.confidence if current_cls is not None else 0.0
-    any_travel = bool(
-        cluster.is_travel_alert
-        or (current_cls.is_travel_alert if current_cls is not None else False)
-    )
+    travel_votes = 0
     for art, _outlet in originals:
         if (
             current_article_id is not None
             and current_cls is not None
             and art.id == current_article_id
         ):
-            art_cls = current_cls
+            art_cat = current_cls.category
+            art_sub = current_cls.subcategory
+            art_ct = current_cls.content_type
+            art_conf = float(current_cls.confidence)
+            art_travel = bool(current_cls.is_travel_alert)
+        elif getattr(art, "article_category", None) is not None:
+            art_cat = str(art.article_category)
+            art_sub = art.article_subcategory
+            art_ct = art.content_type or "news"
+            art_conf = float(art.article_cls_confidence or 0.0)
+            art_travel = detect_travel_alert(art.title, art.body or "")
         else:
             art_cls = await _run_tracked_thread(
                 "task:consolidate_classify",
@@ -804,29 +820,37 @@ async def _recompute_cluster_consensus(
                 parent="consolidate",
                 detail=art.outlet_id,
             )
-            if emb_classifier is not None and art.dense_embedding is not None:
+            state = sa_inspect(art, raiseerr=False)
+            emb_loaded = state is None or "dense_embedding" not in state.unloaded
+            art_emb = art.dense_embedding if emb_loaded else None
+            if emb_classifier is not None and art_emb is not None:
                 art_cls = _maybe_fuse_embedding_cls(
-                    art_cls, [float(x) for x in art.dense_embedding], emb_classifier
+                    art_cls, [float(x) for x in art_emb], emb_classifier
                 )
-        cls_votes.append(
-            (
-                art_cls.category,
-                art_cls.subcategory,
-                art_cls.content_type,
-                float(art_cls.confidence),
-            )
-        )
-        if art_cls.confidence > max_cls_conf:
-            max_cls_conf = art_cls.confidence
-        if art_cls.is_travel_alert:
-            any_travel = True
+            art_cat = art_cls.category
+            art_sub = art_cls.subcategory
+            art_ct = art_cls.content_type
+            art_conf = float(art_cls.confidence)
+            art_travel = bool(art_cls.is_travel_alert)
+        cls_votes.append((art_cat, art_sub, art_ct, art_conf))
+        if art_conf > max_cls_conf:
+            max_cls_conf = art_conf
+        if art_travel:
+            travel_votes += 1
 
     if cls_votes:
         c_cat, c_sub, c_ct = resolve_cluster_classification(cls_votes)
         cluster.category = c_cat
         cluster.subcategory = c_sub
         cluster.content_type = c_ct
-    cluster.is_travel_alert = any_travel
+    if originals:
+        cluster.is_travel_alert = (
+            (travel_votes * 2 >= len(originals))
+            if len(originals) >= 2
+            else (travel_votes > 0)
+        )
+    else:
+        cluster.is_travel_alert = False
 
     all_mentions: list[str] = []
     for art, _ in originals:
@@ -1061,8 +1085,7 @@ async def _mark_article_filtered(
                 )
 
     article.pipeline_status = "filtered"
-    article.content_type = cls_res.content_type
-    article.subcategory = cls_res.subcategory
+    _persist_article_cls(article, cls_res)
     article.body = ""
     article.body_norm = ""
     article.raw_html_zstd = None
@@ -1195,8 +1218,7 @@ async def _process_single_article(
         parent="process",
         detail=article.outlet_id,
     )
-    article.content_type = cls_res.content_type
-    article.subcategory = cls_res.subcategory
+    _persist_article_cls(article, cls_res)
 
     scope_dec = check_article_scope(
         article.title,
@@ -1514,8 +1536,7 @@ async def _process_single_article(
 
     if emb_classifier is not None:
         cls_res = _maybe_fuse_embedding_cls(cls_res, vec, emb_classifier)
-        article.content_type = cls_res.content_type
-        article.subcategory = cls_res.subcategory
+        _persist_article_cls(article, cls_res)
         post_emb_scope = check_article_scope(
             article.title,
             article.body,
@@ -1814,7 +1835,7 @@ async def _process_single_article(
                 session,
                 matched_cluster.id,
                 include_wire_duplicates=False,
-                include_embeddings=True,
+                include_embeddings=False,
             )
             orig_count = len(existing_originals)
 
@@ -1848,7 +1869,7 @@ async def _process_single_article(
                     session,
                     matched_cluster.id,
                     include_wire_duplicates=False,
-                    include_embeddings=True,
+                    include_embeddings=False,
                 )
 
         if article.published_time < matched_cluster.published_time:

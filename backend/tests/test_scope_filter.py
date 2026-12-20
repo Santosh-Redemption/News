@@ -351,8 +351,8 @@ def test_scope_filter_poems_comics_travel_nexus_and_slugless_entertainment() -> 
     assert bd_travel_sajek.reason == "travel"
 
     transit_alert = check_article_scope(
-        "ঘন কুয়াশায় ফেরি চলাচল বন্ধ",
-        "দৃশ্যমানতা কমে যাওয়ায় ভোর থেকে ফেরি চলাচল বন্ধ রয়েছে।",
+        "ঘন কুয়াশায় আরিচা-কাজিরহাট ফেরি চলাচল বন্ধ",
+        "দৃশ্যমানতা কমে যাওয়ায় ভোর থেকে আরিচা রুটে ফেরি চলাচল বন্ধ রয়েছে।",
         url="https://www.example.com/news/12345",
     )
     assert transit_alert.in_scope is True
@@ -879,3 +879,141 @@ def test_tightened_scope_filter_drops_9_off_mission_buckets_and_keeps_bd_only_sp
     for url, title, body in must_keep:
         dec = check_article_scope(title, body, url=url)
         assert dec.in_scope is True, f"Expected KEEP for {title!r} ({url}), got {dec}"
+
+
+def test_scope_filter_keeps_bd_casualties_aqi_dengue_and_drops_foreign_without_taka_loophole():
+    from app.pipeline.scope_filter import has_foreign_subject_title
+
+    # Domestic casualty, epidemic, and hazardous AQI stories stay in scope.
+    assert (
+        check_article_scope(
+            "5 workers burned in furnace explosion at Dhaka rod factory",
+            "Five workers suffered burns in Shyampur...",
+            url="https://example.com/bangladesh/1",
+        ).in_scope
+        is True
+    )
+    assert (
+        check_article_scope(
+            "ডেঙ্গু ও হাম উপসর্গে আরও ৬ মৃত্যু",
+            "ঢাকায় হাসপাতালে ভর্তি রোগী...",
+            url="https://example.com/health/2",
+        ).in_scope
+        is True
+    )
+    assert (
+        check_article_scope(
+            "ঢাকার বাতাস বিপজ্জনক, দূষিত শহরের তালিকায় দ্বিতীয়",
+            "আজ ঢাকার এয়ার কোয়ালিটি ইনডেক্স...",
+            url="https://example.com/bangladesh/3",
+        ).in_scope
+        is True
+    )
+
+    # Foreign geopolitics dropped without taka / generic court loopholes.
+    assert (
+        check_article_scope(
+            "US-Iran secret talks stall over sanctions",
+            "Losses estimated at 500 crore taka equivalent.",
+            url="https://example.com/world/4",
+        ).in_scope
+        is False
+    )
+    assert (
+        check_article_scope(
+            "Strait of Hormuz oil tankers hit by strike",
+            "Global crude rose...",
+            url="https://example.com/5",
+        ).in_scope
+        is False
+    )
+    assert (
+        check_article_scope(
+            "দার্জিলিংয়ে ভূমিধসে সড়ক বন্ধ",
+            "উদ্ধারকাজ চলছে।",
+            url="https://example.com/6",
+        ).in_scope
+        is False
+    )
+    assert (
+        check_article_scope(
+            "ভারতের সুপ্রিম কোর্টে নতুন রায়",
+            "দিল্লির আদালত নির্দেশ দিয়েছে।",
+            url="https://example.com/7",
+        ).in_scope
+        is False
+    )
+    assert (
+        check_article_scope(
+            "IPL 2027 schedule announced",
+            "Matches begin in March.",
+            url="https://example.com/8",
+        ).in_scope
+        is False
+    )
+    # Junk cartoon/caption titles rejected.
+    assert check_article_scope("আজকের কার্টুন", "কার্টুন", url="https://example.com/9").in_scope is False
+    assert check_article_scope("Caption 1", "Photo", url="https://example.com/10").in_scope is False
+    assert check_article_scope("Caption 2", "Photo", url="https://example.com/11").in_scope is False
+
+    # Case-sensitive US guard avoids false positives on pronoun "us" or "US-Bangla".
+    assert has_foreign_subject_title("Inflation hurts us all") is False
+    assert has_foreign_subject_title("US-Bangla flight delayed") is False
+    assert has_foreign_subject_title("US-Iran secret talks stall") is True
+
+    # latestnews URL path is unblocked.
+    assert (
+        check_article_scope(
+            "ঢাকায় কারখানায় আগুন, আহত ৫",
+            "ফায়ার সার্ভিসের ৬টি ইউনিট কাজ করছে।",
+            url="https://www.example.com/latestnews/dhaka-fire",
+        ).in_scope
+        is True
+    )
+    assert (
+        check_candidate_scope(
+            "https://www.example.com/latestnews/dhaka-fire",
+            "ঢাকায় কারখানায় আগুন, আহত ৫",
+        ).in_scope
+        is True
+    )
+
+    # Pre-exemption subcategory order keeps BD crime under /entertainment/ & defense under /tech/.
+    assert (
+        check_article_scope(
+            "অভিনেত্রীকে কারাগারে পাঠানোর নির্দেশ আদালতের",
+            "ঢাকার আদালত এই আদেশ দেন।",
+            url="https://www.example.com/entertainment/actress-court",
+        ).in_scope
+        is True
+    )
+    assert (
+        check_candidate_scope(
+            "https://www.example.com/entertainment/actress-court",
+            "ঢাকায় অভিনেত্রীকে কারাগারে পাঠানোর নির্দেশ আদালতের",
+        ).in_scope
+        is True
+    )
+    assert (
+        check_article_scope(
+            "সীমান্তে ড্রোন ও ইউএভি নজরদারি বাড়াচ্ছে বাংলাদেশ",
+            "বাংলাদেশ-ভারত সীমান্তে নিরাপত্তা জোরদার।",
+            url="https://www.example.com/technology/bd-uav",
+        ).in_scope
+        is True
+    )
+
+    # Travel alerts require BD nexus.
+    non_bd_alert = check_article_scope(
+        "Dense fog halts ferry service across river",
+        "Visibility dropped early in the morning.",
+        url="https://www.example.com/news/999",
+    )
+    assert non_bd_alert.in_scope is False
+    assert non_bd_alert.reason == "travel:non_bd"
+    non_bd_cand_alert = check_candidate_scope(
+        "https://www.example.com/news/999",
+        "Dense fog halts ferry service across river",
+    )
+    assert non_bd_cand_alert.in_scope is False
+    assert non_bd_cand_alert.reason == "travel:non_bd"

@@ -615,3 +615,177 @@ class TestRealDataCalibration:
         )
         assert res_core_wins.category == "weather_disaster"
         assert res_core_wins.subcategory is None
+
+
+def test_classifier_token_parity_plurals_and_ridge_shield() -> None:
+    """Verify punctuation token parity, EN plurals, BN suffixes, জরুরি, and ridge shields."""
+    assert (
+        classify_article("By-election protests erupt after five-year plan", "").category
+        != "other"
+    )
+    assert classify_article("By-election date announced", "").category == "politics"
+    assert classify_article("Cabinet clears five-year plan", "").category == "economy"
+    assert classify_article("আ.লীগ নেতার সংবাদ সম্মেলন", "").category == "politics"
+    assert classify_article("র‍্যাবের অভিযানে আটক ৩", "").category == "crime"
+
+    # English plural / inflection stemming.
+    assert classify_article("Students stage protests near university", "").category != "other"
+    assert classify_article("Buses halted after clashes", "").category != "other"
+    assert classify_article("Police probe armed robberies", "").category == "crime"
+
+    # Missing Bangla suffixes: -কে, -দের, -টি, -টির, -গুলো.
+    for word in ("বাসটি", "বাসটির", "বাসগুলো"):
+        assert classify_article(f"{word} চলাচল বন্ধ", "").category == "transport"
+    assert classify_article("শিক্ষার্থীদের দাবি মেনে নেওয়া হলো", "").category == "education"
+    assert classify_article("রোগীকে হাসপাতালে নেওয়া হয়েছে", "").category == "health"
+
+    # Trailing জরুরি on news breaks stays news (not editorial).
+    assert detect_content_type("ঢাকায় ভূমিকম্প, উদ্ধারকাজ জরুরি", "বিস্তারিত আসছে।") == "news"
+    assert (
+        detect_content_type(
+            "Govt must mend landslide preparedness gaps",
+            "Stronger early warning systems are urgently needed.",
+        )
+        == "editorial"
+    )
+
+    # Ridge shield: travel, rss_section, sports title regex, and lex.confidence >= 0.70.
+    lex = classify_article(
+        "Dhaka to Cox's Bazar flight delayed",
+        "",
+        url="https://example.com/travel/1",
+    )
+    fused = fuse_lexical_and_embedding(lex, {"health": 0.90, "transport": 0.05}, min_emb_conf=0.38)
+    assert fused.subcategory == "travel" and fused.category != "health"
+
+    lex_rss = ClassificationResult(
+        category="economy",
+        is_travel_alert=False,
+        subcategory="business",
+        content_type="news",
+        confidence=0.60,
+        source="rss_section",
+    )
+    assert (
+        fuse_lexical_and_embedding(lex_rss, {"crime": 0.95}, min_emb_conf=0.38).category
+        == "economy"
+    )
+
+    lex_sports = classify_article("ক্রিকেট ম্যাচে বাংলাদেশের সহজ জয়", "")
+    assert lex_sports.subcategory == "sports"
+    assert lex_sports.source == "keywords"
+    fused_sports = fuse_lexical_and_embedding(lex_sports, {"health": 0.95}, min_emb_conf=0.38)
+    assert fused_sports.subcategory == "sports" and fused_sports.category == "other"
+
+    lex_conf_70 = ClassificationResult(
+        category="crime",
+        is_travel_alert=False,
+        subcategory=None,
+        content_type="news",
+        confidence=0.70,
+        source="keywords",
+    )
+    fused_70 = fuse_lexical_and_embedding(
+        lex_conf_70,
+        {"health": 0.99},
+        min_emb_conf=0.38,
+        override_high_lex_conf=0.72,
+    )
+    assert fused_70.category == "crime"
+
+
+@pytest.mark.asyncio
+async def test_recompute_cluster_consensus_uses_persisted_article_cls_and_no_travel_ratchet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consensus reads persisted article_category/subcategory/cls_confidence & drops ratchet."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app import worker
+
+    now = datetime.now(UTC)
+
+    def _forbid_classify(*_args, **_kwargs):
+        raise AssertionError("classify_article should not run when article_category is persisted")
+
+    monkeypatch.setattr(worker, "classify_article", _forbid_classify)
+
+    cluster = SimpleNamespace(
+        cluster_languages=[],
+        mentioned_district_ids=[],
+        event_time=now,
+        event_time_confidence="high",
+        event_time_evidence=None,
+        category="other",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=True,  # stale ratchet value
+        location_precision="District-wide",
+        district_id="BD3026",
+        upazila_id=None,
+        resolved_landmark=None,
+        geom=None,
+        locality_name_en=None,
+        locality_name_bn=None,
+    )
+    outlet = SimpleNamespace(id="prothom-alo")
+    art1 = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="prothom-alo",
+        language="bn",
+        title="ঢাকায় পুলিশি অভিযান",
+        body="",  # simulates >72h pruned body
+        url="https://example.com/1",
+        rss_categories=[],
+        published_time=now,
+        extracted_event_time=now,
+        extracted_time_conf="high",
+        extracted_event_time_evidence=None,
+        extracted_district_ids=["BD3026"],
+        primary_district_id="BD3026",
+        content_type="news",
+        article_category="crime",
+        article_subcategory=None,
+        article_cls_confidence=0.82,
+        dense_embedding=None,
+    )
+    art2 = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="daily-star",
+        language="en",
+        title="Dhaka police raid continues",
+        body="",
+        url="https://example.com/2",
+        rss_categories=[],
+        published_time=now,
+        extracted_event_time=now,
+        extracted_time_conf="high",
+        extracted_event_time_evidence=None,
+        extracted_district_ids=["BD3026"],
+        primary_district_id="BD3026",
+        content_type="news",
+        article_category="crime",
+        article_subcategory=None,
+        article_cls_confidence=0.78,
+        dense_embedding=None,
+    )
+
+    max_conf = await worker._recompute_cluster_consensus(cluster, [(art1, outlet), (art2, outlet)])
+    assert cluster.category == "crime"
+    assert cluster.is_travel_alert is False
+    assert max_conf == pytest.approx(0.82)
+
+    # 1 noisy travel alert in a 3-article cluster does not force is_travel_alert=True.
+    art3_travel = SimpleNamespace(
+        **{
+            **art2.__dict__,
+            "id": uuid4(),
+            "title": "ঘন কুয়াশায় আরিচা ফেরি চলাচল বন্ধ",
+        }
+    )
+    await worker._recompute_cluster_consensus(
+        cluster, [(art1, outlet), (art2, outlet), (art3_travel, outlet)]
+    )
+    assert cluster.is_travel_alert is False

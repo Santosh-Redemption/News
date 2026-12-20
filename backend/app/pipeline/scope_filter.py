@@ -101,7 +101,6 @@ _BLOCKED_URL_SECTIONS: frozenset[str] = frozenset(
         "jobs",
         "career",
         "chakri",
-        "latestnews",
     )
 )
 
@@ -195,8 +194,6 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "বঙ্গভবন",
         "সচিবালয়",
         "জাতীয় সংসদ",
-        "হাইকোর্ট",
-        "সুপ্রিম কোর্ট",
         "বাংলাদেশ ব্যাংক",
         "বিএনপি",
         "জামায়াত",
@@ -214,9 +211,6 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "ডিএমপি",
         "স্বাস্থ্য অধিদপ্তর",
         "আবহাওয়া অধিদপ্তর",
-        "টাকা",
-        "লাখ টাকা",
-        "কোটি টাকা",
         "bangladesh",
         "bangladeshi",
         "dhaka",
@@ -316,7 +310,6 @@ _BD_NEXUS_MARKERS: tuple[str, ...] = tuple(
         "bcs",
         "dmp",
         "rab",
-        "taka",
     )
 )
 
@@ -404,6 +397,8 @@ _FOREIGN_SUBJECT_TITLE_RE = re.compile(
         r"ট্রাম্প|পুতিন|জেলেনস্কি|নেতানিয়াহু|নেতানিয়াহু|আইজেনকোট|বাইডেন|নরেন্দ্র\s+মোদি|"
         r"শুভেন্দু|কিম\s+জং|কিমের|ইউক্রেন|রাশিয়া|রাশিয়া|ক্রেমলিন|ইসরায়েল|ইসরাইল|গাজা|"
         r"ইরান|ইয়েমেন|হুতি|রিয়াদ|জেদ্দা|সৌদি|সউদী|বেলুচিস্তান|পশ্চিমবঙ্গ|"
+        r"ভারত|ভারতীয়|চীন|চীনা|পাকিস্তান|মিয়ানমার|মায়ানমার|আমেরিকা|আমেরিকান|মার্কিন|"
+        r"ব্রিটেন|ব্রিটিশ|দার্জিলিং|হরমুজ|আইপিএল|"
         r"যুক্তরাষ্ট্র|যুক্তরাজ্য|ইংল্যান্ড|ফ্রান্স|জার্মানি|ব্রাজিল|টেক্সাস|আর্জেন্টিনা|"
         r"মরক্কো|স্পেন|অস্ট্রেলিয়া|দক্ষিণ\s+আফ্রিকা|আফগানিস্তান|সিরিয়া|লেবানন|"
         r"পেন্টাগন|হোয়াইট\s+হাউস|নাসা|স্পেসএক্স|এনভিডিয়া|জি-?২০|"
@@ -414,10 +409,13 @@ _FOREIGN_SUBJECT_TITLE_RE = re.compile(
         r"trump|putin|zelenskyy|zelensky|netanyahu|eisenkot|biden|modi|kim\s+jong|"
         r"ukraine|russia|kremlin|israel|gaza|iran|yemen|houthi|riyadh|jeddah|"
         r"saudi(?:\s+arabia)?|balochistan|west\s+bengal|uk\s+inflation|"
+        r"india|indian|china|chinese|pakistan|myanmar|united\s+states|america|american|"
+        r"britain|british|darjeeling|hormuz|us-(?:iran|china|israel|russia|ukraine|pakistan|india)|"
         r"bank\s+of\s+england|federal\s+reserve|spacex|nasa|nvidia|stonehenge|"
         r"cape\s+verde|afghanistan|syria|lebanon|united\s+kingdom|germany|"
         r"france|spain|brazil|texas|australia|south\s+africa|argentina|morocco|g-?20"
         r")\b"
+        r"|(?-i:\b(?:U\.?S\.?(?!-?Bangla)|U\.?K\.?|IPL)\b)"
     ),
     re.IGNORECASE | re.UNICODE,
 )
@@ -578,6 +576,26 @@ _CRIME_COURT_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
+_BD_HEALTH_HAZARD_EXEMPT_RE = re.compile(
+    normalize_bangla(
+        r"(?:"
+        r"মৃত্যু|নিহত|আহত|দগ্ধ|অগ্নিদগ্ধ|বিস্ফোরণ|অগ্নিকাণ্ড|আগুন|কারখানা|চুল্লি|ভবন\s*ধস|"
+        r"ডেঙ্গু|নিপাহ|হাম|হামের|কলেরা|ম্যালেরিয়া|চিকুনগুনিয়া|ডায়রিয়া|অ্যানথ্রাক্স|মহামারি|প্রাদুর্ভাব|"
+        r"হাসপাতাল.{0,30}(?:সংকট|অব্যবস্থাপনা|বন্ধ|বিকল|হামলা|আগুন|ভাঙচুর|শয্যা\s*সংকট)|"
+        r"অক্সিজেন\s*সংকট|আইসিইউ\s*সংকট|চিকিৎসক\s*সংকট|স্বাস্থ্য\s*সংকট|রোগীর?\s*চাপ|"
+        r"বায়ু\s*দূষণ|বাতাস\s*(?:বিপজ্জনক|অস্বাস্থ্যকর|দূষিত|অত্যন্ত\s*দূষিত|ঝুঁকিপূর্ণ)|"
+        r"দূষিত\s*শহর|এয়ার\s*কোয়ালিটি|একিউআই|"
+        r"\b(?:killed|dead|deaths?|died|burn(?:ed|s)?|furnace|explosion|blast|factory|"
+        r"collapse|casualties|victims?|dengue|nipah|measles|cholera|malaria|chikungunya|"
+        r"diarrh(?:oe|e)a|anthrax|epidemic|outbreak|oxygen\s+shortage|icu\s+shortage|"
+        r"hospital\s+(?:crisis|shortage|fire|closed|shutdown|attack|overwhelmed|overload)|"
+        r"health\s+crisis|medical\s+emergency|aqi|air\s+quality|hazardous\s+air|"
+        r"toxic\s+air|most\s+polluted\s+cit(?:y|ies)|air\s+pollution|pm2\.5)\b"
+        r")"
+    ),
+    re.IGNORECASE | re.UNICODE,
+)
+
 _DROPPED_SUBCATEGORIES = frozenset({"entertainment", "technology"})
 
 
@@ -624,7 +642,16 @@ def _blocked_url_section_reason(url: str | None) -> str | None:
     tokens = _extract_url_section_tokens(url)
     for tok in tokens:
         if tok in _BLOCKED_URL_SECTIONS:
-            if tok in ("category", "tag", "author", "privacy", "affiliate", "terms", "contact", "about", "latestnews"):
+            if tok in (
+                "category",
+                "tag",
+                "author",
+                "privacy",
+                "affiliate",
+                "terms",
+                "contact",
+                "about",
+            ):
                 return "junk_section_page"
             if tok in ("jobs", "career", "chakri"):
                 return "off_scope:job_circular"
@@ -713,9 +740,21 @@ def _is_bd_crime_story(title: str, body: str = "", *, url: str | None = None) ->
 def _is_bd_defense_security_story(
     title: str, body: str = "", *, url: str | None = None
 ) -> bool:
-    """Return True when a technology-tagged headline covers Bangladesh defense or border security."""
+    """Return True when a tech-tagged headline covers Bangladesh defense or border security."""
     t_norm = normalize_bangla(title or "")
     if not t_norm or not _DEFENSE_SECURITY_RE.search(t_norm):
+        return False
+    return _has_bangladesh_nexus(title, body, url=url)
+
+
+def _is_bd_public_health_or_hazard_story(
+    title: str, body: str = "", *, url: str | None = None
+) -> bool:
+    """Return True for BD casualties, explosions, epidemics, hospital crises, or bad AQI."""
+    t_norm = normalize_bangla(title or "")
+    if not t_norm or _OFF_SCOPE_TITLE_RE.search(t_norm):
+        return False
+    if not _BD_HEALTH_HAZARD_EXEMPT_RE.search(t_norm):
         return False
     return _has_bangladesh_nexus(title, body, url=url)
 
@@ -807,7 +846,9 @@ def check_candidate_scope(
         return ScopeDecision(False, f"content_type:{sec_ct}")
 
     if detect_travel_alert(title, ""):
-        return ScopeDecision(True, "travel")
+        if _has_bangladesh_nexus(title, "", url=url):
+            return ScopeDecision(True, "travel")
+        return ScopeDecision(False, "travel:non_bd")
 
     if _is_travel_signal(
         title,
@@ -838,7 +879,9 @@ def check_candidate_scope(
     if sec_cat == "health":
         return ScopeDecision(False, "section:health")
 
-    if sec_sub in _DROPPED_SUBCATEGORIES:
+    if sec_sub in _DROPPED_SUBCATEGORIES and not _is_dropped_subcategory_exempt(
+        sec_sub, title, "", url=url
+    ):
         return ScopeDecision(False, f"section:{sec_sub}")
 
     if sec_sub == "international" or _url_has_international_section(
@@ -908,7 +951,9 @@ def check_article_scope(
         return ScopeDecision(False, f"content_type:{cls_res.content_type}")
 
     if cls_res.is_travel_alert or detect_travel_alert(title, body):
-        return ScopeDecision(True, "travel")
+        if _has_bangladesh_nexus(title, body, url=url):
+            return ScopeDecision(True, "travel")
+        return ScopeDecision(False, "travel:non_bd")
 
     if _is_travel_signal(
         title,
@@ -946,9 +991,13 @@ def check_article_scope(
     sec_cat, sec_sub, _ = classify_from_url_and_sections(
         url, rss_categories, outlet_id=outlet_id
     )
-    if sec_cat == "health":
+    if sec_cat == "health" and not _is_bd_public_health_or_hazard_story(
+        title, body, url=url
+    ):
         return ScopeDecision(False, "section:health")
-    if sec_sub in _DROPPED_SUBCATEGORIES:
+    if sec_sub in _DROPPED_SUBCATEGORIES and not _is_dropped_subcategory_exempt(
+        sec_sub, title, body, url=url
+    ):
         return ScopeDecision(False, f"section:{sec_sub}")
     if (
         sec_sub == "international"
@@ -956,7 +1005,9 @@ def check_article_scope(
     ) and not _has_bangladesh_nexus(title, body, url=url):
         return ScopeDecision(False, "section:international_non_bd")
 
-    if cls_res.category == "health":
+    if cls_res.category == "health" and not _is_bd_public_health_or_hazard_story(
+        title, body, url=url
+    ):
         return ScopeDecision(False, "category:health")
     if (
         cls_res.subcategory in _DROPPED_SUBCATEGORIES
@@ -1015,7 +1066,13 @@ def check_cluster_scope(
     headline_primary = (cluster.headline_en or cluster.headline_bn or "").strip()
 
     if cluster.is_travel_alert or detect_travel_alert(headlines, summaries):
-        return ScopeDecision(True, "travel")
+        has_bd = _has_bangladesh_nexus(headlines, summaries) or any(
+            _has_bangladesh_nexus(art.title, (art.body or "").strip(), url=art.url)
+            for art in articles
+        )
+        if has_bd:
+            return ScopeDecision(True, "travel")
+        return ScopeDecision(False, "travel:non_bd")
 
     if cluster.subcategory == "travel" or _is_travel_signal(headlines, summaries):
         has_bd = _has_bangladesh_nexus(headlines, summaries) or any(
@@ -1067,7 +1124,16 @@ def check_cluster_scope(
         return ScopeDecision(False, "sports:non_bd")
 
     if cluster.category == "health":
-        return ScopeDecision(False, "category:health")
+        is_hazard_exempt = _is_bd_public_health_or_hazard_story(
+            headlines, summaries, url=member_urls
+        ) or any(
+            _is_bd_public_health_or_hazard_story(
+                art.title, (art.body or "").strip(), url=art.url
+            )
+            for art in articles
+        )
+        if not is_hazard_exempt:
+            return ScopeDecision(False, "category:health")
 
     if cluster.subcategory in _DROPPED_SUBCATEGORIES:
         is_exempt = _is_dropped_subcategory_exempt(
