@@ -1061,7 +1061,7 @@ async def test_hybrid_pair_verifier_conservative_fallback_on_llm_error(
 async def test_hybrid_pair_verifier_proxy_limits_and_savepoint_wrapping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Proxy pair_verifier sets timeout_s=15.0, max_tokens=120, max_retries=1, and savepoints."""
+    """Proxy pair_verifier sets timeout_s=15.0, max_tokens=512, max_retries=1, and savepoints."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
@@ -1137,10 +1137,65 @@ async def test_hybrid_pair_verifier_proxy_limits_and_savepoint_wrapping(
     )
     dec = await pair_verifier.HybridLlmPairVerifier().verify(_FakeSession(), ctx)  # type: ignore[arg-type]
     assert dec == "different"
-    assert recorded_calls[0]["max_tokens"] == 120
+    assert recorded_calls[0]["max_tokens"] == 512
     assert recorded_calls[0]["timeout"] == 15.0
     assert recorded_calls[0]["max_retries"] == 1
     assert "record_in_nested=True" in nested_events
+
+
+@pytest.mark.asyncio
+async def test_hybrid_pair_verifier_proxy_failure_logs_single_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A single failed proxy verifier call emits exactly one WARNING with model and decision."""
+    import logging
+    from types import SimpleNamespace
+
+    from app.pipeline import llm_utils, pair_verifier
+
+    llm_utils.reset_model_cooldowns()
+    pair_verifier.reset_pair_verifier_tick_counters()
+
+    monkeypatch.setattr(pair_verifier.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_BASE", "http://127.0.0.1:3010/v1")
+    monkeypatch.setattr(pair_verifier.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_VERIFIER_MODEL", "auto:fast")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_INSTRUCTOR_MODE", "auto")
+    monkeypatch.setattr(pair_verifier.settings, "LLM_API_KEY", "proxy-test-key")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_VERIFIER", "hybrid")
+    monkeypatch.setattr(pair_verifier.settings, "GREY_ZONE_LLM_ENABLED", True)
+
+    async def _fail_completion(**_kwargs: object) -> tuple[object, object]:
+        raise RuntimeError("max_tokens truncated")
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_fail_completion))
+    )
+    monkeypatch.setattr(pair_verifier.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+
+    t = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    ctx = PairContext(
+        title_a="Flood relief distributed in Dhaka",
+        title_b="Emergency shelter opened in Dhaka",
+        body_a="",
+        body_b="",
+        lang_a="en",
+        lang_b="en",
+        pub_a=t,
+        pub_b=t,
+        district_a="BD3026",
+        district_b="BD3026",
+        sem_score=0.76,
+    )
+    with caplog.at_level(logging.WARNING, logger="app.pipeline.pair_verifier"):
+        dec = await pair_verifier.HybridLlmPairVerifier().verify(None, ctx)  # type: ignore[arg-type]
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert "openai/auto:fast" in msg
+    assert f"decision '{dec}'" in msg
 
 
 def test_compute_bcubed_and_eval_clustering_cli_offline(

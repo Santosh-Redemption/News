@@ -41,6 +41,8 @@ PairDecision = Literal["same_event", "followup", "different"]
 
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
+PROXY_PAIR_VERIFIER_MAX_TOKENS = 512
+DEFAULT_PAIR_VERIFIER_MAX_TOKENS = 40
 _pair_verifier_gemma_calls_this_tick: int = 0
 
 
@@ -1103,7 +1105,11 @@ class HybridLlmPairVerifier:
                 messages=messages,
                 default_timeout=12,
                 temperature=0.0,
-                max_tokens=120 if profile.name == "proxy" else 40,
+                max_tokens=(
+                    PROXY_PAIR_VERIFIER_MAX_TOKENS
+                    if profile.name == "proxy"
+                    else DEFAULT_PAIR_VERIFIER_MAX_TOKENS
+                ),
                 api_base=api_base,
                 extra=extra,
             )
@@ -1147,7 +1153,7 @@ class HybridLlmPairVerifier:
                         detail=str(exc) or type(exc).__name__,
                     )
                 )
-                logger.warning(
+                logger.debug(
                     "Grey-zone LLM verifier failed for %s: %s",
                     candidate_model,
                     exc,
@@ -1164,7 +1170,8 @@ class HybridLlmPairVerifier:
                 )
             )
             logger.warning(
-                "Grey-zone LLM verifier failed; using conservative decision '%s': %s",
+                "Grey-zone LLM verifier failed (model=%s); using conservative decision '%s': %s",
+                candidate_models[-1],
                 fallback_decision,
                 last_exc,
             )
