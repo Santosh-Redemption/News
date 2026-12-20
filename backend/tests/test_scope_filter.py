@@ -960,6 +960,19 @@ def test_scope_filter_keeps_bd_casualties_aqi_dengue_and_drops_foreign_without_t
     assert has_foreign_subject_title("Inflation hurts us all") is False
     assert has_foreign_subject_title("US-Bangla flight delayed") is False
     assert has_foreign_subject_title("US-Iran secret talks stall") is True
+    assert has_foreign_subject_title("U.S. economy slows") is True
+    assert has_foreign_subject_title("U.K. inflation") is True
+    assert has_foreign_subject_title("U.S.-Iran talks stall") is True
+    assert has_foreign_subject_title("দার্জিলিংয়ে নির্বাচন অনুষ্ঠিত") is True
+    assert has_foreign_subject_title("বেইজিংয়ে বৈঠক") is True
+
+    # হাম must not match হামলা or হামাস in _BD_HEALTH_HAZARD_EXEMPT_RE.
+    from app.pipeline.scope_filter import _BD_HEALTH_HAZARD_EXEMPT_RE
+
+    assert _BD_HEALTH_HAZARD_EXEMPT_RE.search("হামলা") is None
+    assert _BD_HEALTH_HAZARD_EXEMPT_RE.search("হামাস") is None
+    assert _BD_HEALTH_HAZARD_EXEMPT_RE.search("ডেঙ্গু ও হাম উপসর্গে") is not None
+    assert _BD_HEALTH_HAZARD_EXEMPT_RE.search("হামের প্রাদুর্ভাব") is not None
 
     # latestnews URL path is unblocked.
     assert (

@@ -404,7 +404,7 @@ _FOREIGN_SUBJECT_TITLE_RE = re.compile(
         r"পেন্টাগন|হোয়াইট\s+হাউস|নাসা|স্পেসএক্স|এনভিডিয়া|জি-?২০|"
         r"বার্মিংহাম|বামিংহাম|লন্ডন|নিউইয়র্ক|মস্কো|ওয়াশিংটন|প্যারিস|বার্লিন|বেইজিং|টোকিও|তেহরান|"
         r"কলকাতা|মুম্বাই|দিল্লি"
-        r")(?:ের|ে|কে|তে|য়|র|ও)?(?![\u0980-\u09FF])"
+        r")(?:ের|ে|কে|তে|য়ে|য়|র|ও)?(?![\u0980-\u09FF])"
         r"|\b(?:"
         r"trump|putin|zelenskyy|zelensky|netanyahu|eisenkot|biden|modi|kim\s+jong|"
         r"ukraine|russia|kremlin|israel|gaza|iran|yemen|houthi|riyadh|jeddah|"
@@ -415,7 +415,7 @@ _FOREIGN_SUBJECT_TITLE_RE = re.compile(
         r"cape\s+verde|afghanistan|syria|lebanon|united\s+kingdom|germany|"
         r"france|spain|brazil|texas|australia|south\s+africa|argentina|morocco|g-?20"
         r")\b"
-        r"|(?-i:\b(?:U\.?S\.?(?!-?Bangla)|U\.?K\.?|IPL)\b)"
+        r"|(?-i:\b(?:U\.S\.(?!-?Bangla)|US(?!-?Bangla)|U\.K\.|UK|IPL)(?![A-Za-z0-9_]))"
     ),
     re.IGNORECASE | re.UNICODE,
 )
@@ -580,7 +580,8 @@ _BD_HEALTH_HAZARD_EXEMPT_RE = re.compile(
     normalize_bangla(
         r"(?:"
         r"মৃত্যু|নিহত|আহত|দগ্ধ|অগ্নিদগ্ধ|বিস্ফোরণ|অগ্নিকাণ্ড|আগুন|কারখানা|চুল্লি|ভবন\s*ধস|"
-        r"ডেঙ্গু|নিপাহ|হাম|হামের|কলেরা|ম্যালেরিয়া|চিকুনগুনিয়া|ডায়রিয়া|অ্যানথ্রাক্স|মহামারি|প্রাদুর্ভাব|"
+        r"ডেঙ্গু|নিপাহ|(?<![\u0980-\u09FF])(?:হাম|হামের)(?![\u0980-\u09FF])|"
+        r"কলেরা|ম্যালেরিয়া|চিকুনগুনিয়া|ডায়রিয়া|অ্যানথ্রাক্স|মহামারি|প্রাদুর্ভাব|"
         r"হাসপাতাল.{0,30}(?:সংকট|অব্যবস্থাপনা|বন্ধ|বিকল|হামলা|আগুন|ভাঙচুর|শয্যা\s*সংকট)|"
         r"অক্সিজেন\s*সংকট|আইসিইউ\s*সংকট|চিকিৎসক\s*সংকট|স্বাস্থ্য\s*সংকট|রোগীর?\s*চাপ|"
         r"বায়ু\s*দূষণ|বাতাস\s*(?:বিপজ্জনক|অস্বাস্থ্যকর|দূষিত|অত্যন্ত\s*দূষিত|ঝুঁকিপূর্ণ)|"
