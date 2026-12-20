@@ -11,6 +11,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import AsyncExitStack
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -57,11 +58,13 @@ from app.db.repositories import (
     mark_articles_transient_or_failed,
     record_cluster_merge,
     record_llm_usage,
+    release_orphaned_in_progress_summaries,
     release_summary_claim,
     upsert_cluster_vectors,
     upsert_seen_urls,
 )
 from app.db.session import AsyncSessionLocal, engine
+from app.db.worker_lock import WorkerAdvisoryLock, WorkerLockBusyError
 from app.pipeline import summarizer as _summarizer
 from app.pipeline.alerts.news_extractor import retire_incident_alerts_for_refs
 from app.pipeline.alerts.poller import poll_due_alert_sources
@@ -4508,6 +4511,7 @@ async def run_alert_pipeline_once(
     *,
     force_all: bool = False,
     gazetteer: GeoGazetteer | None = None,
+    advisory_lock_held: bool = False,
 ) -> dict[str, int]:
     """Execute one isolated official alert-source poll, normalization, and expiry pass."""
     alert_lock = _get_alert_pipeline_lock()
@@ -4518,10 +4522,22 @@ async def run_alert_pipeline_once(
         )
         return dict(_EMPTY_ALERT_STATS)
     async with alert_lock:
-        return await _run_alert_pipeline_once_unlocked(
-            force_all=force_all,
-            gazetteer=gazetteer,
-        )
+        if advisory_lock_held:
+            return await _run_alert_pipeline_once_unlocked(
+                force_all=force_all,
+                gazetteer=gazetteer,
+            )
+        async with WorkerAdvisoryLock("alerts", engine=engine, raise_on_busy=False) as acquired:
+            if not acquired:
+                logger.warning(
+                    "Skipping run_alert_pipeline_once pass; "
+                    "another alerts worker holds the advisory lock."
+                )
+                return dict(_EMPTY_ALERT_STATS)
+            return await _run_alert_pipeline_once_unlocked(
+                force_all=force_all,
+                gazetteer=gazetteer,
+            )
 
 
 async def _run_alert_pipeline_once_unlocked(
@@ -4719,6 +4735,42 @@ def _get_news_pipeline_lock() -> asyncio.Lock:
     return lock
 
 
+_EMPTY_PIPELINE_STATS: dict[str, int] = {
+    "ingested": 0,
+    "processed": 0,
+    "filtered": 0,
+    "failed": 0,
+    "consolidated": 0,
+    "summarized": 0,
+    "events_synced": 0,
+    "alerts_polled": 0,
+    "alerts_succeeded": 0,
+    "alerts_failed": 0,
+    "alerts_upserted": 0,
+    "alerts_changed": 0,
+    "alerts_expired": 0,
+}
+
+
+async def _recover_orphaned_summaries_safe(*, require_real_session: bool = False) -> int:
+    """Reset orphaned in_progress summary rows back to pending_llm, logging any failure."""
+    try:
+        async with AsyncSessionLocal() as rec_sess:
+            if require_real_session and not isinstance(rec_sess, AsyncSession):
+                return 0
+            recovered = await release_orphaned_in_progress_summaries(rec_sess)
+            await rec_sess.commit()
+        if recovered > 0:
+            logger.info(
+                "Recovered %d orphaned in_progress summary cluster(s) on startup.",
+                recovered,
+            )
+        return recovered
+    except Exception as exc:
+        logger.warning("Startup orphaned summary recovery failed; continuing: %s", exc)
+        return 0
+
+
 async def run_pipeline_once(
     *,
     force_all: bool = False,
@@ -4736,6 +4788,7 @@ async def run_pipeline_once(
     event_sync_mode: Literal["full", "lifecycle", "skip"] = "full",
     stagger_polls: bool = False,
     daemon_state: dict[str, float] | None = None,
+    advisory_lock_held: bool = False,
 ) -> dict[str, int]:
     """Execute one full ingest -> dedup/classify -> dual-embed -> cluster -> consolidate pass."""
     if not alerts_only:
@@ -4745,22 +4798,64 @@ async def run_pipeline_once(
                 "Skipping overlapping run_pipeline_once pass; "
                 "another news pipeline pass is already active."
             )
-            return {
-                "ingested": 0,
-                "processed": 0,
-                "filtered": 0,
-                "failed": 0,
-                "consolidated": 0,
-                "summarized": 0,
-                "events_synced": 0,
-                "alerts_polled": 0,
-                "alerts_succeeded": 0,
-                "alerts_failed": 0,
-                "alerts_upserted": 0,
-                "alerts_changed": 0,
-                "alerts_expired": 0,
-            }
+            return dict(_EMPTY_PIPELINE_STATS)
         async with news_lock:
+            if not advisory_lock_held:
+                async with WorkerAdvisoryLock(
+                    "news", engine=engine, raise_on_busy=False
+                ) as acquired:
+                    if not acquired:
+                        logger.warning(
+                            "Skipping run_pipeline_once pass; "
+                            "another news worker holds the advisory lock."
+                        )
+                        return dict(_EMPTY_PIPELINE_STATS)
+                    await _recover_orphaned_summaries_safe(require_real_session=True)
+                    return await _run_pipeline_once_unlocked(
+                        force_all=force_all,
+                        max_articles_per_outlet=max_articles_per_outlet,
+                        target_date=target_date,
+                        embedder=embedder,
+                        ner=ner,
+                        emb_classifier=emb_classifier,
+                        verifier=verifier,
+                        gazetteer=gazetteer,
+                        cluster_index=cluster_index,
+                        run_alerts=run_alerts,
+                        alerts_only=alerts_only,
+                        run_prune=run_prune,
+                        event_sync_mode=event_sync_mode,
+                        stagger_polls=stagger_polls,
+                        daemon_state=daemon_state,
+                    )
+            return await _run_pipeline_once_unlocked(
+                force_all=force_all,
+                max_articles_per_outlet=max_articles_per_outlet,
+                target_date=target_date,
+                embedder=embedder,
+                ner=ner,
+                emb_classifier=emb_classifier,
+                verifier=verifier,
+                gazetteer=gazetteer,
+                cluster_index=cluster_index,
+                run_alerts=run_alerts,
+                alerts_only=alerts_only,
+                run_prune=run_prune,
+                event_sync_mode=event_sync_mode,
+                stagger_polls=stagger_polls,
+                daemon_state=daemon_state,
+            )
+
+    if not advisory_lock_held:
+        async with WorkerAdvisoryLock(
+            "alerts", engine=engine, raise_on_busy=False
+        ) as acquired:
+            if not acquired:
+                logger.warning(
+                    "Skipping alerts-only run_pipeline_once pass; "
+                    "another alerts worker holds the advisory lock."
+                )
+                return dict(_EMPTY_PIPELINE_STATS)
             return await _run_pipeline_once_unlocked(
                 force_all=force_all,
                 max_articles_per_outlet=max_articles_per_outlet,
@@ -6039,6 +6134,54 @@ async def run_daemon(
     active_sched_jobs: set[str] = set()
     active_stop = stop_event if stop_event is not None else asyncio.Event()
 
+    async with AsyncExitStack() as lock_stack:
+        if not alerts_only:
+            await lock_stack.enter_async_context(
+                WorkerAdvisoryLock("news", engine=engine, raise_on_busy=True)
+            )
+            await _recover_orphaned_summaries_safe(require_real_session=False)
+        if run_alerts or alerts_only:
+            await lock_stack.enter_async_context(
+                WorkerAdvisoryLock("alerts", engine=engine, raise_on_busy=True)
+            )
+
+        return await _run_daemon_locked(
+            interval_minutes=interval_minutes,
+            alert_interval_minutes=alert_interval_minutes,
+            run_alerts=run_alerts,
+            alerts_only=alerts_only,
+            active_stop=active_stop,
+            stop_event=stop_event,
+            trigger_event=trigger_event,
+            scheduler=scheduler,
+            shared_embedder=shared_embedder,
+            shared_ner=shared_ner,
+            shared_gazetteer=shared_gazetteer,
+            shared_cluster_index=shared_cluster_index,
+            daemon_state=daemon_state,
+            active_sched_jobs=active_sched_jobs,
+        )
+
+
+async def _run_daemon_locked(
+    *,
+    interval_minutes: int,
+    alert_interval_minutes: int,
+    run_alerts: bool,
+    alerts_only: bool,
+    active_stop: asyncio.Event,
+    stop_event: asyncio.Event | None,
+    trigger_event: asyncio.Event | None,
+    scheduler: AsyncIOScheduler,
+    shared_embedder: BgeM3Embedder | None,
+    shared_ner: LocationNerProtocol | None,
+    shared_gazetteer: GeoGazetteer | None,
+    shared_cluster_index: ClusterVectorIndex,
+    daemon_state: dict[str, float],
+    active_sched_jobs: set[str],
+) -> None:
+    """Run daemon body while Postgres advisory locks are held."""
+
     gaz_t0 = time.monotonic()
     emit(
         JobEvent(
@@ -6221,7 +6364,11 @@ async def run_daemon(
     # begins cooldown after boot finishes rather than anchoring to pre-boot startup time.
     if (run_alerts or alerts_only) and not active_stop.is_set():
         try:
-            await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
+            await run_alert_pipeline_once(
+                force_all=False,
+                gazetteer=shared_gazetteer,
+                advisory_lock_held=True,
+            )
         except Exception:
             logger.exception("Initial boot alert pipeline pass failed; continuing startup.")
     if not alerts_only and not active_stop.is_set():
@@ -6236,6 +6383,7 @@ async def run_daemon(
                 run_alerts=False,
                 stagger_polls=True,
                 daemon_state=daemon_state,
+                advisory_lock_held=True,
             )
         except Exception:
             logger.exception("Initial boot news pipeline pass failed; continuing startup.")
@@ -6259,6 +6407,7 @@ async def run_daemon(
                 "run_alerts": False,
                 "stagger_polls": True,
                 "daemon_state": daemon_state,
+                "advisory_lock_held": True,
             },
         )
 
@@ -6271,7 +6420,11 @@ async def run_daemon(
             max_instances=1,
             coalesce=True,
             misfire_grace_time=60,
-            kwargs={"force_all": False, "gazetteer": shared_gazetteer},
+            kwargs={
+                "force_all": False,
+                "gazetteer": shared_gazetteer,
+                "advisory_lock_held": True,
+            },
         )
 
     scheduler_started = False
@@ -6309,7 +6462,11 @@ async def run_daemon(
                 if run_alerts or alerts_only:
                     alert_was_locked = _get_alert_pipeline_lock().locked()
                     try:
-                        await run_alert_pipeline_once(force_all=False, gazetteer=shared_gazetteer)
+                        await run_alert_pipeline_once(
+                            force_all=False,
+                            gazetteer=shared_gazetteer,
+                            advisory_lock_held=True,
+                        )
                     except Exception:
                         logger.exception("Manual alert pipeline trigger failed.")
                     else:
@@ -6328,6 +6485,7 @@ async def run_daemon(
                             run_alerts=False,
                             stagger_polls=True,
                             daemon_state=daemon_state,
+                            advisory_lock_held=True,
                         )
                     except Exception:
                         logger.exception("Manual news pipeline trigger failed.")
@@ -6523,6 +6681,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     try:
         asyncio.run(_async_main(args))
+    except WorkerLockBusyError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(2) from exc
     finally:
         if collector is not None:
             unsubscribe(collector.on_event)
