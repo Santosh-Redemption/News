@@ -537,3 +537,221 @@ async def test_map_content_scope_excludes_opinion_from_pins_and_national_banner(
                 delete(NewsCluster).where(NewsCluster.id.in_([loc_op_id, nat_op_id]))
             )
             await session.commit()
+
+
+def test_normalize_citation_brackets_maps_english_and_nukta_outlets_in_bangla() -> None:
+    """EN, outlet_id, and decomposed Bangla nukta outlet names normalize to canonical tags."""
+    from app.pipeline.summarizer import SummarySourceSnapshot
+
+    # Use a real nukta pair: precomposed U+09DF (য়) vs decomposed U+09AF U+09BC (য + ়)
+    canonical_bn_nukta = "ন\u09df\u09be দিগন্ত"
+    decomposed_bn_nukta = "ন\u09af\u09bc\u09be দিগন্ত"
+
+    sources = [
+        SummarySourceSnapshot(
+            id=uuid4(),
+            outlet_id="prothom-alo",
+            outlet_name_en="Prothom Alo",
+            outlet_name_bn="প্রথম আলো",
+            outlet_scope="national",
+            language="bn",
+            title="t",
+            body="b",
+            url="https://example.org/pa",
+            published_time=datetime(2026, 12, 13, 10, 0, tzinfo=BST),
+            body_quality="full",
+        ),
+        SummarySourceSnapshot(
+            id=uuid4(),
+            outlet_id="naya-diganta",
+            outlet_name_en="Naya Diganta",
+            outlet_name_bn=canonical_bn_nukta,
+            outlet_scope="national",
+            language="bn",
+            title="t2",
+            body="b2",
+            url="https://example.org/nd",
+            published_time=datetime(2026, 12, 13, 10, 0, tzinfo=BST),
+            body_quality="full",
+        ),
+    ]
+    out = normalize_citation_brackets(
+        f"আগুন নিয়ন্ত্রণে এসেছে [Prothom Alo] [{decomposed_bn_nukta}]।",
+        sources=sources,
+        target_lang="bn",
+    )
+    assert "[প্রথম আলো]" in out
+    assert f"[{canonical_bn_nukta}]" in out
+    assert "এসেছে ।" not in out
+
+    # Stripping unknown outlet must not leave a dangling space before dari or period.
+    stripped_bn = normalize_citation_brackets(
+        "কাজ শুরু করেছে [Unknown Outlet]।",
+        sources=sources,
+        target_lang="bn",
+    )
+    assert stripped_bn == "কাজ শুরু করেছে।"
+    assert "করেছে ।" not in stripped_bn
+
+
+def test_normalize_citation_brackets_splits_comma_semicolon_and_ampersand() -> None:
+    """Multi-outlet brackets split on ',', ';', and '&' and deduplicate canonical outlets."""
+    from app.pipeline.summarizer import SummarySourceSnapshot
+
+    now = datetime(2026, 12, 13, 10, 0, tzinfo=BST)
+    sources = [
+        SummarySourceSnapshot(
+            id=uuid4(),
+            outlet_id="prothom-alo",
+            outlet_name_en="Prothom Alo",
+            outlet_name_bn="প্রথম আলো",
+            outlet_scope="national",
+            language="bn",
+            title="t",
+            body="b",
+            url="https://example.org/1",
+            published_time=now,
+        ),
+        SummarySourceSnapshot(
+            id=uuid4(),
+            outlet_id="tbs",
+            outlet_name_en="TBS",
+            outlet_name_bn="টিবিএস",
+            outlet_scope="national",
+            language="en",
+            title="t",
+            body="b",
+            url="https://example.org/2",
+            published_time=now,
+        ),
+        SummarySourceSnapshot(
+            id=uuid4(),
+            outlet_id="daily-star",
+            outlet_name_en="The Daily Star",
+            outlet_name_bn="ডেইলি স্টার",
+            outlet_scope="national",
+            language="en",
+            title="t",
+            body="b",
+            url="https://example.org/3",
+            published_time=now,
+        ),
+    ]
+    out_en = normalize_citation_brackets(
+        "Update confirmed [Prothom Alo, tbs; The Daily Star & prothom-alo].",
+        sources=sources,
+        target_lang="en",
+    )
+    assert out_en == "Update confirmed [Prothom Alo] [TBS] [The Daily Star]."
+
+
+def test_sentence_split_respects_common_en_and_bn_abbreviations() -> None:
+    """_SENTENCE_SPLIT_RE must not split after Dr., মো., ড., or মি.."""
+    from app.pipeline.summarizer import _first_lead_sentence
+
+    en_body = "Dr. Ahmed spoke at the press briefing. He left shortly after."
+    assert _first_lead_sentence(en_body, "Fallback") == "Dr. Ahmed spoke at the press briefing."
+
+    bn_cases = [
+        ("ড. কামাল ঢাকায় এসেছেন। পরে তিনি বক্তব্য দেন।", "ড. কামাল ঢাকায় এসেছেন।"),
+        ("মো. করিম আহত হন। তাকে হাসপাতালে নেওয়া হয়।", "মো. করিম আহত হন।"),
+        ("মি. হাসান বলেন। কাজ শুরু হয়েছে।", "মি. হাসান বলেন।"),
+    ]
+    for body, expected in bn_cases:
+        assert _first_lead_sentence(body, "Fallback") == expected
+
+
+def test_select_verbatim_quote_normalized_bangla_whitespace_and_digits() -> None:
+    """_select_verbatim_quote matches normalized quote while preserving raw Bangla text."""
+    from app.pipeline.summarizer import _select_verbatim_quote
+
+    # Put target quote in the SECOND sentence so lead-sentence fallback cannot mask a miss.
+    # Also use decomposed nukta (য + \u09bc), double space, and Bangla digits in raw_body.
+    raw_body = (
+        "প্রথম বাক্যে সাধারণ তথ্য দেওয়া হয়েছে। "
+        "সকাল সাড়ে ৮টার দিকে  ১৪ কিলোমিটার যানজট তৈরি হয\u09bc। "
+        "পরে পুলিশ কাজ শুরু করে।"
+    )
+    candidate = "সকাল সাড়ে 8টার দিকে 14 কিলোমিটার যানজট তৈরি হয়।"
+    selected = _select_verbatim_quote(raw_body, candidate, "Fallback title")
+    assert "প্রথম বাক্যে" not in selected
+    assert "৮টার" in selected
+    assert "১৪" in selected
+    assert "হয\u09bc" in selected or "হয়" in selected
+    assert "পরে পুলিশ" not in selected
+
+
+def test_build_synthesis_result_supporting_quotes_alias_fallback_and_norm_match() -> None:
+    """supporting_quotes accepts outlet name aliases and matches normalized quote in body."""
+    from app.pipeline.summarizer import (
+        SummarySourceSnapshot,
+        _build_synthesis_result_from_parsed,
+        _LlmClaimItem,
+    )
+
+    now = datetime(2026, 12, 13, 10, 0, tzinfo=BST)
+    raw_body_pa = (
+        "প্রথম বাক্যে অন্য তথ্য আছে। "
+        "সকাল সাড়ে ৮টার দিকে  ১৪ কিলোমিটার যানজট তৈরি হয\u09bc। "
+        "পরে পুলিশ কাজ শুরু করে।"
+    )
+    raw_body_ds = "Traffic slowed near Motijheel at 9:30 AM. Police cleared the road."
+    snap_pa = SummarySourceSnapshot(
+        id=uuid4(),
+        outlet_id="prothom-alo",
+        outlet_name_en="Prothom Alo",
+        outlet_name_bn="প্রথম আলো",
+        outlet_scope="national",
+        language="bn",
+        title="PA title",
+        body=raw_body_pa,
+        url="https://example.org/pa",
+        published_time=now,
+    )
+    snap_ds = SummarySourceSnapshot(
+        id=uuid4(),
+        outlet_id="daily-star",
+        outlet_name_en="The Daily Star",
+        outlet_name_bn="ডেইলি স্টার",
+        outlet_scope="national",
+        language="en",
+        title="DS title",
+        body=raw_body_ds,
+        url="https://example.org/ds",
+        published_time=now,
+    )
+    parsed = _LlmClusterSummary(
+        headline_en="Traffic jam",
+        headline_bn="যানজট",
+        summary_en="Traffic slowed near Motijheel [প্রথম আলো] [The Daily Star].",
+        summary_bn="যানজট তৈরি হয়েছে [Prothom Alo] [FakeOutlet]।",
+        what_changed_en="Initial",
+        what_changed_bn="প্রাথমিক",
+        claims=[
+            _LlmClaimItem(
+                claim_en="14 km jam formed.",
+                claim_bn="১৪ কিলোমিটার যানজট তৈরি হয়।",
+                outlet_ids=["prothom-alo"],
+                supporting_quotes={
+                    "Prothom Alo": "সকাল সাড়ে 8টার দিকে 14 কিলোমিটার যানজট তৈরি হয়।"
+                },
+            )
+        ],
+    )
+    result = _build_synthesis_result_from_parsed(
+        parsed,
+        originals=[snap_pa, snap_ds],
+        articles_by_outlet={"prothom-alo": [snap_pa], "daily-star": [snap_ds]},
+        effective_update=False,
+    )
+    assert "[Prothom Alo]" in result.summary_en
+    assert "[The Daily Star]" in result.summary_en
+    assert "[প্রথম আলো]" in result.summary_bn
+    assert "FakeOutlet" not in result.summary_bn
+    assert "হয়েছে ।" not in result.summary_bn
+    quote = result.fact_attributions[0]["evidence"][0]["verbatim_quote"]
+    assert "প্রথম বাক্যে" not in quote
+    assert "৮টার" in quote
+    assert "১৪" in quote
+    assert "পরে পুলিশ" not in quote
+

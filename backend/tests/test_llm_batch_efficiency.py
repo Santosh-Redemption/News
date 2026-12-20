@@ -177,7 +177,7 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
         calls.append(dict(kwargs))
         items = [
             summarizer._LlmBatchClusterSummaryItem(
-                cluster_id="0",
+                cluster_id=f"c_{c0.cluster_id.hex[:8]}",
                 headline_en="H0",
                 headline_bn="শ০",
                 # Deliberately include a cross-cluster citation [Outlet One A] to test isolation
@@ -188,7 +188,7 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
                 claims=[],
             ),
             summarizer._LlmBatchClusterSummaryItem(
-                cluster_id="1",
+                cluster_id=f"c_{c1.cluster_id.hex[:8]}",
                 headline_en="H1",
                 headline_bn="শ১",
                 summary_en="Fact one [Outlet One B].",
@@ -198,7 +198,7 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
                 claims=[],
             ),
             summarizer._LlmBatchClusterSummaryItem(
-                cluster_id="2",
+                cluster_id=f"c_{c2.cluster_id.hex[:8]}",
                 headline_en="H2",
                 headline_bn="শ২",
                 summary_en="Fact two [Outlet Two A].",
@@ -208,7 +208,7 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
                 claims=[],
             ),
             summarizer._LlmBatchClusterSummaryItem(
-                cluster_id="3",
+                cluster_id=f"c_{c3.cluster_id.hex[:8]}",
                 headline_en="H3",
                 headline_bn="শ৩",
                 summary_en="Fact three [Outlet Three A].",
@@ -233,7 +233,8 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
     assert calls[0]["response_model"] is summarizer._LlmClusterSummaryBatch
     assert calls[0]["max_tokens"] == 5600  # 1400 * 4
     user_prompt = calls[0]["messages"][1]["content"]
-    assert "cluster_id=0" in user_prompt and "cluster_id=3" in user_prompt
+    assert f"cluster_id=c_{c0.cluster_id.hex[:8]}" in user_prompt
+    assert f"cluster_id=c_{c3.cluster_id.hex[:8]}" in user_prompt
     assert "article_id:" not in user_prompt
 
     assert set(results.keys()) == {c0.cluster_id, c1.cluster_id, c2.cluster_id, c3.cluster_id}
@@ -277,17 +278,20 @@ async def test_synthesize_cluster_batch_llm_bisects_on_failure_and_recovers_miss
                 ),
                 _dummy_usage_resp(),
             )
-        count = prompt.count("=== CLUSTER cluster_id=")
+        import re as _re
+
+        batch_keys = _re.findall(r"=== CLUSTER cluster_id=(c_[0-9a-f]+) ===", prompt)
+        count = len(batch_keys)
         call_sizes.append(count)
         if count >= 4:
             raise RuntimeError("The output is incomplete due to a max_tokens length limit.")
-        # On 2-item batch for the left half, omit index "1" to verify missing-item recovery!
+        # On 2-item batch for the left half, omit the second key to verify missing-item recovery!
         if len(call_sizes) == 2:
             return (
                 summarizer._LlmClusterSummaryBatch(
                     items=[
                         summarizer._LlmBatchClusterSummaryItem(
-                            cluster_id="0",
+                            cluster_id=batch_keys[0],
                             headline_en="H0",
                             headline_bn="শ০",
                             summary_en="Fact [Prothom Alo].",
@@ -304,7 +308,7 @@ async def test_synthesize_cluster_batch_llm_bisects_on_failure_and_recovers_miss
             summarizer._LlmClusterSummaryBatch(
                 items=[
                     summarizer._LlmBatchClusterSummaryItem(
-                        cluster_id=str(i),
+                        cluster_id=b_key,
                         headline_en=f"H{i}",
                         headline_bn=f"শ{i}",
                         summary_en="Fact [Prothom Alo].",
@@ -313,7 +317,7 @@ async def test_synthesize_cluster_batch_llm_bisects_on_failure_and_recovers_miss
                         what_changed_bn="প্রাথমিক",
                         claims=[],
                     )
-                    for i in range(count)
+                    for i, b_key in enumerate(batch_keys)
                 ]
             ),
             _dummy_usage_resp(),
@@ -719,7 +723,7 @@ async def test_event_synthesis_batch_json_parsing_bilingual_outlet_mapping(
 
     raw_batch_json = (
         '{"items": ['
-        '{"event_id": "0", "title_en": "Sylhet Flood Situation", '
+        f'{{"event_id": "e_{ev0.event_id.hex[:8]}", "title_en": "Sylhet Flood Situation", '
         '"title_bn": "সিলেট বন্যা পরিস্থিতি", '
         '"situation_summary_en": '
         '"Water levels crossed danger mark [Prothom Alo] [Jugantor].", '
@@ -728,7 +732,7 @@ async def test_event_synthesis_batch_json_parsing_bilingual_outlet_mapping(
         '"claims": [{"claim_en": "Surma crossed danger level.", '
         '"claim_bn": "সুরমা বিপৎসীমা ছাড়িয়েছে।", '
         '"outlet_ids": ["prothomalo", "jugantor"]}]}, '
-        '{"event_id": "1", "title_en": "Port Tariff Review", '
+        f'{{"event_id": "e_{ev1.event_id.hex[:8]}", "title_en": "Port Tariff Review", '
         '"title_bn": "বন্দর শুল্ক পর্যালোচনা", '
         '"situation_summary_en": "Authorities reviewed port tariffs [The Daily Star].", '
         '"situation_summary_bn": "কর্তৃপক্ষ বন্দর শুল্ক পর্যালোচনা করেছে [dailystar]।", '
@@ -757,3 +761,101 @@ async def test_event_synthesis_batch_json_parsing_bilingual_outlet_mapping(
     assert "[যুগান্তর]" in results[ev0.event_id][3]
     assert "[The Daily Star]" not in results[ev0.event_id][3]
     assert "[ডেইলি স্টার]" in results[ev1.event_id][3]
+
+
+def test_batch_schema_rejects_wrong_wrapper_and_empty_items() -> None:
+    """Both batch models reject extra wrapper keys and empty items lists."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        summarizer._LlmClusterSummaryBatch.model_validate({"summaries": []})
+    with pytest.raises(ValidationError):
+        summarizer._LlmClusterSummaryBatch.model_validate({"items": []})
+    with pytest.raises(ValidationError):
+        summarizer._LlmClusterSummaryBatch.model_validate([])
+    with pytest.raises(ValidationError):
+        developing_events._LlmEventSynthesisBatch.model_validate({"events": []})
+    with pytest.raises(ValidationError):
+        developing_events._LlmEventSynthesisBatch.model_validate({"items": []})
+    with pytest.raises(ValidationError):
+        developing_events._LlmEventSynthesisBatch.model_validate([])
+
+
+def test_cluster_batch_prompt_uses_hex_keys() -> None:
+    """Cluster batch key helper emits c_<hex8> keys matching event batch e_<hex8>."""
+    cid = uuid4()
+    key = summarizer._batch_cluster_key(cid)
+    assert key == f"c_{cid.hex[:8]}"
+    prompt = summarizer._build_batch_cluster_prompt([(key, "Sources text", None)])
+    assert f"cluster_id={key}" in prompt
+    assert "c_a1b2c3d4" in prompt
+
+
+@pytest.mark.asyncio
+async def test_cluster_batch_ignores_numeric_index_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """synthesize_cluster_batch_llm matches c_<hex8> keys and ignores stale '0'/'1' keys."""
+    monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(summarizer.settings, "LLM_API_KEY", "freellmapi-test")
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    c0 = _make_cluster_input()
+    c1 = _make_cluster_input()
+    seen_prompts: list[str] = []
+
+    async def _fake_create(**kwargs: Any) -> tuple[Any, Any]:
+        seen_prompts.append(kwargs["messages"][1]["content"])
+        if kwargs["response_model"] is summarizer._LlmClusterSummaryBatch:
+            return (
+                summarizer._LlmClusterSummaryBatch(
+                    items=[
+                        summarizer._LlmBatchClusterSummaryItem(
+                            cluster_id="0",
+                            headline_en="Wrong key 0",
+                            headline_bn="ভুল চাবি ০",
+                            summary_en="Wrong [Prothom Alo].",
+                            summary_bn="ভুল [প্রথম আলো]।",
+                            what_changed_en="Initial",
+                            what_changed_bn="প্রাথমিক",
+                            claims=[],
+                        ),
+                        summarizer._LlmBatchClusterSummaryItem(
+                            cluster_id=f"c_{c1.cluster_id.hex[:8]}",
+                            headline_en="Right key 1",
+                            headline_bn="সঠিক চাবি ১",
+                            summary_en="Right [Prothom Alo].",
+                            summary_bn="সঠিক [প্রথম আলো]।",
+                            what_changed_en="Initial",
+                            what_changed_bn="প্রাথমিক",
+                            claims=[],
+                        ),
+                    ]
+                ),
+                _dummy_usage_resp(),
+            )
+        return (
+            summarizer._LlmClusterSummary(
+                headline_en="Recovered c0",
+                headline_bn="পুনরুদ্ধার ক০",
+                summary_en="Recovered [Prothom Alo].",
+                summary_bn="পুনরুদ্ধার [প্রথম আলো]।",
+                what_changed_en="Initial",
+                what_changed_bn="প্রাথমিক",
+                claims=[],
+            ),
+            _dummy_usage_resp(),
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_fake_create))
+    )
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+
+    results, _, _ = await summarizer.synthesize_cluster_batch_llm([c0, c1])
+    assert f"cluster_id=c_{c0.cluster_id.hex[:8]}" in seen_prompts[0]
+    assert f"cluster_id=c_{c1.cluster_id.hex[:8]}" in seen_prompts[0]
+    assert results[c0.cluster_id].headline_en == "Recovered c0"
+    assert results[c1.cluster_id].headline_en == "Right key 1"
+

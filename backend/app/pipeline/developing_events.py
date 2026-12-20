@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import re
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -19,7 +18,7 @@ from zoneinfo import ZoneInfo
 import instructor
 import litellm
 import numpy as np
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -62,6 +61,8 @@ from app.pipeline.llm_utils import (
 from app.pipeline.normalize import normalize_bangla
 from app.pipeline.pair_verifier import PairContext, RuleBasedPairVerifier, extract_entity_tokens
 from app.pipeline.summarizer import (
+    _BRACKET_TAG_RE,
+    _SENTENCE_SPLIT_RE,
     LlmUsageRecord,
     _append_citation,
     extract_bracket_citations,
@@ -83,8 +84,6 @@ _BASE_SPOTLIGHT_WEIGHTS: dict[tuple[str, str], float] = {
 }
 
 _EXCLUDED_TRENDING_SUBCATEGORIES = frozenset({"sports", "entertainment"})
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
-_BRACKET_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
 
@@ -117,7 +116,9 @@ class _LlmBatchEventSynthesisItem(_LlmEventSynthesis):
 
 
 class _LlmEventSynthesisBatch(BaseModel):
-    items: list[_LlmBatchEventSynthesisItem] = Field(default_factory=list)
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[_LlmBatchEventSynthesisItem] = Field(min_length=1)
 
     @model_validator(mode="before")
     @classmethod
@@ -539,35 +540,6 @@ def _format_bilingual_outlets(sources: Sequence[dict[str, Any]]) -> str:
     return ", ".join(sorted(labels)) if labels else "Verified Outlets"
 
 
-def _localize_bn_citation_brackets(
-    text: str,
-    sources: Sequence[dict[str, Any]],
-) -> str:
-    """Map [outlet_name_en] or [outlet_id] tags in Bangla text to [outlet_name_bn]."""
-    if not text or not sources:
-        return text
-    tag_to_bn: dict[str, str] = {}
-    for s in sources:
-        bn = str(s.get("outlet_name_bn") or "").strip()
-        if not bn:
-            continue
-        tag_to_bn[bn.lower()] = bn
-        en = str(s.get("outlet_name_en") or "").strip()
-        if en:
-            tag_to_bn[en.lower()] = bn
-        oid = str(s.get("outlet_id") or "").strip()
-        if oid:
-            tag_to_bn[oid.lower()] = bn
-
-    def _replace(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        parts = [p.strip() for p in inner.split(",") if p.strip()]
-        mapped = [tag_to_bn.get(p.lower(), p) for p in parts]
-        return " ".join(f"[{m}]" for m in mapped) if mapped else ""
-
-    return _BRACKET_TAG_RE.sub(_replace, text)
-
-
 def _build_single_event_prompt(dossier_input: EventDossierInput) -> str:
     valid_outlet_ids = {
         str(s["outlet_id"]) for s in dossier_input.sources if s.get("outlet_id")
@@ -630,20 +602,23 @@ def _parse_event_synthesis_output(
 ) -> tuple[str, str, str, str, list[dict[str, Any]]]:
     sources = dossier_input.sources
     valid_outlet_ids = {str(s["outlet_id"]) for s in sources if s.get("outlet_id")}
-    valid_en = {str(s["outlet_name_en"]) for s in sources if s.get("outlet_name_en")}
-    valid_bn = {str(s["outlet_name_bn"]) for s in sources if s.get("outlet_name_bn")}
 
     title_en = parsed.title_en.strip() or dossier_input.latest_headline_en
     title_bn = parsed.title_bn.strip() or dossier_input.latest_headline_bn
-    summary_en = normalize_citation_brackets(
-        parsed.situation_summary_en,
-        valid_en or None,
-    )
-    localized_bn = _localize_bn_citation_brackets(parsed.situation_summary_bn, sources)
-    summary_bn = normalize_citation_brackets(
-        localized_bn,
-        valid_bn or None,
-    )
+    if sources:
+        summary_en = normalize_citation_brackets(
+            parsed.situation_summary_en,
+            sources=sources,
+            target_lang="en",
+        )
+        summary_bn = normalize_citation_brackets(
+            parsed.situation_summary_bn,
+            sources=sources,
+            target_lang="bn",
+        )
+    else:
+        summary_en = normalize_citation_brackets(parsed.situation_summary_en, None)
+        summary_bn = normalize_citation_brackets(parsed.situation_summary_bn, None)
     if not extract_bracket_citations(summary_en) and sources:
         summary_en = _append_citation(summary_en or title_en, str(sources[0]["outlet_name_en"]))
     if not extract_bracket_citations(summary_bn) and sources:
@@ -928,11 +903,10 @@ async def synthesize_event_dossier_batch_llm(
         return results, usage_records, exhausted_models
 
     key_to_item: dict[str, EventDossierInput] = {}
-    for idx, (key, item) in enumerate(batch_entries):
+    for key, item in batch_entries:
         key_to_item[key] = item
         key_to_item.setdefault(item.event_id.hex[:8], item)
         key_to_item.setdefault(str(item.event_id), item)
-        key_to_item.setdefault(str(idx), item)
     for b_item in getattr(parsed, "items", []) or ():
         key = str(getattr(b_item, "event_id", "") or "").strip()
         item = key_to_item.get(key)

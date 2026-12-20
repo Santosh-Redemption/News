@@ -7,7 +7,7 @@ import inspect
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import instructor
 import litellm
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +56,7 @@ from app.pipeline.llm_utils import (
     resolve_instructor_mode,
     select_or_wait_candidates_for_task,
 )
+from app.pipeline.normalize import normalize_bangla
 from app.pipeline.pair_verifier import extract_significant_numbers
 from app.worker_telemetry import LlmCallEvent, emit
 
@@ -67,7 +68,12 @@ _VALID_NEWS_CATEGORIES = frozenset(NEWS_CATEGORIES)
 _FALLBACK_INPUT_PRICE_PER_1M = 0.15
 _FALLBACK_OUTPUT_PRICE_PER_1M = 0.60
 _BRACKET_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[।.!?])\s+")
+_CITATION_SPLIT_RE = re.compile(r"[,;&]+")
+_PUNCT_SPACE_RE = re.compile(r"\s+([।.,!?;:])")
+_BN_DIGIT_TRANS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bDr\.)(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!মো\.)(?<!ড\.)(?<!মি\.)(?<=[।.!?])\s+"
+)
 
 
 class _LlmClaimItem(BaseModel):
@@ -96,7 +102,9 @@ class _LlmBatchClusterSummaryItem(_LlmClusterSummary):
 
 
 class _LlmClusterSummaryBatch(BaseModel):
-    items: list[_LlmBatchClusterSummaryItem] = Field(default_factory=list)
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[_LlmBatchClusterSummaryItem] = Field(min_length=1)
 
     @model_validator(mode="before")
     @classmethod
@@ -215,26 +223,172 @@ def compute_affected_dates(
     return dates
 
 
+def _batch_cluster_key(cluster_id: UUID) -> str:
+    return f"c_{cluster_id.hex[:8]}"
+
+
+def _build_outlet_alias_map(
+    sources: Sequence[SummarySourceSnapshot | Mapping[str, Any]],
+    target_lang: str,
+) -> dict[str, str]:
+    """Map outlet_id, EN name, and normalized BN name (incl. nuktas) to canonical tag."""
+    alias_map: dict[str, str] = {}
+    want_bn = target_lang.lower().startswith("bn")
+    for src in sources:
+        if isinstance(src, Mapping):
+            oid = str(src.get("outlet_id") or "").strip()
+            name_en = str(src.get("outlet_name_en") or "").strip()
+            name_bn = str(src.get("outlet_name_bn") or "").strip()
+        else:
+            oid = str(src.outlet_id or "").strip()
+            name_en = str(src.outlet_name_en or "").strip()
+            name_bn = str(src.outlet_name_bn or "").strip()
+        canonical = (name_bn or name_en or oid) if want_bn else (name_en or name_bn or oid)
+        if not canonical:
+            continue
+        for raw_alias in (oid, name_en, name_bn):
+            if not raw_alias:
+                continue
+            norm_alias = normalize_bangla(raw_alias).casefold()
+            if norm_alias:
+                alias_map.setdefault(norm_alias, canonical)
+            raw_cf = raw_alias.strip().casefold()
+            if raw_cf:
+                alias_map.setdefault(raw_cf, canonical)
+    return alias_map
+
+
+def _build_outlet_id_alias_map(
+    sources: Sequence[SummarySourceSnapshot],
+) -> dict[str, str]:
+    """Map outlet_id, EN name, and normalized BN name (incl. nuktas) to canonical outlet_id."""
+    alias_map: dict[str, str] = {}
+    for src in sources:
+        oid = str(src.outlet_id or "").strip()
+        if not oid:
+            continue
+        for raw_alias in (oid, src.outlet_name_en, src.outlet_name_bn):
+            if not raw_alias:
+                continue
+            norm_alias = normalize_bangla(raw_alias).casefold()
+            if norm_alias:
+                alias_map.setdefault(norm_alias, oid)
+            raw_cf = raw_alias.strip().casefold()
+            if raw_cf:
+                alias_map.setdefault(raw_cf, oid)
+    return alias_map
+
+
 def normalize_citation_brackets(
-    text: str, valid_outlet_names: set[str] | None = None
+    text: str,
+    valid_outlet_names: set[str] | None = None,
+    *,
+    sources: Sequence[SummarySourceSnapshot | Mapping[str, Any]] | None = None,
+    target_lang: str = "en",
 ) -> str:
-    """Split comma-joined citations '[A, B]' -> '[A] [B]' and validate bracketed tags."""
+    """Split multi-outlet citations ('[A, B; C & D]' -> '[A] [B] [C] [D]') and canonicalize tags."""
+    alias_map = _build_outlet_alias_map(sources, target_lang) if sources is not None else None
+    valid_norm: dict[str, str] | None = None
+    if valid_outlet_names is not None:
+        valid_norm = {
+            normalize_bangla(name).casefold(): name
+            for name in valid_outlet_names
+            if name and name.strip()
+        }
+
+    def _resolve_part(part: str) -> str | None:
+        key = normalize_bangla(part).casefold()
+        if not key:
+            return None
+        if alias_map is not None:
+            canonical = alias_map.get(key)
+            if canonical is not None:
+                if valid_outlet_names is None or canonical in valid_outlet_names:
+                    return canonical
+                if valid_norm is not None:
+                    canon_key = normalize_bangla(canonical).casefold()
+                    if canon_key in valid_norm:
+                        return valid_norm[canon_key]
+            if valid_norm is not None:
+                return valid_norm.get(key)
+            return None
+        if valid_norm is None:
+            return part
+        return valid_norm.get(key)
 
     def _replace(match: re.Match[str]) -> str:
         inner = match.group(1).strip()
-        parts = [p.strip() for p in inner.split(",") if p.strip()]
-        if valid_outlet_names is None:
-            return " ".join(f"[{p}]" for p in parts) if parts else ""
-        kept = [f"[{p}]" for p in parts if p in valid_outlet_names]
+        parts = [p.strip() for p in _CITATION_SPLIT_RE.split(inner) if p.strip()]
+        kept: list[str] = []
+        seen: set[str] = set()
+        for p in parts:
+            resolved = _resolve_part(p)
+            if resolved and resolved not in seen:
+                seen.add(resolved)
+                kept.append(f"[{resolved}]")
         return " ".join(kept)
 
     normalized = _BRACKET_TAG_RE.sub(_replace, text)
-    return re.sub(r"\s{2,}", " ", normalized).strip()
+    normalized = re.sub(r"\s{2,}", " ", normalized)
+    normalized = _PUNCT_SPACE_RE.sub(r"\1", normalized)
+    return normalized.strip()
 
 
 def extract_bracket_citations(text: str) -> list[str]:
     """Return all bracketed citation tags in text."""
     return [m.group(1).strip() for m in _BRACKET_TAG_RE.finditer(text) if m.group(1).strip()]
+
+
+def _normalize_quote_text(text: str) -> str:
+    """Normalize Bangla nuktas/whitespace and fold Bangla digits to ASCII for quote matching."""
+    return normalize_bangla(text).translate(_BN_DIGIT_TRANS)
+
+
+def _find_verbatim_quote_span(raw_body: str, candidate_quote: str) -> str | None:
+    """Return verbatim substring from raw_body matching candidate_quote after normalization."""
+    if not raw_body or not candidate_quote:
+        return None
+    if candidate_quote in raw_body:
+        return candidate_quote
+    norm_quote = _normalize_quote_text(candidate_quote)
+    if not norm_quote:
+        return None
+
+    chunks: list[tuple[int, int, int, int]] = []
+    norm_parts: list[str] = []
+    norm_pos = 0
+    for match in re.finditer(r"\S+", raw_body):
+        norm_tok = _normalize_quote_text(match.group(0))
+        if not norm_tok:
+            continue
+        if norm_parts:
+            norm_parts.append(" ")
+            norm_pos += 1
+        norm_end = norm_pos + len(norm_tok)
+        chunks.append((norm_pos, norm_end, match.start(), match.end()))
+        norm_parts.append(norm_tok)
+        norm_pos = norm_end
+
+    if not chunks:
+        return None
+    norm_body = "".join(norm_parts)
+    hit = norm_body.find(norm_quote)
+    if hit < 0:
+        return None
+    hit_end = hit + len(norm_quote)
+
+    orig_start: int | None = None
+    orig_end: int | None = None
+    for n_start, n_end, o_start, o_end in chunks:
+        if orig_start is None and n_end > hit:
+            orig_start = o_start
+        if n_start < hit_end:
+            orig_end = o_end
+        if n_start >= hit_end:
+            break
+    if orig_start is None or orig_end is None:
+        return None
+    return raw_body[orig_start:orig_end].strip() or None
 
 
 def _first_lead_sentence(raw_body: str, fallback_title: str) -> str:
@@ -251,8 +405,9 @@ def _first_lead_sentence(raw_body: str, fallback_title: str) -> str:
 
 def _select_verbatim_quote(raw_body: str, candidate_quote: str, fallback_title: str) -> str:
     """Return verbatim substring from raw_body so digits/characters are never altered."""
-    if candidate_quote and candidate_quote in raw_body:
-        return candidate_quote
+    matched = _find_verbatim_quote_span(raw_body, candidate_quote)
+    if matched is not None:
+        return matched
     return _first_lead_sentence(raw_body, fallback_title)
 
 
@@ -487,10 +642,12 @@ def synthesize_extractive_fallback(
     ]
     summary_bn = " ".join(bn_sentences)
 
-    valid_en = {o.name_en for _, o in originals}
-    valid_bn = {o.name_bn for _, o in originals}
-    summary_en = normalize_citation_brackets(summary_en, valid_en)
-    summary_bn = normalize_citation_brackets(summary_bn, valid_bn)
+    outlet_sources = [
+        {"outlet_id": o.id, "outlet_name_en": o.name_en, "outlet_name_bn": o.name_bn}
+        for _, o in originals
+    ]
+    summary_en = normalize_citation_brackets(summary_en, sources=outlet_sources, target_lang="en")
+    summary_bn = normalize_citation_brackets(summary_bn, sources=outlet_sources, target_lang="bn")
 
     fact_attributions: list[dict[str, Any]] = []
     for art, outlet in selected:
@@ -768,8 +925,9 @@ def _build_single_cluster_prompt(
         "1. In summary_en, cite every factual sentence with inline [outlet_name_en] brackets "
         "(separate multiple outlets as [Outlet A] [Outlet B], never comma-joined).\n"
         "2. In summary_bn, cite every factual sentence with inline [outlet_name_bn] brackets.\n"
-        "3. Provide structured claims with outlet_ids and supporting verbatim quotes copied "
-        "character-for-character from the source bodies.\n"
+        "3. Provide structured claims with outlet_ids and supporting_quotes keyed by "
+        "outlet_id (matching the outlet_id values listed in Sources), with verbatim quotes "
+        "copied character-for-character from the source bodies.\n"
         "4. Optionally populate suggested_category strictly from this closed list: "
         f"[{categories_csv}] (or null if unsure), and optional suggested_subcategory slug.\n"
         "5. Optionally populate event_time_phrase and location_phrase ONLY as short verbatim "
@@ -783,7 +941,7 @@ def _build_single_cluster_prompt(
 def _build_batch_cluster_prompt(
     entries: Sequence[tuple[str, str, str | None]],
 ) -> str:
-    """Build multi-cluster prompt keyed by short cluster_id strings ('0', '1', ...)."""
+    """Build multi-cluster prompt keyed by short hex cluster_id strings ('c_<hex8>')."""
     categories_csv = ", ".join(NEWS_CATEGORIES)
     cluster_sections: list[str] = []
     for short_id, sources_text, existing_summary_en in entries:
@@ -800,13 +958,14 @@ def _build_batch_cluster_prompt(
         "news cluster below.\n"
         "Rules:\n"
         "1. Return one entry in `items` for EVERY cluster_id listed below, copying "
-        "`cluster_id` verbatim (e.g. '0', '1'). Never merge or mix facts, outlets, or "
+        "`cluster_id` verbatim (e.g. 'c_a1b2c3d4'). Never merge or mix facts, outlets, or "
         "quotes across different clusters.\n"
         "2. For each cluster, cite every factual sentence in summary_en with inline "
         "[outlet_name_en] brackets (separate multiple outlets as [Outlet A] [Outlet B], "
         "never comma-joined), and in summary_bn with inline [outlet_name_bn] brackets, "
         "using ONLY outlets from that cluster.\n"
-        "3. Provide structured claims with outlet_ids and supporting verbatim quotes copied "
+        "3. Provide structured claims with outlet_ids and supporting_quotes keyed by "
+        "outlet_id (matching that cluster's outlet_id values), with verbatim quotes copied "
         "character-for-character from that cluster's source bodies.\n"
         "4. Optionally populate suggested_category strictly from this closed list: "
         f"[{categories_csv}] (or null if unsure), and optional suggested_subcategory slug.\n"
@@ -857,10 +1016,13 @@ def _build_synthesis_result_from_parsed(
     effective_update: bool,
 ) -> SummarySynthesisResult:
     """Validate citations & quotes strictly against ``originals`` for one cluster."""
-    valid_en = {s.outlet_name_en for s in originals}
-    valid_bn = {s.outlet_name_bn for s in originals}
-    summary_en = normalize_citation_brackets(parsed.summary_en, valid_en)
-    summary_bn = normalize_citation_brackets(parsed.summary_bn, valid_bn)
+    summary_en = normalize_citation_brackets(
+        parsed.summary_en, sources=originals, target_lang="en"
+    )
+    summary_bn = normalize_citation_brackets(
+        parsed.summary_bn, sources=originals, target_lang="bn"
+    )
+    alias_to_outlet_id = _build_outlet_id_alias_map(originals)
 
     if not extract_bracket_citations(summary_en):
         summary_en = _append_citation(summary_en or parsed.headline_en, originals[0].outlet_name_en)
@@ -869,19 +1031,33 @@ def _build_synthesis_result_from_parsed(
 
     fact_attributions: list[dict[str, Any]] = []
     for claim in parsed.claims:
-        valid_oids = list(
-            dict.fromkeys(oid for oid in claim.outlet_ids if oid in articles_by_outlet)
-        )
+        resolved_oids: list[str] = []
+        for raw_oid in claim.outlet_ids:
+            if raw_oid in articles_by_outlet:
+                resolved_oids.append(raw_oid)
+            else:
+                mapped_oid = alias_to_outlet_id.get(normalize_bangla(raw_oid).casefold())
+                if mapped_oid and mapped_oid in articles_by_outlet:
+                    resolved_oids.append(mapped_oid)
+        valid_oids = list(dict.fromkeys(resolved_oids))
         if not valid_oids:
             valid_oids = [originals[0].outlet_id]
         evidence: list[dict[str, Any]] = []
         for oid in valid_oids:
             outlet_articles = articles_by_outlet[oid]
             raw_quote = claim.supporting_quotes.get(oid, "")
+            if not raw_quote and claim.supporting_quotes:
+                for q_key, q_val in claim.supporting_quotes.items():
+                    if not q_val:
+                        continue
+                    q_norm = normalize_bangla(q_key).casefold()
+                    if alias_to_outlet_id.get(q_norm) == oid:
+                        raw_quote = q_val
+                        break
             chosen: SummarySourceSnapshot | None = None
             if raw_quote:
                 for cand in reversed(outlet_articles):
-                    if raw_quote in cand.body:
+                    if _find_verbatim_quote_span(cand.body, raw_quote) is not None:
                         chosen = cand
                         break
             if chosen is None:
@@ -1042,10 +1218,28 @@ async def synthesize_cluster_batch_llm(
     )
 
     is_batch = len(prepared) > 1
+    batch_entries: list[
+        tuple[
+            str,
+            tuple[
+                ClusterSummaryInput,
+                list[SummarySourceSnapshot],
+                str,
+                dict[str, list[SummarySourceSnapshot]],
+                bool,
+            ],
+        ]
+    ] = []
     if is_batch:
+        seen_keys: set[str] = set()
+        for idx, entry in enumerate(prepared):
+            key = _batch_cluster_key(entry[0].cluster_id)
+            if key in seen_keys:
+                key = f"{key}_{idx}"
+            seen_keys.add(key)
+            batch_entries.append((key, entry))
         prompt_entries = [
-            (str(idx), sources_text, item.existing_summary_en)
-            for idx, (item, _sel, sources_text, _by_out, _upd) in enumerate(prepared)
+            (key, entry[2], entry[0].existing_summary_en) for key, entry in batch_entries
         ]
         prompt = _build_batch_cluster_prompt(prompt_entries)
         response_model: type[BaseModel] = _LlmClusterSummaryBatch
@@ -1241,7 +1435,11 @@ async def synthesize_cluster_batch_llm(
         )
         return results, usage_records, exhausted_models
 
-    key_to_entry = {str(idx): entry for idx, entry in enumerate(prepared)}
+    key_to_entry: dict[str, Any] = {}
+    for key, entry in batch_entries:
+        key_to_entry[key] = entry
+        key_to_entry.setdefault(entry[0].cluster_id.hex[:8], entry)
+        key_to_entry.setdefault(str(entry[0].cluster_id), entry)
     for b_item in getattr(parsed, "items", []) or ():
         key = str(getattr(b_item, "cluster_id", "") or "").strip()
         entry = key_to_entry.get(key)
