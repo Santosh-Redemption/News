@@ -1657,6 +1657,7 @@ async def apply_cluster_summary_and_emit(
     precomputed_coords: tuple[float, float] | None = None,
     replace_initial_revision: bool = False,
     defer_llm_revision: bool = False,
+    preserve_pending_llm: bool = False,
     emit_outbox: bool = True,
 ) -> bool:
     """Recompute corroboration index, synthesize summary on fact-diff, append revision, emit outbox.
@@ -1795,7 +1796,10 @@ async def apply_cluster_summary_and_emit(
             int(getattr(cluster, "last_revised_max_update_count", 0) or 0),
             current_max_upd,
         )
-        if synth.used_llm and getattr(cluster, "summary_status", None) != "pending_llm":
+        if synth.used_llm and not (
+            preserve_pending_llm
+            and getattr(cluster, "summary_status", None) == "pending_llm"
+        ):
             cluster.summary_status = "llm_ready"
             cluster.summary_attempts = 0
             cluster.summary_last_error_at = None

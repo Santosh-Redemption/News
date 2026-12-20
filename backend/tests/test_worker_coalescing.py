@@ -2327,4 +2327,532 @@ def test_has_material_fact_diff_uses_last_revised_max_update_count() -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_cross_tick_defer_preserves_rev1_and_appends_rev2(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred cross-tick join, in-place edit, and consolidation keep rev 1 and append rev 2."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from sqlalchemy import delete, func, select
+
+    from app.db.models import ClusterRevision, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+    from app.db.session import AsyncSessionLocal
+    from app.pipeline.geocoder import GeoGazetteer, NullLocationNer
+    from app.pipeline.ingest import compute_minhash_bytes
+    from app.pipeline.pair_verifier import RuleBasedPairVerifier
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 1
+    )
+    monkeypatch.setattr(
+        type(settings), "effective_summary_batch_limits", lambda _self, _s: (4, 24_000)
+    )
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    tag = uuid4().hex[:8]
+    outlets = [
+        Outlet(
+            id=f"c1r-{i}-{tag}",
+            name_en=f"C1R Outlet {i}",
+            name_bn=f"পত্রিকা {i}",
+            domain=f"c1r{i}-{tag}.example.com",
+            feed_url=f"https://c1r{i}-{tag}.example.com/rss",
+            feed_type="rss",
+            language="en",
+            scope="national",
+        )
+        for i in range(3)
+    ]
+
+    orig_h_en = "Committed Rev 1 LLM Headline"
+    orig_s_en = "Committed Rev 1 LLM Summary [C1R Outlet 0, C1R Outlet 1]."
+    orig_s_bn = "প্রতিশ্রুত রিভ ১ সারাংশ [পত্রিকা ০, পত্রিকা ১]।"
+
+    def _mk_rev1_cluster() -> NewsCluster:
+        return NewsCluster(
+            id=uuid4(),
+            location_precision="National",
+            category="civic",
+            event_time=now,
+            event_time_confidence="fallback",
+            published_time=now,
+            headline_en=orig_h_en,
+            headline_bn="প্রতিশ্রুত রিভ ১ শিরোনাম",
+            summary_en=orig_s_en,
+            summary_bn=orig_s_bn,
+            corroboration_index=Decimal("1.00"),
+            coverage_breakdown={"unique_original_count": 2, "national_count": 2},
+            fact_attributions=[],
+            current_revision_no=1,
+            summary_status="llm_ready",
+            summary_attempts=0,
+            centroid_embedding=[0.0] * 1024,
+            title_centroid_embedding=[0.0] * 1024,
+            updated_at=now - timedelta(hours=1),
+        )
+
+    c_join = _mk_rev1_cluster()
+    c_edit = _mk_rev1_cluster()
+    c_cons = _mk_rev1_cluster()
+    c_abs = NewsCluster(
+        id=uuid4(),
+        location_precision="National",
+        category="civic",
+        event_time=now + timedelta(minutes=5),
+        event_time_confidence="fallback",
+        published_time=now + timedelta(minutes=5),
+        headline_en="Absorbed cluster",
+        headline_bn="একীভূত ক্লাস্টার",
+        summary_en="Absorbed summary [C1R Outlet 2].",
+        summary_bn="একীভূত সারাংশ [পত্রিকা ২]।",
+        corroboration_index=Decimal("0.50"),
+        coverage_breakdown={"unique_original_count": 1, "national_count": 1},
+        fact_attributions=[],
+        current_revision_no=1,
+        summary_status="extractive_only",
+        centroid_embedding=[0.0] * 1024,
+        title_centroid_embedding=[0.0] * 1024,
+        updated_at=now - timedelta(minutes=5),
+    )
+
+    def _unit_vec(idx: int) -> list[float]:
+        v = [0.0] * 1024
+        v[idx] = 1.0
+        return v
+
+    c_join.centroid_embedding = _unit_vec(1)
+    c_join.title_centroid_embedding = _unit_vec(1)
+    c_edit.centroid_embedding = _unit_vec(2)
+    c_edit.title_centroid_embedding = _unit_vec(2)
+    c_cons.centroid_embedding = _unit_vec(3)
+    c_cons.title_centroid_embedding = _unit_vec(3)
+    c_abs.centroid_embedding = _unit_vec(3)
+    c_abs.title_centroid_embedding = _unit_vec(3)
+
+    all_clusters = [c_join, c_edit, c_cons, c_abs]
+    all_arts: list[NewsArticle] = []
+    all_revs: list[ClusterRevision] = []
+
+    def _mk_art(
+        cl: NewsCluster,
+        outlet: Outlet,
+        title: str,
+        body: str,
+        *,
+        idx: int,
+        url_suffix: str,
+        status: str = "completed",
+        update_count: int = 0,
+        content_updated_at: datetime | None = None,
+    ) -> NewsArticle:
+        return NewsArticle(
+            id=uuid4(),
+            outlet_id=outlet.id,
+            url=f"https://{outlet.domain}/{url_suffix}",
+            title=title,
+            title_norm=title.lower(),
+            title_clean_norm=title.lower(),
+            body=body,
+            body_norm=body.lower(),
+            body_quality="full",
+            rss_categories=[],
+            language="en",
+            published_time=now + timedelta(minutes=idx),
+            content_updated_at=content_updated_at,
+            update_count=update_count,
+            minhash_sig=compute_minhash_bytes(title.lower(), body.lower()),
+            cluster_id=cl.id if status == "completed" else None,
+            pipeline_status=status,
+        )
+
+    for cl in (c_join, c_edit, c_cons):
+        a0 = _mk_art(
+            cl,
+            outlets[0],
+            f"Dhaka transit update {tag}",
+            "Buses rerouted.",
+            idx=0,
+            url_suffix=f"{cl.id}-0",
+        )
+        a1 = _mk_art(
+            cl,
+            outlets[1],
+            f"Dhaka transit update {tag}",
+            "Commuters waited.",
+            idx=1,
+            url_suffix=f"{cl.id}-1",
+        )
+        all_arts.extend([a0, a1])
+        all_revs.append(
+            ClusterRevision(
+                id=uuid4(),
+                cluster_id=cl.id,
+                revision_no=1,
+                trigger_article_ids=[a0.id, a1.id],
+                what_changed_en="Initial LLM synthesis.",
+                what_changed_bn="প্রাথমিক এলএলএম সারাংশ।",
+                headline_en=orig_h_en,
+                headline_bn=cl.headline_bn,
+                summary_en=orig_s_en,
+                summary_bn=orig_s_bn,
+                corroboration_index=Decimal("1.00"),
+                coverage_breakdown={"unique_original_count": 2, "national_count": 2},
+                fact_attributions=[],
+            )
+        )
+
+    # 3rd article joining c_join across ticks.
+    a_join_new = _mk_art(
+        c_join,
+        outlets[2],
+        f"Dhaka transit update {tag}",
+        "New bus lane opened in Dhaka.",
+        idx=10,
+        url_suffix=f"join-{tag}",
+        status="ingested",
+    )
+    # Same-URL in-place edit for c_edit (existing article updated).
+    edit_art = next(a for a in all_arts if a.cluster_id == c_edit.id)
+    edit_art.title = f"Dhaka transit update {tag} updated"
+    edit_art.title_norm = edit_art.title.lower()
+    edit_art.title_clean_norm = edit_art.title.lower()
+    edit_art.body = "Updated body with revised bus route details."
+    edit_art.body_norm = edit_art.body.lower()
+    edit_art.update_count = 1
+    edit_art.content_updated_at = now + timedelta(minutes=12)
+    edit_art.pipeline_status = "ingested"
+    # Absorbed article for c_abs -> consolidated into c_cons.
+    a_abs = _mk_art(
+        c_abs,
+        outlets[2],
+        f"Dhaka transit update {tag}",
+        "Third outlet confirmed transit rerouting.",
+        idx=5,
+        url_suffix=f"abs-{tag}",
+    )
+    all_arts.extend([a_join_new, a_abs])
+
+    class _FixedEmbedder:
+        def encode(self, texts: list[str], **_kw: Any) -> list[list[float]]:
+            return [_unit_vec(1) for _ in texts]
+
+    class _AlwaysSameVerifier:
+        async def verify_same_event(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+    gaz = GeoGazetteer.from_json()
+    llm_inputs_seen: list[dict[str, Any]] = []
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        out: dict[UUID, Any] = {}
+        for item in batch:
+            llm_inputs_seen.append(
+                {
+                    "cluster_id": item.cluster_id,
+                    "is_update": item.is_update,
+                    "existing_summary_en": item.existing_summary_en,
+                }
+            )
+            out[item.cluster_id] = SummarySynthesisResult(
+                headline_en="Rev 2 LLM Headline",
+                headline_bn="রিভ ২ এলএলএম শিরোনাম",
+                summary_en="Rev 2 updated summary [C1R Outlet 0, C1R Outlet 1, C1R Outlet 2].",
+                summary_bn="রিভ ২ সারাংশ [পত্রিকা ০, পত্রিকা ১, পত্রিকা ২]।",
+                what_changed_en="Added third outlet update.",
+                what_changed_bn="তৃতীয় সংবাদমাধ্যমের হালনাগাদ যুক্ত।",
+                fact_attributions=[],
+                used_llm=True,
+            )
+        return out, [], []
+
+    async def _fake_match_cluster(sess: Any, *_a: Any, **_kw: Any) -> worker.ClusterMatchResult:
+        db_cl = await sess.get(NewsCluster, c_join.id)
+        return worker.ClusterMatchResult(
+            cluster=db_cl,
+            decision="same_event",
+            score=0.99,
+        )
+
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(
+        worker, "claim_pending_summary_clusters", lambda *_a, **_kw: asyncio.sleep(0, result=[])
+    )
+    monkeypatch.setattr(worker, "find_matching_cluster_detailed", _fake_match_cluster)
+    monkeypatch.setattr(
+        worker,
+        "evaluate_cluster_consolidation_pair",
+        lambda *_a, **_kw: asyncio.sleep(0, result="same_event"),
+    )
+
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all(outlets)
+            await session.flush()
+            session.add_all(all_clusters)
+            await session.flush()
+            session.add_all(all_arts)
+            session.add_all(all_revs)
+            await session.commit()
+
+        dirty: dict[UUID, dict[str, Any]] = {}
+        merged_into: dict[UUID, UUID] = {}
+        async with AsyncSessionLocal() as session:
+            db_join_art = await session.get(NewsArticle, a_join_new.id)
+            db_edit_art = await session.get(NewsArticle, edit_art.id)
+            assert db_join_art is not None and db_edit_art is not None
+            await worker._process_single_article(
+                session,
+                db_join_art,
+                gaz,
+                _FixedEmbedder(),  # type: ignore[arg-type]
+                precomputed_vec=_unit_vec(1),
+                precomputed_title_vec=_unit_vec(1),
+                skip_dup_check=True,
+                ner=NullLocationNer(),
+                outlet=outlets[2],
+                verifier=_AlwaysSameVerifier(),  # type: ignore[arg-type]
+                allow_llm_summary=False,
+                dirty_summary_clusters=dirty,
+                initial_extractive_cluster_ids=set(),
+            )
+            await worker._process_single_article(
+                session,
+                db_edit_art,
+                gaz,
+                _FixedEmbedder(),  # type: ignore[arg-type]
+                precomputed_vec=_unit_vec(2),
+                precomputed_title_vec=_unit_vec(2),
+                skip_dup_check=True,
+                ner=NullLocationNer(),
+                outlet=outlets[0],
+                verifier=RuleBasedPairVerifier(),
+                allow_llm_summary=False,
+                dirty_summary_clusters=dirty,
+                initial_extractive_cluster_ids=set(),
+            )
+            await worker.consolidate_recent_clusters(
+                session,
+                gazetteer=gaz,
+                verifier=_AlwaysSameVerifier(),  # type: ignore[arg-type]
+                anchor_cluster_ids={c_cons.id, c_abs.id},
+                allow_llm_summary=False,
+                merged_into=merged_into,
+                dirty_summary_clusters=dirty,
+                initial_extractive_cluster_ids=set(),
+            )
+            await session.commit()
+
+        assert dirty[c_join.id]["initial_extractive_rev"] is False
+        assert dirty[c_edit.id]["initial_extractive_rev"] is False
+        assert dirty[c_cons.id]["initial_extractive_rev"] is False
+
+        async with AsyncSessionLocal() as session:
+            summarized = await worker._run_coalesced_llm_summaries(
+                session, dirty, merged_into, gaz
+            )
+        assert summarized == 3
+
+        by_cid = {x["cluster_id"]: x for x in llm_inputs_seen}
+        for cid in (c_join.id, c_edit.id, c_cons.id):
+            assert by_cid[cid]["is_update"] is True
+            assert by_cid[cid]["existing_summary_en"] == orig_s_en
+
+        async with AsyncSessionLocal() as session:
+            for cid in (c_join.id, c_edit.id, c_cons.id):
+                revs = (
+                    await session.execute(
+                        select(ClusterRevision)
+                        .where(ClusterRevision.cluster_id == cid)
+                        .order_by(ClusterRevision.revision_no.asc())
+                    )
+                ).scalars().all()
+                assert len(revs) == 2
+                assert revs[0].revision_no == 1
+                assert revs[0].headline_en == orig_h_en
+                assert revs[0].summary_en == orig_s_en
+                assert revs[1].revision_no == 2
+                assert revs[1].headline_en == "Rev 2 LLM Headline"
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            cids = [c.id for c in all_clusters]
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([a.id for a in all_arts]))
+            )
+            await cleanup.execute(
+                delete(ClusterRevision).where(ClusterRevision.cluster_id.in_(cids))
+            )
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(cids)))
+            await cleanup.execute(delete(Outlet).where(Outlet.id.in_([o.id for o in outlets])))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_unclaimed_pending_llm_dirty_row_resolves_to_llm_ready(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unclaimed burst dirty row (>64 cap) transitions pending_llm -> llm_ready on success."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from sqlalchemy import delete, func, select
+
+    from app.db.models import ClusterRevision, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+    from app.db.session import AsyncSessionLocal
+    from app.pipeline.geocoder import GeoGazetteer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 1
+    )
+    monkeypatch.setattr(
+        type(settings), "effective_summary_batch_limits", lambda _self, _s: (4, 24_000)
+    )
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+    # Simulate claim cap returning empty (cluster not in claimed_set).
+    monkeypatch.setattr(
+        worker, "claim_pending_summary_clusters", lambda *_a, **_kw: asyncio.sleep(0, result=[])
+    )
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    tag = uuid4().hex[:8]
+    outlets = [
+        Outlet(
+            id=f"unc-{i}-{tag}",
+            name_en=f"Unc {i}",
+            name_bn=f"আনক {i}",
+            domain=f"unc{i}-{tag}.example.com",
+            feed_url=f"https://unc{i}-{tag}.example.com/rss",
+            feed_type="rss",
+            language="en",
+            scope="national",
+        )
+        for i in range(2)
+    ]
+    cluster = NewsCluster(
+        id=uuid4(),
+        location_precision="National",
+        category="civic",
+        event_time=now,
+        event_time_confidence="fallback",
+        published_time=now,
+        headline_en="Old Burst Headline",
+        headline_bn="পুরনো শিরোনাম",
+        summary_en="Old burst summary [Unc 0].",
+        summary_bn="পুরনো সারাংশ [আনক ০]।",
+        corroboration_index=Decimal("1.00"),
+        coverage_breakdown={"unique_original_count": 2},
+        fact_attributions=[],
+        current_revision_no=1,
+        summary_status="pending_llm",
+        summary_attempts=0,
+        updated_at=now - timedelta(minutes=5),
+    )
+    arts = [
+        NewsArticle(
+            id=uuid4(),
+            outlet_id=outlets[i].id,
+            url=f"https://unc{i}-{tag}.example.com/a",
+            title=f"Burst story {i} {tag}",
+            title_norm=f"burst story {i} {tag}",
+            title_clean_norm=f"burst story {i} {tag}",
+            body=f"Burst body {i}.",
+            body_norm=f"burst body {i}.",
+            body_quality="full",
+            rss_categories=[],
+            language="en",
+            published_time=now + timedelta(minutes=i),
+            minhash_sig=b"",
+            cluster_id=cluster.id,
+            pipeline_status="completed",
+        )
+        for i in range(2)
+    ]
+
+    async def _ok_batch(batch: Any, **_kw: Any) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        return (
+            {
+                item.cluster_id: SummarySynthesisResult(
+                    headline_en="Burst LLM Headline",
+                    headline_bn="বার্স্ট এলএলএম শিরোনাম",
+                    summary_en="Burst LLM summary [Unc 0, Unc 1].",
+                    summary_bn="বার্স্ট সারাংশ [আনক ০, আনক ১]।",
+                    what_changed_en="Updated.",
+                    what_changed_bn="হালনাগাদ।",
+                    fact_attributions=[],
+                    used_llm=True,
+                )
+                for item in batch
+            },
+            [],
+            [],
+        )
+
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _ok_batch)
+    gaz = GeoGazetteer.from_json()
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all(outlets)
+            await session.flush()
+            session.add(cluster)
+            await session.flush()
+            session.add_all(arts)
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            summarized = await worker._run_coalesced_llm_summaries(
+                session,
+                {cluster.id: {"trigger_article_ids": [arts[1].id]}},
+                {},
+                gaz,
+            )
+        assert summarized == 1
+
+        async with AsyncSessionLocal() as session:
+            row = await session.get(NewsCluster, cluster.id)
+            assert row is not None
+            assert row.summary_status == "llm_ready"
+            assert row.summary_attempts == 0
+            assert row.headline_en == "Burst LLM Headline"
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([a.id for a in arts]))
+            )
+            await cleanup.execute(
+                delete(ClusterRevision).where(ClusterRevision.cluster_id == cluster.id)
+            )
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id == cluster.id))
+            await cleanup.execute(delete(Outlet).where(Outlet.id.in_([o.id for o in outlets])))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+
 

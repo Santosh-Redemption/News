@@ -1304,13 +1304,15 @@ async def _process_single_article(
                 dirty_summary_clusters,
                 initial_extractive_cluster_ids,
             )
-            if _should_defer_llm_revision(
+            edit_was_tick_initial = bool(edit_summary_kwargs)
+            edit_deferred = _should_defer_llm_revision(
                 existing_cluster,
                 originals,
                 allow_llm_summary=allow_llm_summary,
                 dirty_summary_clusters=dirty_summary_clusters,
                 initial_extractive_cluster_ids=initial_extractive_cluster_ids,
-            ):
+            )
+            if edit_deferred:
                 edit_summary_kwargs["defer_llm_revision"] = True
             diff_detected = await apply_cluster_summary_and_emit(
                 session,
@@ -1362,7 +1364,9 @@ async def _process_single_article(
                         "language": article.language,
                         "is_update": True,
                         "initial_extractive_rev": (
-                            int(getattr(existing_cluster, "current_revision_no", 0) or 0) == 1
+                            not edit_deferred
+                            and edit_was_tick_initial
+                            and int(getattr(existing_cluster, "current_revision_no", 0) or 0) == 1
                         ),
                     },
                 )
@@ -1573,13 +1577,15 @@ async def _process_single_article(
             dirty_summary_clusters,
             initial_extractive_cluster_ids,
         )
-        if _should_defer_llm_revision(
+        join_was_tick_initial = bool(join_summary_kwargs)
+        join_deferred = _should_defer_llm_revision(
             matched_cluster,
             originals,
             allow_llm_summary=allow_llm_summary,
             dirty_summary_clusters=dirty_summary_clusters,
             initial_extractive_cluster_ids=initial_extractive_cluster_ids,
-        ):
+        )
+        if join_deferred:
             join_summary_kwargs["defer_llm_revision"] = True
         diff_detected = await apply_cluster_summary_and_emit(
             session,
@@ -1636,7 +1642,8 @@ async def _process_single_article(
                     "language": article.language,
                     "is_update": True,
                     "initial_extractive_rev": (
-                        (bool(join_summary_kwargs) or was_unrevised)
+                        not join_deferred
+                        and (join_was_tick_initial or was_unrevised)
                         and int(getattr(matched_cluster, "current_revision_no", 0) or 0) == 1
                     ),
                 },
@@ -1835,6 +1842,7 @@ async def _mark_summary_outcome_db(
     *,
     outcome: Literal["llm_ready", "retry_or_fail", "budget_skip", "extractive_only"],
     attempts_override: int | None = None,
+    allow_from_pending: bool = False,
     max_attempts: int = _SUMMARY_MAX_ATTEMPTS,
     now_utc: datetime | None = None,
 ) -> None:
@@ -1856,7 +1864,7 @@ async def _mark_summary_outcome_db(
 
     if outcome == "llm_ready":
         # Never let a stale llm_ready clobber a row concurrently re-enqueued as pending_llm.
-        if curr_status == "pending_llm":
+        if curr_status == "pending_llm" and not allow_from_pending:
             return
         await release_summary_claim(
             session,
@@ -2140,6 +2148,7 @@ async def _run_coalesced_llm_summaries(
     eligible: list[tuple[UUID, dict[str, Any]]] = []
     ineligible_claimed: list[UUID] = []
     attempts_by_cid: dict[UUID, int] = {}
+    pre_updated_at_by_cid: dict[UUID, datetime | None] = {}
     allow_single_outlet_by_cid: dict[UUID, bool] = {}
 
     for survivor_id, meta in resolved_dirty.items():
@@ -2180,6 +2189,7 @@ async def _run_coalesced_llm_summaries(
         attempts_by_cid[survivor_id] = (
             max(1, curr_attempts) if survivor_id in claimed_set else curr_attempts + 1
         )
+        pre_updated_at_by_cid[survivor_id] = getattr(cluster, "updated_at", None)
         allow_single_outlet_by_cid[survivor_id] = is_update and len(originals) >= 2
         eligible.append((survivor_id, meta))
 
@@ -2341,33 +2351,47 @@ async def _run_coalesced_llm_summaries(
             dict[UUID, SummarySynthesisResult],
             list[Any],
             list[tuple[str, datetime]],
+            Exception | None,
         ]:
             async with sem:
-                res_map, usage_recs, exh_list = await synthesize_cluster_batch_llm(
-                    batch,
-                    profile=active_profile,
-                    api_key=api_key,
-                    cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
-                )
-                return batch, res_map, usage_recs, exh_list
+                try:
+                    res_map, usage_recs, exh_list = await synthesize_cluster_batch_llm(
+                        batch,
+                        profile=active_profile,
+                        api_key=api_key,
+                        cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
+                    )
+                    return batch, res_map, usage_recs, exh_list, None
+                except Exception as exc:
+                    return batch, {}, [], [], exc
 
-        task_to_batch: dict[asyncio.Task[Any], list[ClusterSummaryInput]] = {}
-        tasks: list[asyncio.Task[Any]] = []
-        for b in batches:
-            t = asyncio.create_task(_run_one_batch(b))
-            task_to_batch[t] = b
-            tasks.append(t)
+        tasks = [asyncio.create_task(_run_one_batch(b)) for b in batches]
         completed_count = 0
 
         for done_task in asyncio.as_completed(tasks):
             try:
-                batch_list, res_map, usage_recs, exh_list = await done_task
+                batch_list, res_map, usage_recs, exh_list, batch_exc = await done_task
+            except asyncio.CancelledError:
+                failed += 1
+                logger.warning("Concurrent summary batch task was cancelled.")
+                continue
             except Exception as exc:
-                failed_batch = next(
-                    (b for t, b in task_to_batch.items() if t.done() and t.exception() is exc),
-                    [],
+                failed += 1
+                logger.exception("Concurrent summary batch task failed unexpectedly: %s", exc)
+                emit(
+                    StageEvent(
+                        stage="summarize",
+                        status="progress",
+                        current=completed_count,
+                        total=total,
+                        detail=f"ok={summarized} fail={failed}",
+                        elapsed_s=time.monotonic() - sum_t0,
+                    )
                 )
-                batch_fail_ids = [item.cluster_id for item in failed_batch]
+                continue
+
+            if batch_exc is not None:
+                batch_fail_ids = [item.cluster_id for item in batch_list]
                 failed += len(batch_fail_ids) if batch_fail_ids else 1
                 completed_count += len(batch_fail_ids)
                 if batch_fail_ids and isinstance(session, AsyncSession):
@@ -2378,7 +2402,7 @@ async def _run_coalesced_llm_summaries(
                         attempts_by_cid=attempts_by_cid,
                         now_utc=now_utc,
                     )
-                logger.exception("Concurrent summary batch task failed: %s", exc)
+                logger.error("Concurrent summary batch task failed: %s", batch_exc)
                 emit(
                     StageEvent(
                         stage="summarize",
@@ -2460,16 +2484,30 @@ async def _run_coalesced_llm_summaries(
                                 and getattr(cluster, "content_type", "news") == "news"
                             ):
                                 if isinstance(session, AsyncSession):
-                                    locked_status = (
+                                    locked_row = (
                                         await session.execute(
-                                            select(NewsCluster.summary_status)
+                                            select(
+                                                NewsCluster.summary_status,
+                                                NewsCluster.updated_at,
+                                            )
                                             .where(NewsCluster.id == cluster.id)
                                             .with_for_update()
                                         )
-                                    ).scalar_one_or_none()
-                                    if locked_status == "pending_llm":
-                                        was_requeued = True
-                                        cluster.summary_status = "pending_llm"
+                                    ).first()
+                                    if locked_row is not None:
+                                        locked_status, locked_updated_at = locked_row
+                                        if cluster.id in claimed_set:
+                                            was_requeued = locked_status == "pending_llm"
+                                        else:
+                                            prev_upd = pre_updated_at_by_cid.get(cluster.id)
+                                            was_requeued = (
+                                                locked_status == "pending_llm"
+                                                and prev_upd is not None
+                                                and locked_updated_at is not None
+                                                and locked_updated_at > prev_upd
+                                            )
+                                        if was_requeued:
+                                            cluster.summary_status = "pending_llm"
                                 pre_event_time = (
                                     meta.get("previous_event_time")
                                     if cluster.event_time is None
@@ -2542,6 +2580,8 @@ async def _run_coalesced_llm_summaries(
                                     )
                                 if item.cluster_id in replace_initial_ids:
                                     extra_summary_kwargs["replace_initial_revision"] = True
+                                if was_requeued:
+                                    extra_summary_kwargs["preserve_pending_llm"] = True
 
                                 updated = await apply_cluster_summary_and_emit(
                                     session,
@@ -2566,6 +2606,7 @@ async def _run_coalesced_llm_summaries(
                                         session,
                                         cluster.id,
                                         outcome="llm_ready",
+                                        allow_from_pending=(cluster.id not in claimed_set),
                                         now_utc=now_utc,
                                     )
                         batch_dirty = True
@@ -2667,16 +2708,27 @@ async def _run_coalesced_llm_summaries(
                 if cluster is None or getattr(cluster, "content_type", "news") != "news":
                     continue
                 if isinstance(session, AsyncSession):
-                    locked_status = (
+                    locked_row = (
                         await session.execute(
-                            select(NewsCluster.summary_status)
+                            select(NewsCluster.summary_status, NewsCluster.updated_at)
                             .where(NewsCluster.id == cluster.id)
                             .with_for_update()
                         )
-                    ).scalar_one_or_none()
-                    if locked_status == "pending_llm":
-                        was_requeued = True
-                        cluster.summary_status = "pending_llm"
+                    ).first()
+                    if locked_row is not None:
+                        locked_status, locked_updated_at = locked_row
+                        if cluster.id in claimed_set:
+                            was_requeued = locked_status == "pending_llm"
+                        else:
+                            prev_upd = pre_updated_at_by_cid.get(cluster.id)
+                            was_requeued = (
+                                locked_status == "pending_llm"
+                                and prev_upd is not None
+                                and locked_updated_at is not None
+                                and locked_updated_at > prev_upd
+                            )
+                        if was_requeued:
+                            cluster.summary_status = "pending_llm"
                 pre_event_time = (
                     meta.get("previous_event_time")
                     if cluster.event_time is None
@@ -2729,6 +2781,8 @@ async def _run_coalesced_llm_summaries(
                     and int(getattr(cluster, "current_revision_no", 0) or 0) == 1
                 ):
                     seq_summary_kwargs["replace_initial_revision"] = True
+                if was_requeued:
+                    seq_summary_kwargs["preserve_pending_llm"] = True
 
                 updated = await apply_cluster_summary_and_emit(
                     session,
@@ -2748,6 +2802,7 @@ async def _run_coalesced_llm_summaries(
                         session,
                         cluster.id,
                         outcome="llm_ready",
+                        allow_from_pending=(cluster.id not in claimed_set),
                         now_utc=now_utc,
                     )
             await session.commit()
@@ -3350,13 +3405,15 @@ async def consolidate_recent_clusters(
                     dirty_summary_clusters,
                     initial_extractive_cluster_ids,
                 )
-                if _should_defer_llm_revision(
+                consolidate_was_tick_initial = bool(consolidate_summary_kwargs)
+                consolidate_deferred = _should_defer_llm_revision(
                     older,
                     originals,
                     allow_llm_summary=allow_llm_summary,
                     dirty_summary_clusters=dirty_summary_clusters,
                     initial_extractive_cluster_ids=initial_extractive_cluster_ids,
-                ):
+                )
+                if consolidate_deferred:
                     consolidate_summary_kwargs["defer_llm_revision"] = True
                 if apply_cluster_summary_and_emit is _DEFAULT_APPLY_CLUSTER_SUMMARY:
                     consolidate_summary_kwargs["preloaded_articles"] = all_older_articles
@@ -3408,7 +3465,9 @@ async def consolidate_recent_clusters(
                             "language": rep_lang,
                             "is_update": True,
                             "initial_extractive_rev": (
-                                int(getattr(older, "current_revision_no", 0) or 0) == 1
+                                not consolidate_deferred
+                                and consolidate_was_tick_initial
+                                and int(getattr(older, "current_revision_no", 0) or 0) == 1
                             ),
                         },
                     )
