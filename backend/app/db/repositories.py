@@ -1153,6 +1153,27 @@ async def enqueue_feed_frontier_candidates(
     return inserted
 
 
+async def list_outlet_ids_with_due_frontier(
+    session: AsyncSession,
+    *,
+    now_utc: datetime | None = None,
+    max_attempts: int = 3,
+) -> set[str]:
+    """Return outlet IDs that currently have at least one due queued feed_frontier row."""
+    ref_now = now_utc or datetime.now(UTC)
+    stmt = (
+        select(FeedFrontier.outlet_id)
+        .distinct()
+        .where(
+            FeedFrontier.status == "queued",
+            FeedFrontier.next_retry_at <= ref_now,
+            FeedFrontier.attempts < max_attempts,
+        )
+    )
+    res = await session.execute(stmt)
+    return {str(oid) for oid in res.scalars().all()}
+
+
 async def dequeue_feed_frontier_batch(
     session: AsyncSession,
     outlet_id: str,

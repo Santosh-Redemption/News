@@ -3038,6 +3038,279 @@ def test_clean_rss_snippet_keeps_valid_short_lead_substrings() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# 9. Task 5: Immediate drain of due FeedFrontier rows on non-due outlets
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_drains_due_frontier_for_non_due_active_outlet_without_refetching_rss(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-due active outlet with due queued FeedFrontier drains Phase 2 without RSS poll."""
+    from app.db.models import FeedFrontier
+    from app.db.repositories import hash_url
+
+    now_utc = datetime.now(UTC)
+    outlet = _make_outlet(outlet_id="drain-only-outlet")
+    outlet.poll_interval_minutes = 30
+    outlet.last_polled_at = now_utc
+    outlet.last_etag = "etag-keep"
+    outlet.last_modified = "Sun, 20 Dec 2026 10:00:00 GMT"
+    initial_polled_at = outlet.last_polled_at
+    initial_etag = outlet.last_etag
+    initial_last_mod = outlet.last_modified
+
+    queued_url = "https://example.com/bangladesh/interrupted-story"
+    frontier_row = FeedFrontier(
+        url_hash=hash_url(queued_url),
+        outlet_id=outlet.id,
+        url=queued_url,
+        title="Interrupted Story In Dhaka",
+        published_hint=now_utc - timedelta(minutes=5),
+        lastmod_hint=None,
+        rss_categories=["National"],
+        status="queued",
+        attempts=0,
+        discovered_at=now_utc - timedelta(minutes=2),
+        next_retry_at=now_utc - timedelta(minutes=1),
+    )
+
+    rss_calls: list[str] = []
+    html_calls: list[str] = []
+    inserted_row_id = uuid4()
+    executed_sql: list[str] = []
+
+    async def _spy_collect(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        _max_candidates: int,
+        **_kwargs: Any,
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        rss_calls.append(out.id)
+        return (True, '"should-not-happen"', None, [])
+
+    async def _fake_fetch_article(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        cand: _FeedCandidate,
+        **_kwargs: Any,
+    ) -> ingest._FetchedArticle:
+        html_calls.append(cand.url)
+        body = "Full article body extracted after worker restart in Dhaka. " * 4
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            title_clean_norm=cand.title.lower(),
+            body=body,
+            body_norm=body.lower(),
+            raw_html_zstd=None,
+            language="en",
+            published_time=cand.published_time,
+            minhash_sig=compute_minhash_bytes(cand.title.lower(), body.lower()),
+            body_quality="full",
+            rss_categories=list(cand.rss_categories),
+        )
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _spy_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch_article)
+
+    class _FakeResult:
+        def __init__(self, rows: list[Any], *, rowcount: int = 0) -> None:
+            self._rows = rows
+            self.rowcount = rowcount
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return self._rows
+
+    async def _fake_execute(stmt: Any) -> _FakeResult:
+        sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+        executed_sql.append(sql_str)
+        if "FROM outlets" in sql_str:
+            return _FakeResult([outlet] if outlet.is_active else [])
+        if "SELECT DISTINCT feed_frontier.outlet_id" in sql_str:
+            due_ids = (
+                [frontier_row.outlet_id]
+                if (
+                    frontier_row.status == "queued"
+                    and frontier_row.next_retry_at <= now_utc
+                    and frontier_row.attempts < 3
+                )
+                else []
+            )
+            return _FakeResult(due_ids)
+        if "FROM feed_frontier" in sql_str:
+            return _FakeResult(
+                [frontier_row] if frontier_row.status == "queued" else []
+            )
+        if "UPDATE feed_frontier" in sql_str:
+            params = stmt.compile(dialect=postgresql.dialect()).params
+            if params.get("status") == "fetched":
+                frontier_row.status = "fetched"
+                return _FakeResult([], rowcount=1)
+            return _FakeResult([])
+        if "INSERT INTO news_articles" in sql_str:
+            return _FakeResult([(inserted_row_id, queued_url)])
+        if "INSERT INTO seen_urls" in sql_str:
+            return _FakeResult([])
+        raise AssertionError(f"Unexpected SQL: {sql_str}")
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
+    session.in_transaction = MagicMock(return_value=False)
+
+    new_ids = await poll_due_outlets(session, force_all=False, max_articles_per_outlet=5)
+
+    assert rss_calls == []
+    assert outlet.last_polled_at == initial_polled_at
+    assert outlet.last_etag == initial_etag
+    assert outlet.last_modified == initial_last_mod
+    assert html_calls == [queued_url]
+    assert new_ids == [inserted_row_id]
+    assert frontier_row.status == "fetched"
+    assert any("SELECT DISTINCT feed_frontier.outlet_id" in s for s in executed_sql)
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_ignores_backoff_exhausted_and_inactive_frontier_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backoff-delayed, exhausted, or inactive outlets must NOT trigger drain-only Phase 2."""
+    from app.db.models import FeedFrontier
+    from app.db.repositories import hash_url, list_outlet_ids_with_due_frontier
+
+    now_utc = datetime.now(UTC)
+
+    backoff_outlet = _make_outlet(outlet_id="backoff-outlet")
+    backoff_outlet.poll_interval_minutes = 30
+    backoff_outlet.last_polled_at = now_utc
+
+    exhausted_outlet = _make_outlet(outlet_id="exhausted-outlet")
+    exhausted_outlet.poll_interval_minutes = 30
+    exhausted_outlet.last_polled_at = now_utc
+
+    inactive_outlet = _make_outlet(outlet_id="inactive-outlet")
+    inactive_outlet.poll_interval_minutes = 30
+    inactive_outlet.last_polled_at = now_utc
+    inactive_outlet.is_active = False
+
+    rows_by_outlet = {
+        backoff_outlet.id: FeedFrontier(
+            url_hash=hash_url("https://example.com/backoff"),
+            outlet_id=backoff_outlet.id,
+            url="https://example.com/backoff",
+            title="Backoff Story",
+            status="queued",
+            attempts=1,
+            discovered_at=now_utc - timedelta(minutes=15),
+            next_retry_at=now_utc + timedelta(minutes=10),
+        ),
+        exhausted_outlet.id: FeedFrontier(
+            url_hash=hash_url("https://example.com/exhausted"),
+            outlet_id=exhausted_outlet.id,
+            url="https://example.com/exhausted",
+            title="Exhausted Story",
+            status="queued",
+            attempts=3,
+            discovered_at=now_utc - timedelta(hours=1),
+            next_retry_at=now_utc - timedelta(minutes=1),
+        ),
+        inactive_outlet.id: FeedFrontier(
+            url_hash=hash_url("https://example.com/inactive"),
+            outlet_id=inactive_outlet.id,
+            url="https://example.com/inactive",
+            title="Inactive Story",
+            status="queued",
+            attempts=0,
+            discovered_at=now_utc - timedelta(minutes=5),
+            next_retry_at=now_utc - timedelta(minutes=1),
+        ),
+    }
+
+    rss_calls: list[str] = []
+    html_calls: list[str] = []
+
+    async def _spy_collect(*_args: Any, **_kwargs: Any) -> Any:
+        rss_calls.append("called")
+        return (True, None, None, [])
+
+    async def _spy_fetch(*_args: Any, **_kwargs: Any) -> Any:
+        html_calls.append("called")
+        return None
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _spy_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _spy_fetch)
+
+    class _FakeResult:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return self._rows
+
+    # Verify list_outlet_ids_with_due_frontier SQL predicates explicitly.
+    captured_stmt: list[Any] = []
+
+    async def _capture_execute(stmt: Any) -> _FakeResult:
+        captured_stmt.append(stmt)
+        return _FakeResult([inactive_outlet.id])
+
+    repo_session = MagicMock()
+    repo_session.execute = AsyncMock(side_effect=_capture_execute)
+    due_result = await list_outlet_ids_with_due_frontier(repo_session, now_utc=now_utc)
+    assert due_result == {inactive_outlet.id}
+    compiled = captured_stmt[0].compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    sql_literal = str(compiled)
+    assert "SELECT DISTINCT feed_frontier.outlet_id" in sql_literal
+    assert "feed_frontier.status = 'queued'" in sql_literal
+    assert "feed_frontier.next_retry_at <=" in sql_literal
+    assert "feed_frontier.attempts < 3" in sql_literal
+
+    # Verify poll_due_outlets returns [] when only backoff / exhausted / inactive rows exist.
+    async def _fake_poll_execute(stmt: Any) -> _FakeResult:
+        sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+        if "FROM outlets" in sql_str:
+            return _FakeResult(
+                [o for o in (backoff_outlet, exhausted_outlet, inactive_outlet) if o.is_active]
+            )
+        if "SELECT DISTINCT feed_frontier.outlet_id" in sql_str:
+            # Even if the inactive outlet has a due row, it must be skipped as inactive.
+            due_ids = [
+                oid
+                for oid, r in rows_by_outlet.items()
+                if r.status == "queued" and r.next_retry_at <= now_utc and r.attempts < 3
+            ]
+            return _FakeResult(due_ids)
+        raise AssertionError(f"Unexpected SQL: {sql_str}")
+
+    poll_session = MagicMock()
+    poll_session.execute = AsyncMock(side_effect=_fake_poll_execute)
+    poll_session.flush = AsyncMock()
+    poll_session.commit = AsyncMock()
+    poll_session.in_transaction = MagicMock(return_value=False)
+
+    new_ids = await poll_due_outlets(poll_session, force_all=False, max_articles_per_outlet=5)
+
+    assert new_ids == []
+    assert rss_calls == []
+    assert html_calls == []
+
+
+
 
 
 

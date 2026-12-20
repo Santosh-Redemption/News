@@ -39,6 +39,7 @@ from app.db.repositories import (
     dequeue_feed_frontier_batch,
     enqueue_feed_frontier_candidates,
     hash_url,
+    list_outlet_ids_with_due_frontier,
     mark_feed_frontier_failed_or_retry,
     mark_feed_frontier_fetched,
     upsert_seen_urls,
@@ -1610,6 +1611,11 @@ async def poll_due_outlets(
         .order_by(Outlet.scope.asc(), Outlet.id.asc())
     )
     all_outlets = list(outlets_res.scalars().all())
+    frontier_due_ids = (
+        await list_outlet_ids_with_due_frontier(session, now_utc=now_utc)
+        if target_date is None
+        else set()
+    )
     # End the read transaction before Phase 1 HTTP feed polling (no idle-in-tx).
     if callable(getattr(session, "in_transaction", None)) and session.in_transaction() is True:
         await session.commit()
@@ -1623,7 +1629,14 @@ async def poll_due_outlets(
         if now_utc >= next_due:
             due_outlets.append(outlet)
 
-    if not due_outlets:
+    due_ids = {outlet.id for outlet in due_outlets}
+    drain_only_outlets = [
+        outlet
+        for outlet in all_outlets
+        if outlet.id not in due_ids and outlet.id in frontier_due_ids
+    ]
+
+    if not due_outlets and not drain_only_outlets:
         emit(
             StageEvent(
                 stage="feed_poll",
@@ -1639,19 +1652,33 @@ async def poll_due_outlets(
 
     poll_t0 = time.monotonic()
     total_due = len(due_sources := due_outlets)
-    total_steps = total_due * 3
+    total_phase2 = total_due + len(drain_only_outlets)
+    total_steps = total_phase2 * 3
     collected_done = 0
     fetched_done = 0
+    start_detail = (
+        f"{total_due} outlets, {len(drain_only_outlets)} drain-only"
+        if drain_only_outlets
+        else f"{total_due} outlets"
+    )
     emit(
         StageEvent(
             "feed_poll",
             "started",
             current=0,
             total=total_steps,
-            detail=f"{total_due} outlets",
+            detail=start_detail,
         )
     )
-    logger.info("Polling %d outlets (target_date=%s)...", total_due, target_date)
+    if drain_only_outlets:
+        logger.info(
+            "Polling %d outlets (%d drain-only frontier outlets, target_date=%s)...",
+            total_due,
+            len(drain_only_outlets),
+            target_date,
+        )
+    else:
+        logger.info("Polling %d outlets (target_date=%s)...", total_due, target_date)
     limiter = _DomainRateLimiter(max_concurrency=4)
     bypass_conditional = force_all or target_date is not None
     candidate_cap = (
@@ -1660,7 +1687,7 @@ async def poll_due_outlets(
         else min(max(max_articles_per_outlet * 2, 20), 50)
     )
     snippet_by_url: dict[str, str] = {}
-    outlet_by_id = {o.id: o for o in due_sources}
+    outlet_by_id = {o.id: o for o in (*due_sources, *drain_only_outlets)}
 
     async with httpx.AsyncClient(
         headers=_DEFAULT_HEADERS,
@@ -1844,10 +1871,22 @@ async def poll_due_outlets(
                     now_utc=now_utc,
                 )
 
-        # Phase 2: Drain queued feed_frontier batches for succeeded outlets (including 304).
+        # Phase 2: Drain queued feed_frontier batches for succeeded outlets (including 304)
+        # and active non-due outlets that still have due queued frontier work.
+        phase2_targets = list(feed_results)
+        for outlet in drain_only_outlets:
+            phase2_targets.append(
+                _OutletFeedFetch(
+                    outlet=outlet,
+                    succeeded=True,
+                    new_etag=outlet.last_etag,
+                    new_last_modified=outlet.last_modified,
+                    candidates=[],
+                )
+            )
         queued_by_outlet: dict[str, list[FeedFrontier]] = {}
         drain_ts = datetime.now(UTC)
-        for feed_res in feed_results:
+        for feed_res in phase2_targets:
             if not feed_res.succeeded:
                 continue
             rows = await dequeue_feed_frontier_batch(
@@ -1871,7 +1910,7 @@ async def poll_due_outlets(
                 name="HTML fetch & extract",
                 status="running",
                 current=0,
-                total=len(feed_results),
+                total=len(phase2_targets),
                 detail=(
                     f"{enqueued_total} enqueued, "
                     f"{sum(len(v) for v in queued_by_outlet.values())} queued"
@@ -1987,7 +2026,7 @@ async def poll_due_outlets(
 
         try:
             poll_outputs = await asyncio.gather(
-                *(_fetch_frontier_outlet(feed_res) for feed_res in feed_results),
+                *(_fetch_frontier_outlet(feed_res) for feed_res in phase2_targets),
                 return_exceptions=True,
             )
 
@@ -2021,7 +2060,7 @@ async def poll_due_outlets(
                     name="HTML fetch & extract",
                     status="error",
                     current=fetched_done,
-                    total=len(feed_results),
+                    total=len(phase2_targets),
                     detail=str(exc) or type(exc).__name__,
                     elapsed_s=time.monotonic() - html_t0,
                     parent="feed_poll",
@@ -2035,8 +2074,8 @@ async def poll_due_outlets(
                 kind="task",
                 name="HTML fetch & extract",
                 status="done",
-                current=len(feed_results),
-                total=len(feed_results),
+                current=len(phase2_targets),
+                total=len(phase2_targets),
                 detail=f"{len(refetched_edits)} edits",
                 elapsed_s=time.monotonic() - html_t0,
                 parent="feed_poll",
