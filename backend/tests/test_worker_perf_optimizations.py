@@ -25,6 +25,7 @@ from app.db.models import (
     District,
     NewsArticle,
     NewsCluster,
+    NewsClusterVector,
     Outlet,
     RealtimeOutbox,
 )
@@ -368,6 +369,17 @@ async def test_cluster_vector_index_db_parity(seeded_db: None) -> None:
 
     async with AsyncSessionLocal() as session:
         session.add_all([c_match, c_parent, c_no_title])
+        await session.flush()
+        session.add_all(
+            [
+                NewsClusterVector(
+                    cluster_id=cl.id,
+                    centroid_embedding=cl.centroid_embedding,
+                    title_centroid_embedding=cl.title_centroid_embedding,
+                )
+                for cl in (c_match, c_parent, c_no_title)
+            ]
+        )
         await session.flush()
 
         idx = await ClusterVectorIndex.load_recent(session, cutoff=now - timedelta(days=3))
@@ -1947,7 +1959,7 @@ def test_cluster_vector_index_save_and_load_cache_round_trip(tmp_path: Path) -> 
 
     stem = tmp_path / "clusters_roundtrip"
     idx.save_cache(stem)
-    assert Path(f"{stem}.meta.json").is_file()
+    assert not Path(f"{stem}.meta.json").exists()
     assert Path(f"{stem}.npz").is_file()
     assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
 
@@ -2006,23 +2018,31 @@ def test_cluster_vector_index_save_and_load_cache_round_trip(tmp_path: Path) -> 
         c1.centroid_embedding, None, now - timedelta(days=1), now
     ) == []
 
-    # Recovery -> None for missing, corrupt JSON, bad version, corrupt NPZ, and row mismatch.
+    # Recovery -> None for missing, sidecar-only, bad embedded JSON/version/NPZ, and row mismatch.
     assert ClusterVectorIndex.load_cache(tmp_path / "does_not_exist") is None
 
     only_meta = tmp_path / "only_meta"
-    Path(f"{only_meta}.meta.json").write_text('{"version": 1, "entries": []}', encoding="utf-8")
+    Path(f"{only_meta}.meta.json").write_text('{"version": 2, "entries": []}', encoding="utf-8")
     assert ClusterVectorIndex.load_cache(only_meta) is None
 
     corrupt_json_stem = tmp_path / "corrupt_json"
     idx.save_cache(corrupt_json_stem)
-    Path(f"{corrupt_json_stem}.meta.json").write_text("{bad json", encoding="utf-8")
+    with np.load(f"{corrupt_json_stem}.npz", allow_pickle=False) as d:
+        arrs = {k: d[k].copy() for k in d.files}
+    arrs["meta_json"] = np.frombuffer(b"{bad json", dtype=np.uint8)
+    with open(f"{corrupt_json_stem}.npz", "wb") as f:
+        np.savez(f, **arrs)
     assert ClusterVectorIndex.load_cache(corrupt_json_stem) is None
 
     bad_ver_stem = tmp_path / "bad_version"
     idx.save_cache(bad_ver_stem)
-    meta_data = json.loads(Path(f"{bad_ver_stem}.meta.json").read_text(encoding="utf-8"))
+    with np.load(f"{bad_ver_stem}.npz", allow_pickle=False) as d:
+        arrs = {k: d[k].copy() for k in d.files}
+    meta_data = json.loads(arrs["meta_json"].tobytes().decode("utf-8"))
     meta_data["version"] = 99
-    Path(f"{bad_ver_stem}.meta.json").write_text(json.dumps(meta_data), encoding="utf-8")
+    arrs["meta_json"] = np.frombuffer(json.dumps(meta_data).encode("utf-8"), dtype=np.uint8)
+    with open(f"{bad_ver_stem}.npz", "wb") as f:
+        np.savez(f, **arrs)
     assert ClusterVectorIndex.load_cache(bad_ver_stem) is None
 
     corrupt_npz_stem = tmp_path / "corrupt_npz"
@@ -2032,12 +2052,12 @@ def test_cluster_vector_index_save_and_load_cache_round_trip(tmp_path: Path) -> 
 
     mismatch_stem = tmp_path / "row_mismatch"
     idx.save_cache(mismatch_stem)
+    with np.load(f"{mismatch_stem}.npz", allow_pickle=False) as d:
+        arrs = {k: d[k].copy() for k in d.files}
+    arrs["body_mat"] = np.zeros((1, 16), dtype=np.float32)
+    arrs["title_mat"] = np.zeros((1, 16), dtype=np.float32)
     with open(f"{mismatch_stem}.npz", "wb") as f:
-        np.savez(
-            f,
-            body_mat=np.zeros((1, 16), dtype=np.float32),
-            title_mat=np.zeros((1, 16), dtype=np.float32),
-        )
+        np.savez(f, **arrs)
     assert ClusterVectorIndex.load_cache(mismatch_stem) is None
 
 
@@ -2111,18 +2131,28 @@ async def test_cluster_vector_index_sync_recent_incremental_and_parity(tmp_path:
                     break
             self.queries.append((len(cols), cols, in_ids))
 
-            if len(cols) == 10:
+            if len(cols) == 15:
+                import hashlib
+
+                def _md5(val: str | None) -> str:
+                    return hashlib.md5((val or "").encode("utf-8")).hexdigest()
+
                 rows = [
                     (
                         c.id,
                         c.updated_at,
+                        c.published_time,
                         c.last_article_time,
                         c.current_revision_no,
                         c.district_id,
                         c.upazila_id,
                         c.location_precision,
+                        c.mentioned_district_ids,
+                        c.cluster_languages,
                         c.headline_en,
                         c.headline_bn,
+                        _md5(c.summary_en),
+                        _md5(c.summary_bn),
                         c.title_centroid_embedding is not None,
                     )
                     for c in self._eligible()
@@ -2175,7 +2205,7 @@ async def test_cluster_vector_index_sync_recent_incremental_and_parity(tmp_path:
         cache_stem=cache_stem,
     )
     assert stats == {"total": 3, "fetched": 3, "reused": 0, "removed": 0}
-    assert session.queries[0][0] == 10
+    assert session.queries[0][0] == 15
     assert "centroid_embedding" not in session.queries[0][1]
     assert "title_centroid_embedding" not in session.queries[0][1]
     assert session.queries[1][0] == 17
@@ -2326,8 +2356,14 @@ async def test_worker_run_pipeline_once_sync_cache_and_rollback_invalidation(
         async def execute(self, stmt):
             sql = str(stmt)
             if "JOIN outlets" in sql:
-                return SimpleNamespace(all=lambda: [(pending_art, outlet_obj)])
-            return SimpleNamespace(all=lambda: [])
+                return SimpleNamespace(
+                    all=lambda: [(pending_art, outlet_obj)],
+                    scalars=lambda: SimpleNamespace(all=lambda: []),
+                )
+            return SimpleNamespace(
+                all=lambda: [],
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+            )
 
         async def get(self, model, key):
             if model is NewsArticle and key == art_id:
@@ -2418,7 +2454,7 @@ async def test_worker_run_pipeline_once_sync_cache_and_rollback_invalidation(
     )
 
     stem = vector_index_cache_path(worker.settings.PG_DSN, tmp_path)
-    assert Path(f"{stem}.meta.json").is_file()
+    assert not Path(f"{stem}.meta.json").exists()
     assert Path(f"{stem}.npz").is_file()
     assert len(shared_idx) == 1
     sync_done = [
@@ -2431,7 +2467,6 @@ async def test_worker_run_pipeline_once_sync_cache_and_rollback_invalidation(
     assert "fetched=1 reused=0 removed=0" in (getattr(sync_done[0], "detail", "") or "")
 
     # Now simulate rollback invalidation: disk cache must not be updated and shared_idx cleared.
-    Path(f"{stem}.meta.json").unlink()
     Path(f"{stem}.npz").unlink()
     pending_art.pipeline_status = "ingested"
 
@@ -2763,3 +2798,589 @@ async def test_run_pipeline_once_closes_db_session_during_embed_encoding(
     assert all(count == 0 for count in sessions_open_during_encode), (
         f"Expected 0 DB sessions open during BGE-M3 encode, got {sessions_open_during_encode}"
     )
+
+
+def test_cluster_vector_index_single_file_atomic_cache_detects_digest_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    now = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    v_bn = _unit_vec(16, 1)
+    v_en = _unit_vec(16, 2)
+    t_bn = _unit_vec(16, 3)
+    t_en = _unit_vec(16, 4)
+    c1 = SimpleNamespace(
+        id=uuid4(),
+        centroid_embedding=_unit_vec(16, 0),
+        title_centroid_embedding=_unit_vec(16, 5),
+        published_time=now - timedelta(hours=2),
+        last_article_time=now - timedelta(minutes=30),
+        created_at=now - timedelta(hours=2),
+        updated_at=now - timedelta(minutes=10),
+        current_revision_no=2,
+        district_id="BD3026",
+        upazila_id="BD302601",
+        location_precision="Upazila",
+        mentioned_district_ids=["BD3026"],
+        cluster_languages=["bn", "en"],
+        headline_en="River bank erosion worsens",
+        headline_bn="নদীভাঙন তীব্র হয়েছে",
+        summary_en="Homes damaged along river.",
+        summary_bn="নদী তীরে ঘরবাড়ি ক্ষতিগ্রস্ত।",
+        content_type="news",
+        is_seeded_mock=False,
+    )
+    originals = [
+        SimpleNamespace(
+            language="bn",
+            dense_embedding=v_bn,
+            title_embedding=t_bn,
+            is_wire_duplicate=False,
+        ),
+        SimpleNamespace(
+            language="en",
+            dense_embedding=v_en,
+            title_embedding=t_en,
+            is_wire_duplicate=False,
+        ),
+    ]
+
+    idx = ClusterVectorIndex()
+    idx.upsert(c1, originals=originals)
+    stem = tmp_path / "single_atomic"
+    npz_path = Path(f"{stem}.npz")
+    meta_sidecar = Path(f"{stem}.meta.json")
+
+    call_order: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def _spy_fsync(fd: int) -> None:
+        call_order.append("fsync")
+        real_fsync(fd)
+
+    def _spy_replace(src: str | Path, dst: str | Path) -> None:
+        call_order.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    monkeypatch.setattr(os, "replace", _spy_replace)
+
+    idx.save_cache(stem)
+    assert npz_path.is_file()
+    assert not meta_sidecar.exists()
+    assert call_order == ["fsync", "replace"]
+
+    # Unchanged generation must skip rewriting the .npz file.
+    call_order.clear()
+    idx.save_cache(stem)
+    assert call_order == []
+
+    # Verify embedded metadata & SHA-256 keys inside single .npz.
+    with np.load(npz_path, allow_pickle=False) as archive:
+        assert "meta_json" in archive.files
+        assert "vectors_sha256" in archive.files
+        raw_arrays = {k: archive[k].copy() for k in archive.files}
+
+    # Valid round-trip preserves v2 sub-centroids and counts.
+    loaded = ClusterVectorIndex.load_cache(stem)
+    assert loaded is not None
+    e1 = loaded.get_entry(c1.id)
+    assert e1 is not None
+    assert e1.count_bn == 1 and e1.count_en == 1
+    assert e1.centroid_bn is not None and np.allclose(e1.centroid_bn, v_bn, atol=1e-6)
+    assert e1.centroid_en is not None and np.allclose(e1.centroid_en, v_en, atol=1e-6)
+    assert e1.title_centroid_bn is not None and np.allclose(
+        e1.title_centroid_bn, t_bn, atol=1e-6
+    )
+    assert e1.title_centroid_en is not None and np.allclose(
+        e1.title_centroid_en, t_en, atol=1e-6
+    )
+
+    # Corrupting a vector float invalidates SHA-256 digest.
+    tampered_vec_stem = tmp_path / "tampered_vec"
+    tampered_arrays = {k: v.copy() for k, v in raw_arrays.items()}
+    tampered_arrays["body_mat"][0, 0] += 0.25
+    with open(f"{tampered_vec_stem}.npz", "wb") as f:
+        np.savez(f, **tampered_arrays)
+    assert ClusterVectorIndex.load_cache(tampered_vec_stem) is None
+
+    # Dropping meta_json inside .npz fails cleanly.
+    no_meta_stem = tmp_path / "no_meta"
+    no_meta_arrays = {k: v for k, v in raw_arrays.items() if k != "meta_json"}
+    with open(f"{no_meta_stem}.npz", "wb") as f:
+        np.savez(f, **no_meta_arrays)
+    assert ClusterVectorIndex.load_cache(no_meta_stem) is None
+
+    # Dropping vectors_sha256 inside .npz fails cleanly.
+    no_sha_stem = tmp_path / "no_sha"
+    no_sha_arrays = {k: v for k, v in raw_arrays.items() if k != "vectors_sha256"}
+    with open(f"{no_sha_stem}.npz", "wb") as f:
+        np.savez(f, **no_sha_arrays)
+    assert ClusterVectorIndex.load_cache(no_sha_stem) is None
+
+    # Tampered meta_json version / malformed JSON / row mismatch fails cleanly.
+    bad_ver_stem = tmp_path / "bad_ver_embedded"
+    bad_ver_meta = json.loads(raw_arrays["meta_json"].tobytes().decode("utf-8"))
+    bad_ver_meta["version"] = 999
+    bad_ver_arrays = dict(raw_arrays)
+    bad_ver_arrays["meta_json"] = np.frombuffer(
+        json.dumps(bad_ver_meta).encode("utf-8"), dtype=np.uint8
+    )
+    with open(f"{bad_ver_stem}.npz", "wb") as f:
+        np.savez(f, **bad_ver_arrays)
+    assert ClusterVectorIndex.load_cache(bad_ver_stem) is None
+
+
+def test_cluster_vector_index_does_not_restack_full_matrix_on_every_upsert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    idx = ClusterVectorIndex()
+
+    stack_calls = 0
+    real_stack = np.stack
+
+    def _counting_stack(*args, **kwargs):
+        nonlocal stack_calls
+        stack_calls += 1
+        return real_stack(*args, **kwargs)
+
+    monkeypatch.setattr(np, "stack", _counting_stack)
+
+    inserted_ids: list[UUID] = []
+    for i in range(40):
+        c = SimpleNamespace(
+            id=uuid4(),
+            centroid_embedding=_unit_vec(16, i % 16),
+            title_centroid_embedding=_unit_vec(16, (i + 3) % 16),
+            published_time=now - timedelta(hours=1),
+            last_article_time=now - timedelta(minutes=i),
+            created_at=now - timedelta(hours=1),
+            updated_at=now - timedelta(minutes=i),
+            current_revision_no=1,
+            district_id="BD3026",
+            upazila_id=None,
+            location_precision="District-wide",
+            mentioned_district_ids=["BD3026"],
+            cluster_languages=["en"],
+            headline_en=f"Event {i}",
+            headline_bn="",
+            summary_en=f"Summary {i}",
+            summary_bn="",
+            content_type="news",
+            is_seeded_mock=False,
+        )
+        idx.upsert(c)
+        inserted_ids.append(c.id)
+        matches = idx.search_matching_candidates(
+            c.centroid_embedding,
+            c.title_centroid_embedding,
+            now - timedelta(days=1),
+            now + timedelta(hours=1),
+            max_dist=0.5,
+        )
+        assert matches
+
+    assert stack_calls == 0
+    assert len(idx) == 40
+    assert idx._capacity == 64
+
+    # Entry views share backing buffer memory without duplicate vector copies.
+    for cid in inserted_ids[:5]:
+        entry = idx.get_entry(cid)
+        assert entry is not None
+        assert np.shares_memory(entry.body_vec, idx._body_buf)
+        assert np.shares_memory(entry.title_vec, idx._title_buf)
+
+    # Swap-with-last remove preserves remaining entries and search accuracy.
+    removed_id = inserted_ids[0]
+    last_id = inserted_ids[-1]
+    idx.remove(removed_id)
+    assert len(idx) == 39
+    assert idx.get_entry(removed_id) is None
+    last_entry = idx.get_entry(last_id)
+    assert last_entry is not None
+    assert np.allclose(last_entry.body_vec, np.asarray(_unit_vec(16, 39 % 16), dtype=np.float32))
+    assert np.shares_memory(last_entry.body_vec, idx._body_buf)
+    assert stack_calls == 0
+
+
+def test_non_finite_guards_in_embedder_cosine_and_centroids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from app.pipeline.dedup_cluster import (
+        ONNX_INT8_MODEL_FILENAME,
+        BgeM3Embedder,
+        cosine_similarity,
+        update_centroid,
+    )
+
+    nan_vec = [float("nan"), 1.0, 0.0, 0.0]
+    inf_vec = [float("inf"), 1.0, 0.0, 0.0]
+    unit = [1.0, 0.0, 0.0, 0.0]
+
+    assert cosine_similarity(nan_vec, unit) == 0.0
+    assert cosine_similarity(unit, inf_vec) == 0.0
+
+    # update_centroid must never poison an existing finite centroid.
+    kept = update_centroid(unit, nan_vec, 3)
+    assert np.all(np.isfinite(kept))
+    assert np.allclose(kept, unit, atol=1e-6)
+    zeroed = update_centroid(None, inf_vec, 0)
+    assert np.all(np.isfinite(zeroed))
+
+    # _compute_mean_centroid skips non-finite vectors.
+    mean = worker._compute_mean_centroid([nan_vec, inf_vec, unit])
+    assert mean is not None
+    assert np.all(np.isfinite(mean))
+    assert np.allclose(mean, unit, atol=1e-6)
+    assert worker._compute_mean_centroid([nan_vec, inf_vec]) is None
+
+    # BgeM3Embedder._encode_onnx sanitizes non-finite model output and bounds threads.
+    (tmp_path / ONNX_INT8_MODEL_FILENAME).write_bytes(b"stub")
+    captured_opts: list[SimpleNamespace] = []
+
+    class _FakeTokenizer:
+        @classmethod
+        def from_pretrained(cls, _path: str, *, local_files_only: bool = False):
+            assert local_files_only is True
+            return cls()
+
+        def __call__(self, texts, **_kw):
+            return {"input_ids": np.zeros((len(texts), 2), dtype=np.int64)}
+
+    class _FakeOrtSession:
+        def __init__(self, _model_path: str, *, sess_options, providers):
+            _ = providers
+            captured_opts.append(sess_options)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_ids")]
+
+        def run(self, _names, _inputs):
+            out = np.array([[float("nan"), float("inf"), 3.0, 4.0]], dtype=np.float32)
+            return [out]
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=_FakeTokenizer))
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime",
+        SimpleNamespace(
+            SessionOptions=lambda: SimpleNamespace(),
+            InferenceSession=_FakeOrtSession,
+        ),
+    )
+    emb = BgeM3Embedder(backend="onnx_int8", onnx_dir=tmp_path)
+    res = emb.encode(["hello"])
+    assert len(res) == 1
+    assert np.all(np.isfinite(res[0]))
+    assert np.isclose(np.linalg.norm(res[0]), 1.0, atol=1e-5)
+    assert captured_opts[0].intra_op_num_threads >= 1
+    assert captured_opts[0].intra_op_num_threads <= 4
+
+
+@pytest.mark.asyncio
+async def test_wire_dedup_preload_clamps_cutoff_and_drops_body_norm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.pipeline.dedup_cluster import WireDedupIndex, _WireEntry
+
+    assert "body_norm" not in _WireEntry.__dataclass_fields__
+
+    old_pub = datetime.now(UTC) - timedelta(days=30)
+    pending_art = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="test-outlet",
+        url="https://example.com/old",
+        title="Old Dhaka fire report",
+        title_norm="old dhaka fire report",
+        title_clean_norm="old dhaka fire report",
+        body="A fire broke out in old Dhaka yesterday night.",
+        body_norm="a fire broke out in old dhaka yesterday night.",
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=old_pub,
+        minhash_sig=compute_minhash_bytes(
+            "old dhaka fire report", "a fire broke out in old dhaka yesterday night."
+        ),
+        pipeline_status="ingested",
+        cluster_id=None,
+        update_count=0,
+        dense_embedding=None,
+        title_embedding=None,
+        content_type="news",
+        is_wire_duplicate=False,
+    )
+    outlet_obj = _make_outlet("Clamp Outlet")
+    captured_cutoffs: list[datetime] = []
+    captured_sqls: list[str] = []
+
+    class _FakeSession:
+        is_active = True
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "JOIN outlets" in sql:
+                return SimpleNamespace(
+                    all=lambda: [(pending_art, outlet_obj)],
+                    scalars=lambda: SimpleNamespace(all=lambda: []),
+                )
+            if "pipeline_status =" in sql and "minhash_sig !=" in sql:
+                captured_sqls.append(sql)
+                compiled = stmt.compile()
+                for val in compiled.params.values():
+                    if isinstance(val, datetime):
+                        captured_cutoffs.append(val)
+            return SimpleNamespace(
+                all=lambda: [],
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+            )
+
+        async def get(self, _model, _key):
+            return pending_art
+
+        def begin_nested(self):
+            class _N:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_a):
+                    return False
+
+            return _N()
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    async def _noop_list(*_a, **_kw):
+        return []
+
+    async def _noop_none(*_a, **_kw):
+        return None
+
+    async def _noop_dict(*_a, **_kw):
+        return {}
+
+    async def _noop_zero(*_a, **_kw):
+        return 0
+
+    async def _noop_float(*_a, **_kw):
+        return 0.0
+
+    async def _fake_process(*_a, **_kw):
+        pending_art.pipeline_status = "filtered"
+
+    empty_gaz = GeoGazetteer([], [], [], [], [], [])
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "poll_due_outlets", _noop_list)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _noop_none)
+    monkeypatch.setattr(worker, "reset_pair_verifier_tick_counters", lambda: None)
+    monkeypatch.setattr(worker, "prune_stale_storage", _noop_dict)
+    monkeypatch.setattr(worker, "prune_archived_event_vectors", _noop_zero)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _noop_float)
+    monkeypatch.setattr(worker, "sync_developing_events", _noop_dict)
+    monkeypatch.setattr(worker, "_process_single_article", _fake_process)
+    monkeypatch.setattr(
+        worker.GeoGazetteer,
+        "from_db",
+        classmethod(lambda _cls, _s: asyncio.sleep(0, result=empty_gaz)),
+    )
+    monkeypatch.setattr(worker, "emit", lambda *_a, **_kw: None)
+
+    before_run = datetime.now(UTC)
+    await worker.run_pipeline_once(
+        embedder=SimpleNamespace(encode=lambda texts: [_unit_vec(1024, 0) for _ in texts]),  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+        run_alerts=False,
+    )
+    assert captured_sqls
+    assert "minhash_sig !=" in captured_sqls[0]
+    assert captured_cutoffs
+    # Clamped lower bound must be near (now - 7d - 48h) = now - 9d, NOT old_pub - 48h = now - 32d.
+    expected_floor = before_run - timedelta(days=9, minutes=5)
+    assert captured_cutoffs[0] >= expected_floor
+
+    lsh = WireDedupIndex()
+    lsh.add_article(
+        uuid4(),
+        pending_art.minhash_sig,
+        pending_art.published_time,
+        outlet_id="test-outlet",
+        title_clean_norm=pending_art.title_clean_norm,
+        body_quality="full",
+        body_norm=pending_art.body_norm,
+    )
+    assert len(lsh) == 1
+    entry = next(iter(lsh._entries.values()))
+    assert not hasattr(entry, "body_norm")
+    assert entry.fourgrams
+
+
+@pytest.mark.asyncio
+async def test_worker_syncs_cluster_index_on_small_tick_when_shared_index_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    pending_art = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="test-outlet",
+        url="https://example.com/small",
+        title="Small tick update",
+        title_norm="small tick update",
+        title_clean_norm="small tick update",
+        body="Single article pending on a quiet tick.",
+        body_norm="single article pending on a quiet tick.",
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(
+            "small tick update", "single article pending on a quiet tick."
+        ),
+        pipeline_status="ingested",
+        cluster_id=None,
+        update_count=0,
+        dense_embedding=None,
+        title_embedding=None,
+        content_type="news",
+        is_wire_duplicate=False,
+    )
+    outlet_obj = _make_outlet("Small Tick Outlet")
+    sync_calls = 0
+    save_calls = 0
+
+    class _FakeSession:
+        is_active = True
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def execute(self, stmt):
+            if "JOIN outlets" in str(stmt):
+                return SimpleNamespace(
+                    all=lambda: [(pending_art, outlet_obj)],
+                    scalars=lambda: SimpleNamespace(all=lambda: []),
+                )
+            return SimpleNamespace(
+                all=lambda: [],
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+            )
+
+        async def get(self, _model, _key):
+            return pending_art
+
+        def begin_nested(self):
+            class _N:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_a):
+                    return False
+
+            return _N()
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    async def _noop_list(*_a, **_kw):
+        return []
+
+    async def _noop_none(*_a, **_kw):
+        return None
+
+    async def _noop_dict(*_a, **_kw):
+        return {}
+
+    async def _noop_zero(*_a, **_kw):
+        return 0
+
+    async def _noop_float(*_a, **_kw):
+        return 0.0
+
+    async def _fake_process(*_a, **_kw):
+        pending_art.pipeline_status = "filtered"
+
+    shared_idx = ClusterVectorIndex()
+    shared_idx.upsert(
+        SimpleNamespace(
+            id=uuid4(),
+            centroid_embedding=_unit_vec(1024, 1),
+            title_centroid_embedding=None,
+            published_time=now - timedelta(hours=1),
+            last_article_time=now - timedelta(hours=1),
+            created_at=now - timedelta(hours=1),
+            updated_at=now - timedelta(hours=1),
+            current_revision_no=1,
+            content_type="news",
+            is_seeded_mock=False,
+        )
+    )
+    stem = vector_index_cache_path(worker.settings.PG_DSN, tmp_path)
+    shared_idx.save_cache(stem)
+
+    orig_save = ClusterVectorIndex.save_cache
+
+    def _spy_save(self, cache_stem: Path) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        orig_save(self, cache_stem)
+
+    async def _fake_sync(_cls, _session, *, cutoff, existing=None, cache_stem=None):
+        nonlocal sync_calls
+        del cutoff, cache_stem
+        sync_calls += 1
+        idx = existing if existing is not None else ClusterVectorIndex()
+        return idx, {"total": len(idx), "fetched": 0, "reused": len(idx), "removed": 0}
+
+    empty_gaz = GeoGazetteer([], [], [], [], [], [])
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "poll_due_outlets", _noop_list)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _noop_none)
+    monkeypatch.setattr(worker, "reset_pair_verifier_tick_counters", lambda: None)
+    monkeypatch.setattr(worker, "prune_stale_storage", _noop_dict)
+    monkeypatch.setattr(worker, "prune_archived_event_vectors", _noop_zero)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _noop_float)
+    monkeypatch.setattr(worker, "sync_developing_events", _noop_dict)
+    monkeypatch.setattr(worker, "_process_single_article", _fake_process)
+    monkeypatch.setattr(worker, "_VECTOR_INDEX_MIN_PENDING", 8)
+    monkeypatch.setattr(worker.settings, "VECTOR_INDEX_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(worker.settings, "VECTOR_INDEX_CACHE_ENABLED", True)
+    monkeypatch.setattr(
+        worker.GeoGazetteer,
+        "from_db",
+        classmethod(lambda _cls, _s: asyncio.sleep(0, result=empty_gaz)),
+    )
+    monkeypatch.setattr(ClusterVectorIndex, "sync_recent", classmethod(_fake_sync))
+    monkeypatch.setattr(ClusterVectorIndex, "save_cache", _spy_save)
+    monkeypatch.setattr(worker, "emit", lambda *_a, **_kw: None)
+
+    await worker.run_pipeline_once(
+        embedder=SimpleNamespace(encode=lambda texts: [_unit_vec(1024, 0) for _ in texts]),  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+        cluster_index=shared_idx,
+        run_alerts=False,
+    )
+    assert sync_calls == 1
+    assert save_calls == 0

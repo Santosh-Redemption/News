@@ -606,13 +606,22 @@ def _should_reuse_title_embedding(
 def _compute_mean_centroid(
     vectors: Sequence[Sequence[float] | object | None],
 ) -> list[float] | None:
-    """Compute L2-normalized mean vector across non-null dense embeddings."""
-    valid = [np.asarray(vec, dtype=np.float64) for vec in vectors if vec is not None]
+    """Compute L2-normalized mean vector across non-null finite dense embeddings."""
+    valid: list[np.ndarray] = []
+    for vec in vectors:
+        if vec is None:
+            continue
+        arr = np.asarray(vec, dtype=np.float64)
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            continue
+        valid.append(arr)
     if not valid:
         return None
     mean = np.mean(np.stack(valid, axis=0), axis=0)
+    if not np.all(np.isfinite(mean)):
+        return None
     norm = float(np.linalg.norm(mean))
-    return (mean / norm).tolist() if norm > 0.0 else mean.tolist()
+    return (mean / norm).tolist() if (np.isfinite(norm) and norm > 0.0) else mean.tolist()
 
 
 def _to_unit_vector(vec: Sequence[float] | object) -> np.ndarray:
@@ -1174,23 +1183,20 @@ def _stage_lsh_add_article(
     title_clean: str,
     cluster_id: UUID | None,
     lsh_index: WireDedupIndex | None,
-    staged_lsh_ops: list[dict[str, Any]] | None,
 ) -> None:
-    """Stage or immediately insert a news article into the wire-dedup LSH index."""
-    payload: dict[str, Any] = {
-        "article_id": article.id,
-        "minhash_sig": article.minhash_sig,
-        "published_time": article.published_time,
-        "outlet_id": article.outlet_id,
-        "title_clean_norm": title_clean,
-        "body_quality": article.body_quality,
-        "body_norm": article.body_norm,
-        "cluster_id": cluster_id,
-    }
-    if staged_lsh_ops is not None:
-        staged_lsh_ops.append(payload)
-    elif lsh_index is not None:
-        lsh_index.add_article(**payload)
+    """Insert a news article into the wire-dedup LSH index if active."""
+    if lsh_index is None:
+        return
+    lsh_index.add_article(
+        article_id=article.id,
+        minhash_sig=article.minhash_sig,
+        published_time=article.published_time,
+        outlet_id=article.outlet_id,
+        title_clean_norm=title_clean,
+        body_quality=article.body_quality,
+        body_norm=article.body_norm,
+        cluster_id=cluster_id,
+    )
 
 
 async def _process_single_article(
@@ -1215,7 +1221,6 @@ async def _process_single_article(
     initial_extractive_cluster_ids: set[UUID] | None = None,
     cluster_index: ClusterVectorIndex | None = None,
     staged_cluster_ops: list[tuple[str, Any]] | None = None,
-    staged_lsh_ops: list[dict[str, Any]] | None = None,
 ) -> None:
     """Run dedup, geo/time/category extraction, dual-vector clustering, and summarization."""
     outlet_obj = outlet if outlet is not None else await session.get(Outlet, article.outlet_id)
@@ -1737,7 +1742,6 @@ async def _process_single_article(
                 title_clean=title_clean,
                 cluster_id=existing_cluster.id,
                 lsh_index=lsh_index,
-                staged_lsh_ops=staged_lsh_ops,
             )
             return
 
@@ -1800,11 +1804,7 @@ async def _process_single_article(
                 .where(NewsArticle.duplicate_of_article_id == snip_orig.id)
                 .values(duplicate_of_article_id=article.id)
             )
-            if staged_lsh_ops is not None:
-                staged_lsh_ops.append(
-                    {"_op": "demote_snippet", "article_id": snip_orig.id}
-                )
-            elif lsh_index is not None:
+            if lsh_index is not None:
                 lsh_index.demote_snippet(snip_orig.id)
 
             article.is_wire_duplicate = False
@@ -2000,7 +2000,6 @@ async def _process_single_article(
             title_clean=title_clean,
             cluster_id=matched_cluster.id,
             lsh_index=lsh_index,
-            staged_lsh_ops=staged_lsh_ops,
         )
         if staged_cluster_ops is not None:
             staged_cluster_ops.append(
@@ -2142,7 +2141,6 @@ async def _process_single_article(
         title_clean=title_clean,
         cluster_id=new_cluster.id,
         lsh_index=lsh_index,
-        staged_lsh_ops=staged_lsh_ops,
     )
     initial_originals: list[Any] = (
         [(article, outlet_obj)] if outlet_obj is not None else [article]
@@ -4289,12 +4287,10 @@ async def _commit_article_chunk(
     chunk_filtered: int,
     chunk_dirty_clusters: dict[UUID, dict[str, Any]],
     chunk_touched_ids: list[UUID],
-    chunk_lsh_ops: list[dict[str, Any]],
     stats: dict[str, int],
     dirty_summary_clusters: dict[UUID, dict[str, Any]],
     touched_cluster_ids: list[UUID],
     seen_touched: set[UUID],
-    lsh_index: WireDedupIndex | None,
     cluster_index: ClusterVectorIndex | None,
 ) -> ClusterVectorIndex | None:
     """Commit staged article chunk; on failure roll back, invalidate index, and mark failed."""
@@ -4324,12 +4320,6 @@ async def _commit_article_chunk(
         if cid not in seen_touched:
             seen_touched.add(cid)
             touched_cluster_ids.append(cid)
-    if lsh_index is not None:
-        for lsh_kwargs in chunk_lsh_ops:
-            if lsh_kwargs.get("_op") == "demote_snippet":
-                lsh_index.demote_snippet(lsh_kwargs["article_id"])
-            else:
-                lsh_index.add_article(**lsh_kwargs)
     if hasattr(session, "expunge_all"):
         session.expunge_all()
     return cluster_index
@@ -4702,7 +4692,14 @@ async def _run_pipeline_once_unlocked(
                 outlet_by_id[art.id] = detached_outlets[outlet_key]
 
             if pending_rows and earliest_pub is not None:
-                cutoff = earliest_pub - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
+                now_utc = datetime.now(UTC)
+                earliest_utc = (
+                    earliest_pub.replace(tzinfo=UTC)
+                    if earliest_pub.tzinfo is None
+                    else earliest_pub.astimezone(UTC)
+                )
+                clamped_anchor = max(earliest_utc, now_utc - timedelta(days=7))
+                cutoff = clamped_anchor - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
                 # Pre-load ONLY already-completed news originals so unprocessed pending rows
                 # cannot shadow an already-completed original with a later timestamp.
                 completed_stmt = (
@@ -4772,6 +4769,8 @@ async def _run_pipeline_once_unlocked(
                     body_norm=cand_body_norm or "",
                     cluster_id=cand_cluster_id,
                 )
+            # Release raw body_norm strings immediately after building fourgrams/LSH entries.
+            completed_lsh_rows.clear()
 
             # (article_id, kind: "both" | "title" | "body", text)
             encode_jobs: list[tuple[UUID, str, str]] = []
@@ -4989,6 +4988,9 @@ async def _run_pipeline_once_unlocked(
             emit(StageEvent("pre_dedup", "done", current=0, total=0, detail="0 pending"))
             emit(StageEvent("embed", "done", current=0, total=0, detail="0 pending"))
 
+        # Unit 3 runs with skip_dup_check=True; free LSH index before clustering/LLM stages.
+        del lsh_index
+
         total_pending = len(pending_ids)
         cluster_index = None
         cache_stem = (
@@ -5001,7 +5003,11 @@ async def _run_pipeline_once_unlocked(
 
         # Unit 3 (DB session): sync ClusterVectorIndex, process 20-article chunks, consolidate.
         async with AsyncSessionLocal() as session:
-            if total_pending >= _VECTOR_INDEX_MIN_PENDING and earliest_pub is not None:
+            should_sync_cluster_index = earliest_pub is not None and (
+                total_pending >= _VECTOR_INDEX_MIN_PENDING
+                or (total_pending > 0 and caller_cluster_index is not None)
+            )
+            if should_sync_cluster_index and earliest_pub is not None:
                 vec_cutoff = earliest_pub - timedelta(days=PARENT_CLUSTER_LOOKBACK_DAYS)
                 idx_t0 = time.monotonic()
                 emit(
@@ -5075,7 +5081,6 @@ async def _run_pipeline_once_unlocked(
             chunk_filtered = 0
             chunk_dirty_clusters: dict[UUID, dict[str, Any]] = {}
             chunk_touched_ids: list[UUID] = []
-            chunk_lsh_ops: list[dict[str, Any]] = []
             global_idx = 0
             for chunk_start in range(0, total_pending, _PROCESS_COMMIT_BATCH_SIZE):
                 chunk_slice = pending_ids[chunk_start : chunk_start + _PROCESS_COMMIT_BATCH_SIZE]
@@ -5102,7 +5107,6 @@ async def _run_pipeline_once_unlocked(
                     try:
                         article_dirty: dict[UUID, dict[str, Any]] = {}
                         article_cluster_ops: list[tuple[str, Any]] = []
-                        article_lsh_ops: list[dict[str, Any]] = []
                         known_initial_extractive_ids = (
                             _extract_initial_extractive_ids(
                                 dirty_summary_clusters, chunk_dirty_clusters
@@ -5124,7 +5128,7 @@ async def _run_pipeline_once_unlocked(
                                     article_id
                                 ),
                                 skip_dup_check=True,
-                                lsh_index=lsh_index,
+                                lsh_index=None,
                                 ner=active_ner,
                                 outlet=outlet_by_id.get(article_id),
                                 emb_classifier=active_emb_cls,
@@ -5138,7 +5142,6 @@ async def _run_pipeline_once_unlocked(
                                 staged_cluster_ops=(
                                     article_cluster_ops if cluster_index is not None else None
                                 ),
-                                staged_lsh_ops=article_lsh_ops,
                             )
                         if cluster_index is not None:
                             for op, payload in article_cluster_ops:
@@ -5173,8 +5176,6 @@ async def _run_pipeline_once_unlocked(
                             and article.cluster_id not in chunk_touched_ids
                         ):
                             chunk_touched_ids.append(article.cluster_id)
-                        if article_lsh_ops:
-                            chunk_lsh_ops.extend(article_lsh_ops)
                         emit(
                             StageEvent(
                                 stage="process",
@@ -5196,12 +5197,10 @@ async def _run_pipeline_once_unlocked(
                                 chunk_filtered=chunk_filtered,
                                 chunk_dirty_clusters=chunk_dirty_clusters,
                                 chunk_touched_ids=chunk_touched_ids,
-                                chunk_lsh_ops=chunk_lsh_ops,
                                 stats=stats,
                                 dirty_summary_clusters=dirty_summary_clusters,
                                 touched_cluster_ids=touched_cluster_ids,
                                 seen_touched=seen_touched,
-                                lsh_index=lsh_index,
                                 cluster_index=cluster_index,
                             )
                             if prev_had_index and cluster_index is None:
@@ -5212,7 +5211,6 @@ async def _run_pipeline_once_unlocked(
                             chunk_filtered = 0
                             chunk_dirty_clusters = {}
                             chunk_touched_ids = []
-                            chunk_lsh_ops = []
                     except Exception as exc:
                         logger.exception("Failed processing article %s: %s", article_id, exc)
                         if not getattr(session, "is_active", True):
@@ -5236,12 +5234,10 @@ async def _run_pipeline_once_unlocked(
                                     chunk_filtered=chunk_filtered,
                                     chunk_dirty_clusters=chunk_dirty_clusters,
                                     chunk_touched_ids=chunk_touched_ids,
-                                    chunk_lsh_ops=chunk_lsh_ops,
                                     stats=stats,
                                     dirty_summary_clusters=dirty_summary_clusters,
                                     touched_cluster_ids=touched_cluster_ids,
                                     seen_touched=seen_touched,
-                                    lsh_index=lsh_index,
                                     cluster_index=cluster_index,
                                 )
                                 if prev_had_index and cluster_index is None:
@@ -5254,7 +5250,6 @@ async def _run_pipeline_once_unlocked(
                         chunk_filtered = 0
                         chunk_dirty_clusters = {}
                         chunk_touched_ids = []
-                        chunk_lsh_ops = []
                         emit(
                             StageEvent(
                                 stage="process",
@@ -5275,12 +5270,10 @@ async def _run_pipeline_once_unlocked(
                     chunk_filtered=chunk_filtered,
                     chunk_dirty_clusters=chunk_dirty_clusters,
                     chunk_touched_ids=chunk_touched_ids,
-                    chunk_lsh_ops=chunk_lsh_ops,
                     stats=stats,
                     dirty_summary_clusters=dirty_summary_clusters,
                     touched_cluster_ids=touched_cluster_ids,
                     seen_touched=seen_touched,
-                    lsh_index=lsh_index,
                     cluster_index=cluster_index,
                 )
                 if prev_had_index and cluster_index is None:
@@ -5527,8 +5520,7 @@ async def _run_pipeline_once_unlocked(
                 )
 
             if index_invalidated and caller_cluster_index is not None:
-                caller_cluster_index._entries.clear()
-                caller_cluster_index._dirty = True
+                caller_cluster_index.clear()
             elif cluster_index is not None and not index_invalidated:
                 if target_date is None and prune_summary.get("pruned_cluster_vectors", 0) > 0:
                     prune_cutoff = datetime.now(UTC) - timedelta(
@@ -5546,7 +5538,7 @@ async def _run_pipeline_once_unlocked(
                     ]
                     for cid in stale_pruned_ids:
                         cluster_index.remove(cid)
-                if cache_stem is not None:
+                if cache_stem is not None and cluster_index.is_cache_dirty(cache_stem):
                     try:
                         await asyncio.to_thread(cluster_index.save_cache, cache_stem)
                     except Exception as exc:
@@ -5559,8 +5551,7 @@ async def _run_pipeline_once_unlocked(
             daily_spend = await get_today_llm_spend_usd(session)
     except Exception as exc:
         if caller_cluster_index is not None:
-            caller_cluster_index._entries.clear()
-            caller_cluster_index._dirty = True
+            caller_cluster_index.clear()
         emit(
             JobEvent(
                 job_id="tick:news",

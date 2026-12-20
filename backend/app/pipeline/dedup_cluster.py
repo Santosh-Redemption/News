@@ -169,6 +169,8 @@ class BgeM3Embedder:
             graph_opt = getattr(ort, "GraphOptimizationLevel", None)
             if graph_opt is not None and hasattr(graph_opt, "ORT_ENABLE_ALL"):
                 sess_options.graph_optimization_level = graph_opt.ORT_ENABLE_ALL
+            sess_options.intra_op_num_threads = min(4, max(1, os.cpu_count() or 1))
+            sess_options.inter_op_num_threads = 1
             self._model = ort.InferenceSession(
                 str(self.onnx_model_path),
                 sess_options=sess_options,
@@ -179,7 +181,14 @@ class BgeM3Embedder:
 
         from sentence_transformers import SentenceTransformer
 
-        model = SentenceTransformer(self.model_name, device=self.device)
+        try:
+            model = SentenceTransformer(
+                self.model_name,
+                device=self.device,
+                local_files_only=True,
+            )
+        except (OSError, TypeError):
+            model = SentenceTransformer(self.model_name, device=self.device)
         model.max_seq_length = self.max_seq_length
         self._model = model
         self._tokenizer = None
@@ -217,9 +226,11 @@ class BgeM3Embedder:
             vecs = np.asarray(outputs[0], dtype=np.float32)
             if vecs.ndim == 3:
                 vecs = vecs[:, 0, :]
+            vecs = np.where(np.isfinite(vecs), vecs, 0.0)
             norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
-            norms = np.where(norms > 0.0, norms, 1.0)
+            norms = np.where(np.isfinite(norms) & (norms > 0.0), norms, 1.0)
             vecs = vecs / norms
+            vecs = np.where(np.isfinite(vecs), vecs, 0.0)
             for (orig_idx, _), vec in zip(chunk, vecs, strict=True):
                 results[orig_idx] = vec.tolist()
 
@@ -254,10 +265,15 @@ def cosine_similarity(
     b = np.asarray(vec_b, dtype=np.float64)
     if a.size == 0 or b.size == 0 or a.shape != b.shape:
         return 0.0
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    if denom <= 0.0:
+    if not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)):
         return 0.0
-    return float(np.clip(np.dot(a, b) / denom, -1.0, 1.0))
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if not np.isfinite(denom) or denom <= 0.0:
+        return 0.0
+    dot = float(np.dot(a, b))
+    if not np.isfinite(dot):
+        return 0.0
+    return float(np.clip(dot / denom, -1.0, 1.0))
 
 
 def compute_semantic_score(
@@ -439,7 +455,6 @@ class _WireEntry:
     outlet_id: str | None
     title_clean_norm: str
     body_quality: str
-    body_norm: str
     title_tokens: frozenset[str]
     body_words: tuple[str, ...]
     fourgrams: frozenset[tuple[str, ...]]
@@ -524,7 +539,6 @@ class WireDedupIndex:
             outlet_id=outlet_id,
             title_clean_norm=title_clean_norm,
             body_quality=body_quality or "full",
-            body_norm=body_norm,
             title_tokens=title_tokens,
             body_words=body_words,
             fourgrams=fourgrams,
@@ -1051,9 +1065,38 @@ def _compute_lang_subcentroids(
     return c_bn, t_bn, len(bn_body), c_en, t_en, len(en_body)
 
 
+def _cache_npz_path(cache_stem: Path) -> Path:
+    """Resolve the single-file .npz cache path from a cache stem or .npz path."""
+    return cache_stem if cache_stem.suffix == ".npz" else Path(f"{cache_stem}.npz")
+
+
+def _compute_vectors_sha256(
+    arrays: Sequence[tuple[str, np.ndarray]],
+) -> str:
+    """Compute a deterministic SHA-256 hex digest over named float32 matrices."""
+    hasher = hashlib.sha256()
+    for name, arr in arrays:
+        contig = np.ascontiguousarray(arr, dtype=np.float32)
+        hasher.update(name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(contig.shape).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(contig.tobytes())
+    return hasher.hexdigest()
+
+
+def _text_md5(value: str | None) -> str:
+    """Return hex MD5 digest matching Postgres md5(coalesce(col, ''))."""
+    return hashlib.md5((value or "").encode("utf-8")).hexdigest()
+
+
 @dataclass(slots=True)
 class _ClusterIndexEntry:
-    """In-memory vector & metadata snapshot for one active NewsCluster."""
+    """In-memory vector & metadata snapshot for one active NewsCluster.
+
+    ``body_vec`` and ``title_vec`` (and non-None sub-centroids) are zero-copy views
+    into the owning ``ClusterVectorIndex`` backing buffers.
+    """
 
     id: UUID
     published_time: datetime
@@ -1079,6 +1122,10 @@ class _ClusterIndexEntry:
     title_centroid_en: np.ndarray | None = None
     count_bn: int = 0
     count_en: int = 0
+    row_idx: int = -1
+
+
+_INITIAL_MATRIX_CAPACITY = 16
 
 
 class ClusterVectorIndex:
@@ -1086,7 +1133,25 @@ class ClusterVectorIndex:
 
     def __init__(self) -> None:
         self._entries: dict[UUID, _ClusterIndexEntry] = {}
+        self._id_to_row: dict[UUID, int] = {}
         self._ids: list[UUID] = []
+        self._count: int = 0
+        self._capacity: int = 0
+        self._dim: int = 0
+        self._generation: int = 0
+        self._saved_generation: int | None = None
+        self._saved_cache_stem: Path | None = None
+
+        self._body_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._title_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._has_title_buf: np.ndarray = np.empty((0,), dtype=bool)
+        self._bn_body_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._bn_title_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._has_bn_buf: np.ndarray = np.empty((0,), dtype=bool)
+        self._en_body_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._en_title_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._has_en_buf: np.ndarray = np.empty((0,), dtype=bool)
+
         self._body_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._title_mat: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._has_title_mask: np.ndarray = np.empty((0,), dtype=bool)
@@ -1101,9 +1166,173 @@ class ClusterVectorIndex:
     def __len__(self) -> int:
         return len(self._entries)
 
+    @property
+    def generation(self) -> int:
+        """Monotonic counter incremented whenever index contents mutate."""
+        return self._generation
+
+    def is_cache_dirty(self, cache_stem: Path) -> bool:
+        """Return True if index changed since last save/load or cache file is missing."""
+        npz_path = _cache_npz_path(cache_stem)
+        return (
+            self._saved_generation != self._generation
+            or self._saved_cache_stem != npz_path
+            or not npz_path.is_file()
+        )
+
+    def clear(self) -> None:
+        """Remove all entries and reset backing matrix row count."""
+        had_data = bool(self._entries) or self._count > 0
+        self._entries.clear()
+        self._id_to_row.clear()
+        self._ids.clear()
+        self._count = 0
+        self._sync_views()
+        self._dirty = True
+        if had_data:
+            self._generation += 1
+
     def get_entry(self, cluster_id: UUID) -> _ClusterIndexEntry | None:
         """Return cached cluster entry by UUID, if present."""
         return self._entries.get(cluster_id)
+
+    def _rebind_entry_views(self, entry: _ClusterIndexEntry, row_idx: int) -> None:
+        """Bind an entry's vector attributes to zero-copy views at ``row_idx``."""
+        entry.row_idx = row_idx
+        entry.body_vec = self._body_buf[row_idx]
+        entry.title_vec = self._title_buf[row_idx]
+        if self._has_bn_buf[row_idx]:
+            entry.centroid_bn = self._bn_body_buf[row_idx]
+            entry.title_centroid_bn = self._bn_title_buf[row_idx]
+        else:
+            entry.centroid_bn = None
+            entry.title_centroid_bn = None
+        if self._has_en_buf[row_idx]:
+            entry.centroid_en = self._en_body_buf[row_idx]
+            entry.title_centroid_en = self._en_title_buf[row_idx]
+        else:
+            entry.centroid_en = None
+            entry.title_centroid_en = None
+
+    def _sync_views(self) -> None:
+        """Expose zero-copy ``[:_count]`` matrix views without stacking or copying."""
+        n = self._count
+        if n == 0 or self._dim == 0:
+            self._body_mat = np.empty((0, 0), dtype=np.float32)
+            self._title_mat = np.empty((0, 0), dtype=np.float32)
+            self._has_title_mask = np.empty((0,), dtype=bool)
+            self._bn_body_mat = np.empty((0, 0), dtype=np.float32)
+            self._bn_title_mat = np.empty((0, 0), dtype=np.float32)
+            self._has_bn_mask = np.empty((0,), dtype=bool)
+            self._en_body_mat = np.empty((0, 0), dtype=np.float32)
+            self._en_title_mat = np.empty((0, 0), dtype=np.float32)
+            self._has_en_mask = np.empty((0,), dtype=bool)
+            return
+        self._body_mat = self._body_buf[:n]
+        self._title_mat = self._title_buf[:n]
+        self._has_title_mask = self._has_title_buf[:n]
+        self._bn_body_mat = self._bn_body_buf[:n]
+        self._bn_title_mat = self._bn_title_buf[:n]
+        self._has_bn_mask = self._has_bn_buf[:n]
+        self._en_body_mat = self._en_body_buf[:n]
+        self._en_title_mat = self._en_title_buf[:n]
+        self._has_en_mask = self._has_en_buf[:n]
+
+    def _ensure_capacity(self, min_cap: int, dim: int) -> None:
+        """Grow backing buffers by 2x when needed and rebind existing entry views."""
+        if dim <= 0:
+            raise ValueError(f"Vector dimension must be positive, got {dim}")
+        if self._dim != 0 and self._dim != dim:
+            if self._count == 0:
+                self._capacity = 0
+                self._dim = dim
+            else:
+                raise ValueError(
+                    f"Vector dimension mismatch: expected {self._dim}, got {dim}"
+                )
+        if self._dim == 0:
+            self._dim = dim
+        if self._capacity >= min_cap:
+            return
+        new_cap = max(_INITIAL_MATRIX_CAPACITY, self._capacity * 2, min_cap)
+        new_body = np.zeros((new_cap, dim), dtype=np.float32)
+        new_title = np.zeros((new_cap, dim), dtype=np.float32)
+        new_has_title = np.zeros((new_cap,), dtype=bool)
+        new_bn_body = np.zeros((new_cap, dim), dtype=np.float32)
+        new_bn_title = np.zeros((new_cap, dim), dtype=np.float32)
+        new_has_bn = np.zeros((new_cap,), dtype=bool)
+        new_en_body = np.zeros((new_cap, dim), dtype=np.float32)
+        new_en_title = np.zeros((new_cap, dim), dtype=np.float32)
+        new_has_en = np.zeros((new_cap,), dtype=bool)
+        if self._count > 0:
+            n = self._count
+            new_body[:n] = self._body_buf[:n]
+            new_title[:n] = self._title_buf[:n]
+            new_has_title[:n] = self._has_title_buf[:n]
+            new_bn_body[:n] = self._bn_body_buf[:n]
+            new_bn_title[:n] = self._bn_title_buf[:n]
+            new_has_bn[:n] = self._has_bn_buf[:n]
+            new_en_body[:n] = self._en_body_buf[:n]
+            new_en_title[:n] = self._en_title_buf[:n]
+            new_has_en[:n] = self._has_en_buf[:n]
+        self._body_buf = new_body
+        self._title_buf = new_title
+        self._has_title_buf = new_has_title
+        self._bn_body_buf = new_bn_body
+        self._bn_title_buf = new_bn_title
+        self._has_bn_buf = new_has_bn
+        self._en_body_buf = new_en_body
+        self._en_title_buf = new_en_title
+        self._has_en_buf = new_has_en
+        self._capacity = new_cap
+        for r, cid in enumerate(self._ids):
+            entry = self._entries.get(cid)
+            if entry is not None:
+                self._rebind_entry_views(entry, r)
+
+    def _allocate_or_get_row(self, cid: UUID, dim: int) -> int:
+        row_idx = self._id_to_row.get(cid)
+        if row_idx is not None:
+            self._ensure_capacity(self._count, dim)
+            return row_idx
+        row_idx = self._count
+        self._ensure_capacity(row_idx + 1, dim)
+        self._id_to_row[cid] = row_idx
+        self._ids.append(cid)
+        self._count += 1
+        return row_idx
+
+    def _write_subcentroid_row(
+        self,
+        row_idx: int,
+        *,
+        c_bn: np.ndarray | None,
+        t_bn: np.ndarray | None,
+        c_en: np.ndarray | None,
+        t_en: np.ndarray | None,
+    ) -> None:
+        dim = self._dim
+        if c_bn is not None and c_bn.shape == (dim,):
+            self._bn_body_buf[row_idx] = c_bn
+            self._bn_title_buf[row_idx] = (
+                t_bn if (t_bn is not None and t_bn.shape == (dim,)) else c_bn
+            )
+            self._has_bn_buf[row_idx] = True
+        else:
+            self._bn_body_buf[row_idx].fill(0.0)
+            self._bn_title_buf[row_idx].fill(0.0)
+            self._has_bn_buf[row_idx] = False
+
+        if c_en is not None and c_en.shape == (dim,):
+            self._en_body_buf[row_idx] = c_en
+            self._en_title_buf[row_idx] = (
+                t_en if (t_en is not None and t_en.shape == (dim,)) else c_en
+            )
+            self._has_en_buf[row_idx] = True
+        else:
+            self._en_body_buf[row_idx].fill(0.0)
+            self._en_title_buf[row_idx].fill(0.0)
+            self._has_en_buf[row_idx] = False
 
     def upsert(
         self,
@@ -1138,8 +1367,8 @@ class ClusterVectorIndex:
         )
         if body_emb is None:
             if preserve_existing_vectors and prev is not None:
-                body_vec = prev.body_vec
-                title_vec = prev.title_vec
+                body_vec = prev.body_vec.copy()
+                title_vec = prev.title_vec.copy()
                 has_title_vec = prev.has_title_vec
             else:
                 self.remove(cid)
@@ -1188,10 +1417,20 @@ class ClusterVectorIndex:
             and prev.body_vec.shape == body_vec.shape
             and np.allclose(prev.body_vec, body_vec, atol=1e-6)
         ):
-            c_bn, t_bn, cnt_bn = prev.centroid_bn, prev.title_centroid_bn, prev.count_bn
-            c_en, t_en, cnt_en = prev.centroid_en, prev.title_centroid_en, prev.count_en
+            c_bn = prev.centroid_bn.copy() if prev.centroid_bn is not None else None
+            t_bn = prev.title_centroid_bn.copy() if prev.title_centroid_bn is not None else None
+            cnt_bn = prev.count_bn
+            c_en = prev.centroid_en.copy() if prev.centroid_en is not None else None
+            t_en = prev.title_centroid_en.copy() if prev.title_centroid_en is not None else None
+            cnt_en = prev.count_en
 
-        self._entries[cid] = _ClusterIndexEntry(
+        row_idx = self._allocate_or_get_row(cid, int(body_vec.shape[0]))
+        self._body_buf[row_idx] = body_vec
+        self._title_buf[row_idx] = title_vec
+        self._has_title_buf[row_idx] = has_title_vec
+        self._write_subcentroid_row(row_idx, c_bn=c_bn, t_bn=t_bn, c_en=c_en, t_en=t_en)
+
+        entry = _ClusterIndexEntry(
             id=cid,
             published_time=cluster.published_time,
             last_article_time=getattr(cluster, "last_article_time", None),
@@ -1207,19 +1446,19 @@ class ClusterVectorIndex:
             headline_bn=str(getattr(cluster, "headline_bn", "") or ""),
             summary_en=str(getattr(cluster, "summary_en", "") or ""),
             summary_bn=str(getattr(cluster, "summary_bn", "") or ""),
-            body_vec=body_vec,
-            title_vec=title_vec,
+            body_vec=self._body_buf[row_idx],
+            title_vec=self._title_buf[row_idx],
             has_title_vec=has_title_vec,
             updated_at=getattr(cluster, "updated_at", None),
             current_revision_no=int(getattr(cluster, "current_revision_no", 1) or 1),
-            centroid_bn=c_bn,
-            centroid_en=c_en,
-            title_centroid_bn=t_bn,
-            title_centroid_en=t_en,
             count_bn=cnt_bn,
             count_en=cnt_en,
+            row_idx=row_idx,
         )
+        self._rebind_entry_views(entry, row_idx)
+        self._entries[cid] = entry
         self._dirty = True
+        self._generation += 1
 
     def update_subcentroids(self, cluster_id: UUID, originals: Sequence[Any]) -> None:
         """Recompute bn/en sub-centroids on an existing entry from cluster articles."""
@@ -1227,13 +1466,34 @@ class ClusterVectorIndex:
         if entry is None:
             return
         c_bn, t_bn, cnt_bn, c_en, t_en, cnt_en = _compute_lang_subcentroids(originals)
-        entry.centroid_bn = c_bn
-        entry.title_centroid_bn = t_bn
+        row_idx = self._id_to_row.get(cluster_id, -1)
+        if row_idx < 0:
+            return
+
+        def _same_vec(a: np.ndarray | None, b: np.ndarray | None) -> bool:
+            if a is None and b is None:
+                return True
+            if a is None or b is None or a.shape != b.shape:
+                return False
+            return bool(np.allclose(a, b, atol=1e-6))
+
+        changed = (
+            entry.count_bn != cnt_bn
+            or entry.count_en != cnt_en
+            or not _same_vec(entry.centroid_bn, c_bn)
+            or not _same_vec(entry.title_centroid_bn, t_bn)
+            or not _same_vec(entry.centroid_en, c_en)
+            or not _same_vec(entry.title_centroid_en, t_en)
+        )
+        if not changed:
+            return
+
+        self._write_subcentroid_row(row_idx, c_bn=c_bn, t_bn=t_bn, c_en=c_en, t_en=t_en)
         entry.count_bn = cnt_bn
-        entry.centroid_en = c_en
-        entry.title_centroid_en = t_en
         entry.count_en = cnt_en
+        self._rebind_entry_views(entry, row_idx)
         self._dirty = True
+        self._generation += 1
 
     def record_article_join(
         self,
@@ -1247,113 +1507,87 @@ class ClusterVectorIndex:
         entry = self._entries.get(cluster_id)
         if entry is None:
             return
+        row_idx = self._id_to_row.get(cluster_id, -1)
+        if row_idx < 0:
+            return
         b_vec = _to_unit_f32(body_embedding)
         t_vec = _to_unit_f32(title_embedding) if title_embedding is not None else b_vec
         total_before = max(1, entry.count_bn + entry.count_en)
-        entry.body_vec = _to_unit_f32(update_centroid(entry.body_vec, b_vec, total_before))
-        entry.title_vec = _to_unit_f32(update_centroid(entry.title_vec, t_vec, total_before))
+        self._body_buf[row_idx] = _to_unit_f32(
+            update_centroid(self._body_buf[row_idx], b_vec, total_before)
+        )
+        self._title_buf[row_idx] = _to_unit_f32(
+            update_centroid(self._title_buf[row_idx], t_vec, total_before)
+        )
         if title_embedding is not None:
             entry.has_title_vec = True
+            self._has_title_buf[row_idx] = True
         if language == "bn":
-            entry.centroid_bn = _to_unit_f32(
-                update_centroid(entry.centroid_bn, b_vec, entry.count_bn)
+            prev_c = self._bn_body_buf[row_idx] if self._has_bn_buf[row_idx] else None
+            prev_t = self._bn_title_buf[row_idx] if self._has_bn_buf[row_idx] else None
+            self._bn_body_buf[row_idx] = _to_unit_f32(
+                update_centroid(prev_c, b_vec, entry.count_bn)
             )
-            entry.title_centroid_bn = _to_unit_f32(
-                update_centroid(entry.title_centroid_bn, t_vec, entry.count_bn)
+            self._bn_title_buf[row_idx] = _to_unit_f32(
+                update_centroid(prev_t, t_vec, entry.count_bn)
             )
+            self._has_bn_buf[row_idx] = True
             entry.count_bn += 1
         elif language == "en":
-            entry.centroid_en = _to_unit_f32(
-                update_centroid(entry.centroid_en, b_vec, entry.count_en)
+            prev_c = self._en_body_buf[row_idx] if self._has_en_buf[row_idx] else None
+            prev_t = self._en_title_buf[row_idx] if self._has_en_buf[row_idx] else None
+            self._en_body_buf[row_idx] = _to_unit_f32(
+                update_centroid(prev_c, b_vec, entry.count_en)
             )
-            entry.title_centroid_en = _to_unit_f32(
-                update_centroid(entry.title_centroid_en, t_vec, entry.count_en)
+            self._en_title_buf[row_idx] = _to_unit_f32(
+                update_centroid(prev_t, t_vec, entry.count_en)
             )
+            self._has_en_buf[row_idx] = True
             entry.count_en += 1
         if language and language not in entry.cluster_languages:
             entry.cluster_languages = sorted([*entry.cluster_languages, language])
+        self._rebind_entry_views(entry, row_idx)
         self._dirty = True
+        self._generation += 1
 
     def remove(self, cluster_id: UUID) -> None:
-        """Remove a cluster from the index if present."""
-        if cluster_id in self._entries:
-            self._entries.pop(cluster_id, None)
-            self._dirty = True
+        """Remove a cluster in O(1) via swap-with-last in backing buffers."""
+        if cluster_id not in self._entries:
+            return
+        row_idx = self._id_to_row.pop(cluster_id, None)
+        self._entries.pop(cluster_id, None)
+        if row_idx is not None and self._count > 0:
+            last_idx = self._count - 1
+            if row_idx != last_idx:
+                last_cid = self._ids[last_idx]
+                self._body_buf[row_idx] = self._body_buf[last_idx]
+                self._title_buf[row_idx] = self._title_buf[last_idx]
+                self._has_title_buf[row_idx] = self._has_title_buf[last_idx]
+                self._bn_body_buf[row_idx] = self._bn_body_buf[last_idx]
+                self._bn_title_buf[row_idx] = self._bn_title_buf[last_idx]
+                self._has_bn_buf[row_idx] = self._has_bn_buf[last_idx]
+                self._en_body_buf[row_idx] = self._en_body_buf[last_idx]
+                self._en_title_buf[row_idx] = self._en_title_buf[last_idx]
+                self._has_en_buf[row_idx] = self._has_en_buf[last_idx]
+                self._ids[row_idx] = last_cid
+                self._id_to_row[last_cid] = row_idx
+                swapped_entry = self._entries.get(last_cid)
+                if swapped_entry is not None:
+                    self._rebind_entry_views(swapped_entry, row_idx)
+            self._ids.pop()
+            self._count -= 1
+        self._dirty = True
+        self._generation += 1
 
     def _ensure_matrices(self) -> None:
+        """Sync zero-copy matrix slice views over capacity-doubling buffers (never np.stack)."""
         if not self._dirty:
             return
-        if not self._entries:
-            self._ids = []
-            self._body_mat = np.empty((0, 0), dtype=np.float32)
-            self._title_mat = np.empty((0, 0), dtype=np.float32)
-            self._has_title_mask = np.empty((0,), dtype=bool)
-            self._bn_body_mat = np.empty((0, 0), dtype=np.float32)
-            self._bn_title_mat = np.empty((0, 0), dtype=np.float32)
-            self._has_bn_mask = np.empty((0,), dtype=bool)
-            self._en_body_mat = np.empty((0, 0), dtype=np.float32)
-            self._en_title_mat = np.empty((0, 0), dtype=np.float32)
-            self._has_en_mask = np.empty((0,), dtype=bool)
-            self._dirty = False
-            return
-        ids: list[UUID] = []
-        body_rows: list[np.ndarray] = []
-        title_rows: list[np.ndarray] = []
-        has_title_flags: list[bool] = []
-        bn_body_rows: list[np.ndarray] = []
-        bn_title_rows: list[np.ndarray] = []
-        has_bn_flags: list[bool] = []
-        en_body_rows: list[np.ndarray] = []
-        en_title_rows: list[np.ndarray] = []
-        has_en_flags: list[bool] = []
-        for cid, entry in self._entries.items():
-            ids.append(cid)
-            body_rows.append(entry.body_vec)
-            title_rows.append(entry.title_vec)
-            has_title_flags.append(entry.has_title_vec)
-            zeros = np.zeros_like(entry.body_vec)
-            if entry.centroid_bn is not None and entry.centroid_bn.shape == entry.body_vec.shape:
-                bn_body_rows.append(entry.centroid_bn)
-                bn_title_rows.append(
-                    entry.title_centroid_bn
-                    if (
-                        entry.title_centroid_bn is not None
-                        and entry.title_centroid_bn.shape == entry.body_vec.shape
-                    )
-                    else entry.centroid_bn
-                )
-                has_bn_flags.append(True)
-            else:
-                bn_body_rows.append(zeros)
-                bn_title_rows.append(zeros)
-                has_bn_flags.append(False)
-
-            if entry.centroid_en is not None and entry.centroid_en.shape == entry.body_vec.shape:
-                en_body_rows.append(entry.centroid_en)
-                en_title_rows.append(
-                    entry.title_centroid_en
-                    if (
-                        entry.title_centroid_en is not None
-                        and entry.title_centroid_en.shape == entry.body_vec.shape
-                    )
-                    else entry.centroid_en
-                )
-                has_en_flags.append(True)
-            else:
-                en_body_rows.append(zeros)
-                en_title_rows.append(zeros)
-                has_en_flags.append(False)
-
-        self._ids = ids
-        self._body_mat = np.stack(body_rows, axis=0)
-        self._title_mat = np.stack(title_rows, axis=0)
-        self._has_title_mask = np.asarray(has_title_flags, dtype=bool)
-        self._bn_body_mat = np.stack(bn_body_rows, axis=0)
-        self._bn_title_mat = np.stack(bn_title_rows, axis=0)
-        self._has_bn_mask = np.asarray(has_bn_flags, dtype=bool)
-        self._en_body_mat = np.stack(en_body_rows, axis=0)
-        self._en_title_mat = np.stack(en_title_rows, axis=0)
-        self._has_en_mask = np.asarray(has_en_flags, dtype=bool)
+        if not self._entries and self._count > 0:
+            self._id_to_row.clear()
+            self._ids.clear()
+            self._count = 0
+        self._sync_views()
         self._dirty = False
 
     def _ingest_projected_rows(self, rows: Sequence[Any]) -> None:
@@ -1388,7 +1622,14 @@ class ClusterVectorIndex:
             t_bn = t_vec if set(lang_list) == {"bn"} else None
             c_en = b_vec if set(lang_list) == {"en"} else None
             t_en = t_vec if set(lang_list) == {"en"} else None
-            self._entries[cid] = _ClusterIndexEntry(
+
+            row_idx = self._allocate_or_get_row(cid, int(b_vec.shape[0]))
+            self._body_buf[row_idx] = b_vec
+            self._title_buf[row_idx] = t_vec
+            self._has_title_buf[row_idx] = has_title_vec
+            self._write_subcentroid_row(row_idx, c_bn=c_bn, t_bn=t_bn, c_en=c_en, t_en=t_en)
+
+            entry = _ClusterIndexEntry(
                 id=cid,
                 published_time=pub_ts,
                 last_article_time=last_ts,
@@ -1402,19 +1643,19 @@ class ClusterVectorIndex:
                 headline_bn=str(hl_bn or ""),
                 summary_en=str(sum_en or ""),
                 summary_bn=str(sum_bn or ""),
-                body_vec=b_vec,
-                title_vec=t_vec,
+                body_vec=self._body_buf[row_idx],
+                title_vec=self._title_buf[row_idx],
                 has_title_vec=has_title_vec,
                 updated_at=updated_ts,
                 current_revision_no=int(rev_no or 1),
-                centroid_bn=c_bn,
-                centroid_en=c_en,
-                title_centroid_bn=t_bn,
-                title_centroid_en=t_en,
                 count_bn=1 if c_bn is not None else 0,
                 count_en=1 if c_en is not None else 0,
+                row_idx=row_idx,
             )
+            self._rebind_entry_views(entry, row_idx)
+            self._entries[cid] = entry
             self._dirty = True
+            self._generation += 1
 
     async def _populate_subcentroids_from_db(
         self,
@@ -1463,35 +1704,30 @@ class ClusterVectorIndex:
                     self.update_subcentroids(cid, arts)
 
     def save_cache(self, cache_stem: Path) -> None:
-        """Atomically persist index matrices (.npz) and metadata (.meta.json) to disk."""
+        """Atomically persist index matrices, metadata manifest, and SHA-256 in one .npz file."""
         self._ensure_matrices()
-        cache_stem.parent.mkdir(parents=True, exist_ok=True)
-        npz_path = Path(f"{cache_stem}.npz")
-        meta_path = Path(f"{cache_stem}.meta.json")
+        npz_path = _cache_npz_path(cache_stem)
+        if not self.is_cache_dirty(npz_path):
+            return
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
 
-        fd_npz, tmp_npz = tempfile.mkstemp(
-            dir=cache_stem.parent,
-            prefix=f".{cache_stem.name}.",
-            suffix=".npz.tmp",
+        body_mat = np.ascontiguousarray(self._body_mat, dtype=np.float32)
+        title_mat = np.ascontiguousarray(self._title_mat, dtype=np.float32)
+        bn_body_mat = np.ascontiguousarray(self._bn_body_mat, dtype=np.float32)
+        bn_title_mat = np.ascontiguousarray(self._bn_title_mat, dtype=np.float32)
+        en_body_mat = np.ascontiguousarray(self._en_body_mat, dtype=np.float32)
+        en_title_mat = np.ascontiguousarray(self._en_title_mat, dtype=np.float32)
+
+        vectors_sha256 = _compute_vectors_sha256(
+            [
+                ("body_mat", body_mat),
+                ("title_mat", title_mat),
+                ("bn_body_mat", bn_body_mat),
+                ("bn_title_mat", bn_title_mat),
+                ("en_body_mat", en_body_mat),
+                ("en_title_mat", en_title_mat),
+            ]
         )
-        try:
-            with os.fdopen(fd_npz, "wb") as f:
-                np.savez(
-                    f,
-                    body_mat=self._body_mat.astype(np.float32, copy=False),
-                    title_mat=self._title_mat.astype(np.float32, copy=False),
-                    bn_body_mat=self._bn_body_mat.astype(np.float32, copy=False),
-                    bn_title_mat=self._bn_title_mat.astype(np.float32, copy=False),
-                    en_body_mat=self._en_body_mat.astype(np.float32, copy=False),
-                    en_title_mat=self._en_title_mat.astype(np.float32, copy=False),
-                )
-            os.replace(tmp_npz, npz_path)
-        except BaseException:
-            try:
-                os.unlink(tmp_npz)
-            except OSError:
-                pass
-            raise
 
         entries_payload: list[dict[str, Any]] = []
         for cid in self._ids:
@@ -1530,83 +1766,118 @@ class ClusterVectorIndex:
             )
 
         meta_payload = {"version": _VECTOR_INDEX_CACHE_VERSION, "entries": entries_payload}
-        fd_meta, tmp_meta = tempfile.mkstemp(
-            dir=cache_stem.parent,
-            prefix=f".{cache_stem.name}.",
-            suffix=".meta.tmp",
+        meta_bytes = json.dumps(meta_payload, separators=(",", ":")).encode("utf-8")
+
+        fd_npz, tmp_npz = tempfile.mkstemp(
+            dir=npz_path.parent,
+            prefix=f".{npz_path.name}.",
+            suffix=".tmp",
         )
         try:
-            with os.fdopen(fd_meta, "w", encoding="utf-8") as f:
-                json.dump(meta_payload, f)
-            os.replace(tmp_meta, meta_path)
+            with os.fdopen(fd_npz, "wb") as f:
+                np.savez(
+                    f,
+                    body_mat=body_mat,
+                    title_mat=title_mat,
+                    bn_body_mat=bn_body_mat,
+                    bn_title_mat=bn_title_mat,
+                    en_body_mat=en_body_mat,
+                    en_title_mat=en_title_mat,
+                    meta_json=np.frombuffer(meta_bytes, dtype=np.uint8),
+                    vectors_sha256=np.frombuffer(
+                        vectors_sha256.encode("ascii"), dtype=np.uint8
+                    ),
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_npz, npz_path)
+            self._saved_generation = self._generation
+            self._saved_cache_stem = npz_path
         except BaseException:
             try:
-                os.unlink(tmp_meta)
+                os.unlink(tmp_npz)
             except OSError:
                 pass
             raise
 
     @classmethod
     def load_cache(cls, cache_stem: Path) -> ClusterVectorIndex | None:
-        """Load cached ClusterVectorIndex from disk, returning None if missing or corrupt."""
-        meta_path = Path(f"{cache_stem}.meta.json")
-        npz_path = Path(f"{cache_stem}.npz")
-        if not meta_path.is_file() or not npz_path.is_file():
-            logger.warning("ClusterVectorIndex cache missing at %s", cache_stem)
+        """Load cached ClusterVectorIndex from single .npz, returning None if missing/corrupt."""
+        npz_path = _cache_npz_path(cache_stem)
+        if not npz_path.is_file():
+            logger.warning("ClusterVectorIndex cache missing at %s", npz_path)
             return None
 
+        required_keys = (
+            "body_mat",
+            "title_mat",
+            "bn_body_mat",
+            "bn_title_mat",
+            "en_body_mat",
+            "en_title_mat",
+            "meta_json",
+            "vectors_sha256",
+        )
         try:
-            with open(meta_path, encoding="utf-8") as f:
-                payload = json.load(f)
-            if (
-                not isinstance(payload, dict)
-                or payload.get("version") != _VECTOR_INDEX_CACHE_VERSION
-            ):
-                logger.warning("ClusterVectorIndex cache version mismatch at %s", cache_stem)
-                return None
-            entries_raw = payload.get("entries")
-            if not isinstance(entries_raw, list):
-                logger.warning("ClusterVectorIndex cache entries malformed at %s", cache_stem)
-                return None
-
             with np.load(npz_path, allow_pickle=False) as data:
-                if "body_mat" not in data or "title_mat" not in data:
-                    logger.warning("ClusterVectorIndex npz arrays missing at %s", cache_stem)
+                missing = [k for k in required_keys if k not in data]
+                if missing:
+                    logger.warning(
+                        "ClusterVectorIndex npz missing keys %s at %s",
+                        missing,
+                        npz_path,
+                    )
                     return None
                 body_mat = np.asarray(data["body_mat"], dtype=np.float32)
                 title_mat = np.asarray(data["title_mat"], dtype=np.float32)
-                bn_body_mat = (
-                    np.asarray(data["bn_body_mat"], dtype=np.float32)
-                    if "bn_body_mat" in data
-                    else None
+                bn_body_mat = np.asarray(data["bn_body_mat"], dtype=np.float32)
+                bn_title_mat = np.asarray(data["bn_title_mat"], dtype=np.float32)
+                en_body_mat = np.asarray(data["en_body_mat"], dtype=np.float32)
+                en_title_mat = np.asarray(data["en_title_mat"], dtype=np.float32)
+                meta_bytes = np.asarray(data["meta_json"], dtype=np.uint8).tobytes()
+                stored_sha = (
+                    np.asarray(data["vectors_sha256"], dtype=np.uint8)
+                    .tobytes()
+                    .decode("ascii")
                 )
-                bn_title_mat = (
-                    np.asarray(data["bn_title_mat"], dtype=np.float32)
-                    if "bn_title_mat" in data
-                    else None
-                )
-                en_body_mat = (
-                    np.asarray(data["en_body_mat"], dtype=np.float32)
-                    if "en_body_mat" in data
-                    else None
-                )
-                en_title_mat = (
-                    np.asarray(data["en_title_mat"], dtype=np.float32)
-                    if "en_title_mat" in data
-                    else None
-                )
+            payload = json.loads(meta_bytes.decode("utf-8"))
         except Exception as exc:
-            logger.warning("Failed reading ClusterVectorIndex cache at %s: %s", cache_stem, exc)
+            logger.warning("Failed reading ClusterVectorIndex cache at %s: %s", npz_path, exc)
+            return None
+
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != _VECTOR_INDEX_CACHE_VERSION
+        ):
+            logger.warning("ClusterVectorIndex cache version mismatch at %s", npz_path)
+            return None
+        entries_raw = payload.get("entries")
+        if not isinstance(entries_raw, list):
+            logger.warning("ClusterVectorIndex cache entries malformed at %s", npz_path)
+            return None
+
+        computed_sha = _compute_vectors_sha256(
+            [
+                ("body_mat", body_mat),
+                ("title_mat", title_mat),
+                ("bn_body_mat", bn_body_mat),
+                ("bn_title_mat", bn_title_mat),
+                ("en_body_mat", en_body_mat),
+                ("en_title_mat", en_title_mat),
+            ]
+        )
+        if not stored_sha or stored_sha != computed_sha:
+            logger.warning("ClusterVectorIndex cache SHA-256 mismatch at %s", npz_path)
             return None
 
         if body_mat.ndim != 2 or title_mat.ndim != 2:
-            logger.warning("ClusterVectorIndex cache matrix ndim invalid at %s", cache_stem)
+            logger.warning("ClusterVectorIndex cache matrix ndim invalid at %s", npz_path)
             return None
         n_entries = len(entries_raw)
         if body_mat.shape[0] != n_entries or title_mat.shape[0] != n_entries:
             logger.warning(
                 "ClusterVectorIndex cache row mismatch at %s (meta=%d body=%d title=%d)",
-                cache_stem,
+                npz_path,
                 n_entries,
                 body_mat.shape[0],
                 title_mat.shape[0],
@@ -1618,44 +1889,39 @@ class ClusterVectorIndex:
             or not np.all(np.isfinite(body_mat))
             or not np.all(np.isfinite(title_mat))
         ):
-            logger.warning("ClusterVectorIndex cache matrix shape/values invalid at %s", cache_stem)
+            logger.warning("ClusterVectorIndex cache matrix shape/values invalid at %s", npz_path)
             return None
         for sub_mat in (bn_body_mat, bn_title_mat, en_body_mat, en_title_mat):
-            if sub_mat is not None and (
-                sub_mat.shape != body_mat.shape or not np.all(np.isfinite(sub_mat))
-            ):
-                logger.warning("ClusterVectorIndex sub-centroid cache invalid at %s", cache_stem)
+            if sub_mat.shape != body_mat.shape or not np.all(np.isfinite(sub_mat)):
+                logger.warning("ClusterVectorIndex sub-centroid cache invalid at %s", npz_path)
                 return None
 
         index = cls()
         try:
+            if n_entries > 0:
+                dim = int(body_mat.shape[1])
+                index._ensure_capacity(n_entries, dim)
+                index._body_buf[:n_entries] = body_mat
+                index._title_buf[:n_entries] = title_mat
+                index._bn_body_buf[:n_entries] = bn_body_mat
+                index._bn_title_buf[:n_entries] = bn_title_mat
+                index._en_body_buf[:n_entries] = en_body_mat
+                index._en_title_buf[:n_entries] = en_title_mat
+                index._count = n_entries
+
             for row_idx, item in enumerate(entries_raw):
                 if not isinstance(item, dict):
                     raise TypeError("Cache entry is not a dict")
                 cid = UUID(item["id"])
-                has_bn = bool(item.get("has_bn", False)) and bn_body_mat is not None
-                has_en = bool(item.get("has_en", False)) and en_body_mat is not None
-                c_bn = (
-                    np.array(bn_body_mat[row_idx], dtype=np.float32, copy=True)
-                    if has_bn and bn_body_mat is not None
-                    else None
-                )
-                t_bn = (
-                    np.array(bn_title_mat[row_idx], dtype=np.float32, copy=True)
-                    if has_bn and bn_title_mat is not None
-                    else c_bn
-                )
-                c_en = (
-                    np.array(en_body_mat[row_idx], dtype=np.float32, copy=True)
-                    if has_en and en_body_mat is not None
-                    else None
-                )
-                t_en = (
-                    np.array(en_title_mat[row_idx], dtype=np.float32, copy=True)
-                    if has_en and en_title_mat is not None
-                    else c_en
-                )
-                index._entries[cid] = _ClusterIndexEntry(
+                has_title_vec = bool(item.get("has_title_vec", False))
+                has_bn = bool(item.get("has_bn", False))
+                has_en = bool(item.get("has_en", False))
+                index._has_title_buf[row_idx] = has_title_vec
+                index._has_bn_buf[row_idx] = has_bn
+                index._has_en_buf[row_idx] = has_en
+                index._ids.append(cid)
+                index._id_to_row[cid] = row_idx
+                entry = _ClusterIndexEntry(
                     id=cid,
                     published_time=datetime.fromisoformat(item["published_time"]),
                     last_article_time=(
@@ -1677,27 +1943,28 @@ class ClusterVectorIndex:
                     headline_bn=str(item.get("headline_bn") or ""),
                     summary_en=str(item.get("summary_en") or ""),
                     summary_bn=str(item.get("summary_bn") or ""),
-                    body_vec=np.array(body_mat[row_idx], dtype=np.float32, copy=True),
-                    title_vec=np.array(title_mat[row_idx], dtype=np.float32, copy=True),
-                    has_title_vec=bool(item.get("has_title_vec", False)),
+                    body_vec=index._body_buf[row_idx],
+                    title_vec=index._title_buf[row_idx],
+                    has_title_vec=has_title_vec,
                     updated_at=(
                         datetime.fromisoformat(item["updated_at"])
                         if item.get("updated_at")
                         else None
                     ),
                     current_revision_no=int(item.get("current_revision_no", 1) or 1),
-                    centroid_bn=c_bn,
-                    centroid_en=c_en,
-                    title_centroid_bn=t_bn,
-                    title_centroid_en=t_en,
                     count_bn=int(item.get("count_bn", 0) or 0),
                     count_en=int(item.get("count_en", 0) or 0),
+                    row_idx=row_idx,
                 )
+                index._rebind_entry_views(entry, row_idx)
+                index._entries[cid] = entry
         except Exception as exc:
-            logger.warning("Corrupt ClusterVectorIndex cache entry at %s: %s", cache_stem, exc)
+            logger.warning("Corrupt ClusterVectorIndex cache entry at %s: %s", npz_path, exc)
             return None
 
         index._dirty = bool(index._entries)
+        index._saved_generation = index._generation
+        index._saved_cache_stem = npz_path
         return index
 
     @classmethod
@@ -1744,7 +2011,23 @@ class ClusterVectorIndex:
                 cached = cls.load_cache(cache_stem)
                 if cached is not None:
                     index._entries = cached._entries
+                    index._id_to_row = cached._id_to_row
+                    index._ids = cached._ids
+                    index._count = cached._count
+                    index._capacity = cached._capacity
+                    index._dim = cached._dim
+                    index._body_buf = cached._body_buf
+                    index._title_buf = cached._title_buf
+                    index._has_title_buf = cached._has_title_buf
+                    index._bn_body_buf = cached._bn_body_buf
+                    index._bn_title_buf = cached._bn_title_buf
+                    index._has_bn_buf = cached._has_bn_buf
+                    index._en_body_buf = cached._en_body_buf
+                    index._en_title_buf = cached._en_title_buf
+                    index._has_en_buf = cached._has_en_buf
                     index._dirty = bool(index._entries)
+                    index._saved_generation = index._generation
+                    index._saved_cache_stem = cached._saved_cache_stem
         elif cache_stem is not None:
             index = cls.load_cache(cache_stem) or cls()
         else:
@@ -1754,13 +2037,18 @@ class ClusterVectorIndex:
             select(
                 NewsCluster.id,
                 NewsCluster.updated_at,
+                NewsCluster.published_time,
                 NewsCluster.last_article_time,
                 NewsCluster.current_revision_no,
                 NewsCluster.district_id,
                 NewsCluster.upazila_id,
                 NewsCluster.location_precision,
+                NewsCluster.mentioned_district_ids,
+                NewsCluster.cluster_languages,
                 NewsCluster.headline_en,
                 NewsCluster.headline_bn,
+                func.md5(func.coalesce(NewsCluster.summary_en, "")),
+                func.md5(func.coalesce(NewsCluster.summary_bn, "")),
                 NewsClusterVector.title_centroid_embedding.is_not(None),
             )
             .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
@@ -1786,13 +2074,18 @@ class ClusterVectorIndex:
         for (
             cid,
             updated_at,
+            published_time,
             last_article_time,
             current_revision_no,
             district_id,
             upazila_id,
             location_precision,
+            mentioned_district_ids,
+            cluster_languages,
             headline_en,
             headline_bn,
+            summary_en_md5,
+            summary_bn_md5,
             has_title_vec,
         ) in manifest_rows:
             entry = index._entries.get(cid)
@@ -1801,13 +2094,18 @@ class ClusterVectorIndex:
                 continue
             matches = (
                 _as_utc(entry.updated_at) == _as_utc(updated_at)
+                and _as_utc(entry.published_time) == _as_utc(published_time)
                 and _as_utc(entry.last_article_time) == _as_utc(last_article_time)
                 and int(entry.current_revision_no or 1) == int(current_revision_no or 1)
                 and entry.district_id == district_id
                 and entry.upazila_id == upazila_id
                 and entry.location_precision == str(location_precision or "National")
+                and entry.mentioned_district_ids == list(mentioned_district_ids or [])
+                and entry.cluster_languages == list(cluster_languages or [])
                 and entry.headline_en == str(headline_en or "")
                 and entry.headline_bn == str(headline_bn or "")
+                and _text_md5(entry.summary_en) == str(summary_en_md5 or "")
+                and _text_md5(entry.summary_bn) == str(summary_bn_md5 or "")
                 and bool(entry.has_title_vec) == bool(has_title_vec)
             )
             if not matches:
@@ -2914,11 +3212,28 @@ def update_centroid(
 ) -> list[float]:
     """Compute L2-normalized running mean given existing centroid of `count` vectors."""
     vec = np.asarray(new_vec, dtype=np.float64)
+    vec_finite = bool(vec.size > 0 and np.all(np.isfinite(vec)))
     if existing is None or count <= 0:
+        if not vec_finite:
+            return np.zeros_like(vec).tolist()
         norm = float(np.linalg.norm(vec))
-        return (vec / norm).tolist() if norm > 0.0 else vec.tolist()
+        return (vec / norm).tolist() if (np.isfinite(norm) and norm > 0.0) else vec.tolist()
 
     prev = np.asarray(existing, dtype=np.float64)
+    prev_finite = bool(prev.size > 0 and np.all(np.isfinite(prev)))
+    if not vec_finite:
+        if not prev_finite:
+            return np.zeros_like(vec).tolist()
+        p_norm = float(np.linalg.norm(prev))
+        return (
+            (prev / p_norm).tolist() if (np.isfinite(p_norm) and p_norm > 0.0) else prev.tolist()
+        )
+    if not prev_finite:
+        norm = float(np.linalg.norm(vec))
+        return (vec / norm).tolist() if (np.isfinite(norm) and norm > 0.0) else vec.tolist()
+
     mean = (prev * float(count) + vec) / float(count + 1)
+    if not np.all(np.isfinite(mean)):
+        return np.zeros_like(vec).tolist()
     norm = float(np.linalg.norm(mean))
-    return (mean / norm).tolist() if norm > 0.0 else mean.tolist()
+    return (mean / norm).tolist() if (np.isfinite(norm) and norm > 0.0) else mean.tolist()
