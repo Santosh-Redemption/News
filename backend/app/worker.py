@@ -1437,7 +1437,7 @@ async def _process_single_article(
                     language=article.language,
                     body_quality=article.body_quality,
                     reference_time=article.published_time,
-                    is_foreign_subject=is_foreign_subj,
+                    is_foreign_subject=bool(is_foreign_subj and not originals),
                     source_articles=originals,
                 )
 
@@ -1712,7 +1712,7 @@ async def _process_single_article(
                 language=article.language,
                 body_quality=article.body_quality,
                 reference_time=article.published_time,
-                is_foreign_subject=is_foreign_subj,
+                is_foreign_subject=bool(is_foreign_subj and not originals),
                 source_articles=originals,
             )
 

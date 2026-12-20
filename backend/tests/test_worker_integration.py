@@ -902,6 +902,110 @@ async def test_on_synthesis_district_change_emits_cluster_removed_and_respects_n
     assert foreign_cluster.location_precision == "National"
     assert foreign_cluster.district_id is None
 
+    # 2c. Mixed domestic+foreign originals must NOT be blocked by one foreign article.
+    art_dom = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="prothom-alo",
+        url="https://example.com/bangladesh/kalihati-bridge",
+        title="Bridge repair completed in Kalihati",
+        body="Repair completed on bridge in Kalihati, Tangail.",
+        language="en",
+        published_time=pub_day1,
+        is_wire_duplicate=False,
+        body_quality="full",
+        rss_categories=["Bangladesh"],
+    )
+    art_for = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="bdnews24",
+        url="https://example.com/world/us-iran-talks",
+        title="US-Iran talks resume in Geneva",
+        body="Talks resumed in Geneva.",
+        language="en",
+        published_time=pub_day1,
+        is_wire_duplicate=False,
+        body_quality="full",
+        rss_categories=["World"],
+    )
+    mixed_originals = [(art_dom, outlet_stub), (art_for, outlet_stub)]
+    mixed_cluster = NewsCluster(
+        id=uuid4(),
+        district_id=None,
+        upazila_id=None,
+        location_precision="National",
+        resolved_landmark=None,
+        geom=None,
+        category="transport",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="fallback",
+        published_time=pub_day1,
+        headline_en="Bridge repair update",
+        headline_bn="সেতু সংস্কারের হালনাগাদ",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("70.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    # Mirrors _verify_on_join / _verify_on_inplace_edit: single-article flag is suppressed
+    # whenever originals is non-empty so all(...) evaluates cluster-level provenance.
+    single_art_is_foreign = True
+    apply_llm_low_confidence_verification(
+        mixed_cluster,
+        reloc_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=[],
+        language="bn",
+        is_foreign_subject=bool(single_art_is_foreign and not mixed_originals),
+        source_articles=mixed_originals,
+    )
+    assert mixed_cluster.location_precision == "Upazila"
+    assert mixed_cluster.district_id == "BD3093"
+
+    # All-foreign originals still block re-geocoding even with neutral cluster headline.
+    all_foreign_cluster = NewsCluster(
+        id=uuid4(),
+        district_id=None,
+        upazila_id=None,
+        location_precision="National",
+        resolved_landmark=None,
+        geom=None,
+        category="politics",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="fallback",
+        published_time=pub_day1,
+        headline_en="Diplomatic update",
+        headline_bn="কূটনৈতিক হালনাগাদ",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("70.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    apply_llm_low_confidence_verification(
+        all_foreign_cluster,
+        foreign_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=[],
+        language="en",
+        is_foreign_subject=False,
+        source_articles=[(art_for, outlet_stub)],
+    )
+    assert all_foreign_cluster.location_precision == "National"
+    assert all_foreign_cluster.district_id is None
+
     # 3. Exact precision cluster must NOT downgrade via ambiguous_upazilas.
     exact_cluster = NewsCluster(
         id=uuid4(),
