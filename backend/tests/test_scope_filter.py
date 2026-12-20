@@ -1040,7 +1040,7 @@ def test_backtest_false_positive_regressions_and_negative_controls() -> None:
     for title in (
         "শেখ হাসিনাকে ভারতের অন্য রাজ্যে সরানোর পরিকল্পনা",
         "হাসিনা ও গঙ্গার পানি, আলোচনায় প্রধানমন্ত্রীর ভারত সফর",
-        "ভারতীয় গুজবকে নাকচ করে দেশে ফিরলেন সেনাপ্রধান",
+        "এবার সেনাপ্রধান জে. ওয়াকারের পেছনে লেগেছে ভারত",
     ):
         dec = check_article_scope(
             title,
@@ -1111,3 +1111,102 @@ def test_backtest_false_positive_regressions_and_negative_controls() -> None:
     )
     assert health_section.in_scope is False
     assert health_section.reason == "section:health"
+
+
+def test_scope_filter_adversarial_foreign_homonyms_and_titles_blocked() -> None:
+    """Generic foreign titles and homonym upazilas/common words must never leak foreign news."""
+    adversarial = [
+        (
+            "Dalai Lama visits Japan amid China protest",
+            "The Tibetan spiritual leader met lawmakers in Tokyo.",
+            "https://example.com/world/1",
+        ),
+        (
+            "দালাই লামার জন্মদিনে চীনের তীব্র প্রতিবাদ",
+            "তিব্বতি ধর্মগুরুকে নিয়ে বেইজিংয়ে উত্তেজনা।",
+            "https://example.com/world/2",
+        ),
+        (
+            "Srinagar highway blocked after heavy snowfall in Kashmir",
+            "Indian authorities halted vehicles.",
+            "https://example.com/world/3",
+        ),
+        (
+            "শ্রীনগরে তুষারপাতে মহাসড়ক অবরোধ, কাশ্মীরে যান চলাচল বন্ধ",
+            "ভারতীয় কর্তৃপক্ষ জানিয়েছে।",
+            "https://example.com/world/4",
+        ),
+        (
+            "Raipur police arrest 3 in Chhattisgarh fraud case",
+            "Indian police raided offices.",
+            "https://example.com/world/5",
+        ),
+        (
+            "দুর্গাপুরে কারখানায় বিস্ফোরণ, পশ্চিমবঙ্গে নিহত ২",
+            "ভারতের পশ্চিমবঙ্গে এই ঘটনা ঘটে।",
+            "https://example.com/world/6",
+        ),
+        (
+            "ভারতে বিরল সূর্যগ্রহণ দেখল লাখো মানুষ",
+            "নয়াদিল্লি ও মুম্বাইয়ে মানুষের ভিড়।",
+            "https://example.com/world/7",
+        ),
+        (
+            "পাকিস্তানে বিরোধী দলের কার্যালয়ে তালা ঝুলিয়ে দিল পুলিশ",
+            "ইসলামাবাদে বিক্ষোভ।",
+            "https://example.com/world/8",
+        ),
+        (
+            "লন্ডনে ঘুরে বেড়াচ্ছেন ব্রিটিশ অভিনেতা",
+            "যুক্তরাজ্যে সিনেমার শুটিং চলছে।",
+            "https://example.com/world/9",
+        ),
+        (
+            "ইউক্রেনে ভাঙ্গা সেতু মেরামতে নতুন সংকট",
+            "কিয়েভে যান চলাচল ব্যাহত।",
+            "https://example.com/world/10",
+        ),
+        (
+            "মার্কিন নির্বাচনে বাঘা বাঘা প্রার্থীর লড়াই",
+            "ওয়াশিংটনে জমে উঠেছে প্রচারণা।",
+            "https://example.com/world/11",
+        ),
+        (
+            "পার্লামেন্টে ‘কাঠমোল্লা’ বললেন স্বরাষ্ট্রমন্ত্রী, ভারতে তীব্র রাজনৈতিক বিতর্ক",
+            "লোকসভায় অমিত শাহের বক্তব্য নিয়ে বিতর্ক।",
+            "https://example.com/world/12",
+        ),
+        (
+            "ভারতের পররাষ্ট্রমন্ত্রী জয়শঙ্কর মস্কো সফরে যাচ্ছেন",
+            "রাশিয়ার সঙ্গে বাণিজ্য নিয়ে আলোচনা।",
+            "https://example.com/world/13",
+        ),
+        (
+            "পাকিস্তানের সেনাপ্রধান আসিম মুনিরের ওয়াশিংটন সফর",
+            "মার্কিন প্রতিরক্ষা কর্মকর্তাদের সঙ্গে বৈঠক।",
+            "https://example.com/world/14",
+        ),
+        (
+            "US jury convicts tech founder in California fraud trial",
+            "Federal court in San Jose delivered the verdict.",
+            "https://example.com/world/15",
+        ),
+        (
+            "মির্জাপুরে ট্রেন দুর্ঘটনা, উত্তর প্রদেশে উদ্ধারকাজ চলছে",
+            "ভারতের উত্তর প্রদেশে এই দুর্ঘটনা ঘটে।",
+            "https://example.com/world/16",
+        ),
+        (
+            "রাজারহাটে নতুন আইটি পার্ক উদ্বোধন করল পশ্চিমবঙ্গ সরকার",
+            "কলকাতায় বিনিয়োগ সম্মেলন।",
+            "https://example.com/world/17",
+        ),
+        (
+            "UK PM Starmer announces new NHS hospital funding",
+            "London officials confirmed the budget.",
+            "https://example.com/world/18",
+        ),
+    ]
+    for title, body, url in adversarial:
+        dec = check_article_scope(title, body, url=url)
+        assert dec.in_scope is False, (title, dec)
