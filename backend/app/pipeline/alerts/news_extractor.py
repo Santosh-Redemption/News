@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -18,38 +21,94 @@ _BST = UTC  # Used via explicit timezone helpers below
 from app.pipeline.alerts import BST  # noqa: E402
 
 _FOREIGN_PLACE_RE = re.compile(
-    r"\b(?:mumbai|delhi|kolkata|chennai|bengaluru|india|pakistan|karachi|lahore|islamabad|"
-    r"rotterdam|amsterdam|netherlands|gaza|palestine|israel|tel\s+aviv|ukraine|russia|moscow|"
-    r"kyiv|london|washington|new\s+york|los\s+angeles|paris|berlin|beijing|tokyo|seoul|"
-    r"myanmar|yangon|bangkok|kuala\s+lumpur|singapore|dubai|riyadh|tehran|cairo|afghanistan)\b",
-    re.IGNORECASE,
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:"
+        r"ভারত|নয়াদিল্লি|নয়া\s*দিল্লি|দিল্লি|মুম্বাই|কলকাতা|চেন্নাই|বেঙ্গালুরু|হায়দরাবাদ|আগরতলা|"
+        r"পশ্চিমবঙ্গ|আসাম|ত্রিপুরা|মেঘালয়|মণিপুর|কাশ্মীর|"
+        r"পাকিস্তান|করাচি|লাহোর|ইসলামাবাদ|পেশোয়ার|রাওয়ালপিন্ডি|বেলুচিস্তান|"
+        r"রটারড্যাম|আমস্টারডাম|নেদারল্যান্ডস|গাজা|ফিলিস্তিন|ইসরায়েল|ইসরাইল|তেল\s*আবিব|"
+        r"ইউক্রেন|রাশিয়া|মস্কো|কিয়েভ|লন্ডন|যুক্তরাজ্য|ব্রিটেন|ইংল্যান্ড|"
+        r"ওয়াশিংটন|নিউ\s*ইয়র্ক|নিউইয়র্ক|লস\s*অ্যাঞ্জেলেস|যুক্তরাষ্ট্র|আমেরিকা|"
+        r"প্যারিস|ফ্রান্স|বার্লিন|জার্মানি|বেইজিং|চীন|টোকিও|জাপান|সিউল|দক্ষিণ\s*কোরিয়া|উত্তর\s*কোরিয়া|"
+        r"মিয়ানমার|ইয়াঙ্গুন|ইয়ানগুন|ব্যাংকক|থাইল্যান্ড|কুয়ালালামপুর|মালয়েশিয়া|সিঙ্গাপুর|"
+        r"দুবাই|রিয়াদ|সৌদি(?:\s*আরব)?|তেহরান|ইরান|কায়রো|মিশর|আফগানিস্তান|কাবুল|"
+        r"সিরিয়া|লেবানন|বৈরুত|ইরাক|বাগদাদ|ইয়েমেন|শ্রীলঙ্কা|কলম্বো|নেপাল|কাঠমান্ডু"
+        r")(?:য়ে|য়ের|তে|ের|ে|য়|র|কে|ও)?(?![\u0980-\u09FF])"
+        r"|\b(?:"
+        r"mumbai|delhi|new\s+delhi|kolkata|chennai|bengaluru|hyderabad|agartala|"
+        r"west\s+bengal|assam|tripura|meghalaya|manipur|kashmir|india|"
+        r"pakistan|karachi|lahore|islamabad|peshawar|rawalpindi|balochistan|"
+        r"rotterdam|amsterdam|netherlands|gaza|palestine|israel|tel\s+aviv|"
+        r"ukraine|russia|moscow|kyiv|london|united\s+kingdom|britain|england|"
+        r"washington|new\s+york|los\s+angeles|united\s+states|paris|france|"
+        r"berlin|germany|beijing|china|tokyo|japan|seoul|south\s+korea|north\s+korea|"
+        r"myanmar|yangon|rakhine|bangkok|thailand|kuala\s+lumpur|malaysia|singapore|"
+        r"dubai|riyadh|saudi\s+arabia|tehran|iran|cairo|egypt|afghanistan|kabul|"
+        r"syria|lebanon|beirut|iraq|baghdad|yemen|sri\s+lanka|colombo|nepal|kathmandu"
+        r")\b"
+    ),
+    re.IGNORECASE | re.UNICODE,
 )
 
-_BD_CONTEXT_RE = re.compile(
+_NON_HAZARD_EXCLUSION_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:বাংলাদেশ|ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|"
-        r"গাজীপুর|নারায়ণগঞ্জ|কুমিল্লা|টাঙ্গাইল|কক্সবাজার|বান্দরবান|রাঙ্গামাটি|খাগড়াছড়ি|পুলিশ|র‍্যাব|"
-        r"বিজিবি|সেনাবাহিনী|মহাসড়ক|মেট্রোরেল|যমুনা\s*সেতু|পদ্মা\s*সেতু)"
-        r"|\b(?:bangladesh|dhaka|chattogram|chittagong|sylhet|rajshahi|khulna|barishal|rangpur|"
-        r"mymensingh|gazipur|narayanganj|cumilla|tangail|cox'?s\s+bazar|bandarban|rangamati|"
-        r"khagrachhari|bgb|rab|dmp|padma\s+bridge|jamuna\s+bridge|metro\s+rail)\b"
+        r"(?<![\u0980-\u09FF])(?:"
+        r"গ্রেপ্তারি\s*পরোয়ানা|পরোয়ানা\s*জারি|পরকীয়া|বিবাহবহির্ভূত|সাময়িক\s*বরখাস্ত|"
+        r"বিভাগীয়\s*মামলা|কারণ\s*দর্শানো|"
+        r"কল্যাণ\s*(?:তহবিল|অনুদান)|আর্থিক\s*(?:অনুদান|সহায়তা|সাহায্য)|"
+        r"চিকিৎসা\s*(?:অনুদান|সহায়তা|সাহায্য)|অনুদান\s*(?:প্রদান|বিতরণ|দেওয়া)|"
+        r"চেক\s*(?:বিতরণ|হস্তান্তর)|বৃত্তি\s*প্রদান|উপবৃত্তি|সম্মানী\s*ভাতা|পেনশন|"
+        r"হারানো\s*(?:\d+\s*(?:টি|টা)?\s*)?(?:মোবাইল|ফোন|হ্যান্ডসেট)|"
+        r"(?:মোবাইল|ফোন|হ্যান্ডসেট)\s*উদ্ধার|চুরি\s*যাওয়া\s*(?:মোবাইল|ফোন)\s*উদ্ধার"
+        r")"
+        r"|\b(?:"
+        r"arrest\s+warrant|warrant\s+issued|extramarital\s+affair|"
+        r"departmental\s+(?:action|case|inquiry)|show[-\s]?cause|"
+        r"welfare\s+grant|welfare\s+fund|financial\s+(?:aid|grant|assistance)|"
+        r"medical\s+(?:aid|grant|assistance)|relief\s+cheque|"
+        r"cheque\s+(?:handed|distributed)|stipend|scholarship|honorarium|"
+        r"lost\s+(?:mobile|phone|handset)s?|stolen\s+(?:mobile|phone|handset)s?\s+recovered|"
+        r"recover(?:s|ed)?\s+\d*\s*(?:lost|stolen)?\s*(?:mobile|phone|handset)s?|"
+        r"(?:mobile|phone|handset)s?\s+(?:recovered|handed\s+over)"
+        r")\b"
     ),
-    re.IGNORECASE,
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CEREMONIAL_RALLY_RE = re.compile(
+    normalize_bangla(
+        r"(?<![\u0980-\u09FF])(?:"
+        r"বিজয়\s*দিবস(?:ের)?|স্বাধীনতা\s*দিবস(?:ের)?|মাতৃভাষা\s*দিবস(?:ের)?|একুশে\s*ফেব্রুয়ারি|"
+        r"পতাকা\s*মিছিল|পতাকা\s*র‍্যালি|আনন্দ\s*মিছিল|শান্তি\s*(?:মিছিল|সমাবেশ|র‍্যালি)|"
+        r"বর্ণাঢ্য\s*(?:র‍্যালি|শোভাযাত্রা)|শোভাযাত্রা|মঙ্গল\s*শোভাযাত্রা|শোক\s*(?:মিছিল|র‍্যালি)|"
+        r"সচেতনতামূলক\s*(?:র‍্যালি|মিছিল)|প্রতিষ্ঠাবার্ষিকী(?:র)?\s*(?:মিছিল|র‍্যালি|শোভাযাত্রা)|"
+        r"প্রচার\s*মিছিল"
+        r")"
+        r"|\b(?:"
+        r"victory\s+day|independence\s+day|language\s+day|ekushey|"
+        r"flag\s+rally|peace\s+rally|joy\s+rally|anniversary\s+rally|"
+        r"cultural\s+rally|awareness\s+rally|campaign\s+rally|"
+        r"torch\s+procession|mourning\s+procession|floral\s+tribute"
+        r")\b"
+    ),
+    re.IGNORECASE | re.UNICODE,
 )
 
 _UNREST_DIRECT_RE = re.compile(
     normalize_bangla(
         r"(?<![\u0980-\u09FF])(?:সংঘর্ষ|অবরোধ|হরতাল|কারফিউ|১৪৪\s*ধারা|ভাঙচুর|অগ্নিসংযোগ|ঘেরাও|"
-        r"লাঠিচার্জ|টিয়ারশেল|ককটেল\s*বিস্ফোরণ|ধর্মঘট|ছাত্র\s*আন্দোলন|সড়ক\s*অবরোধ|মহাসড়ক\s*অবরোধ)"
+        r"লাঠিচার্জ|টিয়ারশেল|ককটেল\s*বিস্ফোরণ|ধর্মঘট|সড়ক\s*অবরোধ|মহাসড়ক\s*অবরোধ|"
+        r"গণ\s*উচ্ছেদ|গণ\s*অপসারণ)"
         r"|\b(?:clash|clashes|clashed|blockade|hartal|curfew|section\s+144|arson|vandalism|"
-        r"vandalised|vandalized|tear\s*gas|baton\s*charge|mob\s+attack|unrest|siege|gherao)\b"
+        r"vandalised|vandalized|tear\s*gas|baton\s*charge|mob\s+attack|unrest|siege|gherao|"
+        r"mass\s+evacuation)\b"
     ),
     re.IGNORECASE,
 )
 
 _PROTEST_ACTION_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:বিক্ষোভ|প্রতিবাদ\s*সমাবেশ|অবস্থান\s*কর্মসূচি|মিছিল)"
+        r"(?<![\u0980-\u09FF])(?:বিক্ষোভ|প্রতিবাদ\s*সমাবেশ|অবস্থান\s*কর্মসূচি|মিছিল|ছাত্র\s*আন্দোলন)"
         r"|\b(?:protest|protesters|demonstration|demonstrators|rally|strike)\b"
     ),
     re.IGNORECASE,
@@ -57,8 +116,11 @@ _PROTEST_ACTION_RE = re.compile(
 
 _PROTEST_DISRUPTION_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:পুলিশ|হামলা|আহত|সংঘর্ষ|অবরোধ|বন্ধ|ভণ্ডুল|আটক|গ্রেপ্তার|সড়ক|মহাসড়ক)"
-        r"|\b(?:police|attack|injured|clash|blocked|halt|disrupt|detained|arrested|highway|road|campus)\b"
+        r"(?<![\u0980-\u09FF])(?:সংঘর্ষ|অবরোধ|হামলা|আহত|নিহত|ভাঙচুর|অগ্নিসংযোগ|ভণ্ডুল|"
+        r"লাঠিচার্জ|টিয়ারশেল|ককটেল|কারফিউ|১৪৪\s*ধারা|বন্ধ|স্থগিত|অচল|যানজট)"
+        r"|\b(?:clash|clashes|clashed|blockade|blocked|attack|attacked|injured|killed|"
+        r"vandalism|arson|tear\s*gas|baton\s*charge|disrupt(?:ed)?|halt(?:ed)?|"
+        r"suspend(?:ed)?|curfew|gridlock|tailback)\b"
     ),
     re.IGNORECASE,
 )
@@ -73,32 +135,37 @@ _LAW_FORCE_RE = re.compile(
 
 _LAW_ACTION_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:যৌথ\s*অভিযান|পুলিশের\s*অভিযান|র‍্যাবের\s*অভিযান|বিজিবির\s*অভিযান|"
-        r"উচ্ছেদ\s*অভিযান|চিরুনি\s*অভিযান|অস্ত্র\s*উদ্ধার|গোলাগুলি|বন্দুকযুদ্ধ|জিম্মি|অপহরণ|সশস্ত্র\s*গোষ্ঠী|"
-        r"জঙ্গি|গ্রেপ্তার|আটক|হামলা)"
+        r"(?<![\u0980-\u09FF])(?:যৌথ\s*অভিযান|উচ্ছেদ\s*অভিযান|চিরুনি\s*অভিযান|সাঁড়াশি\s*অভিযান|"
+        r"অস্ত্র\s*উদ্ধার|বিস্ফোরক\s*উদ্ধার|ককটেল\s*উদ্ধার|গোলাগুলি|বন্দুকযুদ্ধ|জিম্মি|সশস্ত্র\s*গোষ্ঠী|"
+        r"জঙ্গি|কারফিউ|গণ\s*(?:গ্রেপ্তার|আটক|উচ্ছেদ)|পুলিশের\s*উপর\s*হামলা)"
         r"|\b(?:raid|raids|crackdown|combing\s+operation|joint\s+operation|arms\s+seized|"
-        r"explosive|hostage|abducted|kidnapped|armed\s+group|knf|gunfight|arrested|detained|stabbed)\b"
+        r"explosive|hostage|armed\s+group|knf|gunfight|shootout|curfew|mass\s+evacuation|evacuation)\b"
     ),
     re.IGNORECASE,
 )
 
 _LAW_DIRECT_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:যৌথ\s*অভিযান|অস্ত্র\s*উদ্ধার|বন্দুকযুদ্ধ|পুলিশের\s*উপর\s*হামলা|জিম্মি\s*উদ্ধার)"
-        r"|\b(?:joint\s+operation|arms\s+seized|armed\s+groups|police\s+officer\s+(?:stabbed|killed|attacked))\b"
+        r"(?<![\u0980-\u09FF])(?:যৌথ\s*অভিযান|চিরুনি\s*অভিযান|অস্ত্র\s*উদ্ধার|বিস্ফোরক\s*উদ্ধার|"
+        r"বন্দুকযুদ্ধ|গোলাগুলি|পুলিশের\s*উপর\s*হামলা|জিম্মি\s*উদ্ধার|গণ\s*অপসারণ)"
+        r"|\b(?:joint\s+operation|combing\s+operation|arms\s+seized|armed\s+groups?|"
+        r"gunfight|shootout|hostage\s+crisis|mass\s+evacuation|"
+        r"police\s+officer\s+(?:stabbed|killed|attacked))\b"
     ),
     re.IGNORECASE,
 )
 
 _TRAVEL_INCIDENT_RE = re.compile(
     normalize_bangla(
-        r"(?<![\u0980-\u09FF])(?:সড়ক\s*অবরোধ|মহাসড়ক\s*অবরোধ|মহাসড়কে\s*যানজট|যানজট|"
+        r"(?<![\u0980-\u09FF])(?:সড়ক\s*অবরোধ|মহাসড়ক\s*অবরোধ|মহাসড়ক\s*বন্ধ|সড়ক\s*বন্ধ|"
+        r"মহাসড়কে\s*যানজট|যানজট|"
         r"ফেরি\s*(?:চলাচল\s*)?(?:বন্ধ|স্থগিত|ব্যাহত)|লঞ্চ\s*(?:চলাচল\s*)?(?:বন্ধ|স্থগিত|ব্যাহত)|"
         r"মেট্রোরেল\s*(?:চলাচল\s*)?(?:বন্ধ|স্থগিত|ব্যাহত)|ট্রেন\s*(?:চলাচল\s*)?(?:বন্ধ|স্থগিত|ব্যাহত)|"
-        r"রেল\s*যোগাযোগ\s*(?:বন্ধ|বিচ্ছিন্ন)|সেতু\s*(?:বন্ধ|ক্ষতিগ্রস্ত)|নৌকাডুবি|সড়ক\s*দুর্ঘটনা)"
+        r"রেল\s*যোগাযোগ\s*(?:বন্ধ|বিচ্ছিন্ন)|সেতু\s*(?:বন্ধ|ক্ষতিগ্রস্ত)|নৌকাডুবি)"
         r"|\b(?:roadblock|gridlock|tailback|highway\s*(?:blocked|blockade|closed|jam|gridlock|submerged)|"
         r"(?:ferry|launch|metro\s*rail|train)\s*(?:service|services|operations?)?\s*(?:suspended|halted|disrupted|stopped|closed)|"
-        r"(?:bridge|road)\s*(?:closed|blocked|submerged|flooded)|rail\s+link\s+snapped)\b"
+        r"(?:bridge|road)\s*(?:closed|blocked|submerged|flooded)|rail\s+link\s+snapped|"
+        r"transport\s+strike|mass\s+evacuation)\b"
     ),
     re.IGNORECASE,
 )
@@ -161,27 +228,26 @@ def classify_news_incident_alert(
     lead_summary = normalize_bangla(f"{(summary_en or '')[:280]}\n{(summary_bn or '')[:280]}")
     combined = f"{headlines}\n{lead_summary}"
 
-    if (
-        location_precision == "National"
-        and district_id is None
-        and _FOREIGN_PLACE_RE.search(combined)
-        and not _BD_CONTEXT_RE.search(combined)
-    ):
+    if _FOREIGN_PLACE_RE.search(combined):
+        return None
+    if _NON_HAZARD_EXCLUSION_RE.search(combined):
         return None
 
     alert_category: str | None = None
 
     if _UNREST_DIRECT_RE.search(headlines) or (
-        _PROTEST_ACTION_RE.search(headlines) and _PROTEST_DISRUPTION_RE.search(combined)
+        not _CEREMONIAL_RALLY_RE.search(headlines)
+        and _PROTEST_ACTION_RE.search(headlines)
+        and _PROTEST_DISRUPTION_RE.search(combined)
     ):
         alert_category = "unrest"
     elif _LAW_DIRECT_RE.search(combined) or (
         _LAW_FORCE_RE.search(headlines) and _LAW_ACTION_RE.search(combined)
     ):
         alert_category = "law_enforcement"
-    elif (category == "transport" and is_travel_alert) or _TRAVEL_INCIDENT_RE.search(headlines):
-        alert_category = "transport"
-    elif is_travel_alert and _TRAVEL_INCIDENT_RE.search(lead_summary):
+    elif _TRAVEL_INCIDENT_RE.search(headlines) or (
+        is_travel_alert and _TRAVEL_INCIDENT_RE.search(lead_summary)
+    ):
         alert_category = "transport"
 
     if alert_category is None:
@@ -318,6 +384,69 @@ async def _upsert_and_emit_incident_alert(
         )
 
 
+async def retire_incident_alerts_for_refs(
+    session: AsyncSession,
+    external_ids: Sequence[str],
+    *,
+    now_utc: datetime | None = None,
+    source_id: str = "news-incident-alerts",
+) -> int:
+    """Deactivate active incident alerts matching external_ids and emit alert_expired."""
+    refs = [ref.strip() for ref in dict.fromkeys(external_ids) if ref and ref.strip()]
+    if not refs:
+        return 0
+    effective_now = now_utc if now_utc is not None else datetime.now(UTC)
+    if effective_now.tzinfo is None:
+        effective_now = effective_now.replace(tzinfo=UTC)
+
+    stmt = (
+        update(Alert)
+        .where(
+            Alert.source_id == source_id,
+            Alert.is_active.is_(True),
+            Alert.external_id.in_(refs),
+        )
+        .values(
+            is_active=False,
+            expires_at=effective_now,
+            updated_at=effective_now,
+        )
+        .returning(Alert)
+        .execution_options(populate_existing=True)
+    )
+    exec_result = await session.execute(stmt)
+    scalars_fn = getattr(exec_result, "scalars", None)
+    if not callable(scalars_fn):
+        return 0
+    scalar_res = scalars_fn()
+    if inspect.isawaitable(scalar_res):
+        close_fn = getattr(scalar_res, "close", None)
+        if callable(close_fn):
+            close_fn()
+        return 0
+    retired_alerts = list(scalar_res.all())
+    if not retired_alerts:
+        return 0
+    await session.flush()
+
+    for alert in retired_alerts:
+        await insert_outbox_event(
+            session,
+            event_type="alert_expired",
+            district_id=alert.primary_district_id,
+            affected_dates=_compute_affected_dates(alert.issued_at, alert.expires_at),
+            payload={
+                "id": str(alert.id),
+                "source_id": alert.source_id,
+                "alert_category": alert.alert_category,
+                "severity": alert.severity,
+                "is_high_priority": bool(alert.is_high_priority),
+                "district_id": alert.primary_district_id,
+            },
+        )
+    return len(retired_alerts)
+
+
 async def _retire_superseded_cluster_alerts(
     session: AsyncSession,
     *,
@@ -334,37 +463,14 @@ async def _retire_superseded_cluster_alerts(
     ).scalars().all()
     if not member_ids:
         return
-    superseded_ext_ids = [f"cluster:{cid}" for cid in member_ids]
-    stale_alerts = (
-        await session.execute(
-            select(Alert).where(
-                Alert.source_id == source_id,
-                Alert.external_id.in_(superseded_ext_ids),
-                Alert.is_active.is_(True),
-            )
-        )
-    ).scalars().all()
-    for stale in stale_alerts:
-        stale.is_active = False
-        stale.expires_at = now_utc
-        stale.updated_at = now_utc
-        await session.flush()
-        stats["expired_alerts"] += 1
-        stats["changed_alerts"] += 1
-        await insert_outbox_event(
-            session,
-            event_type="alert_expired",
-            district_id=stale.primary_district_id,
-            affected_dates=_compute_affected_dates(stale.issued_at, stale.expires_at),
-            payload={
-                "id": str(stale.id),
-                "source_id": stale.source_id,
-                "alert_category": stale.alert_category,
-                "severity": stale.severity,
-                "is_high_priority": bool(stale.is_high_priority),
-                "district_id": stale.primary_district_id,
-            },
-        )
+    retired_count = await retire_incident_alerts_for_refs(
+        session,
+        [f"cluster:{cid}" for cid in member_ids],
+        now_utc=now_utc,
+        source_id=source_id,
+    )
+    stats["expired_alerts"] += retired_count
+    stats["changed_alerts"] += retired_count
 
 
 async def extract_news_incident_alerts(
@@ -385,6 +491,50 @@ async def extract_news_incident_alerts(
 
     now_utc = datetime.now(UTC)
     cutoff_utc = now_utc - timedelta(hours=lookback_hours)
+
+    active_event_ext_ids = (
+        await session.execute(
+            select(Alert.external_id).where(
+                Alert.source_id == source_id,
+                Alert.is_active.is_(True),
+                Alert.external_id.like("event:%"),
+            )
+        )
+    ).scalars().all()
+    if active_event_ext_ids:
+        ext_to_uuid: dict[str, UUID] = {}
+        for ext_id in active_event_ext_ids:
+            raw_uid = ext_id.removeprefix("event:")
+            try:
+                ext_to_uuid[ext_id] = UUID(raw_uid)
+            except ValueError:
+                continue
+        if ext_to_uuid:
+            active_ev_ids = set(
+                (
+                    await session.execute(
+                        select(DevelopingEvent.id).where(
+                            DevelopingEvent.id.in_(list(ext_to_uuid.values())),
+                            DevelopingEvent.status.in_(("developing", "monitoring")),
+                            DevelopingEvent.is_force_retired.is_(False),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            stale_event_refs = [
+                ext_id for ext_id, uid in ext_to_uuid.items() if uid not in active_ev_ids
+            ]
+            if stale_event_refs:
+                retired_cnt = await retire_incident_alerts_for_refs(
+                    session,
+                    stale_event_refs,
+                    now_utc=now_utc,
+                    source_id=source_id,
+                )
+                stats["expired_alerts"] += retired_cnt
+                stats["changed_alerts"] += retired_cnt
 
     stmt = (
         select(
@@ -417,6 +567,14 @@ async def extract_news_incident_alerts(
     for cluster, lon, lat, event in rows:
         if event is not None:
             if event.status not in ("developing", "monitoring") or event.is_force_retired:
+                retired_cnt = await retire_incident_alerts_for_refs(
+                    session,
+                    [f"event:{event.id}", f"cluster:{cluster.id}"],
+                    now_utc=now_utc,
+                    source_id=source_id,
+                )
+                stats["expired_alerts"] += retired_cnt
+                stats["changed_alerts"] += retired_cnt
                 continue
             if event.id in seen_event_ids:
                 continue

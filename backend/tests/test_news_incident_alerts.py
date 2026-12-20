@@ -587,3 +587,868 @@ async def test_corroboration_gating_rejects_single_source_and_promotes_local_clu
                 await session.rollback()
     finally:
         await engine.dispose()
+
+
+def test_news_extractor_ignores_non_hazard_police_items_and_foreign_bangla_tokens() -> None:
+    """Reject non-hazard police items, ceremonial rallies, crashes, and Bangla foreign places."""
+    # 1. Individual affair arrest warrant (EN + BN)
+    assert (
+        classify_news_incident_alert(
+            "Arrest warrant issued against DMP officer over extramarital affair",
+            "পরকীয়া মামলায় ডিএমপি কর্মকর্তার বিরুদ্ধে গ্রেপ্তারি পরোয়ানা",
+            "A Dhaka court issued an arrest warrant against a police inspector.",
+            "ঢাকার আদালত ওই পুলিশ কর্মকর্তার বিরুদ্ধে গ্রেপ্তারি পরোয়ানা জারি করেছেন।",
+            category="crime",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+
+    # 2. Welfare grant / financial aid (EN + BN)
+    assert (
+        classify_news_incident_alert(
+            "BGB distributes welfare grant among injured personnel",
+            "আহত বিজিবি সদস্যদের পরিবারের মাঝে কল্যাণ অনুদান বিতরণ",
+            "BGB handed over financial aid and medical grants to injured members.",
+            "বিজিবি মহাপরিচালক আহত সদস্যদের মাঝে আর্থিক সহায়তা ও অনুদান প্রদান করেন।",
+            category="civic",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+
+    # 3. Lost / recovered mobile handsets (EN + BN)
+    assert (
+        classify_news_incident_alert(
+            "Police recover 80 lost mobile phones in Dhaka drive",
+            "পুলিশের অভিযানে হারিয়ে যাওয়া ৮০টি মোবাইল ফোন উদ্ধার",
+            "DMP police recovered 80 lost mobile handsets and handed them to owners.",
+            "ডিবি পুলিশ অভিযান চালিয়ে ৮০টি হারানো মোবাইল উদ্ধার করেছে।",
+            category="crime",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+
+    # 4. Ceremonial Victory Day flag rally (EN + BN, even mentioning road/police)
+    assert (
+        classify_news_incident_alert(
+            "700-ft Victory Day flag rally held in Bogura",
+            "বগুড়ায় ৭০০ ফুট দীর্ঘ বিজয় দিবসের পতাকা মিছিল",
+            "Participants marched along the main road with police escort.",
+            "পুলিশের নিরাপত্তায় মিছিলটি শহরের প্রধান সড়ক প্রদক্ষিণ করে।",
+            category="civic",
+            is_travel_alert=False,
+            corroboration_index=75.0,
+            district_id="BD5010",
+            location_precision="District-wide",
+        )
+        is None
+    )
+
+    # 5. Isolated traffic crash without blockade/strike/tailback
+    assert (
+        classify_news_incident_alert(
+            "Two killed in Gazipur road crash",
+            "গাজীপুরে সড়ক দুর্ঘটনায় দুইজন নিহত",
+            "A bus collided with an auto-rickshaw on the highway, killing two.",
+            "মহাসড়কে বাস ও অটোরিকশার সংঘর্ষে দুজন নিহত হয়েছেন।",
+            category="transport",
+            is_travel_alert=False,
+            corroboration_index=78.0,
+            district_id="BD3033",
+            location_precision="District-wide",
+        )
+        is None
+    )
+    assert (
+        classify_news_incident_alert(
+            "Two killed in Gazipur road crash",
+            "গাজীপুরে সড়ক দুর্ঘটনায় দুইজন নিহত",
+            "A bus hit a truck early morning.",
+            "ভোরে বাসের ধাক্কায় দুজন নিহত হয়েছেন।",
+            category="transport",
+            is_travel_alert=True,
+            corroboration_index=78.0,
+            district_id="BD3033",
+            location_precision="District-wide",
+        )
+        is None
+    )
+
+    # 6. Bangla foreign place tokens rejected unconditionally (even with district_id or পুলিশ)
+    assert (
+        classify_news_incident_alert(
+            "Clashes with police injure 10",
+            "দিল্লিতে পুলিশের সাথে সংঘর্ষে আহত ১০",
+            "Protesters clashed with police.",
+            "পুলিশ ও বিক্ষোভকারীদের মধ্যে সংঘর্ষ হয়েছে।",
+            category="politics",
+            is_travel_alert=False,
+            corroboration_index=80.0,
+            district_id="BD3026",
+            location_precision="District-wide",
+        )
+        is None
+    )
+    assert (
+        classify_news_incident_alert(
+            "Armed group clash",
+            "মুম্বাইয়ে যৌথ অভিযানে অস্ত্র উদ্ধার",
+            "Firearms seized during raid.",
+            "পুলিশ অস্ত্র উদ্ধার করেছে।",
+            category="crime",
+            is_travel_alert=False,
+            corroboration_index=80.0,
+            district_id="BD3026",
+            location_precision="Exact",
+        )
+        is None
+    )
+
+    # 7. Active public-safety disruptions still classify
+    crash_blockade = classify_news_incident_alert(
+        "Road crash triggers 6-km highway tailback in Gazipur",
+        "গাজীপুরে সড়ক দুর্ঘটনার পর মহাসড়কে ৬ কিলোমিটার যানজট",
+        "Traffic remains halted on the Dhaka-Mymensingh highway.",
+        "ঢাকা-ময়মনসিংহ মহাসড়কে যান চলাচল বন্ধ রয়েছে।",
+        category="transport",
+        is_travel_alert=True,
+        corroboration_index=72.0,
+        district_id="BD3033",
+        location_precision="District-wide",
+    )
+    assert crash_blockade is not None
+    assert crash_blockade[0] == "transport"
+
+
+async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> None:
+    """retire_incident_alerts_for_refs and event/cluster archival immediately expire alerts."""
+    from sqlalchemy import delete
+
+    from app.api.admin_events import PatchDevelopingEventRequest, patch_developing_event_admin
+    from app.db.models import NewsArticle, Outlet
+    from app.pipeline.alerts.news_extractor import retire_incident_alerts_for_refs
+    from app.pipeline.classifier import ClassificationResult
+    from app.pipeline.developing_events import recompute_event_aggregates
+    from app.pipeline.pair_verifier import RuleBasedPairVerifier
+    from app.worker import (
+        _mark_article_filtered,
+        consolidate_recent_clusters,
+    )
+
+    now_utc = datetime.now(UTC)
+    ev_archive_id = uuid4()
+    ev_force_id = uuid4()
+    ev_extract_id = uuid4()
+    ev_absorb_surv_id = uuid4()
+    ev_absorb_dead_id = uuid4()
+    c_archive_id = uuid4()
+    c_force_id = uuid4()
+    c_extract_id = uuid4()
+    c_older_id = uuid4()
+    c_newer_id = uuid4()
+    c_direct_id = uuid4()
+    c_filtered_id = uuid4()
+    cluster_ids = [
+        c_archive_id,
+        c_force_id,
+        c_extract_id,
+        c_older_id,
+        c_newer_id,
+        c_direct_id,
+        c_filtered_id,
+    ]
+    ev_ids = [
+        ev_archive_id,
+        ev_force_id,
+        ev_extract_id,
+        ev_absorb_surv_id,
+        ev_absorb_dead_id,
+    ]
+    ext_ids = [
+        f"cluster:{c_direct_id}",
+        f"cluster:{c_newer_id}",
+        f"cluster:{c_extract_id}",
+        f"cluster:{c_filtered_id}",
+        f"event:{ev_archive_id}",
+        f"event:{ev_force_id}",
+        f"event:{ev_extract_id}",
+        f"event:{ev_absorb_dead_id}",
+    ]
+    committed_alert_ids: list[str] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await seed_alert_sources(session)
+                outlets = (
+                    await session.execute(
+                        select(Outlet).where(Outlet.is_active.is_(True)).limit(2)
+                    )
+                ).scalars().all()
+                assert len(outlets) >= 2
+
+                # Direct helper roundtrip on cluster:<c_direct_id>
+                direct_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"cluster:{c_direct_id}",
+                    alert_category="unrest",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Highway blockade in Savar",
+                    headline_bn="সাভারে মহাসড়ক অবরোধ",
+                    summary_en="Highway blocked.",
+                    summary_bn="মহাসড়ক অবরোধ।",
+                    source_url="https://example.test/cluster/direct",
+                    affected_district_ids=["BD3026"],
+                    primary_district_id="BD3026",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(hours=2),
+                    expires_at=now_utc + timedelta(hours=46),
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add(direct_alert)
+                await session.flush()
+
+                retired_cnt = await retire_incident_alerts_for_refs(
+                    session,
+                    [f"cluster:{c_direct_id}"],
+                    now_utc=now_utc,
+                )
+                assert retired_cnt == 1
+                await session.refresh(direct_alert)
+                assert direct_alert.is_active is False
+                assert direct_alert.expires_at == now_utc
+                direct_outbox = (
+                    await session.execute(
+                        select(RealtimeOutbox).where(
+                            RealtimeOutbox.event_type == "alert_expired",
+                            RealtimeOutbox.payload["id"].astext == str(direct_alert.id),
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert direct_outbox is not None
+                # Idempotent re-call returns 0
+                assert (
+                    await retire_incident_alerts_for_refs(
+                        session, [f"cluster:{c_direct_id}"], now_utc=now_utc
+                    )
+                    == 0
+                )
+
+                # 1. recompute_event_aggregates transition -> archived retires event:<ev_archive_id>
+                ev_arch = DevelopingEvent(
+                    id=ev_archive_id,
+                    status="monitoring",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Old Raid Event",
+                    title_bn="পুরোনো অভিযান",
+                    situation_summary_en="Summary [Prothom Alo].",
+                    situation_summary_bn="সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
+                        "unique_original_count": 2,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("75.00"),
+                    spotlight_score=Decimal("800.00"),
+                    started_at=now_utc - timedelta(days=settings.EVENT_ARCHIVE_AFTER_DAYS + 2),
+                    last_development_at=now_utc - timedelta(
+                        days=settings.EVENT_ARCHIVE_AFTER_DAYS + 1
+                    ),
+                    entity_anchors=["bandarban"],
+                )
+                session.add(ev_arch)
+                await session.flush()
+
+                c_arch = NewsCluster(
+                    id=c_archive_id,
+                    developing_event_id=ev_archive_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now_utc - timedelta(days=settings.EVENT_ARCHIVE_AFTER_DAYS + 1),
+                    event_time_confidence="high",
+                    published_time=now_utc - timedelta(days=settings.EVENT_ARCHIVE_AFTER_DAYS + 1),
+                    headline_en="Old KNF raid in Bandarban",
+                    headline_bn="বান্দরবানে পুরোনো যৌথ অভিযান",
+                    summary_en="Joint operation conducted.",
+                    summary_bn="যৌথ অভিযান পরিচালিত হয়েছে।",
+                    corroboration_index=Decimal("75.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
+                        "unique_original_count": 2,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    mentioned_district_ids=["BD2003"],
+                    is_seeded_mock=False,
+                )
+                session.add(c_arch)
+                ev_arch_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"event:{ev_archive_id}",
+                    alert_category="law_enforcement",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Old Raid Event",
+                    headline_bn="পুরোনো অভিযান",
+                    summary_en="Summary",
+                    summary_bn="সারাংশ",
+                    source_url=f"https://example.test/events/{ev_archive_id}",
+                    affected_district_ids=["BD2003"],
+                    primary_district_id="BD2003",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(days=9),
+                    expires_at=now_utc + timedelta(hours=24),
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add(ev_arch_alert)
+                await session.flush()
+
+                await recompute_event_aggregates(
+                    session,
+                    ev_arch,
+                    now_utc=now_utc,
+                    allow_llm=False,
+                    preloaded_clusters=[c_arch],
+                    preloaded_source_stats=(
+                        c_arch.coverage_breakdown,
+                        {c_archive_id: ["Prothom Alo", "The Daily Star"]},
+                        [],
+                    ),
+                )
+                assert ev_arch.status == "archived"
+                await session.refresh(ev_arch_alert)
+                assert ev_arch_alert.is_active is False
+
+                # 2. extract_news_incident_alerts retires active alerts for inactive/retired events
+                ev_ext = DevelopingEvent(
+                    id=ev_extract_id,
+                    status="resolved",
+                    is_force_retired=True,
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Resolved Raid",
+                    title_bn="সমাপ্ত অভিযান",
+                    situation_summary_en="Summary [Prothom Alo].",
+                    situation_summary_bn="সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
+                        "unique_original_count": 2,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    max_corroboration_index=Decimal("78.00"),
+                    spotlight_score=Decimal("800.00"),
+                    started_at=now_utc - timedelta(hours=5),
+                    last_development_at=now_utc - timedelta(hours=3),
+                    entity_anchors=["bandarban"],
+                )
+                session.add(ev_ext)
+                await session.flush()
+                c_ext = NewsCluster(
+                    id=c_extract_id,
+                    developing_event_id=ev_extract_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now_utc - timedelta(hours=3),
+                    event_time_confidence="high",
+                    published_time=now_utc - timedelta(hours=3),
+                    headline_en="Bandarban joint combing operation",
+                    headline_bn="বান্দরবানে যৌথ চিরুনি অভিযান",
+                    summary_en="Joint forces conducted raid.",
+                    summary_bn="যৌথ বাহিনী চিরুনি অভিযান চালিয়েছে।",
+                    corroboration_index=Decimal("78.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 2,
+                        "local_count": 0,
+                        "unique_original_count": 2,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    mentioned_district_ids=["BD2003"],
+                    is_seeded_mock=False,
+                )
+                session.add(c_ext)
+                ev_ext_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"event:{ev_extract_id}",
+                    alert_category="law_enforcement",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Resolved Raid",
+                    headline_bn="সমাপ্ত অভিযান",
+                    summary_en="Summary",
+                    summary_bn="সারাংশ",
+                    source_url=f"https://example.test/events/{ev_extract_id}",
+                    affected_district_ids=["BD2003"],
+                    primary_district_id="BD2003",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(hours=3),
+                    expires_at=now_utc + timedelta(hours=45),
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add(ev_ext_alert)
+                await session.flush()
+
+                ext_stats = await extract_news_incident_alerts(session)
+                assert ext_stats["expired_alerts"] >= 1
+                await session.refresh(ev_ext_alert)
+                assert ev_ext_alert.is_active is False
+
+                # 3. Consolidate merges retire absorbed event & cluster alerts
+                ev_surv = DevelopingEvent(
+                    id=ev_absorb_surv_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Surviving Bandarban Raid",
+                    title_bn="বান্দরবান অভিযান",
+                    situation_summary_en="Summary [Prothom Alo].",
+                    situation_summary_bn="সারাংশ [প্রথম আলো]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    max_corroboration_index=Decimal("78.00"),
+                    spotlight_score=Decimal("1200.00"),
+                    started_at=now_utc - timedelta(hours=3),
+                    last_development_at=now_utc - timedelta(hours=2),
+                    entity_anchors=["bandarban"],
+                )
+                ev_dead = DevelopingEvent(
+                    id=ev_absorb_dead_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Absorbed Bandarban Raid",
+                    title_bn="শোষিত অভিযান",
+                    situation_summary_en="Summary [The Daily Star].",
+                    situation_summary_bn="সারাংশ [ডেইলি স্টার]।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    max_corroboration_index=Decimal("76.00"),
+                    spotlight_score=Decimal("600.00"),
+                    started_at=now_utc - timedelta(hours=2),
+                    last_development_at=now_utc - timedelta(hours=1),
+                    entity_anchors=["bandarban"],
+                )
+                session.add_all([ev_surv, ev_dead])
+                await session.flush()
+
+                import numpy as np
+
+                vec = np.zeros(1024, dtype=np.float32)
+                vec[55] = 1.0
+                vec_list = vec.tolist()
+                c_older = NewsCluster(
+                    id=c_older_id,
+                    developing_event_id=ev_absorb_surv_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now_utc - timedelta(hours=2),
+                    event_time_confidence="high",
+                    published_time=now_utc - timedelta(hours=2),
+                    headline_en="Bandarban joint combing operation",
+                    headline_bn="বান্দরবানে যৌথ চিরুনি অভিযান",
+                    summary_en="Joint operation [Prothom Alo].",
+                    summary_bn="যৌথ অভিযান [প্রথম আলো]।",
+                    corroboration_index=Decimal("78.00"),
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    fact_attributions=[],
+                    centroid_embedding=vec_list,
+                    title_centroid_embedding=vec_list,
+                    cluster_languages=["en", "bn"],
+                    is_seeded_mock=False,
+                )
+                c_newer = NewsCluster(
+                    id=c_newer_id,
+                    developing_event_id=ev_absorb_dead_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now_utc - timedelta(hours=1),
+                    event_time_confidence="high",
+                    published_time=now_utc - timedelta(hours=1),
+                    headline_en="Bandarban joint combing operation update",
+                    headline_bn="বান্দরবানে যৌথ চিরুনি অভিযান অব্যাহত",
+                    summary_en="Joint operation continues [The Daily Star].",
+                    summary_bn="যৌথ অভিযান অব্যাহত [ডেইলি স্টার]।",
+                    corroboration_index=Decimal("76.00"),
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    fact_attributions=[],
+                    centroid_embedding=vec_list,
+                    title_centroid_embedding=vec_list,
+                    cluster_languages=["en", "bn"],
+                    is_seeded_mock=False,
+                )
+                session.add_all([c_older, c_newer])
+                await session.flush()
+                session.add_all(
+                    [
+                        NewsArticle(
+                            id=uuid4(),
+                            outlet_id=outlets[0].id,
+                            url=f"https://example.test/retire-{c_older_id}",
+                            title="Raid 1",
+                            title_norm="raid 1",
+                            body="Joint operation body 1",
+                            body_norm="joint operation body 1",
+                            language=outlets[0].language,
+                            published_time=now_utc - timedelta(hours=2),
+                            minhash_sig=b"\x00" * 16,
+                            dense_embedding=vec_list,
+                            title_embedding=vec_list,
+                            cluster_id=c_older_id,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        ),
+                        NewsArticle(
+                            id=uuid4(),
+                            outlet_id=outlets[1].id,
+                            url=f"https://example.test/retire-{c_newer_id}",
+                            title="Raid 2",
+                            title_norm="raid 2",
+                            body="Joint operation body 2",
+                            body_norm="joint operation body 2",
+                            language=outlets[1].language,
+                            published_time=now_utc - timedelta(hours=1),
+                            minhash_sig=b"\x00" * 16,
+                            dense_embedding=vec_list,
+                            title_embedding=vec_list,
+                            cluster_id=c_newer_id,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        ),
+                    ]
+                )
+                ev_dead_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"event:{ev_absorb_dead_id}",
+                    alert_category="law_enforcement",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Absorbed Bandarban Raid",
+                    headline_bn="শোষিত অভিযান",
+                    summary_en="Summary",
+                    summary_bn="সারাংশ",
+                    source_url=f"https://example.test/events/{ev_absorb_dead_id}",
+                    affected_district_ids=["BD2003"],
+                    primary_district_id="BD2003",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(hours=1),
+                    expires_at=now_utc + timedelta(hours=47),
+                    is_active=True,
+                    raw_payload={},
+                )
+                c_newer_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"cluster:{c_newer_id}",
+                    alert_category="law_enforcement",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Bandarban joint combing operation update",
+                    headline_bn="বান্দরবানে যৌথ চিরুনি অভিযান অব্যাহত",
+                    summary_en="Summary",
+                    summary_bn="সারাংশ",
+                    source_url=f"https://example.test/cluster/{c_newer_id}",
+                    affected_district_ids=["BD2003"],
+                    primary_district_id="BD2003",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(hours=1),
+                    expires_at=now_utc + timedelta(hours=47),
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add_all([ev_dead_alert, c_newer_alert])
+                await session.flush()
+
+                merged = await consolidate_recent_clusters(
+                    session,
+                    verifier=RuleBasedPairVerifier(),
+                    anchor_cluster_ids=[c_older_id, c_newer_id],
+                    allow_llm_summary=False,
+                )
+                assert merged == 1
+                await session.refresh(ev_dead_alert)
+                await session.refresh(c_newer_alert)
+                assert ev_dead_alert.is_active is False
+                assert c_newer_alert.is_active is False
+
+                # 3b. _mark_article_filtered deleting empty cluster retires cluster:<c_filtered_id>
+                c_filt = NewsCluster(
+                    id=c_filtered_id,
+                    district_id="BD3026",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(90.4125, 23.8103), 4326),
+                    category="politics",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now_utc - timedelta(hours=1),
+                    event_time_confidence="high",
+                    published_time=now_utc - timedelta(hours=1),
+                    headline_en="Road blockade in Dhaka",
+                    headline_bn="ঢাকায় সড়ক অবরোধ",
+                    summary_en="Blockade.",
+                    summary_bn="অবরোধ।",
+                    corroboration_index=Decimal("70.00"),
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    fact_attributions=[],
+                    is_seeded_mock=False,
+                )
+                session.add(c_filt)
+                await session.flush()
+                filt_art = NewsArticle(
+                    id=uuid4(),
+                    outlet_id=outlets[0].id,
+                    url=f"https://example.test/filtered-{c_filtered_id}",
+                    title="Filtered art",
+                    title_norm="filtered art",
+                    body="Filtered body",
+                    body_norm="filtered body",
+                    language=outlets[0].language,
+                    published_time=now_utc - timedelta(hours=1),
+                    minhash_sig=b"\x00" * 16,
+                    cluster_id=c_filtered_id,
+                    is_wire_duplicate=False,
+                    pipeline_status="completed",
+                )
+                c_filt_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"cluster:{c_filtered_id}",
+                    alert_category="unrest",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Road blockade in Dhaka",
+                    headline_bn="ঢাকায় সড়ক অবরোধ",
+                    summary_en="Blockade.",
+                    summary_bn="অবরোধ।",
+                    source_url=f"https://example.test/cluster/{c_filtered_id}",
+                    affected_district_ids=["BD3026"],
+                    primary_district_id="BD3026",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(hours=1),
+                    expires_at=now_utc + timedelta(hours=47),
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add_all([filt_art, c_filt_alert])
+                await session.flush()
+
+                await _mark_article_filtered(
+                    session,
+                    filt_art,
+                    ClassificationResult(
+                        category="health",
+                        is_travel_alert=False,
+                        content_type="opinion",
+                    ),
+                )
+                await session.refresh(c_filt_alert)
+                assert c_filt_alert.is_active is False
+
+                await session.rollback()
+
+        # 4. admin_events patch_developing_event_admin force-retire commits alert retirement
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev_force = DevelopingEvent(
+                    id=ev_force_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Force Retire Raid",
+                    title_bn="জোরপূর্বক অবসর",
+                    situation_summary_en="Summary",
+                    situation_summary_bn="সারাংশ",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    max_corroboration_index=Decimal("76.00"),
+                    spotlight_score=Decimal("800.00"),
+                    started_at=now_utc - timedelta(hours=2),
+                    last_development_at=now_utc - timedelta(hours=1),
+                    entity_anchors=["bandarban"],
+                )
+                session.add(ev_force)
+                await session.flush()
+                c_force = NewsCluster(
+                    id=c_force_id,
+                    developing_event_id=ev_force_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now_utc - timedelta(hours=1),
+                    event_time_confidence="high",
+                    published_time=now_utc - timedelta(hours=1),
+                    headline_en="Bandarban joint combing operation force",
+                    headline_bn="বান্দরবানে যৌথ চিরুনি অভিযান",
+                    summary_en="Joint operation.",
+                    summary_bn="যৌথ অভিযান।",
+                    corroboration_index=Decimal("76.00"),
+                    coverage_breakdown=c_ext.coverage_breakdown,
+                    fact_attributions=[],
+                    is_seeded_mock=False,
+                )
+                session.add(c_force)
+                ev_force_alert = Alert(
+                    source_id="news-incident-alerts",
+                    external_id=f"event:{ev_force_id}",
+                    alert_category="law_enforcement",
+                    severity="severe",
+                    urgency="immediate",
+                    certainty="observed",
+                    is_high_priority=True,
+                    headline_en="Force Retire Raid",
+                    headline_bn="জোরপূর্বক অবসর",
+                    summary_en="Summary",
+                    summary_bn="সারাংশ",
+                    source_url=f"https://example.test/events/{ev_force_id}",
+                    affected_district_ids=["BD2003"],
+                    primary_district_id="BD2003",
+                    location_precision="District-wide",
+                    issued_at=now_utc - timedelta(hours=1),
+                    expires_at=now_utc + timedelta(hours=47),
+                    is_active=True,
+                    raw_payload={},
+                )
+                session.add(ev_force_alert)
+                await session.flush()
+                committed_alert_ids.append(str(ev_force_alert.id))
+
+            fake_request = type(
+                "Req",
+                (),
+                {"app": type("App", (), {"state": type("State", (), {})()})()},
+            )()
+            resp = await patch_developing_event_admin(
+                event_id=str(ev_force_id),
+                payload=PatchDevelopingEventRequest(is_force_retired=True),
+                request=fake_request,
+                _=None,
+                session=session,
+            )
+            assert resp.status_code == 200
+            refreshed = (
+                await session.execute(
+                    select(Alert).where(
+                        Alert.source_id == "news-incident-alerts",
+                        Alert.external_id == f"event:{ev_force_id}",
+                    )
+                )
+            ).scalar_one()
+            assert refreshed.is_active is False
+            expired_row = (
+                await session.execute(
+                    select(RealtimeOutbox).where(
+                        RealtimeOutbox.event_type == "alert_expired",
+                        RealtimeOutbox.payload["id"].astext == str(refreshed.id),
+                    )
+                )
+            ).scalar_one_or_none()
+            assert expired_row is not None
+    finally:
+        async with AsyncSessionLocal() as cleanup_sess:
+            async with cleanup_sess.begin():
+                await cleanup_sess.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(x) for x in [*cluster_ids, *ev_ids, *committed_alert_ids]]
+                        )
+                    )
+                )
+                await cleanup_sess.execute(
+                    delete(Alert).where(
+                        Alert.source_id == "news-incident-alerts",
+                        Alert.external_id.in_(ext_ids),
+                    )
+                )
+                await cleanup_sess.execute(
+                    delete(NewsArticle).where(NewsArticle.cluster_id.in_(cluster_ids))
+                )
+                await cleanup_sess.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(cluster_ids))
+                )
+                await cleanup_sess.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids))
+                )
+        await engine.dispose()

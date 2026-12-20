@@ -18,6 +18,7 @@ from app.config import settings
 from app.db.models import DevelopingEvent, NewsArticle, NewsCluster, Outlet
 from app.db.repositories import insert_outbox_event
 from app.db.session import get_db
+from app.pipeline.alerts.news_extractor import retire_incident_alerts_for_refs
 from app.schemas.map_contract import DevelopingEventStatus, DevelopingEventTier
 
 router = APIRouter(prefix="/api/v1/admin/news/events", tags=["admin-events"])
@@ -449,6 +450,13 @@ async def patch_developing_event_admin(
 
     summary = (await build_developing_event_summaries(session, [event]))[0]
     affected_dates = [event.last_development_at.astimezone(BST).date().isoformat()]
+
+    if event.status in ("resolved", "archived") or event.is_force_retired:
+        await retire_incident_alerts_for_refs(
+            session,
+            [f"event:{event.id}"],
+            now_utc=now_utc,
+        )
 
     if event.status in ("resolved", "archived"):
         await insert_outbox_event(

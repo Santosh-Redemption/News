@@ -42,6 +42,7 @@ from app.db.repositories import (
 from app.pipeline.alerts.news_extractor import (
     _SEVERE_INCIDENT_RE,
     classify_news_incident_alert,
+    retire_incident_alerts_for_refs,
 )
 from app.pipeline.dedup_cluster import cosine_similarity, update_centroid
 from app.pipeline.llm_profiles import LlmProfile, get_llm_profile, get_model_spec
@@ -1605,6 +1606,11 @@ async def recompute_event_aggregates(
         if event.status not in ("resolved", "archived"):
             event.status = "archived"
             changed = True
+            await retire_incident_alerts_for_refs(
+                session,
+                [f"event:{event.id}"],
+                now_utc=now,
+            )
         if float(event.spotlight_score or 0.0) != 0.0:
             event.spotlight_score = Decimal("0.00")
             changed = True
@@ -1766,6 +1772,14 @@ async def recompute_event_aggregates(
     else:
         new_status = "developing"
     _set_if_changed(event, "status", new_status)
+    if new_status in ("resolved", "archived") and (
+        old_status not in ("resolved", "archived") or bool(event.is_force_retired)
+    ):
+        await retire_incident_alerts_for_refs(
+            session,
+            [f"event:{event.id}"],
+            now_utc=now,
+        )
 
     quiet_hours = max(0.0, quiet_delta.total_seconds() / 3600.0)
     score = compute_event_spotlight_score(

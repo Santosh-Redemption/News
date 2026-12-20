@@ -52,6 +52,7 @@ from app.db.repositories import (
     record_llm_usage,
 )
 from app.db.session import AsyncSessionLocal, engine
+from app.pipeline.alerts.news_extractor import retire_incident_alerts_for_refs
 from app.pipeline.alerts.poller import poll_due_alert_sources
 from app.pipeline.classifier import (
     NEWS_CATEGORIES,
@@ -786,6 +787,11 @@ async def _mark_article_filtered(
                             "date": evt_bst.strftime("%Y-%m-%d"),
                         },
                     )
+                await retire_incident_alerts_for_refs(
+                    session,
+                    [f"cluster:{old_cluster_id}"],
+                    now_utc=datetime.now(UTC),
+                )
                 await session.delete(old_cluster)
                 if staged_cluster_ops is not None:
                     staged_cluster_ops.append(("remove", old_cluster_id))
@@ -2529,11 +2535,17 @@ async def _reconcile_merged_cluster_events(
 
     _repoint_cluster_refs(surviving_ev)
 
+    now_utc = datetime.now(UTC)
     was_active = absorbed_ev.status in ("developing", "monitoring")
     absorbed_ev.status = "archived"
     absorbed_ev.cluster_count = 0
     absorbed_ev.spotlight_score = Decimal("0.00")
-    absorbed_ev.updated_at = datetime.now(UTC)
+    absorbed_ev.updated_at = now_utc
+    await retire_incident_alerts_for_refs(
+        session,
+        [f"event:{absorbed_ev.id}"],
+        now_utc=now_utc,
+    )
     if was_active:
         await _emit_event_outbox(session, absorbed_ev, absorbed_clusters, [], retired=True)
 
@@ -2851,6 +2863,12 @@ async def consolidate_recent_clusters(
                         "merged_into_id": str(older.id),
                         "date": absorbed_evt_bst.strftime("%Y-%m-%d"),
                     },
+                )
+
+                await retire_incident_alerts_for_refs(
+                    session,
+                    [f"cluster:{absorbed_id}"],
+                    now_utc=datetime.now(UTC),
                 )
 
                 # 5. Delete absorbed cluster (revisions cascade; redirects already reparented).
