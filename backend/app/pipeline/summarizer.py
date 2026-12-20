@@ -2129,11 +2129,16 @@ async def apply_cluster_summary_and_emit(
     affected_dates = compute_affected_dates(previous_event_time, cluster.event_time)
 
     # Ghost-pin guard (Contract v2.1 §2.5): emit cluster_removed FIRST if a localized cluster
-    # transitioned to National, became non-news, OR moved to a different BST event_time date.
+    # transitioned to National, moved to a different district, became non-news,
+    # OR moved to a different BST event_time date.
     was_localized = (
         previous_location_precision is not None
         and previous_location_precision != "National"
         and previous_district_id is not None
+    )
+    district_changed = (
+        previous_district_id is not None
+        and previous_district_id != cluster.district_id
     )
     curr_evt_bst = (
         cluster.event_time.astimezone(BST)
@@ -2154,9 +2159,15 @@ async def apply_cluster_summary_and_emit(
         and prev_evt_bst.date() != curr_evt_bst.date()
     )
     is_news_event = getattr(cluster, "content_type", "news") == "news"
-    if was_localized and (
-        cluster.location_precision == "National" or date_changed or not is_news_event
-    ):
+    if (
+        was_localized
+        and (
+            cluster.location_precision == "National"
+            or district_changed
+            or date_changed
+            or not is_news_event
+        )
+    ) or (district_changed and previous_location_precision != "National"):
         await insert_outbox_event(
             session,
             event_type="cluster_removed",

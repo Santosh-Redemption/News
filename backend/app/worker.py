@@ -61,6 +61,7 @@ from app.pipeline.classifier import (
     ClassificationResult,
     EmbeddingCategoryClassifier,
     classify_article,
+    detect_travel_alert,
     fuse_lexical_and_embedding,
     resolve_cluster_classification,
 )
@@ -100,7 +101,7 @@ from app.pipeline.llm_utils import (
     persist_model_exhausted_safe,
     persist_model_usage_safe,
 )
-from app.pipeline.normalize import clean_headline_for_matching
+from app.pipeline.normalize import clean_headline_for_matching, normalize_bangla
 from app.pipeline.pair_verifier import (
     ClusterPairVerifierProtocol,
     build_pair_verifier,
@@ -108,6 +109,7 @@ from app.pipeline.pair_verifier import (
 )
 from app.pipeline.scope_filter import (
     check_article_scope,
+    has_foreign_subject_title,
     is_foreign_subject_article,
 )
 from app.pipeline.summarizer import (
@@ -269,6 +271,69 @@ def _matches_ambiguous_upazila(
     return False
 
 
+def _resolve_llm_time_reference(
+    cluster: NewsCluster,
+    synth: SummarySynthesisResult,
+    source_articles: Sequence[Any] | None = None,
+    *,
+    fallback_body_quality: str = "full",
+    fallback_reference_time: datetime | None = None,
+) -> tuple[datetime, str]:
+    """Select citing article's published_time & body_quality for relative time phrases."""
+    default_time = fallback_reference_time or cluster.published_time
+    if not synth.event_time_phrase or not source_articles:
+        return default_time, fallback_body_quality
+
+    art_by_id: dict[str, Any] = {}
+    originals: list[Any] = []
+    for entry in source_articles:
+        art = entry[0] if isinstance(entry, tuple) else entry
+        art_id = getattr(art, "id", None)
+        if art_id is not None:
+            art_by_id[str(art_id)] = art
+        if not getattr(art, "is_wire_duplicate", False):
+            originals.append(art)
+
+    phrase_norm = normalize_bangla(synth.event_time_phrase).casefold()
+    if phrase_norm:
+        for attr in synth.fact_attributions or ():
+            for ev in attr.get("evidence") or ():
+                quote = normalize_bangla(str(ev.get("verbatim_quote") or "")).casefold()
+                if phrase_norm in quote:
+                    art = art_by_id.get(str(ev.get("article_id") or ""))
+                    if art is not None:
+                        return (
+                            art.published_time,
+                            str(getattr(art, "body_quality", None) or "full"),
+                        )
+                    raw_pub = ev.get("published_time")
+                    if isinstance(raw_pub, str) and raw_pub:
+                        try:
+                            return datetime.fromisoformat(raw_pub), fallback_body_quality
+                        except ValueError:
+                            pass
+
+        for art in originals:
+            body = normalize_bangla(str(getattr(art, "body", "") or "")).casefold()
+            title = normalize_bangla(str(getattr(art, "title", "") or "")).casefold()
+            if phrase_norm in body or phrase_norm in title:
+                return (
+                    art.published_time,
+                    str(getattr(art, "body_quality", None) or "full"),
+                )
+
+    for attr in synth.fact_attributions or ():
+        for ev in attr.get("evidence") or ():
+            cand = art_by_id.get(str(ev.get("article_id") or ""))
+            if cand is not None:
+                return (
+                    cand.published_time,
+                    str(getattr(cand, "body_quality", None) or "full"),
+                )
+
+    return default_time, fallback_body_quality
+
+
 def apply_llm_low_confidence_verification(
     cluster: NewsCluster,
     synth: SummarySynthesisResult,
@@ -277,6 +342,10 @@ def apply_llm_low_confidence_verification(
     cls_confidence: float,
     ambiguous_upazilas: list[str] | None = None,
     language: str = "bn",
+    body_quality: str = "full",
+    reference_time: datetime | None = None,
+    is_foreign_subject: bool = False,
+    source_articles: Sequence[Any] | None = None,
 ) -> None:
     """Apply §5 LLM suggestions ONLY on low deterministic confidence via deterministic re-parsing.
 
@@ -291,10 +360,18 @@ def apply_llm_low_confidence_verification(
         synth.event_time_phrase
         and cluster.event_time_confidence in ("fallback", "medium")
     ):
+        ref_time, eff_body_quality = _resolve_llm_time_reference(
+            cluster,
+            synth,
+            source_articles=source_articles,
+            fallback_body_quality=body_quality,
+            fallback_reference_time=reference_time,
+        )
         reparsed = extract_event_time_detailed(
             synth.event_time_phrase,
             "",
-            cluster.published_time,
+            ref_time,
+            body_quality=eff_body_quality,
         )
         curr_rank = _TIME_CONF_RANK.get(cluster.event_time_confidence, 0)
         new_rank = _TIME_CONF_RANK.get(reparsed.confidence, 0)
@@ -309,9 +386,43 @@ def apply_llm_low_confidence_verification(
             cluster.event_time_evidence = reparsed.evidence
 
     # 2. Location re-geocoding when cluster is National or had ambiguous duplicate upazilas.
+    mentioned_count = len({d for d in (cluster.mentioned_district_ids or ()) if d})
+    has_foreign_provenance = (
+        is_foreign_subject
+        or has_foreign_subject_title(cluster.headline_en or "")
+        or has_foreign_subject_title(cluster.headline_bn or "")
+    )
+    if not has_foreign_provenance and source_articles:
+        originals = [
+            entry[0] if isinstance(entry, tuple) else entry
+            for entry in source_articles
+            if not getattr(
+                entry[0] if isinstance(entry, tuple) else entry,
+                "is_wire_duplicate",
+                False,
+            )
+        ]
+        if originals:
+            has_foreign_provenance = all(
+                is_foreign_subject_article(
+                    art.title,
+                    url=getattr(art, "url", None),
+                    rss_categories=getattr(art, "rss_categories", None),
+                    outlet_id=getattr(art, "outlet_id", None),
+                )
+                for art in originals
+            )
+
+    skip_regeocode = mentioned_count >= 3 or has_foreign_provenance
+    location_changed = False
     has_ambiguous = bool(ambiguous_upazilas)
-    if synth.location_phrase and (
-        cluster.location_precision == "National" or has_ambiguous
+    if (
+        not skip_regeocode
+        and synth.location_phrase
+        and (
+            cluster.location_precision == "National"
+            or (has_ambiguous and cluster.location_precision != "Exact")
+        )
     ):
         regeo = gazetteer.geocode(
             synth.location_phrase,
@@ -332,7 +443,12 @@ def apply_llm_low_confidence_verification(
                 cluster.geom = _point_wkt(regeo.coordinates)
                 cluster.locality_name_en = regeo.locality_name_en
                 cluster.locality_name_bn = regeo.locality_name_bn
-            elif has_ambiguous and regeo.location_precision in ("Upazila", "Exact"):
+                location_changed = True
+            elif (
+                has_ambiguous
+                and cluster.location_precision != "Exact"
+                and regeo.location_precision in ("Upazila", "Exact")
+            ):
                 # Settle ambiguous upazila when re-geocoding pins a concrete upazila/exact spot.
                 if (
                     cluster.district_id is None
@@ -347,16 +463,39 @@ def apply_llm_low_confidence_verification(
                     if regeo.locality_name_en is not None:
                         cluster.locality_name_en = regeo.locality_name_en
                         cluster.locality_name_bn = regeo.locality_name_bn
+                    location_changed = True
 
     # 3. Category verification when deterministic classifier confidence is below threshold.
+    # Never allow LLM to override a cluster into the scope-dropped "health" category.
+    category_changed = False
     if (
         cls_confidence < _LLM_CLASSIFIER_CONF_THRESHOLD
         and synth.suggested_category is not None
+        and synth.suggested_category != "health"
         and synth.suggested_category in _VALID_NEWS_CATEGORIES
     ):
-        cluster.category = synth.suggested_category
+        if cluster.category != synth.suggested_category:
+            cluster.category = synth.suggested_category
+            category_changed = True
         if synth.suggested_subcategory and cluster.subcategory is None:
             cluster.subcategory = synth.suggested_subcategory
+            category_changed = True
+
+    # 4. Keep derived geo/travel fields consistent whenever location or category changed.
+    if location_changed and cluster.district_id is not None:
+        mentioned = {d for d in (cluster.mentioned_district_ids or ()) if d}
+        mentioned.add(cluster.district_id)
+        cluster.mentioned_district_ids = sorted(mentioned)
+
+    if (location_changed or category_changed) and not cluster.is_travel_alert:
+        if detect_travel_alert(
+            synth.headline_en or cluster.headline_en or "",
+            synth.summary_en or cluster.summary_en or "",
+        ) or detect_travel_alert(
+            synth.headline_bn or cluster.headline_bn or "",
+            synth.summary_bn or cluster.summary_bn or "",
+        ):
+            cluster.is_travel_alert = True
 
 
 def _upgrade_cluster_location(
@@ -1296,6 +1435,10 @@ async def _process_single_article(
                     cls_confidence=max_cls_conf,
                     ambiguous_upazilas=geo_res.ambiguous_upazilas,
                     language=article.language,
+                    body_quality=article.body_quality,
+                    reference_time=article.published_time,
+                    is_foreign_subject=is_foreign_subj,
+                    source_articles=originals,
                 )
 
             edit_summary_kwargs = _extractive_replace_kwargs(
@@ -1362,6 +1505,8 @@ async def _process_single_article(
                         "max_cls_conf": max_cls_conf,
                         "ambiguous_upazilas": list(geo_res.ambiguous_upazilas or []),
                         "language": article.language,
+                        "body_quality": article.body_quality,
+                        "is_foreign_subject": is_foreign_subj,
                         "is_update": True,
                         "initial_extractive_rev": (
                             not edit_deferred
@@ -1565,6 +1710,10 @@ async def _process_single_article(
                 cls_confidence=max_cls_conf,
                 ambiguous_upazilas=geo_res.ambiguous_upazilas,
                 language=article.language,
+                body_quality=article.body_quality,
+                reference_time=article.published_time,
+                is_foreign_subject=is_foreign_subj,
+                source_articles=originals,
             )
 
         was_unrevised = (
@@ -1640,6 +1789,8 @@ async def _process_single_article(
                     "max_cls_conf": max_cls_conf,
                     "ambiguous_upazilas": list(geo_res.ambiguous_upazilas or []),
                     "language": article.language,
+                    "body_quality": article.body_quality,
+                    "is_foreign_subject": is_foreign_subj,
                     "is_update": True,
                     "initial_extractive_rev": (
                         not join_deferred
@@ -1717,6 +1868,10 @@ async def _process_single_article(
             cls_confidence=cls_res.confidence,
             ambiguous_upazilas=geo_res.ambiguous_upazilas,
             language=article.language,
+            body_quality=article.body_quality,
+            reference_time=article.published_time,
+            is_foreign_subject=is_foreign_subj,
+            source_articles=[(article, outlet_obj)] if outlet_obj is not None else [article],
         )
 
     new_summary_kwargs: dict[str, Any] = {}
@@ -1765,6 +1920,8 @@ async def _process_single_article(
                 "max_cls_conf": cls_res.confidence,
                 "ambiguous_upazilas": list(geo_res.ambiguous_upazilas or []),
                 "language": article.language,
+                "body_quality": article.body_quality,
+                "is_foreign_subject": is_foreign_subj,
                 "is_update": False,
                 "initial_extractive_rev": (
                     int(getattr(new_cluster, "current_revision_no", 0) or 0) == 1
@@ -2062,6 +2219,8 @@ def _merge_dirty_cluster_entry(
             "max_cls_conf": incoming.get("max_cls_conf"),
             "ambiguous_upazilas": ambig,
             "language": incoming.get("language"),
+            "body_quality": incoming.get("body_quality") or "full",
+            "is_foreign_subject": bool(incoming.get("is_foreign_subject", False)),
             "is_update": bool(incoming.get("is_update", False)),
             "initial_extractive_rev": bool(incoming.get("initial_extractive_rev", False)),
         }
@@ -2099,6 +2258,16 @@ def _merge_dirty_cluster_entry(
         existing["initial_extractive_rev"] = False
     elif not existing.get("is_update") and incoming.get("initial_extractive_rev"):
         existing["initial_extractive_rev"] = True
+
+    if incoming.get("body_quality") == "full":
+        existing["body_quality"] = "full"
+    elif existing.get("body_quality") is None and incoming.get("body_quality") is not None:
+        existing["body_quality"] = incoming["body_quality"]
+
+    if "is_foreign_subject" in incoming:
+        existing["is_foreign_subject"] = bool(
+            existing.get("is_foreign_subject", False)
+        ) and bool(incoming.get("is_foreign_subject", False))
 
     if incoming.get("is_update"):
         existing["is_update"] = True
@@ -2192,6 +2361,7 @@ async def _run_coalesced_llm_summaries(
     attempts_by_cid: dict[UUID, int] = {}
     pre_updated_at_by_cid: dict[UUID, datetime | None] = {}
     allow_single_outlet_by_cid: dict[UUID, bool] = {}
+    originals_by_cid: dict[UUID, list[tuple[NewsArticle, Outlet]]] = {}
 
     for survivor_id, meta in resolved_dirty.items():
         cluster = (
@@ -2233,6 +2403,7 @@ async def _run_coalesced_llm_summaries(
         )
         pre_updated_at_by_cid[survivor_id] = getattr(cluster, "updated_at", None)
         allow_single_outlet_by_cid[survivor_id] = is_update and len(originals) >= 2
+        originals_by_cid[survivor_id] = originals
         eligible.append((survivor_id, meta))
 
     if ineligible_claimed and isinstance(session, AsyncSession):
@@ -2476,6 +2647,7 @@ async def _run_coalesced_llm_summaries(
                         await session.rollback()
                         clusters_by_id.clear()
                         articles_by_cid.clear()
+                        originals_by_cid.clear()
                         revs_by_cid.clear()
                         coords_by_cid.clear()
                         can_bulk_db = False
@@ -2577,6 +2749,13 @@ async def _run_coalesced_llm_summaries(
                                     _conf: float = cls_conf,
                                     _ambig: list[str] | None = ambig_upazilas,
                                     _lang: str = rep_lang,
+                                    _bq: str = str(meta.get("body_quality") or "full"),
+                                    _foreign: bool = bool(meta.get("is_foreign_subject", False)),
+                                    _sources: Sequence[Any] | None = (
+                                        articles_by_cid.get(item.cluster_id)
+                                        if can_bulk_db
+                                        else originals_by_cid.get(item.cluster_id)
+                                    ),
                                 ) -> None:
                                     apply_llm_low_confidence_verification(
                                         _cluster,
@@ -2585,6 +2764,9 @@ async def _run_coalesced_llm_summaries(
                                         cls_confidence=_conf,
                                         ambiguous_upazilas=_ambig,
                                         language=_lang,
+                                        body_quality=_bq,
+                                        is_foreign_subject=_foreign,
+                                        source_articles=_sources,
                                     )
 
                                 extra_summary_kwargs: dict[str, Any] = {}
@@ -2654,6 +2836,7 @@ async def _run_coalesced_llm_summaries(
                             batch_upserted_clusters.clear()
                             clusters_by_id.clear()
                             articles_by_cid.clear()
+                            originals_by_cid.clear()
                             revs_by_cid.clear()
                             coords_by_cid.clear()
                             can_bulk_db = False
@@ -2693,6 +2876,7 @@ async def _run_coalesced_llm_summaries(
                     batch_failed_ids.extend(batch_succeeded_ids)
                     clusters_by_id.clear()
                     articles_by_cid.clear()
+                    originals_by_cid.clear()
                     revs_by_cid.clear()
                     coords_by_cid.clear()
                     can_bulk_db = False
@@ -2789,6 +2973,9 @@ async def _run_coalesced_llm_summaries(
                     _conf: float = cls_conf,
                     _ambig: list[str] | None = ambig_upazilas,
                     _lang: str = rep_lang,
+                    _bq: str = str(meta.get("body_quality") or "full"),
+                    _foreign: bool = bool(meta.get("is_foreign_subject", False)),
+                    _sources: Sequence[Any] | None = originals_by_cid.get(survivor_id),
                 ) -> None:
                     apply_llm_low_confidence_verification(
                         _cluster,
@@ -2797,6 +2984,9 @@ async def _run_coalesced_llm_summaries(
                         cls_confidence=_conf,
                         ambiguous_upazilas=_ambig,
                         language=_lang,
+                        body_quality=_bq,
+                        is_foreign_subject=_foreign,
+                        source_articles=_sources,
                     )
 
                 seq_summary_kwargs: dict[str, Any] = {}
@@ -2846,6 +3036,7 @@ async def _run_coalesced_llm_summaries(
                     )
         except Exception as exc:
             await session.rollback()
+            originals_by_cid.clear()
             failed += 1
             if isinstance(session, AsyncSession):
                 await _release_summary_outcomes_safe(
@@ -3412,6 +3603,7 @@ async def consolidate_recent_clusters(
                     _gaz: GeoGazetteer = active_gazetteer,
                     _conf: float = max_cls_conf,
                     _lang: str = rep_lang,
+                    _sources: Sequence[Any] = originals,
                 ) -> None:
                     apply_llm_low_confidence_verification(
                         _cluster,
@@ -3420,6 +3612,7 @@ async def consolidate_recent_clusters(
                         cls_confidence=_conf,
                         ambiguous_upazilas=None,
                         language=_lang,
+                        source_articles=_sources,
                     )
 
                 # 7. Append revision & emit upserted event for survivor AFTER cluster_removed.

@@ -659,3 +659,469 @@ async def test_b5_cluster_consensus_recomputes_time_category_locality_and_emits_
     finally:
         await _cleanup_articles_and_clusters(article_ids, cluster_ids)
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_on_synthesis_district_change_emits_cluster_removed_and_respects_national_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """on_synthesis enforces geo/category/time invariants and evicts old district pins."""
+    from types import SimpleNamespace
+
+    from app.pipeline import summarizer as summarizer_mod
+
+    gazetteer = GeoGazetteer.from_json()
+    pub_day1 = datetime(2026, 11, 25, 10, 0, tzinfo=BST)
+    pub_day3 = datetime(2026, 11, 27, 12, 0, tzinfo=BST)
+
+    emitted_events: list[dict[str, object]] = []
+
+    async def _fake_insert_outbox_event(
+        _session: object,
+        *,
+        event_type: str,
+        district_id: str | None,
+        affected_dates: list[str],
+        payload: dict[str, object],
+    ) -> None:
+        emitted_events.append(
+            {
+                "event_type": event_type,
+                "district_id": district_id,
+                "affected_dates": list(affected_dates),
+                "payload": dict(payload),
+            }
+        )
+
+    class _FakeSession:
+        def add(self, _obj: object) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(summarizer_mod, "insert_outbox_event", _fake_insert_outbox_event)
+
+    # 1. Moving district_id BD3026 -> BD3033 emits cluster_removed for BD3026 before upsert
+    #    and updates mentioned_district_ids.
+    moved_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        locality_name_en=None,
+        locality_name_bn=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="crime",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="high",
+        event_time_evidence="10:00 AM",
+        published_time=pub_day1,
+        headline_en="Incident in Kaliganj",
+        headline_bn="কালীগঞ্জে ঘটনা",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("60.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=["BD3026"],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    art_stub = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="prothom-alo",
+        url="https://example.com/kaliganj",
+        title="Incident in Kaliganj",
+        body="Incident reported in Kaliganj, Gazipur.",
+        language="en",
+        published_time=pub_day1,
+        is_wire_duplicate=False,
+        update_count=0,
+        body_quality="full",
+        rss_categories=[],
+    )
+    outlet_stub = SimpleNamespace(
+        id="prothom-alo",
+        name_en="Prothom Alo",
+        name_bn="প্রথম আলো",
+        scope="national",
+    )
+    move_synth = SummarySynthesisResult(
+        headline_en="Incident in Kaliganj, Gazipur",
+        headline_bn="গাজীপুরের কালীগঞ্জে ঘটনা",
+        summary_en="Summary [Prothom Alo].",
+        summary_bn="সারসংক্ষেপ [প্রথম আলো]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[],
+        used_llm=True,
+        location_phrase="Kaliganj, Gazipur",
+    )
+
+    await summarizer_mod.apply_cluster_summary_and_emit(
+        _FakeSession(),  # type: ignore[arg-type]
+        moved_cluster,
+        trigger_article_ids=[art_stub.id],
+        previous_event_time=pub_day1,
+        previous_location_precision="District-wide",
+        previous_district_id="BD3026",
+        force_revision=True,
+        precomputed_synthesis=move_synth,
+        preloaded_articles=[(art_stub, outlet_stub)],
+        preloaded_revisions=[],
+        on_synthesis=lambda s: apply_llm_low_confidence_verification(
+            moved_cluster,
+            s,
+            gazetteer=gazetteer,
+            cls_confidence=0.9,
+            ambiguous_upazilas=["Kaliganj"],
+            language="en",
+        ),
+    )
+
+    assert moved_cluster.district_id == "BD3033"
+    assert moved_cluster.upazila_id == "BD30330034"
+    assert moved_cluster.location_precision == "Upazila"
+    assert "BD3033" in moved_cluster.mentioned_district_ids
+    assert [ev["event_type"] for ev in emitted_events] == [
+        "cluster_removed",
+        "cluster_upserted",
+    ]
+    assert emitted_events[0]["district_id"] == "BD3026"
+    assert emitted_events[0]["payload"]["id"] == str(moved_cluster.id)  # type: ignore[index]
+    assert emitted_events[1]["district_id"] == "BD3033"
+
+    # 2a. >=3-district generalized National cluster must NOT re-localize.
+    nat_multi_cluster = NewsCluster(
+        id=uuid4(),
+        district_id=None,
+        upazila_id=None,
+        location_precision="National",
+        resolved_landmark=None,
+        geom=None,
+        category="politics",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="fallback",
+        published_time=pub_day1,
+        headline_en="Nationwide strike",
+        headline_bn="দেশব্যাপী হরতাল",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("70.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=["BD3026", "BD2015", "BD6091"],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    reloc_synth = SummarySynthesisResult(
+        headline_en="Strike update",
+        headline_bn="হরতাল হালনাগাদ",
+        summary_en="Text [Prothom Alo].",
+        summary_bn="তথ্য [প্রথম আলো]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[],
+        used_llm=True,
+        location_phrase="টাঙ্গাইলের কালিহাতী উপজেলায়",
+    )
+    apply_llm_low_confidence_verification(
+        nat_multi_cluster,
+        reloc_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=[],
+        language="bn",
+    )
+    assert nat_multi_cluster.location_precision == "National"
+    assert nat_multi_cluster.district_id is None
+
+    # 2b. Foreign-subject cluster must NOT re-localize even with a BD location_phrase.
+    foreign_cluster = NewsCluster(
+        id=uuid4(),
+        district_id=None,
+        upazila_id=None,
+        location_precision="National",
+        resolved_landmark=None,
+        geom=None,
+        category="politics",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="fallback",
+        published_time=pub_day1,
+        headline_en="US-Iran talks resume in Geneva",
+        headline_bn="জেনেভায় যুক্তরাষ্ট্র-ইরান আলোচনা",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("70.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    foreign_synth = SummarySynthesisResult(
+        headline_en="US-Iran talks resume in Geneva",
+        headline_bn="জেনেভায় যুক্তরাষ্ট্র-ইরান আলোচনা",
+        summary_en="Foreign ministry commented in Dhaka [Prothom Alo].",
+        summary_bn="ঢাকায় পররাষ্ট্র মন্ত্রণালয়ের প্রতিক্রিয়া [প্রথম আলো]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[],
+        used_llm=True,
+        location_phrase="Dhaka",
+    )
+    apply_llm_low_confidence_verification(
+        foreign_cluster,
+        foreign_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=[],
+        language="en",
+        is_foreign_subject=True,
+    )
+    assert foreign_cluster.location_precision == "National"
+    assert foreign_cluster.district_id is None
+
+    # Also verify headline-based foreign guard when caller omits is_foreign_subject.
+    apply_llm_low_confidence_verification(
+        foreign_cluster,
+        foreign_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=[],
+        language="en",
+    )
+    assert foreign_cluster.location_precision == "National"
+    assert foreign_cluster.district_id is None
+
+    # 3. Exact precision cluster must NOT downgrade via ambiguous_upazilas.
+    exact_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id="BD30260008",
+        locality_name_en="Shahbagh",
+        locality_name_bn="শাহবাগ",
+        location_precision="Exact",
+        resolved_landmark="Dhaka Medical College",
+        geom="SRID=4326;POINT(90.3976 23.7258)",
+        category="crime",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="high",
+        published_time=pub_day1,
+        headline_en="Incident at Dhaka Medical College",
+        headline_bn="ঢাকা মেডিকেল কলেজে ঘটনা",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("70.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=["BD3026"],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    apply_llm_low_confidence_verification(
+        exact_cluster,
+        move_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=["Kaliganj"],
+        language="en",
+    )
+    assert exact_cluster.location_precision == "Exact"
+    assert exact_cluster.district_id == "BD3026"
+    assert exact_cluster.resolved_landmark == "Dhaka Medical College"
+
+    # 4. "health" LLM category override must NOT overwrite existing category.
+    health_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="civic",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="high",
+        published_time=pub_day1,
+        headline_en="Hospital protest in Dhaka",
+        headline_bn="ঢাকায় হাসপাতালে বিক্ষোভ",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("55.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=["BD3026"],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    health_synth = SummarySynthesisResult(
+        headline_en="Hospital protest in Dhaka",
+        headline_bn="ঢাকায় হাসপাতালে বিক্ষোভ",
+        summary_en="Text [Prothom Alo].",
+        summary_bn="তথ্য [প্রথম আলো]।",
+        what_changed_en="Init.",
+        what_changed_bn="প্রাথমিক।",
+        fact_attributions=[],
+        used_llm=True,
+        suggested_category="health",
+        suggested_subcategory="dengue",
+    )
+    apply_llm_low_confidence_verification(
+        health_cluster,
+        health_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.2,
+        ambiguous_upazilas=[],
+        language="en",
+    )
+    assert health_cluster.category == "civic"
+
+    # 5. Category change refreshes is_travel_alert.
+    travel_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="other",
+        subcategory=None,
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="high",
+        published_time=pub_day1,
+        headline_en="Update on Dhaka road",
+        headline_bn="ঢাকার সড়কের খবর",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("55.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=["BD3026"],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    travel_synth = SummarySynthesisResult(
+        headline_en="Highway blockade halts Dhaka-Chattogram traffic",
+        headline_bn="ঢাকা-চট্টগ্রাম মহাসড়ক অবরোধে যান চলাচল বন্ধ",
+        summary_en="Commuters stranded after blockade [Prothom Alo].",
+        summary_bn="অবরোধে যাত্রীরা আটকা পড়েছেন [প্রথম আলো]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[],
+        used_llm=True,
+        suggested_category="transport",
+        suggested_subcategory="highway",
+    )
+    apply_llm_low_confidence_verification(
+        travel_cluster,
+        travel_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.2,
+        ambiguous_upazilas=[],
+        language="en",
+    )
+    assert travel_cluster.category == "transport"
+    assert travel_cluster.is_travel_alert is True
+
+    # 6. Citing article's published_time & body_quality snippet cap used for relative time phrase.
+    art_old = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="prothom-alo",
+        url="https://example.com/old",
+        title="Initial incident report",
+        body="Initial report without time.",
+        language="bn",
+        published_time=pub_day1,
+        is_wire_duplicate=False,
+        body_quality="full",
+        rss_categories=[],
+    )
+    art_citing = SimpleNamespace(
+        id=uuid4(),
+        outlet_id="bdnews24",
+        url="https://example.com/citing",
+        title="Follow-up report",
+        body="গতকাল রাত ৯টার দিকে এই ঘটনা ঘটে।",
+        language="bn",
+        published_time=pub_day3,
+        is_wire_duplicate=False,
+        body_quality="snippet",
+        rss_categories=[],
+    )
+    time_cluster = NewsCluster(
+        id=uuid4(),
+        district_id="BD3026",
+        upazila_id=None,
+        location_precision="District-wide",
+        resolved_landmark=None,
+        geom="SRID=4326;POINT(90.4125 23.8103)",
+        category="crime",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=pub_day1,
+        event_time_confidence="fallback",
+        event_time_evidence=None,
+        published_time=pub_day1,
+        headline_en="Incident",
+        headline_bn="ঘটনা",
+        summary_en="",
+        summary_bn="",
+        corroboration_index=Decimal("60.00"),
+        coverage_breakdown={},
+        fact_attributions=[],
+        mentioned_district_ids=["BD3026"],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+    time_synth = SummarySynthesisResult(
+        headline_en="Incident",
+        headline_bn="ঘটনা",
+        summary_en="Occurred last night [bdnews24].",
+        summary_bn="গতকাল রাত ৯টার দিকে ঘটে [বিডিনিউজ২৪]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[
+            {
+                "claim_en": "Occurred last night at 9 pm.",
+                "claim_bn": "গতকাল রাত ৯টার দিকে ঘটে।",
+                "outlet_ids": ["bdnews24"],
+                "evidence": [
+                    {
+                        "article_id": str(art_citing.id),
+                        "outlet_id": "bdnews24",
+                        "verbatim_quote": "গতকাল রাত ৯টার দিকে এই ঘটনা ঘটে।",
+                        "published_time": pub_day3.isoformat(),
+                    }
+                ],
+            }
+        ],
+        used_llm=True,
+        event_time_phrase="গতকাল রাত ৯টার দিকে",
+    )
+    apply_llm_low_confidence_verification(
+        time_cluster,
+        time_synth,
+        gazetteer=gazetteer,
+        cls_confidence=0.9,
+        ambiguous_upazilas=[],
+        language="bn",
+        source_articles=[(art_old, outlet_stub), (art_citing, outlet_stub)],
+    )
+    assert time_cluster.event_time.astimezone(BST).day == 26
+    assert time_cluster.event_time.astimezone(BST).hour == 21
+    assert time_cluster.event_time_confidence == "medium"
