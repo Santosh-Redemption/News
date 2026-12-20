@@ -530,7 +530,11 @@ async def test_daemon_state_gates_idle_event_sync_and_hourly_prune(
         return []
 
     async def _fake_sync(
-        _session: Any, *, allow_llm: bool = True, lifecycle_only: bool = False
+        _session: Any,
+        *,
+        allow_llm: bool = True,
+        lifecycle_only: bool = False,
+        commit_before_llm: bool = False,
     ) -> dict[str, int]:
         event_sync_calls.append(lifecycle_only)
         return {

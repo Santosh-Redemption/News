@@ -2486,3 +2486,223 @@ def test_step_a2_accepts_followup_and_fixes_bilingual_lang_pairing() -> None:
     # 3. Taka symbol prefix regex matches '৳' without word-boundary failure.
     assert _RARE_NUM_PREFIX_RE.search("৳") is not None
     assert _RARE_NUM_PREFIX_RE.search("price ৳ ") is not None
+
+
+async def test_sync_developing_events_commits_before_batch_llm_and_defers_empty_promotion(
+    monkeypatch: Any,
+) -> None:
+    """commit_before_llm=True commits before LLM calls without persisting empty-title events."""
+    from geoalchemy2.elements import WKTElement
+
+    from app.pipeline import developing_events
+
+    now = datetime.now(UTC)
+    uid = uuid.uuid4().hex[:8]
+    outlet_ids = [f"de-uow-{uid}-1", f"de-uow-{uid}-2"]
+    c1_id, c2_id = uuid.uuid4(), uuid.uuid4()
+    a1_id, a2_id = uuid.uuid4(), uuid.uuid4()
+    vec = _unit_vec(1)
+    ev_ids_to_clean: list[uuid.UUID] = []
+
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_CONCURRENCY", 2)
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+
+    async with AsyncSessionLocal() as setup_session:
+        async with setup_session.begin():
+            for oid, name in zip(outlet_ids, ("UOW Outlet 1", "UOW Outlet 2"), strict=True):
+                setup_session.add(
+                    Outlet(
+                        id=oid,
+                        name_en=name,
+                        name_bn=name,
+                        domain=f"{oid}.example",
+                        feed_url=f"https://{oid}.example/rss",
+                        feed_type="rss",
+                        language="en",
+                        scope="national",
+                    )
+                )
+            await setup_session.flush()
+            c1 = NewsCluster(
+                id=c1_id,
+                district_id="BD3026",
+                location_precision="District-wide",
+                geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                category="crime",
+                event_time=now - timedelta(hours=3),
+                event_time_confidence="high",
+                published_time=now - timedelta(hours=3),
+                last_article_time=now - timedelta(hours=3),
+                headline_en="Factory blast kills 2 in Dhaka",
+                headline_bn="ঢাকায় কারখানায় বিস্ফোরণে নিহত ২",
+                summary_en="Initial blast report [UOW Outlet 1].",
+                summary_bn="প্রাথমিক প্রতিবেদন [UOW Outlet 1]।",
+                corroboration_index=60.0,
+                coverage_breakdown={
+                    "unique_original_count": 2,
+                    "syndicated_duplicate_count": 0,
+                    "international_count": 0,
+                    "national_count": 2,
+                    "local_count": 0,
+                },
+                fact_attributions=[],
+                is_seeded_mock=False,
+                content_type="news",
+            )
+            c2 = NewsCluster(
+                id=c2_id,
+                parent_cluster_id=c1_id,
+                district_id="BD3026",
+                location_precision="District-wide",
+                geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                category="crime",
+                event_time=now - timedelta(hours=1),
+                event_time_confidence="high",
+                published_time=now - timedelta(hours=1),
+                last_article_time=now - timedelta(hours=1),
+                headline_en="Probe formed after Dhaka factory blast",
+                headline_bn="ঢাকা কারখানা বিস্ফোরণের পর তদন্ত কমিটি",
+                summary_en="Probe launched [UOW Outlet 2].",
+                summary_bn="তদন্ত শুরু [UOW Outlet 2]।",
+                corroboration_index=60.0,
+                coverage_breakdown={
+                    "unique_original_count": 2,
+                    "syndicated_duplicate_count": 0,
+                    "international_count": 0,
+                    "national_count": 2,
+                    "local_count": 0,
+                },
+                fact_attributions=[],
+                is_seeded_mock=False,
+                content_type="news",
+            )
+            setup_session.add_all([c1, c2])
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsClusterVector(cluster_id=c1_id, centroid_embedding=vec),
+                    NewsClusterVector(cluster_id=c2_id, centroid_embedding=vec),
+                    NewsArticle(
+                        id=a1_id,
+                        outlet_id=outlet_ids[0],
+                        url=f"https://{outlet_ids[0]}.example/1",
+                        title="Factory blast kills 2 in Dhaka",
+                        title_norm="factory blast kills 2 in dhaka",
+                        body="Factory blast body.",
+                        body_norm="factory blast body",
+                        language="en",
+                        published_time=now - timedelta(hours=3),
+                        minhash_sig=b"\x01",
+                        cluster_id=c1_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                    NewsArticle(
+                        id=a2_id,
+                        outlet_id=outlet_ids[1],
+                        url=f"https://{outlet_ids[1]}.example/2",
+                        title="Probe formed after Dhaka factory blast",
+                        title_norm="probe formed after dhaka factory blast",
+                        body="Probe body.",
+                        body_norm="probe body",
+                        language="en",
+                        published_time=now - timedelta(hours=1),
+                        minhash_sig=b"\x02",
+                        cluster_id=c2_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                ]
+            )
+
+    commit_events: list[str] = []
+
+    try:
+        async with AsyncSessionLocal() as session:
+            orig_commit = session.commit
+
+            async def _tracked_commit() -> None:
+                commit_events.append("commit")
+                await orig_commit()
+
+            session.commit = _tracked_commit  # type: ignore[method-assign]
+
+            async def _fake_batch_llm(
+                batch: list[Any], **_kw: Any
+            ) -> tuple[
+                dict[uuid.UUID, tuple[str, str, str, str, list[dict[str, Any]]]],
+                list[Any],
+                list[Any],
+            ]:
+                commit_events.append("llm")
+                assert "commit" in commit_events
+                target_ids = [item.event_id for item in batch]
+                ev_ids_to_clean.extend(target_ids)
+                async with AsyncSessionLocal() as probe:
+                    persisted_before_llm = (
+                        await probe.execute(
+                            select(DevelopingEvent).where(DevelopingEvent.id.in_(target_ids))
+                        )
+                    ).scalars().all()
+                    assert persisted_before_llm == []
+                res_map = {
+                    ev_id: (
+                        "Dhaka Factory Blast Investigation",
+                        "ঢাকা কারখানা বিস্ফোরণ তদন্ত",
+                        "Two died and a probe committee was formed [UOW Outlet 1] [UOW Outlet 2].",
+                        "দুজন নিহত হয়েছেন এবং তদন্ত কমিটি গঠিত হয়েছে [UOW Outlet 1] [UOW Outlet 2]।",
+                        [],
+                    )
+                    for ev_id in target_ids
+                }
+                return res_map, [], []
+
+            with patch(
+                "app.pipeline.developing_events.synthesize_event_dossier_batch_llm",
+                new=_fake_batch_llm,
+            ):
+                stats = await sync_developing_events(
+                    session,
+                    now_utc=now,
+                    allow_llm=True,
+                    commit_before_llm=True,
+                )
+                await session.commit()
+
+        assert stats["promoted_events"] == 1
+        assert commit_events.index("commit") < commit_events.index("llm")
+        assert len(ev_ids_to_clean) == 1
+
+        async with AsyncSessionLocal() as verify_session:
+            ev = await verify_session.get(DevelopingEvent, ev_ids_to_clean[0])
+            assert ev is not None
+            assert ev.title_en == "Dhaka Factory Blast Investigation"
+            assert "probe committee" in ev.situation_summary_en
+            c_rows = (
+                await verify_session.execute(
+                    select(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id]))
+                )
+            ).scalars().all()
+            assert {c.developing_event_id for c in c_rows} == {ev.id}
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            async with cleanup.begin():
+                await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_([a1_id, a2_id])))
+                await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id])))
+                if ev_ids_to_clean:
+                    await cleanup.execute(
+                        delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids_to_clean))
+                    )
+                    await cleanup.execute(
+                        delete(RealtimeOutbox).where(
+                            RealtimeOutbox.payload["id"].astext.in_(
+                                [str(x) for x in ev_ids_to_clean]
+                            )
+                        )
+                    )
+                await cleanup.execute(delete(Outlet).where(Outlet.id.in_(outlet_ids)))

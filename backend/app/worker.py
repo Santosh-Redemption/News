@@ -5706,6 +5706,7 @@ async def _run_pipeline_once_unlocked(
                         session,
                         allow_llm=bool(settings.LLM_API_KEY.strip()),
                         lifecycle_only=(effective_event_sync_mode == "lifecycle"),
+                        commit_before_llm=True,
                     )
                     if hasattr(session, "commit"):
                         await session.commit()

@@ -2277,6 +2277,7 @@ async def sync_developing_events(
     now_utc: datetime | None = None,
     allow_llm: bool = True,
     lifecycle_only: bool = False,
+    commit_before_llm: bool = False,
 ) -> dict[str, int]:
     """Attach eligible clusters, promote qualifying events, refresh scores, and emit SSE."""
     dev_t0 = time.monotonic()
@@ -2640,16 +2641,16 @@ async def sync_developing_events(
                 last_development_at=ordered_comp[-1].event_time,
                 entity_anchors=[],
             )
-            session.add(ev)
-            await session.flush()
-            for c in ordered_comp:
-                c.developing_event_id = ev.id
-            await session.flush()
             promoted_event_ids.add(ev.id)
             promoted_source_stats_by_ev[ev.id] = source_stats
             if use_batch_concurrent:
                 promoted_pairs.append((ev, ordered_comp))
             else:
+                session.add(ev)
+                await session.flush()
+                for c in ordered_comp:
+                    c.developing_event_id = ev.id
+                await session.flush()
                 await recompute_event_aggregates(
                     session,
                     ev,
@@ -2896,6 +2897,9 @@ async def sync_developing_events(
                             cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
                         )
 
+                if commit_before_llm and hasattr(session, "commit"):
+                    await session.commit()
+
                 batch_outputs = await asyncio.gather(
                     *(_run_ev_batch(b) for b in ev_batches),
                     return_exceptions=True,
@@ -2931,6 +2935,11 @@ async def sync_developing_events(
                         )
 
         for ev, ordered_comp in promoted_pairs:
+            session.add(ev)
+            await session.flush()
+            for c in ordered_comp:
+                c.developing_event_id = ev.id
+            await session.flush()
             source_stats = promoted_source_stats_by_ev[ev.id]
             await recompute_event_aggregates(
                 session,
