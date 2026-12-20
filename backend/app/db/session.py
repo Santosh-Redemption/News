@@ -21,6 +21,7 @@ DB_POOL_RECYCLE_SECONDS = 180
 DB_CONNECT_TIMEOUT_SECONDS = 15
 # Large preload queries (e.g., ClusterVectorIndex) can stream ~175 MB over ~95s.
 DB_COMMAND_TIMEOUT_SECONDS = 180
+DB_IDLE_IN_TRANSACTION_TIMEOUT = "60s"
 TCP_KEEPIDLE_SECONDS = 60
 TCP_KEEPINTVL_SECONDS = 10
 TCP_KEEPCNT = 3
@@ -31,11 +32,14 @@ engine = create_async_engine(
     pool_pre_ping=True,
     pool_recycle=DB_POOL_RECYCLE_SECONDS,
     pool_use_lifo=True,
-    pool_size=10,
-    max_overflow=20,
+    pool_size=4,
+    max_overflow=4,
     connect_args={
         "timeout": DB_CONNECT_TIMEOUT_SECONDS,
         "command_timeout": DB_COMMAND_TIMEOUT_SECONDS,
+        "server_settings": {
+            "idle_in_transaction_session_timeout": DB_IDLE_IN_TRANSACTION_TIMEOUT,
+        },
     },
 )
 

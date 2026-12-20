@@ -30,6 +30,7 @@ from app.db.models import (
     District,
     NewsArticle,
     NewsCluster,
+    NewsClusterVector,
     Outlet,
 )
 from app.db.repositories import (
@@ -1979,11 +1980,13 @@ def _cluster_matches_active_event(
     event: DevelopingEvent,
     *,
     root_medoid_embedding: Any | None = None,
+    cluster_vec: Any | None = None,
 ) -> float | None:
     """Return decayed cosine similarity if cluster passes Step A2 anti-chaining gates."""
-    if cluster.centroid_embedding is None or event.centroid_embedding is None:
+    eff_cluster_vec = cluster_vec if cluster_vec is not None else cluster.centroid_embedding
+    if eff_cluster_vec is None or event.centroid_embedding is None:
         return None
-    sim = cosine_similarity(cluster.centroid_embedding, event.centroid_embedding)
+    sim = cosine_similarity(eff_cluster_vec, event.centroid_embedding)
     cluster_dists = {
         d for d in [cluster.district_id, *(cluster.mentioned_district_ids or [])] if d
     }
@@ -1996,7 +1999,7 @@ def _cluster_matches_active_event(
     )
     return _evaluate_step_a2_pair(
         sim=sim,
-        cluster_vec=cluster.centroid_embedding,
+        cluster_vec=eff_cluster_vec,
         cluster_cat=(getattr(cluster, "category", None) or "").strip().lower(),
         cluster_subcat=(getattr(cluster, "subcategory", None) or "").strip().lower(),
         cluster_dists=cluster_dists,
@@ -2235,15 +2238,18 @@ async def _fetch_cluster_centroids(
     cluster_ids: Sequence[UUID] | set[UUID],
     target: dict[UUID, Any],
 ) -> None:
-    """Batch-fetch NewsCluster.centroid_embedding for missing cluster IDs into target."""
+    """Batch-fetch NewsClusterVector.centroid_embedding for missing cluster IDs into target."""
     missing = [cid for cid in dict.fromkeys(cluster_ids) if cid not in target]
     if not missing:
         return
     rows = (
         await session.execute(
-            select(NewsCluster.id, NewsCluster.centroid_embedding).where(
-                NewsCluster.id.in_(missing),
-                NewsCluster.centroid_embedding.is_not(None),
+            select(
+                NewsClusterVector.cluster_id,
+                NewsClusterVector.centroid_embedding,
+            ).where(
+                NewsClusterVector.cluster_id.in_(missing),
+                NewsClusterVector.centroid_embedding.is_not(None),
             )
         )
     ).all()
@@ -2566,6 +2572,7 @@ async def sync_developing_events(
                 candidate_cids,
                 include_wire_duplicates=True,
                 include_embeddings=False,
+                include_body=False,
             )
             if candidate_cids
             else {}
@@ -2688,6 +2695,7 @@ async def sync_developing_events(
             all_member_cids,
             include_wire_duplicates=True,
             include_embeddings=False,
+            include_body=False,
         )
         if all_member_cids
         else {}

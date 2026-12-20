@@ -19,6 +19,7 @@ from app.db.models import (
     ClusterRevision,
     NewsArticle,
     NewsCluster,
+    NewsClusterVector,
     Outlet,
     RealtimeOutbox,
 )
@@ -129,6 +130,20 @@ def _make_cluster(
         is_seeded_mock=False,
         current_revision_no=1,
     )
+
+
+async def _sync_cluster_vectors(session: object, *clusters: NewsCluster) -> None:
+    """Persist NewsClusterVector rows for test clusters seeded with embeddings."""
+    for cl in clusters:
+        if cl.centroid_embedding is not None or cl.title_centroid_embedding is not None:
+            session.add(  # type: ignore[attr-defined]
+                NewsClusterVector(
+                    cluster_id=cl.id,
+                    centroid_embedding=cl.centroid_embedding,
+                    title_centroid_embedding=cl.title_centroid_embedding,
+                )
+            )
+    await session.flush()  # type: ignore[attr-defined]
 
 
 def _make_article(
@@ -336,6 +351,8 @@ async def test_snippet_vs_full_merges_via_title_embedding(seeded_db: None) -> No
     try:
         async with AsyncSessionLocal() as session:
             session.add(cluster)
+            await session.flush()
+            await _sync_cluster_vectors(session, cluster)
             await session.commit()
 
             match = await find_matching_cluster_detailed(
@@ -382,6 +399,8 @@ async def test_cross_lingual_bn_en_merges_across_074_080_gap(seeded_db: None) ->
     try:
         async with AsyncSessionLocal() as session:
             session.add(cluster)
+            await session.flush()
+            await _sync_cluster_vectors(session, cluster)
             await session.commit()
 
             # Cross-lingual en -> bn at 0.77 auto-merges (>= 0.74).
@@ -453,6 +472,8 @@ async def test_reaction_protest_not_merged_linked_via_parent_cluster_id(seeded_d
     try:
         async with AsyncSessionLocal() as session:
             session.add(incident)
+            await session.flush()
+            await _sync_cluster_vectors(session, incident)
             await session.commit()
 
             res = await find_matching_cluster_detailed(
@@ -505,6 +526,8 @@ async def test_find_parent_cluster_temporal_causality_and_cross_district_dmch(
     try:
         async with AsyncSessionLocal() as session:
             session.add(bandarban_cluster)
+            await session.flush()
+            await _sync_cluster_vectors(session, bandarban_cluster)
             await session.commit()
 
             # 1. Temporal causality: an earlier article MUST NOT link to a future cluster!
@@ -1407,6 +1430,7 @@ async def test_consolidate_recent_clusters_merges_splits_emits_order_and_redirec
         async with AsyncSessionLocal() as session:
             session.add_all([older, newer])
             await session.flush()
+            await _sync_cluster_vectors(session, older, newer)
             session.add_all([child, art_older, art_newer])
             await session.commit()
 
@@ -1510,6 +1534,7 @@ async def test_eight_outlet_cluster_wire_duplicate_join_no_revision_loop(
             cluster.current_revision_no = 0
             session.add(cluster)
             await session.flush()
+            await _sync_cluster_vectors(session, cluster)
             created_cluster_ids.append(cluster.id)
 
             originals: list[NewsArticle] = []
@@ -1624,6 +1649,8 @@ async def test_reaction_mismatch_across_unrelated_districts_blocks_followup(
                 category="civic",
             )
             session.add(incident)
+            await session.flush()
+            await _sync_cluster_vectors(session, incident)
             await session.commit()
             created_cluster_ids.append(incident.id)
 
@@ -1805,6 +1832,7 @@ async def test_mixed_language_cluster_maintains_bn_en_subcentroids_for_second_en
             )
             session.add(cluster)
             await session.flush()
+            await _sync_cluster_vectors(session, cluster)
             created_cluster_ids.append(cluster.id)
 
             for i in range(4):
@@ -1946,6 +1974,7 @@ async def test_ensure_parent_link_causal_rejects_equal_timestamp_cycle(
             )
             session.add_all([cl_a, cl_b, cl_c])
             await session.flush()
+            await _sync_cluster_vectors(session, cl_a, cl_b, cl_c)
             created_cluster_ids.extend([cl_a.id, cl_b.id, cl_c.id])
 
             # Build A <- B <- C
@@ -2378,6 +2407,7 @@ async def test_consolidation_same_event_repoint_locked_unlink_and_multipass(
             )
             session.add_all([cl_a, cl_b, cl_c])
             await session.flush()
+            await _sync_cluster_vectors(session, cl_a, cl_b, cl_c)
             created_cluster_ids.extend([cl_a.id, cl_b.id, cl_c.id])
 
             for idx_art, (cl, vec) in enumerate([(cl_a, v_a), (cl_b, v_b), (cl_c, v_c)]):

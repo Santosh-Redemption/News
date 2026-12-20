@@ -22,7 +22,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import NewsArticle, NewsCluster
+from app.db.models import NewsArticle, NewsCluster, NewsClusterVector
 from app.pipeline.ingest import minhash_from_bytes
 from app.pipeline.normalize import clean_headline_for_matching
 from app.pipeline.pair_verifier import (
@@ -999,8 +999,8 @@ _CLUSTER_INDEX_PROJECTION = (
     NewsCluster.headline_bn,
     NewsCluster.summary_en,
     NewsCluster.summary_bn,
-    NewsCluster.centroid_embedding,
-    NewsCluster.title_centroid_embedding,
+    NewsClusterVector.centroid_embedding,
+    NewsClusterVector.title_centroid_embedding,
 )
 
 
@@ -1110,26 +1110,45 @@ class ClusterVectorIndex:
         cluster: Any,
         *,
         originals: Sequence[Any] | None = None,
+        body_embedding: Any | None = None,
+        title_embedding: Any | None = None,
+        preserve_existing_vectors: bool = False,
     ) -> None:
         """Insert or refresh one cluster in the index (or remove if ineligible)."""
         cid = getattr(cluster, "id", None)
         if cid is None:
             return
-        body_emb = getattr(cluster, "centroid_embedding", None)
+        prev = self._entries.get(cid)
         if (
-            body_emb is None
-            or getattr(cluster, "is_seeded_mock", False)
+            getattr(cluster, "is_seeded_mock", False)
             or getattr(cluster, "content_type", "news") != "news"
         ):
             self.remove(cid)
             return
 
-        body_vec = _to_unit_f32(body_emb)
-        title_emb = getattr(cluster, "title_centroid_embedding", None)
-        has_title_vec = title_emb is not None
-        title_vec = _to_unit_f32(title_emb) if has_title_vec else body_vec
+        body_emb = (
+            body_embedding
+            if body_embedding is not None
+            else getattr(cluster, "centroid_embedding", None)
+        )
+        title_emb = (
+            title_embedding
+            if title_embedding is not None
+            else getattr(cluster, "title_centroid_embedding", None)
+        )
+        if body_emb is None:
+            if preserve_existing_vectors and prev is not None:
+                body_vec = prev.body_vec
+                title_vec = prev.title_vec
+                has_title_vec = prev.has_title_vec
+            else:
+                self.remove(cid)
+                return
+        else:
+            body_vec = _to_unit_f32(body_emb)
+            has_title_vec = title_emb is not None
+            title_vec = _to_unit_f32(title_emb) if has_title_vec else body_vec
         langs = list(getattr(cluster, "cluster_languages", None) or [])
-        prev = self._entries.get(cid)
 
         c_bn: np.ndarray | None = None
         t_bn: np.ndarray | None = None
@@ -1689,14 +1708,18 @@ class ClusterVectorIndex:
         cutoff: datetime,
     ) -> ClusterVectorIndex:
         """Load active non-mock news clusters within cutoff using column projection."""
-        stmt = select(*_CLUSTER_INDEX_PROJECTION).where(
-            NewsCluster.is_seeded_mock.is_(False),
-            NewsCluster.content_type == "news",
-            NewsCluster.centroid_embedding.is_not(None),
-            or_(
-                NewsCluster.published_time >= cutoff,
-                NewsCluster.last_article_time >= cutoff,
-            ),
+        stmt = (
+            select(*_CLUSTER_INDEX_PROJECTION)
+            .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
+            .where(
+                NewsCluster.is_seeded_mock.is_(False),
+                NewsCluster.content_type == "news",
+                NewsClusterVector.centroid_embedding.is_not(None),
+                or_(
+                    NewsCluster.published_time >= cutoff,
+                    NewsCluster.last_article_time >= cutoff,
+                ),
+            )
         )
         rows = (await session.execute(stmt)).all()
         index = cls()
@@ -1727,25 +1750,29 @@ class ClusterVectorIndex:
         else:
             index = cls()
 
-        manifest_stmt = select(
-            NewsCluster.id,
-            NewsCluster.updated_at,
-            NewsCluster.last_article_time,
-            NewsCluster.current_revision_no,
-            NewsCluster.district_id,
-            NewsCluster.upazila_id,
-            NewsCluster.location_precision,
-            NewsCluster.headline_en,
-            NewsCluster.headline_bn,
-            NewsCluster.title_centroid_embedding.is_not(None),
-        ).where(
-            NewsCluster.is_seeded_mock.is_(False),
-            NewsCluster.content_type == "news",
-            NewsCluster.centroid_embedding.is_not(None),
-            or_(
-                NewsCluster.published_time >= cutoff,
-                NewsCluster.last_article_time >= cutoff,
-            ),
+        manifest_stmt = (
+            select(
+                NewsCluster.id,
+                NewsCluster.updated_at,
+                NewsCluster.last_article_time,
+                NewsCluster.current_revision_no,
+                NewsCluster.district_id,
+                NewsCluster.upazila_id,
+                NewsCluster.location_precision,
+                NewsCluster.headline_en,
+                NewsCluster.headline_bn,
+                NewsClusterVector.title_centroid_embedding.is_not(None),
+            )
+            .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
+            .where(
+                NewsCluster.is_seeded_mock.is_(False),
+                NewsCluster.content_type == "news",
+                NewsClusterVector.centroid_embedding.is_not(None),
+                or_(
+                    NewsCluster.published_time >= cutoff,
+                    NewsCluster.last_article_time >= cutoff,
+                ),
+            )
         )
         manifest_rows = (await session.execute(manifest_stmt)).all()
         manifest_ids = {row[0] for row in manifest_rows}
@@ -1788,7 +1815,11 @@ class ClusterVectorIndex:
 
         for start in range(0, len(ids_to_fetch), _SYNC_FETCH_CHUNK_SIZE):
             chunk = ids_to_fetch[start : start + _SYNC_FETCH_CHUNK_SIZE]
-            chunk_stmt = select(*_CLUSTER_INDEX_PROJECTION).where(NewsCluster.id.in_(chunk))
+            chunk_stmt = (
+                select(*_CLUSTER_INDEX_PROJECTION)
+                .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
+                .where(NewsCluster.id.in_(chunk))
+            )
             chunk_rows = (await session.execute(chunk_stmt)).all()
             index._ingest_projected_rows(chunk_rows)
 
@@ -2222,9 +2253,9 @@ async def find_matching_cluster_detailed(
             limit=CLUSTER_DUAL_CANDIDATE_LIMIT,
         )
     else:
-        body_dist = NewsCluster.centroid_embedding.cosine_distance(embedding)
-        title_col = getattr(NewsCluster, "title_centroid_embedding", None)
-        if title_embedding is not None and title_col is not None:
+        body_dist = NewsClusterVector.centroid_embedding.cosine_distance(embedding)
+        title_col = NewsClusterVector.title_centroid_embedding
+        if title_embedding is not None:
             title_dist = func.coalesce(title_col.cosine_distance(title_embedding), 1.0)
             min_dist = func.least(body_dist, title_dist)
         else:
@@ -2238,11 +2269,16 @@ async def find_matching_cluster_detailed(
         )
 
         stmt = (
-            select(NewsCluster)
+            select(
+                NewsCluster,
+                NewsClusterVector.centroid_embedding,
+                NewsClusterVector.title_centroid_embedding,
+            )
+            .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
             .where(
                 NewsCluster.is_seeded_mock.is_(False),
                 NewsCluster.content_type == "news",
-                NewsCluster.centroid_embedding.is_not(None),
+                NewsClusterVector.centroid_embedding.is_not(None),
                 cluster_time_expr >= window_start,
                 cluster_time_expr <= window_end,
                 min_dist <= CLUSTER_DUAL_MAX_COSINE_DISTANCE,
@@ -2250,15 +2286,13 @@ async def find_matching_cluster_detailed(
             .order_by(min_dist.asc())
             .limit(CLUSTER_DUAL_CANDIDATE_LIMIT)
         )
-        candidates = (await session.execute(stmt)).scalars().all()
-        for cluster in candidates:
-            c_body_vec = getattr(cluster, "centroid_embedding", None)
+        candidates = (await session.execute(stmt)).all()
+        for cluster, c_body_vec, c_title_vec in candidates:
             cos_body = (
                 cosine_similarity(c_body_vec, embedding)
                 if c_body_vec is not None
                 else 1.0
             )
-            c_title_vec = getattr(cluster, "title_centroid_embedding", None)
             if title_embedding is not None and c_title_vec is not None:
                 cos_title = cosine_similarity(c_title_vec, title_embedding)
             else:
@@ -2517,7 +2551,7 @@ async def find_matching_cluster(
 
     window_start = published_time - timedelta(hours=CLUSTER_LOOKBACK_HOURS)
     window_end = published_time + timedelta(hours=CLUSTER_LOOKAHEAD_HOURS)
-    distance_expr = NewsCluster.centroid_embedding.cosine_distance(embedding)
+    distance_expr = NewsClusterVector.centroid_embedding.cosine_distance(embedding)
 
     last_article_col = getattr(NewsCluster, "last_article_time", None)
     cluster_time_expr = (
@@ -2528,9 +2562,10 @@ async def find_matching_cluster(
 
     stmt = (
         select(NewsCluster)
+        .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
         .where(
             NewsCluster.is_seeded_mock.is_(False),
-            NewsCluster.centroid_embedding.is_not(None),
+            NewsClusterVector.centroid_embedding.is_not(None),
             cluster_time_expr >= window_start,
             cluster_time_expr <= window_end,
             distance_expr <= CLUSTER_MAX_COSINE_DISTANCE,
@@ -2579,7 +2614,7 @@ async def find_parent_cluster(
 ) -> UUID | None:
     """Find closest causal (published_time <= target) parent cluster within prior 30d."""
     cutoff = published_time - timedelta(days=PARENT_CLUSTER_LOOKBACK_DAYS)
-    body_dist = NewsCluster.centroid_embedding.cosine_distance(embedding)
+    body_dist = NewsClusterVector.centroid_embedding.cosine_distance(embedding)
 
     use_dual = (
         title_embedding is not None
@@ -2597,7 +2632,7 @@ async def find_parent_cluster(
         conditions = [
             NewsCluster.is_seeded_mock.is_(False),
             NewsCluster.content_type == "news",
-            NewsCluster.centroid_embedding.is_not(None),
+            NewsClusterVector.centroid_embedding.is_not(None),
             NewsCluster.published_time >= cutoff,
             NewsCluster.published_time <= published_time,
             district_filter,
@@ -2605,7 +2640,13 @@ async def find_parent_cluster(
         ]
         if exclude_cluster_id is not None:
             conditions.append(NewsCluster.id != exclude_cluster_id)
-        stmt = select(NewsCluster.id).where(*conditions).order_by(body_dist.asc()).limit(1)
+        stmt = (
+            select(NewsCluster.id)
+            .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
+            .where(*conditions)
+            .order_by(body_dist.asc())
+            .limit(1)
+        )
         return (await session.execute(stmt)).scalar_one_or_none()
 
     scored_candidates: list[tuple[Any, float, float]] = []
@@ -2620,8 +2661,8 @@ async def find_parent_cluster(
             limit=PARENT_CANDIDATE_LIMIT,
         )
     else:
-        title_col = getattr(NewsCluster, "title_centroid_embedding", None)
-        if title_embedding is not None and title_col is not None:
+        title_col = NewsClusterVector.title_centroid_embedding
+        if title_embedding is not None:
             title_dist = func.coalesce(title_col.cosine_distance(title_embedding), 1.0)
             min_dist = func.least(body_dist, title_dist)
         else:
@@ -2630,7 +2671,7 @@ async def find_parent_cluster(
         conditions = [
             NewsCluster.is_seeded_mock.is_(False),
             NewsCluster.content_type == "news",
-            NewsCluster.centroid_embedding.is_not(None),
+            NewsClusterVector.centroid_embedding.is_not(None),
             NewsCluster.published_time >= cutoff,
             NewsCluster.published_time <= published_time,
             min_dist <= PARENT_DUAL_MAX_COSINE_DISTANCE,
@@ -2639,24 +2680,27 @@ async def find_parent_cluster(
             conditions.append(NewsCluster.id != exclude_cluster_id)
 
         stmt = (
-            select(NewsCluster)
+            select(
+                NewsCluster,
+                NewsClusterVector.centroid_embedding,
+                NewsClusterVector.title_centroid_embedding,
+            )
+            .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
             .where(*conditions)
             .order_by(min_dist.asc())
             .limit(PARENT_CANDIDATE_LIMIT)
         )
-        candidates = (await session.execute(stmt)).scalars().all()
-        for cluster in candidates:
+        candidates = (await session.execute(stmt)).all()
+        for cluster, c_body_vec, c_title_vec in candidates:
             if exclude_cluster_id is not None and cluster.id == exclude_cluster_id:
                 continue
             if _to_utc_dt(cluster.published_time) > _to_utc_dt(published_time):
                 continue
-            c_body_vec = getattr(cluster, "centroid_embedding", None)
             cos_body = (
                 cosine_similarity(c_body_vec, embedding)
                 if c_body_vec is not None
                 else 0.0
             )
-            c_title_vec = getattr(cluster, "title_centroid_embedding", None)
             cos_title = (
                 cosine_similarity(c_title_vec, title_embedding)
                 if (title_embedding is not None and c_title_vec is not None)
@@ -2753,19 +2797,31 @@ async def evaluate_cluster_consolidation_pair(
     newer: NewsCluster,
     *,
     verifier: ClusterPairVerifierProtocol | None = None,
+    older_body: Any | None = None,
+    older_title: Any | None = None,
+    newer_body: Any | None = None,
+    newer_title: Any | None = None,
 ) -> PairDecision:
     """Evaluate whether two converged clusters (older, newer) represent the same event."""
-    older_body = getattr(older, "centroid_embedding", None)
-    newer_body = getattr(newer, "centroid_embedding", None)
-    if older_body is None or newer_body is None:
+    o_body = older_body if older_body is not None else getattr(older, "centroid_embedding", None)
+    n_body = newer_body if newer_body is not None else getattr(newer, "centroid_embedding", None)
+    if o_body is None or n_body is None:
         return "different"
 
-    cos_body = cosine_similarity(older_body, newer_body)
-    older_title_vec = getattr(older, "title_centroid_embedding", None)
-    newer_title_vec = getattr(newer, "title_centroid_embedding", None)
+    cos_body = cosine_similarity(o_body, n_body)
+    o_title = (
+        older_title
+        if older_title is not None
+        else getattr(older, "title_centroid_embedding", None)
+    )
+    n_title = (
+        newer_title
+        if newer_title is not None
+        else getattr(newer, "title_centroid_embedding", None)
+    )
     cos_title = (
-        cosine_similarity(older_title_vec, newer_title_vec)
-        if (older_title_vec is not None and newer_title_vec is not None)
+        cosine_similarity(o_title, n_title)
+        if (o_title is not None and n_title is not None)
         else cos_body
     )
     sem_score = compute_semantic_score(

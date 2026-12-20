@@ -27,6 +27,7 @@ from app.db.models import (
     LlmUsageLedger,
     NewsArticle,
     NewsCluster,
+    NewsClusterVector,
     Outlet,
     RealtimeOutbox,
     SeenUrl,
@@ -361,12 +362,55 @@ async def list_cluster_articles(
     return list(result.all())
 
 
+async def upsert_cluster_vectors(
+    session: AsyncSession,
+    cluster_id: UUID,
+    *,
+    centroid_embedding: Any | None = None,
+    title_centroid_embedding: Any | None = None,
+    update_body: bool = True,
+    update_title: bool = True,
+) -> None:
+    """Upsert halfvec(1024) cluster embeddings into news_cluster_vectors."""
+    values: dict[str, Any] = {"cluster_id": cluster_id}
+    update_set: dict[str, Any] = {}
+    if update_body:
+        values["centroid_embedding"] = centroid_embedding
+        update_set["centroid_embedding"] = centroid_embedding
+    if update_title:
+        values["title_centroid_embedding"] = title_centroid_embedding
+        update_set["title_centroid_embedding"] = title_centroid_embedding
+    if not update_set:
+        return
+    stmt = (
+        pg_insert(NewsClusterVector)
+        .values(**values)
+        .on_conflict_do_update(
+            index_elements=[NewsClusterVector.cluster_id],
+            set_=update_set,
+        )
+    )
+    await session.execute(stmt)
+
+
+async def get_cluster_vector(
+    session: AsyncSession,
+    cluster_id: UUID,
+) -> NewsClusterVector | None:
+    """Fetch vertically partitioned vectors for a cluster."""
+    result = await session.execute(
+        select(NewsClusterVector).where(NewsClusterVector.cluster_id == cluster_id)
+    )
+    return result.scalar_one_or_none()
+
+
 async def list_clusters_articles_bulk(
     session: AsyncSession,
     cluster_ids: Sequence[UUID],
     *,
     include_wire_duplicates: bool = True,
     include_embeddings: bool = False,
+    include_body: bool = True,
     chunk_size: int = 500,
 ) -> dict[UUID, list[tuple[NewsArticle, Outlet]]]:
     """Fetch articles joined with outlets for many clusters in chunked IN queries."""
@@ -384,11 +428,18 @@ async def list_clusters_articles_bulk(
             .where(NewsArticle.cluster_id.in_(chunk))
         )
         if not include_embeddings:
-            stmt = stmt.options(
+            deferred_cols = [
                 defer(NewsArticle.dense_embedding),
                 defer(NewsArticle.title_embedding),
                 defer(NewsArticle.raw_html_zstd),
-            )
+                defer(NewsArticle.minhash_sig),
+                defer(NewsArticle.body_norm),
+            ]
+            if not include_body:
+                deferred_cols.append(defer(NewsArticle.body))
+            stmt = stmt.options(*deferred_cols)
+        elif not include_body:
+            stmt = stmt.options(defer(NewsArticle.body))
         if not include_wire_duplicates:
             stmt = stmt.where(NewsArticle.is_wire_duplicate.is_(False))
         stmt = stmt.order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())

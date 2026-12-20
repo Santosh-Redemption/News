@@ -40,12 +40,14 @@ from app.db.models import (
     FeedFrontier,
     NewsArticle,
     NewsCluster,
+    NewsClusterVector,
     Outlet,
     RealtimeOutbox,
     SeenUrl,
 )
 from app.db.repositories import (
     claim_pending_summary_clusters,
+    get_cluster_vector,
     get_today_llm_spend_usd,
     insert_outbox_event,
     list_cluster_articles,
@@ -55,6 +57,7 @@ from app.db.repositories import (
     record_cluster_merge,
     record_llm_usage,
     release_summary_claim,
+    upsert_cluster_vectors,
     upsert_seen_urls,
 )
 from app.db.session import AsyncSessionLocal, engine
@@ -1036,10 +1039,15 @@ async def _mark_article_filtered(
                             for art, _ in originals
                         ]
                     )
-                    if new_body_centroid is not None:
-                        old_cluster.centroid_embedding = new_body_centroid
-                    if new_title_centroid is not None:
-                        old_cluster.title_centroid_embedding = new_title_centroid
+                    if new_body_centroid is not None or new_title_centroid is not None:
+                        await upsert_cluster_vectors(
+                            session,
+                            old_cluster.id,
+                            centroid_embedding=new_body_centroid,
+                            title_centroid_embedding=new_title_centroid,
+                            update_body=new_body_centroid is not None,
+                            update_title=new_title_centroid is not None,
+                        )
 
                     old_cluster.last_article_time = max(
                         art.published_time for art, _ in remaining_all
@@ -1069,12 +1077,20 @@ async def _mark_article_filtered(
                         old_cluster.summary_attempts = 0
                         old_cluster.summary_last_error_at = None
                     if staged_cluster_ops is not None:
-                        staged_cluster_ops.append(("upsert", old_cluster))
+                        staged_cluster_ops.append(
+                            ("upsert", (old_cluster, new_body_centroid, new_title_centroid))
+                        )
                         staged_cluster_ops.append(
                             ("subcentroids", (old_cluster.id, originals))
                         )
                     elif cluster_index is not None:
-                        cluster_index.upsert(old_cluster, originals=originals)
+                        cluster_index.upsert(
+                            old_cluster,
+                            originals=originals,
+                            body_embedding=new_body_centroid,
+                            title_embedding=new_title_centroid,
+                            preserve_existing_vectors=(new_body_centroid is None),
+                        )
             else:
                 await session.execute(
                     update(NewsArticle)
@@ -1592,10 +1608,15 @@ async def _process_single_article(
                     for art, _ in originals
                 ]
             )
-            if new_body_centroid is not None:
-                existing_cluster.centroid_embedding = new_body_centroid
-            if new_title_centroid is not None:
-                existing_cluster.title_centroid_embedding = new_title_centroid
+            if new_body_centroid is not None or new_title_centroid is not None:
+                await upsert_cluster_vectors(
+                    session,
+                    existing_cluster.id,
+                    centroid_embedding=new_body_centroid,
+                    title_centroid_embedding=new_title_centroid,
+                    update_body=new_body_centroid is not None,
+                    update_title=new_title_centroid is not None,
+                )
 
             current_last = existing_cluster.last_article_time or existing_cluster.published_time
             existing_cluster.last_article_time = max(
@@ -1668,12 +1689,20 @@ async def _process_single_article(
                     existing_cluster.summary_attempts = 0
                     existing_cluster.summary_last_error_at = None
             if staged_cluster_ops is not None:
-                staged_cluster_ops.append(("upsert", existing_cluster))
+                staged_cluster_ops.append(
+                    ("upsert", (existing_cluster, new_body_centroid, new_title_centroid))
+                )
                 staged_cluster_ops.append(
                     ("subcentroids", (existing_cluster.id, originals))
                 )
             elif cluster_index is not None:
-                cluster_index.upsert(existing_cluster, originals=originals)
+                cluster_index.upsert(
+                    existing_cluster,
+                    originals=originals,
+                    body_embedding=new_body_centroid,
+                    title_embedding=new_title_centroid,
+                    preserve_existing_vectors=(new_body_centroid is None),
+                )
             if (
                 dirty_summary_clusters is not None
                 and not allow_llm_summary
@@ -1803,10 +1832,17 @@ async def _process_single_article(
                     for art, _ in originals
                 ]
             )
-            if new_body_centroid is not None:
-                matched_cluster.centroid_embedding = new_body_centroid
-            if new_title_centroid is not None:
-                matched_cluster.title_centroid_embedding = new_title_centroid
+            if new_body_centroid is not None or new_title_centroid is not None:
+                await upsert_cluster_vectors(
+                    session,
+                    matched_cluster.id,
+                    centroid_embedding=new_body_centroid,
+                    title_centroid_embedding=new_title_centroid,
+                    update_body=new_body_centroid is not None,
+                    update_title=new_title_centroid is not None,
+                )
+            matched_body_vec = new_body_centroid
+            matched_title_vec = new_title_centroid
 
             langs = sorted({art.language for art, _ in originals if art.language})
             if langs:
@@ -1837,21 +1873,32 @@ async def _process_single_article(
             )
             orig_count = len(existing_originals)
 
+            existing_vec_row = await get_cluster_vector(session, matched_cluster.id)
             existing_centroid = (
-                list(matched_cluster.centroid_embedding)
-                if matched_cluster.centroid_embedding is not None
+                list(existing_vec_row.centroid_embedding)
+                if (
+                    existing_vec_row is not None
+                    and existing_vec_row.centroid_embedding is not None
+                )
                 else None
             )
-            matched_cluster.centroid_embedding = update_centroid(
-                existing_centroid, vec, orig_count
-            )
+            matched_body_vec = update_centroid(existing_centroid, vec, orig_count)
             existing_title_centroid = (
-                list(matched_cluster.title_centroid_embedding)
-                if matched_cluster.title_centroid_embedding is not None
+                list(existing_vec_row.title_centroid_embedding)
+                if (
+                    existing_vec_row is not None
+                    and existing_vec_row.title_centroid_embedding is not None
+                )
                 else existing_centroid
             )
-            matched_cluster.title_centroid_embedding = update_centroid(
+            matched_title_vec = update_centroid(
                 existing_title_centroid, title_vec, orig_count
+            )
+            await upsert_cluster_vectors(
+                session,
+                matched_cluster.id,
+                centroid_embedding=matched_body_vec,
+                title_centroid_embedding=matched_title_vec,
             )
 
             article.cluster_id = matched_cluster.id
@@ -1954,10 +2001,18 @@ async def _process_single_article(
             staged_lsh_ops=staged_lsh_ops,
         )
         if staged_cluster_ops is not None:
-            staged_cluster_ops.append(("upsert", matched_cluster))
+            staged_cluster_ops.append(
+                ("upsert", (matched_cluster, matched_body_vec, matched_title_vec))
+            )
             staged_cluster_ops.append(("subcentroids", (matched_cluster.id, originals)))
         elif cluster_index is not None:
-            cluster_index.upsert(matched_cluster, originals=originals)
+            cluster_index.upsert(
+                matched_cluster,
+                originals=originals,
+                body_embedding=matched_body_vec,
+                title_embedding=matched_title_vec,
+                preserve_existing_vectors=(matched_body_vec is None),
+            )
         if (
             dirty_summary_clusters is not None
             and not allow_llm_summary
@@ -2033,8 +2088,8 @@ async def _process_single_article(
         corroboration_index=Decimal("0.0"),
         coverage_breakdown={},
         fact_attributions=[],
-        centroid_embedding=vec,
-        title_centroid_embedding=title_vec,
+        centroid_embedding=None,
+        title_centroid_embedding=None,
         cluster_languages=[article.language] if article.language else [],
         mentioned_district_ids=initial_mentioned,
         is_seeded_mock=False,
@@ -2042,6 +2097,12 @@ async def _process_single_article(
     )
     session.add(new_cluster)
     await session.flush()
+    await upsert_cluster_vectors(
+        session,
+        new_cluster.id,
+        centroid_embedding=vec,
+        title_centroid_embedding=title_vec,
+    )
     article.cluster_id = new_cluster.id
     article.pipeline_status = "completed"
     await session.flush()
@@ -2085,10 +2146,15 @@ async def _process_single_article(
         [(article, outlet_obj)] if outlet_obj is not None else [article]
     )
     if staged_cluster_ops is not None:
-        staged_cluster_ops.append(("upsert", new_cluster))
+        staged_cluster_ops.append(("upsert", (new_cluster, vec, title_vec)))
         staged_cluster_ops.append(("subcentroids", (new_cluster.id, initial_originals)))
     elif cluster_index is not None:
-        cluster_index.upsert(new_cluster, originals=initial_originals)
+        cluster_index.upsert(
+            new_cluster,
+            originals=initial_originals,
+            body_embedding=vec,
+            title_embedding=title_vec,
+        )
     if (
         dirty_summary_clusters is not None
         and not allow_llm_summary
@@ -3055,7 +3121,9 @@ async def _run_coalesced_llm_summaries(
                     summarized += batch_summarized
                     if cluster_index is not None:
                         for upserted_cluster in batch_upserted_clusters:
-                            cluster_index.upsert(upserted_cluster)
+                            cluster_index.upsert(
+                                upserted_cluster, preserve_existing_vectors=True
+                            )
                 except Exception as exc:
                     await session.rollback()
                     failed += batch_summarized
@@ -3209,7 +3277,7 @@ async def _run_coalesced_llm_summaries(
             if updated:
                 summarized += 1
                 if cluster_index is not None and cluster is not None:
-                    cluster_index.upsert(cluster)
+                    cluster_index.upsert(cluster, preserve_existing_vectors=True)
             else:
                 failed += 1
                 if isinstance(session, AsyncSession):
@@ -3401,7 +3469,7 @@ async def consolidate_recent_clusters(
     base_conditions = [
         NewsCluster.is_seeded_mock.is_(False),
         NewsCluster.content_type == "news",
-        NewsCluster.centroid_embedding.is_not(None),
+        NewsClusterVector.centroid_embedding.is_not(None),
     ]
 
     anchor_set: set[UUID] | None = (
@@ -3467,7 +3535,12 @@ async def consolidate_recent_clusters(
             )
 
     stmt = (
-        select(NewsCluster)
+        select(
+            NewsCluster,
+            NewsClusterVector.centroid_embedding,
+            NewsClusterVector.title_centroid_embedding,
+        )
+        .join(NewsClusterVector, NewsClusterVector.cluster_id == NewsCluster.id)
         .where(*base_conditions)
         .order_by(
             NewsCluster.published_time.asc(),
@@ -3475,7 +3548,11 @@ async def consolidate_recent_clusters(
             NewsCluster.id.asc(),
         )
     )
-    clusters = list((await session.execute(stmt)).scalars().all())
+    cluster_rows = (await session.execute(stmt)).all()
+    clusters = [cl for cl, _, _ in cluster_rows]
+    vectors_by_cid: dict[UUID, tuple[Any, Any]] = {
+        cl.id: (b_vec, t_vec) for cl, b_vec, t_vec in cluster_rows
+    }
     if len(clusters) < 2:
         return 0
 
@@ -3500,15 +3577,15 @@ async def consolidate_recent_clusters(
         )
         clusters = live_clusters
         body_mat = np.stack(
-            [_to_unit_vector(cl.centroid_embedding) for cl in clusters],
+            [_to_unit_vector(vectors_by_cid[cl.id][0]) for cl in clusters],
             axis=0,
         )
         title_mat = np.stack(
             [
                 _to_unit_vector(
-                    cl.title_centroid_embedding
-                    if cl.title_centroid_embedding is not None
-                    else cl.centroid_embedding
+                    vectors_by_cid[cl.id][1]
+                    if vectors_by_cid[cl.id][1] is not None
+                    else vectors_by_cid[cl.id][0]
                 )
                 for cl in clusters
             ],
@@ -3580,11 +3657,17 @@ async def consolidate_recent_clusters(
                 if older.id in dead_ids or newer.id in dead_ids:
                     continue
 
+                older_body_vec, older_title_vec = vectors_by_cid.get(older.id, (None, None))
+                newer_body_vec, newer_title_vec = vectors_by_cid.get(newer.id, (None, None))
                 decision = await evaluate_cluster_consolidation_pair(
                     session,
                     older,
                     newer,
                     verifier=active_verifier,
+                    older_body=older_body_vec,
+                    older_title=older_title_vec,
+                    newer_body=newer_body_vec,
+                    newer_title=newer_title_vec,
                 )
                 if decision != "same_event":
                     continue
@@ -3721,11 +3804,23 @@ async def consolidate_recent_clusters(
                             for art, _ in originals
                         ]
                     )
+                    if new_body_centroid is not None or new_title_centroid is not None:
+                        await upsert_cluster_vectors(
+                            session,
+                            older.id,
+                            centroid_embedding=new_body_centroid,
+                            title_centroid_embedding=new_title_centroid,
+                            update_body=new_body_centroid is not None,
+                            update_title=new_title_centroid is not None,
+                        )
+                        cur_body, cur_title = vectors_by_cid.get(older.id, (None, None))
+                        vectors_by_cid[older.id] = (
+                            new_body_centroid if new_body_centroid is not None else cur_body,
+                            new_title_centroid if new_title_centroid is not None else cur_title,
+                        )
                     if new_body_centroid is not None:
-                        older.centroid_embedding = new_body_centroid
                         body_mat[i] = _to_unit_vector(new_body_centroid)
                     if new_title_centroid is not None:
-                        older.title_centroid_embedding = new_title_centroid
                         title_mat[i] = _to_unit_vector(new_title_centroid)
 
                     older.published_time = min(art.published_time for art, _ in originals)
@@ -3879,9 +3974,17 @@ async def consolidate_recent_clusters(
                     )
 
                 dead_ids.add(absorbed_id)
+                vectors_by_cid.pop(absorbed_id, None)
                 if cluster_index is not None:
+                    cur_body, cur_title = vectors_by_cid.get(older.id, (None, None))
                     cluster_index.remove(absorbed_id)
-                    cluster_index.upsert(older, originals=originals)
+                    cluster_index.upsert(
+                        older,
+                        originals=originals,
+                        body_embedding=cur_body,
+                        title_embedding=cur_title,
+                        preserve_existing_vectors=(cur_body is None),
+                    )
                 if anchor_set is not None:
                     anchor_set.add(older.id)
                 merged_count += 1
@@ -3955,15 +4058,11 @@ async def prune_stale_storage(
     )
 
     cluster_res = await session.execute(
-        update(NewsCluster)
-        .where(
-            NewsCluster.published_time < cluster_cutoff,
-            or_(
-                NewsCluster.centroid_embedding.is_not(None),
-                NewsCluster.title_centroid_embedding.is_not(None),
-            ),
+        delete(NewsClusterVector).where(
+            NewsClusterVector.cluster_id.in_(
+                select(NewsCluster.id).where(NewsCluster.published_time < cluster_cutoff)
+            )
         )
-        .values(centroid_embedding=None, title_centroid_embedding=None)
     )
 
     filtered_del = await session.execute(
@@ -4968,7 +5067,16 @@ async def _run_pipeline_once_unlocked(
                             if op == "remove":
                                 cluster_index.remove(payload)
                             elif op == "upsert":
-                                cluster_index.upsert(payload)
+                                if isinstance(payload, tuple) and len(payload) == 3:
+                                    cl_obj, b_vec, t_vec = payload
+                                    cluster_index.upsert(
+                                        cl_obj,
+                                        body_embedding=b_vec,
+                                        title_embedding=t_vec,
+                                        preserve_existing_vectors=(b_vec is None),
+                                    )
+                                else:
+                                    cluster_index.upsert(payload)
                             elif op == "subcentroids":
                                 cid, origs = payload
                                 cluster_index.update_subcentroids(cid, origs)

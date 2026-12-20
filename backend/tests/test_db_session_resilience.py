@@ -47,6 +47,23 @@ def test_engine_pool_hardening_defaults() -> None:
     assert engine.pool._recycle == 180
     assert engine.pool._pool.use_lifo is True
     assert engine.pool._pre_ping is True
+    assert engine.pool._pool.maxsize == 4
+    assert engine.pool._max_overflow == 4
+
+
+@pytest.mark.asyncio
+async def test_worker_session_sets_idle_in_transaction_timeout() -> None:
+    """Worker DB sessions must enforce a non-zero idle_in_transaction_session_timeout."""
+    from sqlalchemy import text
+
+    try:
+        async with AsyncSessionLocal() as session:
+            val = (
+                await session.execute(text("SHOW idle_in_transaction_session_timeout"))
+            ).scalar_one()
+            assert val != "0"
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

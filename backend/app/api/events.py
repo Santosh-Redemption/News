@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.api import (
     BST,
@@ -182,6 +183,14 @@ async def build_developing_event_summaries(
         art_res = await session.execute(
             select(NewsArticle, Outlet)
             .join(Outlet, NewsArticle.outlet_id == Outlet.id)
+            .options(
+                defer(NewsArticle.body),
+                defer(NewsArticle.body_norm),
+                defer(NewsArticle.raw_html_zstd),
+                defer(NewsArticle.minhash_sig),
+                defer(NewsArticle.dense_embedding),
+                defer(NewsArticle.title_embedding),
+            )
             .where(
                 NewsArticle.cluster_id.in_(cluster_ids),
                 NewsArticle.is_wire_duplicate.is_(False),

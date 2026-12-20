@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 from geoalchemy2 import Geometry
-from pgvector.sqlalchemy import Vector
+from pgvector.sqlalchemy import HALFVEC, Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -603,13 +603,49 @@ class NewsCluster(Base):
     )
 
 
+class NewsClusterVector(Base):
+    """Vertically partitioned halfvec(1024) cluster embeddings to preserve HOT updates."""
+
+    __tablename__ = "news_cluster_vectors"
+    __table_args__ = (
+        Index(
+            "ix_cluster_vectors_centroid_hnsw",
+            "centroid_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"centroid_embedding": "halfvec_cosine_ops"},
+            postgresql_with={"m": 16, "ef_construction": 64},
+        ),
+        Index(
+            "ix_cluster_vectors_title_hnsw",
+            "title_centroid_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"title_centroid_embedding": "halfvec_cosine_ops"},
+            postgresql_with={"m": 16, "ef_construction": 64},
+        ),
+    )
+
+    cluster_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("news_clusters.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    centroid_embedding: Mapped[Any | None] = mapped_column(HALFVEC(1024), nullable=True)
+    title_centroid_embedding: Mapped[Any | None] = mapped_column(
+        HALFVEC(1024), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class NewsArticle(Base):
     """Ingested raw article with zstd HTML archive, MinHash signature, and embedding."""
 
     __tablename__ = "news_articles"
     __table_args__ = (
         CheckConstraint(
-            "pipeline_status IN ('ingested','embedded','completed','failed','filtered')",
+            "pipeline_status IN "
+            "('ingested','embedded','completed','failed','filtered','transient_error')",
             name="ck_news_articles_pipeline_status",
         ),
         CheckConstraint(
@@ -619,6 +655,16 @@ class NewsArticle(Base):
         CheckConstraint(
             "content_type IN ('news','opinion','editorial','feature','analysis')",
             name="ck_news_articles_content_type",
+        ),
+        Index(
+            "ix_news_articles_duplicate_of",
+            "duplicate_of_article_id",
+            postgresql_where=text("duplicate_of_article_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_news_articles_prune_completed",
+            "published_time",
+            postgresql_where=text("pipeline_status = 'completed'"),
         ),
     )
 
@@ -696,6 +742,9 @@ class NewsArticle(Base):
     pipeline_status: Mapped[str] = mapped_column(
         String(20), nullable=False, server_default="ingested"
     )
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -764,6 +813,7 @@ class RealtimeOutbox(Base):
             "'developing_event_upserted','developing_event_retired')",
             name="ck_realtime_outbox_event_type",
         ),
+        Index("ix_realtime_outbox_created_at", "created_at"),
     )
 
     seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
