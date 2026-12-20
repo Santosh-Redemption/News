@@ -34,7 +34,15 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import NewsArticle, Outlet
+from app.db.models import FeedFrontier, NewsArticle, Outlet, SeenUrl
+from app.db.repositories import (
+    dequeue_feed_frontier_batch,
+    enqueue_feed_frontier_candidates,
+    hash_url,
+    mark_feed_frontier_failed_or_retry,
+    mark_feed_frontier_fetched,
+    upsert_seen_urls,
+)
 from app.pipeline.classifier import classify_article
 from app.pipeline.normalize import (
     clean_headline_for_matching,
@@ -101,6 +109,9 @@ _ARTICLE_SITEMAP_RE = re.compile(r"(post|article|story|stories|content|daily)", 
 _DIGITS_RE = re.compile(r"(\d+)")
 _DATE_IN_URL_RE = re.compile(r"(20\d{2})[-_/]?(\d{2})?(?:[-_/]?(\d{2}))?")
 _URL_DEDUP_BATCH_SIZE = 500
+_OUTLET_POLL_TIMEOUT_S = 45.0
+_FAILED_FEED_RETRY_MINUTES = 10
+_FUTURE_TIMESTAMP_TOLERANCE = timedelta(minutes=15)
 MAX_EDIT_RECHECKS_PER_OUTLET = 2
 _EDIT_RECHECK_JACCARD_THRESHOLD = 0.88
 _EDIT_LASTMOD_MIN_DELTA = timedelta(minutes=10)
@@ -185,6 +196,8 @@ class _OutletPollResult:
     new_etag: str | None
     new_last_modified: str | None
     articles: list[_FetchedArticle]
+    fetched_frontier_hashes: list[bytes] = field(default_factory=list)
+    failed_frontier_hashes: list[bytes] = field(default_factory=list)
 
 
 class _RateLimitPermit:
@@ -271,25 +284,25 @@ class _DomainRateLimiter:
         if domain == _GNEWS_DOMAIN and self._gnews_jitter_max_s > 0.0:
             interval += random.uniform(0.0, self._gnews_jitter_max_s)
 
+        async with self._locks[domain]:
+            now = time.monotonic()
+            seen_cooldown = self._cooldown_until.get(domain, 0.0)
+            slot = max(now, self._next_allowed.get(domain, now), seen_cooldown)
+            self._next_allowed[domain] = slot + interval
+            wait_seconds = max(0.0, slot - now)
+
+        if wait_seconds > 0.0:
+            await asyncio.sleep(wait_seconds)
+
+        latest_cooldown = self._cooldown_until.get(domain, 0.0)
+        if latest_cooldown > seen_cooldown:
+            extra_wait = latest_cooldown - time.monotonic()
+            if extra_wait > 0.0:
+                await asyncio.sleep(extra_wait)
+
         sem = self._get_semaphore(domain)
         await sem.acquire()
         try:
-            async with self._locks[domain]:
-                now = time.monotonic()
-                seen_cooldown = self._cooldown_until.get(domain, 0.0)
-                slot = max(now, self._next_allowed.get(domain, now), seen_cooldown)
-                self._next_allowed[domain] = slot + interval
-                wait_seconds = max(0.0, slot - now)
-
-            if wait_seconds > 0.0:
-                await asyncio.sleep(wait_seconds)
-
-            latest_cooldown = self._cooldown_until.get(domain, 0.0)
-            if latest_cooldown > seen_cooldown:
-                extra_wait = latest_cooldown - time.monotonic()
-                if extra_wait > 0.0:
-                    await asyncio.sleep(extra_wait)
-
             await self._global_semaphore.acquire()
         except BaseException:
             sem.release()
@@ -508,8 +521,8 @@ def _local_name(tag: object) -> str:
 
 def _sitemap_priority(
     loc: str, lastmod: datetime | None, index: int
-) -> tuple[int, int, float, int, int]:
-    """Score sub-sitemap entries so newest news/article sitemaps sort first."""
+) -> tuple[int, float, int, int, int]:
+    """Score sub-sitemap entries so freshest non-excluded sitemaps sort first."""
     low = loc.lower()
     not_excluded = 0 if _EXCLUDED_SITEMAP_RE.search(low) else 1
     if _NEWS_SITEMAP_RE.search(low):
@@ -529,7 +542,7 @@ def _sitemap_priority(
         date_num = yr * 10000 + mo * 100 + dy
     nums = _DIGITS_RE.findall(low.rsplit("/", 1)[-1])
     tail_num = int(nums[-1]) if nums else 0
-    return (not_excluded, kind_score, lastmod_ts, max(date_num, tail_num), -index)
+    return (not_excluded, lastmod_ts, kind_score, max(date_num, tail_num), -index)
 
 
 def _parse_sitemap_xml(
@@ -668,7 +681,7 @@ def _parse_rss_candidates(
         parsed_pub = _try_parse_datetime_utc(pub_raw)
         has_feed_date = parsed_pub is not None
         pub_dt = parsed_pub if parsed_pub is not None else now_utc
-        if pub_dt > now_utc + timedelta(hours=24):
+        if pub_dt > now_utc + _FUTURE_TIMESTAMP_TOLERANCE:
             pub_dt = now_utc
             has_feed_date = False
 
@@ -847,7 +860,8 @@ async def _collect_outlet_candidates(
                 key=lambda pair: _sitemap_priority(pair[1][0], pair[1][1], pair[0]),
                 reverse=True,
             )
-            for _idx, (sub_url, _sub_lastmod, _, _) in scored[:3]:
+            seen_sub_urls: set[str] = set()
+            for _idx, (sub_url, _sub_lastmod, _, _) in scored[:5]:
                 try:
                     sub_resp = await _rate_limited_get(
                         client,
@@ -860,8 +874,24 @@ async def _collect_outlet_candidates(
                     sub_kind, sub_entries = await asyncio.to_thread(
                         _parse_sitemap_xml, sub_resp.content
                     )
-                    if sub_kind == "urlset" and sub_entries:
-                        url_entries = sub_entries
+                    if sub_kind != "urlset" or not sub_entries:
+                        continue
+                    if any(dt is not None for _, dt, _, _ in sub_entries):
+                        sub_entries.sort(
+                            key=lambda item: item[1].timestamp() if item[1] is not None else 0.0,
+                            reverse=True,
+                        )
+                    else:
+                        sub_entries.reverse()
+                    for entry in sub_entries:
+                        parsed_sub = urlparse(entry[0])
+                        if not parsed_sub.scheme.startswith("http") or parsed_sub.path in ("", "/"):
+                            continue
+                        if entry[0] in seen_sub_urls:
+                            continue
+                        seen_sub_urls.add(entry[0])
+                        url_entries.append(entry)
+                    if len(seen_sub_urls) >= max_candidates:
                         break
                 except Exception as exc:
                     logger.debug(
@@ -869,6 +899,8 @@ async def _collect_outlet_candidates(
                     )
         elif kind == "urlset":
             url_entries = entries
+            if not any(dt is not None for _, dt, _, _ in url_entries):
+                url_entries.reverse()
 
         if not url_entries:
             return (True, new_etag, new_last_mod, [])
@@ -881,6 +913,7 @@ async def _collect_outlet_candidates(
             )
 
         now_utc = datetime.now(UTC)
+        future_cutoff = now_utc + _FUTURE_TIMESTAMP_TOLERANCE
         candidates = []
         seen_urls: set[str] = set()
         for url, dt, news_title, entry_lastmod in url_entries:
@@ -892,12 +925,12 @@ async def _collect_outlet_candidates(
             seen_urls.add(url)
             has_feed_date = dt is not None
             pub_dt = dt if dt is not None else now_utc
-            if pub_dt > now_utc + timedelta(hours=24):
+            if pub_dt > future_cutoff:
                 pub_dt = now_utc
                 has_feed_date = False
             safe_lastmod = (
                 entry_lastmod
-                if entry_lastmod is not None and entry_lastmod <= now_utc + timedelta(hours=24)
+                if entry_lastmod is not None and entry_lastmod <= future_cutoff
                 else None
             )
             candidates.append(
@@ -1021,15 +1054,19 @@ def _is_material_inplace_edit(
         return False
     if refetched.is_filtered:
         return True
-    old_mh = minhash_from_bytes(editable.stored_minhash_sig)
-    new_mh = minhash_from_bytes(refetched.minhash_sig)
-    if float(old_mh.jaccard(new_mh)) < _EDIT_RECHECK_JACCARD_THRESHOLD:
-        return True
     old_nums = _extract_headline_numbers(
         editable.stored_title_clean_norm or editable.stored_title
     )
     new_nums = _extract_headline_numbers(refetched.title_clean_norm or refetched.title)
-    return old_nums != new_nums
+    if old_nums != new_nums:
+        return True
+    if not editable.stored_minhash_sig or not refetched.minhash_sig:
+        old_title = (editable.stored_title_clean_norm or editable.stored_title).strip().casefold()
+        new_title = (refetched.title_clean_norm or refetched.title).strip().casefold()
+        return bool(old_title and new_title and old_title != new_title)
+    old_mh = minhash_from_bytes(editable.stored_minhash_sig)
+    new_mh = minhash_from_bytes(refetched.minhash_sig)
+    return float(old_mh.jaccard(new_mh)) < _EDIT_RECHECK_JACCARD_THRESHOLD
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -1123,7 +1160,7 @@ async def _fetch_and_build_article(
     if not cand.has_feed_date and extracted_date is not None:
         now_utc = datetime.now(UTC)
         parsed_html_dt = _parse_datetime_utc(extracted_date, fallback=published_time)
-        if parsed_html_dt <= now_utc + timedelta(hours=24):
+        if parsed_html_dt <= now_utc + _FUTURE_TIMESTAMP_TOLERANCE:
             published_time = parsed_html_dt
 
     title_norm = normalize_bangla(title)
@@ -1209,7 +1246,7 @@ async def _fetch_existing_urls(
     *,
     batch_size: int = _URL_DEDUP_BATCH_SIZE,
 ) -> set[str]:
-    """Query DB only for candidate URLs (in batches) to check which already exist."""
+    """Query news_articles and seen_urls in batches to find already-seen candidate URLs."""
     unique_urls = list(dict.fromkeys(candidate_urls))
     if not unique_urls:
         return set()
@@ -1220,6 +1257,18 @@ async def _fetch_existing_urls(
             select(NewsArticle.url).where(NewsArticle.url.in_(chunk))
         )
         existing.update(res.scalars().all())
+        hash_to_url = {hash_url(u): u for u in chunk if u.strip()}
+        if hash_to_url:
+            seen_res = await session.execute(
+                select(SeenUrl.url_hash).where(
+                    SeenUrl.url_hash.in_(list(hash_to_url.keys()))
+                )
+            )
+            for raw_hash in seen_res.scalars().all():
+                if isinstance(raw_hash, (bytes, bytearray, memoryview)):
+                    matched_url = hash_to_url.get(bytes(raw_hash))
+                    if matched_url is not None:
+                        existing.add(matched_url)
     return existing
 
 
@@ -1272,6 +1321,7 @@ async def _find_editable_existing_candidates(
             NewsArticle.url.in_(chunk),
             NewsArticle.published_time >= cutoff_48h,
             NewsArticle.pipeline_status != "filtered",
+            NewsArticle.minhash_sig != b"",
         )
         res = await session.execute(stmt)
         for row in res.all():
@@ -1555,24 +1605,43 @@ async def poll_due_outlets(
     candidate_cap = (
         max(max_articles_per_outlet * 2, 200)
         if target_date is not None
-        else min(max(max_articles_per_outlet * 2, 15), 30)
+        else min(max(max_articles_per_outlet * 2, 20), 50)
     )
+    snippet_by_url: dict[str, str] = {}
+    outlet_by_id = {o.id: o for o in due_sources}
 
     async with httpx.AsyncClient(
         headers=_DEFAULT_HEADERS,
         timeout=_HTTP_TIMEOUT,
         follow_redirects=True,
     ) as client:
-        # Phase 1: Fetch feed candidates concurrently across all due outlets.
+        # Phase 1: Fetch feed candidates concurrently across all due outlets (45s cap each).
         async def _collect_one(outlet: Outlet) -> _OutletFeedFetch:
             nonlocal collected_done
-            ok, new_etag, new_last_mod, candidates = await _collect_outlet_candidates(
-                client,
-                limiter,
-                outlet,
-                candidate_cap,
-                bypass_conditional=bypass_conditional,
-            )
+            try:
+                ok, new_etag, new_last_mod, candidates = await asyncio.wait_for(
+                    _collect_outlet_candidates(
+                        client,
+                        limiter,
+                        outlet,
+                        candidate_cap,
+                        bypass_conditional=bypass_conditional,
+                    ),
+                    timeout=_OUTLET_POLL_TIMEOUT_S,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "Feed poll timed out after %.1fs for outlet %s (%s)",
+                    _OUTLET_POLL_TIMEOUT_S,
+                    outlet.id,
+                    outlet.feed_url,
+                )
+                ok, new_etag, new_last_mod, candidates = (
+                    False,
+                    outlet.last_etag,
+                    outlet.last_modified,
+                    [],
+                )
             if ok and target_date is not None:
                 candidates = [
                     c
@@ -1615,8 +1684,10 @@ async def poll_due_outlets(
             if item.succeeded:
                 for cand in item.candidates:
                     candidate_urls.append(cand.url)
+                    if cand.rss_snippet and cand.url not in snippet_by_url:
+                        snippet_by_url[cand.url] = cand.rss_snippet
 
-        # Phase 2: Query ONLY candidate URLs against DB in batches.
+        # Phase 1b: Query news_articles + seen_urls in batches.
         emit(
             StageEvent(
                 stage="feed_poll",
@@ -1629,7 +1700,79 @@ async def poll_due_outlets(
         )
         existing_urls = await _fetch_existing_urls(session, candidate_urls)
 
-        # Phase 2b: Check existing URLs for bounded in-place edits (max 2/outlet/poll).
+        # Durably enqueue ALL unseen Gate-1-passing candidates into feed_frontier
+        # BEFORE advancing outlet ETag / Last-Modified.
+        enqueued_total = 0
+        for feed_res in feed_results:
+            if not feed_res.succeeded or not feed_res.candidates:
+                continue
+            outlet = feed_res.outlet
+            frontier_rows: list[dict[str, Any]] = []
+            gate1_skipped = 0
+            for cand in feed_res.candidates:
+                if cand.url in existing_urls:
+                    continue
+                if not check_candidate_scope(
+                    cand.url, cand.title, cand.rss_categories, outlet_id=outlet.id
+                ).in_scope:
+                    gate1_skipped += 1
+                    continue
+                frontier_rows.append(
+                    {
+                        "url": cand.url,
+                        "title": cand.title or None,
+                        "published_hint": cand.published_time if cand.has_feed_date else None,
+                        "lastmod_hint": cand.lastmod,
+                        "rss_categories": list(cand.rss_categories),
+                    }
+                )
+            if gate1_skipped:
+                logger.debug(
+                    "Gate 1 skipped %d out-of-scope candidate(s) for outlet %s.",
+                    gate1_skipped,
+                    outlet.id,
+                )
+            if frontier_rows:
+                enqueued_total += await enqueue_feed_frontier_candidates(
+                    session,
+                    outlet.id,
+                    frontier_rows,
+                    discovered_at=now_utc,
+                )
+
+        # Commit feed_frontier first so ETag/Last-Modified never advance past uncommitted work.
+        await session.flush()
+        await session.commit()
+
+        # Advance ETag/Last-Modified for succeeded outlets; short 10m backoff on failures.
+        ok_outlets = 0
+        failed_outlets = 0
+        phase1_ts = datetime.now(UTC)
+        for feed_res in feed_results:
+            outlet = outlet_by_id[feed_res.outlet.id]
+            if feed_res.succeeded:
+                outlet.last_polled_at = (
+                    _align_polled_timestamp(
+                        phase1_ts, outlet.id, outlet.poll_interval_minutes
+                    )
+                    if stagger_polls and target_date is None and not force_all
+                    else phase1_ts
+                )
+                outlet.consecutive_failures = 0
+                outlet.last_etag = feed_res.new_etag
+                outlet.last_modified = feed_res.new_last_modified
+                ok_outlets += 1
+            else:
+                outlet.consecutive_failures += 1
+                target_next = phase1_ts + timedelta(minutes=_FAILED_FEED_RETRY_MINUTES)
+                outlet.last_polled_at = target_next - timedelta(
+                    minutes=max(1, int(outlet.poll_interval_minutes or 15))
+                )
+                failed_outlets += 1
+        await session.flush()
+        await session.commit()
+
+        # Phase 1c: Check existing URLs for bounded in-place edits (max 2/outlet/poll).
         editable_candidates: list[_EditableExistingCandidate] = []
         if existing_urls and target_date is None:
             existing_cands: list[_FeedCandidate] = []
@@ -1649,7 +1792,21 @@ async def poll_due_outlets(
                     now_utc=now_utc,
                 )
 
-        # Phase 3: Fetch article HTML concurrently for new URLs + bounded edit re-checks.
+        # Phase 2: Drain queued feed_frontier batches for succeeded outlets (including 304).
+        queued_by_outlet: dict[str, list[FeedFrontier]] = {}
+        drain_ts = datetime.now(UTC)
+        for feed_res in feed_results:
+            if not feed_res.succeeded:
+                continue
+            rows = await dequeue_feed_frontier_batch(
+                session,
+                feed_res.outlet.id,
+                max_articles_per_outlet,
+                now_utc=drain_ts,
+            )
+            if rows:
+                queued_by_outlet[feed_res.outlet.id] = rows
+
         html_t0 = time.monotonic()
         emit(
             JobEvent(
@@ -1659,21 +1816,105 @@ async def poll_due_outlets(
                 status="running",
                 current=0,
                 total=len(feed_results),
-                detail=f"{len(feed_results)} outlets",
+                detail=(
+                    f"{enqueued_total} enqueued, "
+                    f"{sum(len(v) for v in queued_by_outlet.values())} queued"
+                ),
                 parent="feed_poll",
             )
         )
 
-        async def _fetch_one_outlet(feed_res: _OutletFeedFetch) -> _OutletPollResult:
+        async def _fetch_frontier_outlet(feed_res: _OutletFeedFetch) -> _OutletPollResult:
             nonlocal fetched_done
+            outlet = feed_res.outlet
+            rows = queued_by_outlet.get(outlet.id, [])
             try:
-                return await _fetch_outlet_articles(
-                    client,
-                    limiter,
-                    feed_res,
-                    existing_urls,
-                    max_articles_per_outlet,
-                    target_date=target_date,
+                if not feed_res.succeeded or not rows:
+                    return _OutletPollResult(
+                        outlet_id=outlet.id,
+                        succeeded=feed_res.succeeded,
+                        new_etag=feed_res.new_etag,
+                        new_last_modified=feed_res.new_last_modified,
+                        articles=[],
+                    )
+                effective_rpm = (
+                    max(outlet.rate_limit_rpm, 60)
+                    if target_date is not None
+                    else outlet.rate_limit_rpm
+                )
+                row_pairs: list[tuple[FeedFrontier, _FeedCandidate]] = [
+                    (
+                        row,
+                        _FeedCandidate(
+                            url=row.url,
+                            title=row.title or "",
+                            published_time=row.published_hint or drain_ts,
+                            rss_snippet=snippet_by_url.get(row.url, ""),
+                            has_feed_date=row.published_hint is not None,
+                            rss_categories=list(row.rss_categories or []),
+                            lastmod=row.lastmod_hint,
+                        ),
+                    )
+                    for row in rows
+                ]
+
+                async def _fetch_all_rows() -> list[Any]:
+                    return await asyncio.gather(
+                        *(
+                            _fetch_and_build_article(
+                                client,
+                                limiter,
+                                outlet,
+                                cand,
+                                effective_rpm=effective_rpm,
+                            )
+                            for _row, cand in row_pairs
+                        ),
+                        return_exceptions=True,
+                    )
+
+                try:
+                    fetched_results = await asyncio.wait_for(
+                        _fetch_all_rows(),
+                        timeout=_OUTLET_POLL_TIMEOUT_S,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "HTML fetch timed out after %.1fs for outlet %s",
+                        _OUTLET_POLL_TIMEOUT_S,
+                        outlet.id,
+                    )
+                    return _OutletPollResult(
+                        outlet_id=outlet.id,
+                        succeeded=True,
+                        new_etag=feed_res.new_etag,
+                        new_last_modified=feed_res.new_last_modified,
+                        articles=[],
+                        failed_frontier_hashes=[row.url_hash for row, _ in row_pairs],
+                    )
+
+                articles: list[_FetchedArticle] = []
+                fetched_hashes: list[bytes] = []
+                failed_hashes: list[bytes] = []
+                for (row, _cand), item in zip(row_pairs, fetched_results, strict=False):
+                    if isinstance(item, Exception):
+                        logger.debug("Unhandled fetch task error for %s: %s", outlet.id, item)
+                        failed_hashes.append(row.url_hash)
+                        continue
+                    if item is None:
+                        failed_hashes.append(row.url_hash)
+                        continue
+                    articles.append(item)
+                    fetched_hashes.append(row.url_hash)
+
+                return _OutletPollResult(
+                    outlet_id=outlet.id,
+                    succeeded=True,
+                    new_etag=feed_res.new_etag,
+                    new_last_modified=feed_res.new_last_modified,
+                    articles=articles,
+                    fetched_frontier_hashes=fetched_hashes,
+                    failed_frontier_hashes=failed_hashes,
                 )
             finally:
                 fetched_done += 1
@@ -1683,18 +1924,17 @@ async def poll_due_outlets(
                         status="progress",
                         current=total_due + fetched_done,
                         total=total_steps,
-                        detail=f"html {feed_res.outlet.id}",
+                        detail=f"html {outlet.id}",
                         elapsed_s=time.monotonic() - poll_t0,
                     )
                 )
 
         try:
             poll_outputs = await asyncio.gather(
-                *(_fetch_one_outlet(feed_res) for feed_res in feed_results),
+                *(_fetch_frontier_outlet(feed_res) for feed_res in feed_results),
                 return_exceptions=True,
             )
 
-            outlet_by_id = {o.id: o for o in due_sources}
             refetched_edits: list[tuple[_EditableExistingCandidate, _FetchedArticle]] = []
             if editable_candidates:
                 edit_fetch_outputs = await asyncio.gather(
@@ -1750,9 +1990,10 @@ async def poll_due_outlets(
     inserted_ids: list[UUID] = []
     filtered_count = 0
     updated_count = 0
-    ok_outlets = 0
-    failed_outlets = 0
     batch_seen_urls: set[str] = set(existing_urls)
+    seen_url_entries: list[tuple[str, str, str]] = []
+    all_fetched_hashes: list[bytes] = []
+    all_failed_hashes: list[bytes] = []
     polled_ts = datetime.now(UTC)
     has_body_quality = hasattr(NewsArticle, "body_quality")
     has_rss_categories = hasattr(NewsArticle, "rss_categories")
@@ -1762,7 +2003,6 @@ async def poll_due_outlets(
 
     for db_idx, result in enumerate(poll_outputs, start=1):
         if isinstance(result, Exception):
-            failed_outlets += 1
             logger.warning("Unexpected outlet poll exception: %s", result)
             emit(
                 StageEvent(
@@ -1777,19 +2017,8 @@ async def poll_due_outlets(
             continue
 
         outlet = outlet_by_id[result.outlet_id]
-        outlet.last_polled_at = (
-            _align_polled_timestamp(polled_ts, outlet.id, outlet.poll_interval_minutes)
-            if stagger_polls and target_date is None and not force_all
-            else polled_ts
-        )
-        if result.succeeded:
-            outlet.consecutive_failures = 0
-            outlet.last_etag = result.new_etag
-            outlet.last_modified = result.new_last_modified
-            ok_outlets += 1
-        else:
-            outlet.consecutive_failures += 1
-            failed_outlets += 1
+        all_fetched_hashes.extend(result.fetched_frontier_hashes)
+        all_failed_hashes.extend(result.failed_frontier_hashes)
 
         outlet_inserted = 0
         outlet_filtered = 0
@@ -1846,9 +2075,11 @@ async def poll_due_outlets(
                 if art.is_filtered:
                     filtered_count += 1
                     outlet_filtered += 1
+                    seen_url_entries.append((art.url, art.outlet_id, "filtered"))
                 else:
                     inserted_ids.append(created_id)
                     outlet_inserted += 1
+                    seen_url_entries.append((art.url, art.outlet_id, "fetched"))
 
         emit(
             OutletPollEvent(
@@ -1900,7 +2131,7 @@ async def poll_due_outlets(
             "minhash_sig": b"" if refetched.is_filtered else refetched.minhash_sig,
             "content_updated_at": polled_ts,
             "update_count": NewsArticle.update_count + 1,
-            "pipeline_status": "ingested",
+            "pipeline_status": "filtered" if refetched.is_filtered else "ingested",
         }
         if has_content_type:
             update_values["content_type"] = refetched.content_type
@@ -1908,6 +2139,13 @@ async def poll_due_outlets(
             update_values["subcategory"] = refetched.subcategory
         if refetched.is_filtered:
             update_values["raw_html_zstd"] = None
+            update_values["dense_embedding"] = None
+            update_values["title_embedding"] = None
+            update_values["cluster_id"] = None
+            update_values["is_wire_duplicate"] = False
+            update_values["duplicate_of_article_id"] = None
+            seen_url_entries.append((ec.candidate.url, ec.outlet_id, "filtered"))
+            filtered_count += 1
         elif refetched.raw_html_zstd is not None:
             update_values["raw_html_zstd"] = refetched.raw_html_zstd
         await session.execute(
@@ -1915,8 +2153,21 @@ async def poll_due_outlets(
             .where(NewsArticle.id == ec.article_id)
             .values(**update_values)
         )
-        inserted_ids.append(ec.article_id)
-        updated_count += 1
+        if not refetched.is_filtered:
+            inserted_ids.append(ec.article_id)
+            updated_count += 1
+
+    if seen_url_entries:
+        await upsert_seen_urls(session, seen_url_entries, seen_at=polled_ts)
+    if all_fetched_hashes:
+        await mark_feed_frontier_fetched(session, all_fetched_hashes)
+    if all_failed_hashes:
+        await mark_feed_frontier_failed_or_retry(
+            session,
+            all_failed_hashes,
+            now_utc=polled_ts,
+            base_backoff_minutes=_FAILED_FEED_RETRY_MINUTES,
+        )
 
     await session.flush()
     poll_elapsed = time.monotonic() - poll_t0

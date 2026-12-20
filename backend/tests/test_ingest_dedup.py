@@ -360,6 +360,9 @@ async def test_fetch_existing_urls_batches_queries() -> None:
         compiled = stmt.compile(dialect=postgresql.dialect())
         sql_str = str(compiled)
         executed_sql.append(sql_str)
+        if "FROM seen_urls" in sql_str:
+            assert "WHERE seen_urls.url_hash IN" in sql_str
+            return _FakeScalarResult([])
         assert "WHERE news_articles.url IN" in sql_str
         param_vals = set()
         for val in compiled.params.values():
@@ -386,8 +389,8 @@ async def test_fetch_existing_urls_batches_queries() -> None:
     ]
     found = await _fetch_existing_urls(session, urls, batch_size=2)
     assert found == existing_in_db
-    # 5 unique URLs with batch_size=2 -> 3 queries
-    assert len(executed_sql) == 3
+    # 5 unique URLs with batch_size=2 -> 3 news_articles + 3 seen_urls queries
+    assert len(executed_sql) == 6
 
 
 @pytest.mark.asyncio
@@ -455,9 +458,10 @@ async def test_poll_due_outlets_queries_only_candidate_urls_and_skips_existing(
     inserted_row_id = uuid4()
 
     class _FakeResult:
-        def __init__(self, rows: list[Any], single: Any = None) -> None:
+        def __init__(self, rows: list[Any], single: Any = None, rowcount: int = 0) -> None:
             self._rows = rows
             self._single = single
+            self.rowcount = rowcount
 
         def scalars(self) -> _FakeResult:
             return self
@@ -468,6 +472,8 @@ async def test_poll_due_outlets_queries_only_candidate_urls_and_skips_existing(
         def scalar_one_or_none(self) -> Any:
             return self._single
 
+    queued_frontier: list[Any] = []
+
     async def _fake_execute(stmt: Any) -> _FakeResult:
         sql_str = str(stmt.compile(dialect=postgresql.dialect()))
         executed_sql.append(sql_str)
@@ -477,6 +483,35 @@ async def test_poll_due_outlets_queries_only_candidate_urls_and_skips_existing(
             # Must NEVER be an unbounded full-table scan
             assert "WHERE news_articles.url IN" in sql_str
             return _FakeResult(["https://example.com/already-stored"])
+        if "FROM seen_urls" in sql_str:
+            assert "WHERE seen_urls.url_hash IN" in sql_str
+            return _FakeResult([])
+        if "INSERT INTO feed_frontier" in sql_str:
+            from app.db.models import FeedFrontier
+            from app.db.repositories import hash_url
+
+            queued_frontier.append(
+                FeedFrontier(
+                    url_hash=hash_url("https://example.com/brand-new"),
+                    outlet_id=outlet.id,
+                    url="https://example.com/brand-new",
+                    title="New Story In Dhaka",
+                    published_hint=now_utc,
+                    lastmod_hint=None,
+                    rss_categories=["Transport"],
+                    status="queued",
+                    attempts=0,
+                    discovered_at=now_utc,
+                    next_retry_at=now_utc,
+                )
+            )
+            return _FakeResult([(queued_frontier[-1].url_hash,)])
+        if "FROM feed_frontier" in sql_str:
+            return _FakeResult(list(queued_frontier))
+        if "UPDATE feed_frontier" in sql_str:
+            return _FakeResult([])
+        if "INSERT INTO seen_urls" in sql_str:
+            return _FakeResult([])
         if "INSERT INTO news_articles" in sql_str:
             return _FakeResult([], single=inserted_row_id)
         raise AssertionError(f"Unexpected SQL: {sql_str}")
@@ -484,6 +519,7 @@ async def test_poll_due_outlets_queries_only_candidate_urls_and_skips_existing(
     session = MagicMock()
     session.execute = AsyncMock(side_effect=_fake_execute)
     session.flush = AsyncMock()
+    session.commit = AsyncMock()
 
     inserted = await poll_due_outlets(session, force_all=True, max_articles_per_outlet=5)
 
@@ -1651,5 +1687,728 @@ async def test_pre_dedup_filters_completed_stmt_and_indexes_only_news_and_edits(
     assert art_opinion.id not in added_to_lsh
     # art_news matches art_edit via LSH!
     assert (art_news.id, art_edit.id) in processed_dup_args
+
+
+# ---------------------------------------------------------------------------
+# 8. Plan 03 Task 1: feed_frontier, seen_urls tombstones, safe ETag & sitemaps
+# ---------------------------------------------------------------------------
+
+
+def test_inplace_edit_with_empty_minhash_sig_does_not_crash_poll() -> None:
+    """Stored empty minhash_sig=b'' falls back to headline/number check without ValueError."""
+    from app.pipeline.ingest import _EditableExistingCandidate, _is_material_inplace_edit
+
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    cand = _FeedCandidate(
+        url="https://example.com/edit-empty-sig",
+        title="Dhaka metro rail resumes after power cut",
+        published_time=now,
+        rss_snippet="",
+    )
+    editable = _EditableExistingCandidate(
+        article_id=uuid4(),
+        outlet_id="test-outlet",
+        candidate=cand,
+        stored_title="Dhaka metro rail delayed by power cut",
+        stored_title_clean_norm="dhaka metro rail delayed by power cut",
+        stored_minhash_sig=b"",
+        stored_body_quality="full",
+        stored_published_time=now - timedelta(hours=1),
+        stored_content_updated_at=None,
+        stored_update_count=0,
+        cluster_id=None,
+        reason="headline_changed",
+    )
+    changed_refetch = ingest._FetchedArticle(
+        outlet_id="test-outlet",
+        url=cand.url,
+        title="Dhaka metro rail resumes after power cut",
+        title_norm="dhaka metro rail resumes after power cut",
+        title_clean_norm="dhaka metro rail resumes after power cut",
+        body="Full body text about metro rail resuming operations.",
+        body_norm="full body text about metro rail resuming operations.",
+        raw_html_zstd=None,
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(
+            "dhaka metro rail resumes after power cut",
+            "full body text about metro rail resuming operations.",
+        ),
+    )
+    same_refetch = ingest._FetchedArticle(
+        outlet_id="test-outlet",
+        url=cand.url,
+        title="Dhaka metro rail delayed by power cut",
+        title_norm="dhaka metro rail delayed by power cut",
+        title_clean_norm="dhaka metro rail delayed by power cut",
+        body="Full body text about metro rail delay.",
+        body_norm="full body text about metro rail delay.",
+        raw_html_zstd=None,
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(
+            "dhaka metro rail delayed by power cut",
+            "full body text about metro rail delay.",
+        ),
+    )
+    assert _is_material_inplace_edit(editable, changed_refetch) is True
+    assert _is_material_inplace_edit(editable, same_refetch) is False
+
+
+@pytest.mark.asyncio
+async def test_domain_rate_limiter_releases_semaphore_before_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_DomainRateLimiter must NOT hold the per-domain semaphore while sleeping."""
+    sem_value_during_sleep: list[int] = []
+    fake_now = 10.0
+    limiter = _DomainRateLimiter(max_concurrency=1, max_global_concurrency=4)
+
+    async def _fake_sleep(delay: float) -> None:
+        nonlocal fake_now
+        sem = limiter._get_semaphore("slow.example.com")
+        sem_value_during_sleep.append(sem._value)
+        fake_now += delay
+
+    monkeypatch.setattr(ingest.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(ingest.time, "monotonic", lambda: fake_now)
+
+    url = "https://slow.example.com/feed.xml"
+    p1 = await limiter.acquire(url, rate_limit_rpm=30)
+    p1.release()
+    # Second request must sleep 2.0s; semaphore must stay free (value=1) during sleep.
+    p2 = await limiter.acquire(url, rate_limit_rpm=30)
+    p2.release()
+
+    assert sem_value_during_sleep == [1]
+
+
+@pytest.mark.asyncio
+async def test_sitemap_priority_multipage_undated_and_15m_clamp() -> None:
+    """Sitemap ranks lastmod above kind_score, reads past 1st sub-sitemap,
+    reverses undated oldest-first urlsets, and clamps future timestamps to +15m."""
+    now = datetime.now(UTC)
+    fresh_lastmod = now - timedelta(minutes=30)
+    old_lastmod = now - timedelta(days=5)
+
+    # Fresher generic sitemap must outrank older news-sitemap.
+    assert ingest._sitemap_priority(
+        "https://example.com/sitemap-2026-12.xml", fresh_lastmod, 1
+    ) > ingest._sitemap_priority(
+        "https://example.com/news-sitemap.xml", old_lastmod, 0
+    )
+
+    # Multi-page sitemapindex + undated oldest-first sub-sitemaps
+    index_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap>
+        <loc>https://example.com/sub-1.xml</loc>
+        <lastmod>{fresh_lastmod.isoformat()}</lastmod>
+      </sitemap>
+      <sitemap>
+        <loc>https://example.com/sub-2.xml</loc>
+        <lastmod>{(fresh_lastmod - timedelta(hours=1)).isoformat()}</lastmod>
+      </sitemap>
+    </sitemapindex>
+    """.encode()
+    sub1_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://example.com/story-old-in-sub1</loc></url>
+      <url><loc>https://example.com/story-new-in-sub1</loc></url>
+    </urlset>
+    """
+    sub2_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url>
+        <loc>https://example.com/story-future-2h</loc>
+        <lastmod>{(now + timedelta(hours=2)).isoformat()}</lastmod>
+      </url>
+      <url>
+        <loc>https://example.com/story-in-sub2</loc>
+        <lastmod>{(now + timedelta(minutes=5)).isoformat()}</lastmod>
+      </url>
+    </urlset>
+    """.encode()
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("sitemap.xml"):
+            return httpx.Response(200, content=index_xml, request=req)
+        if url.endswith("sub-1.xml"):
+            return httpx.Response(200, content=sub1_xml, request=req)
+        if url.endswith("sub-2.xml"):
+            return httpx.Response(200, content=sub2_xml, request=req)
+        return httpx.Response(404, request=req)
+
+    outlet = _make_outlet(
+        outlet_id="sitemap-test",
+        feed_type="sitemap",
+        feed_url="https://example.com/sitemap.xml",
+    )
+    limiter = _DomainRateLimiter(max_concurrency=4)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        ok, _etag, _lm, cands = await _collect_outlet_candidates(
+            client, limiter, outlet, max_candidates=4
+        )
+
+    assert ok is True
+    urls = [c.url for c in cands]
+    assert "https://example.com/story-new-in-sub1" in urls
+    assert "https://example.com/story-old-in-sub1" in urls
+    assert "https://example.com/story-in-sub2" in urls
+    assert "https://example.com/story-future-2h" in urls
+
+    by_url = {c.url: c for c in cands}
+    # +2h future timestamp must be clamped (has_feed_date=False, <= now + 15m)
+    assert by_url["https://example.com/story-future-2h"].has_feed_date is False
+    assert by_url["https://example.com/story-future-2h"].lastmod is None
+    assert by_url["https://example.com/story-future-2h"].published_time <= now + timedelta(
+        minutes=15
+    )
+    # +5m timestamp is within tolerance and preserved
+    assert by_url["https://example.com/story-in-sub2"].has_feed_date is True
+
+    # Undated single urlset must reverse oldest-first order
+    undated_outlet = _make_outlet(
+        outlet_id="sitemap-undated",
+        feed_type="sitemap",
+        feed_url="https://example.com/sub-1.xml",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        ok2, _, _, cands2 = await _collect_outlet_candidates(
+            client, limiter, undated_outlet, max_candidates=2
+        )
+    assert ok2 is True
+    assert [c.url for c in cands2] == [
+        "https://example.com/story-new-in-sub1",
+        "https://example.com/story-old-in-sub1",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_feed_frontier_drains_burst_overflow_and_retries_failed_fetch_across_304(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tick 1 enqueues all 15 unseen items, commits ETag, fetches 10 (1 timeout -> retry);
+    Tick 2 returns 304 Not Modified and drains 11..15 + due retry from feed_frontier."""
+    from sqlalchemy import delete, select
+
+    from app.db.models import FeedFrontier, SeenUrl
+    from app.db.repositories import hash_url
+    from app.db.session import AsyncSessionLocal
+
+    outlet_id = f"frontier-test-{uuid4().hex[:8]}"
+    base_url = f"https://{outlet_id}.example.com"
+    now = datetime.now(UTC)
+    test_urls = [f"{base_url}/bangladesh/story-{i:02d}" for i in range(1, 16)]
+    timeout_url = test_urls[2]
+
+    tick_state = {"tick": 1, "seen_if_none_match": None, "fetched_urls": []}
+
+    async def _fake_collect(
+        _client: Any,
+        _limiter: Any,
+        outlet: Outlet,
+        _max_candidates: int,
+        **_kwargs: Any,
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        if outlet.id != outlet_id:
+            return (True, outlet.last_etag, outlet.last_modified, [])
+        if tick_state["tick"] == 1:
+            cands = [
+                _FeedCandidate(
+                    url=url,
+                    title=f"Dhaka highway traffic update number {idx}",
+                    published_time=now - timedelta(minutes=idx),
+                    rss_snippet=f"Detailed Dhaka traffic report number {idx} today.",
+                    has_feed_date=True,
+                    rss_categories=["National"],
+                )
+                for idx, url in enumerate(test_urls, start=1)
+            ]
+            return (True, '"burst-etag-v1"', "Sun, 20 Dec 2026 10:00:00 GMT", cands)
+        tick_state["seen_if_none_match"] = outlet.last_etag
+        # Simulate 304 Not Modified: empty candidates
+        return (True, outlet.last_etag, outlet.last_modified, [])
+
+    async def _fake_fetch_article(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        cand: _FeedCandidate,
+        **_kwargs: Any,
+    ) -> ingest._FetchedArticle | None:
+        tick_state["fetched_urls"].append((tick_state["tick"], cand.url))
+        if tick_state["tick"] == 1 and cand.url == timeout_url:
+            return None  # Simulate HTML fetch timeout
+        body = (
+            f"Full news body about Dhaka highway traffic update for {cand.url}. " * 4
+        )
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            title_clean_norm=cand.title.lower(),
+            body=body,
+            body_norm=body.lower(),
+            raw_html_zstd=None,
+            language="en",
+            published_time=cand.published_time,
+            minhash_sig=compute_minhash_bytes(cand.title.lower(), body.lower()),
+            body_quality="full",
+            rss_categories=list(cand.rss_categories),
+        )
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fake_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch_article)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Outlet(
+                    id=outlet_id,
+                    name_en="Frontier Test",
+                    name_bn="ফ্রন্টিয়ার টেস্ট",
+                    domain=f"{outlet_id}.example.com",
+                    feed_url=f"{base_url}/rss.xml",
+                    feed_type="rss",
+                    language="en",
+                    scope="national",
+                    poll_interval_minutes=15,
+                    rate_limit_rpm=600,
+                    consecutive_failures=0,
+                    is_active=True,
+                )
+            )
+            await session.commit()
+
+        # Tick 1: 15 unseen items, max_articles_per_outlet=10
+        async with AsyncSessionLocal() as session:
+            inserted_1 = await poll_due_outlets(
+                session, force_all=True, max_articles_per_outlet=10
+            )
+            await session.commit()
+
+        assert len(inserted_1) == 9
+        async with AsyncSessionLocal() as session:
+            refreshed = await session.get(Outlet, outlet_id)
+            assert refreshed is not None
+            assert refreshed.last_etag == '"burst-etag-v1"'
+
+            frontier_rows = list(
+                (
+                    await session.execute(
+                        select(FeedFrontier).where(FeedFrontier.outlet_id == outlet_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(frontier_rows) == 15
+            by_status: dict[str, int] = {}
+            for row in frontier_rows:
+                by_status[row.status] = by_status.get(row.status, 0) + 1
+            assert by_status["fetched"] == 9
+            assert by_status["queued"] == 6  # 5 overflow + 1 retry
+
+            timeout_row = await session.get(FeedFrontier, hash_url(timeout_url))
+            assert timeout_row is not None
+            assert timeout_row.status == "queued"
+            assert timeout_row.attempts == 1
+            assert timeout_row.next_retry_at > now + timedelta(minutes=5)
+            # Fast-forward retry deadline as if 15m elapsed before Tick 2
+            timeout_row.next_retry_at = now - timedelta(seconds=1)
+            await session.commit()
+
+        # Tick 2: 304 Not Modified drains 11..15 + due retry
+        tick_state["tick"] = 2
+        async with AsyncSessionLocal() as session:
+            inserted_2 = await poll_due_outlets(
+                session, force_all=True, max_articles_per_outlet=10
+            )
+            await session.commit()
+
+        assert tick_state["seen_if_none_match"] == '"burst-etag-v1"'
+        assert len(inserted_2) == 6
+
+        async with AsyncSessionLocal() as session:
+            queued_left = list(
+                (
+                    await session.execute(
+                        select(FeedFrontier).where(
+                            FeedFrontier.outlet_id == outlet_id,
+                            FeedFrontier.status == "queued",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert queued_left == []
+            seen_cnt = len(
+                list(
+                    (
+                        await session.execute(
+                            select(SeenUrl).where(SeenUrl.outlet_id == outlet_id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            )
+            assert seen_cnt == 15
+    finally:
+        from app.db.session import engine
+
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                delete(NewsArticle).where(NewsArticle.outlet_id == outlet_id)
+            )
+            await session.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await session.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_seen_urls_suppresses_filtered_refetch_after_article_pruned() -> None:
+    """Filtered URL tombstone in seen_urls suppresses re-fetch even after article deletion."""
+    from sqlalchemy import delete
+
+    from app.db.repositories import upsert_seen_urls
+    from app.db.session import AsyncSessionLocal, engine
+
+    outlet_id = f"seen-test-{uuid4().hex[:8]}"
+    filtered_url = f"https://{outlet_id}.example.com/lifestyle/horoscope"
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Outlet(
+                    id=outlet_id,
+                    name_en="Seen Test",
+                    name_bn="সিন টেস্ট",
+                    domain=f"{outlet_id}.example.com",
+                    feed_url=f"https://{outlet_id}.example.com/rss.xml",
+                    feed_type="rss",
+                    language="en",
+                    scope="national",
+                    poll_interval_minutes=15,
+                    rate_limit_rpm=600,
+                    consecutive_failures=0,
+                    is_active=True,
+                )
+            )
+            await session.flush()
+            await upsert_seen_urls(session, [(filtered_url, outlet_id, "filtered")])
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            found = await _fetch_existing_urls(
+                session,
+                [filtered_url, f"https://{outlet_id}.example.com/news/fresh"],
+            )
+            assert found == {filtered_url}
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await session.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_poll_phase1_failure_uses_short_10m_backoff_not_full_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 1 feed failure keeps old ETag and schedules ~10m retry instead of full 60m cycle."""
+    from sqlalchemy import delete
+
+    from app.db.session import AsyncSessionLocal, engine
+
+    outlet_id = f"fail-backoff-{uuid4().hex[:8]}"
+
+    async def _fail_collect(
+        _client: Any,
+        _limiter: Any,
+        outlet: Outlet,
+        _max_candidates: int,
+        **_kwargs: Any,
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        return (False, outlet.last_etag, outlet.last_modified, [])
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fail_collect)
+    before = datetime.now(UTC)
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Outlet(
+                    id=outlet_id,
+                    name_en="Fail Backoff",
+                    name_bn="ফেইল ব্যাকঅফ",
+                    domain=f"{outlet_id}.example.com",
+                    feed_url=f"https://{outlet_id}.example.com/rss.xml",
+                    feed_type="rss",
+                    language="en",
+                    scope="national",
+                    poll_interval_minutes=60,
+                    rate_limit_rpm=600,
+                    last_etag='"keep-old-etag"',
+                    consecutive_failures=0,
+                    is_active=True,
+                )
+            )
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            await poll_due_outlets(session, force_all=True, max_articles_per_outlet=5)
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            out = await session.get(Outlet, outlet_id)
+            assert out is not None
+            assert out.last_etag == '"keep-old-etag"'
+            assert out.consecutive_failures == 1
+            assert out.last_polled_at is not None
+            next_due = out.last_polled_at + timedelta(minutes=out.poll_interval_minutes)
+            delta_s = (next_due - before).total_seconds()
+            assert 540 <= delta_s <= 660
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await session.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_poll_out_of_scope_inplace_edit_marks_filtered_never_ingested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out-of-scope in-place edit sets pipeline_status='filtered', never 'ingested'."""
+    from sqlalchemy import delete
+
+    from app.db.models import SeenUrl
+    from app.db.repositories import hash_url
+    from app.db.session import AsyncSessionLocal, engine
+
+    outlet_id = f"edit-oos-{uuid4().hex[:8]}"
+    art_url = f"https://{outlet_id}.example.com/news/story-1"
+    now = datetime.now(UTC)
+    orig_body = "Original Dhaka transport story with enough body text for minhash. " * 4
+
+    async def _fake_collect(
+        _client: Any,
+        _limiter: Any,
+        outlet: Outlet,
+        _max_candidates: int,
+        **_kwargs: Any,
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        if outlet.id != outlet_id:
+            return (True, outlet.last_etag, outlet.last_modified, [])
+        return (
+            True,
+            '"etag-oos"',
+            None,
+            [
+                _FeedCandidate(
+                    url=art_url,
+                    title="Updated cricket horoscope lifestyle piece",
+                    published_time=now,
+                    rss_snippet="",
+                    has_feed_date=True,
+                )
+            ],
+        )
+
+    async def _fake_fetch(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        cand: _FeedCandidate,
+        **_kwargs: Any,
+    ) -> ingest._FetchedArticle:
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            title_clean_norm=cand.title.lower(),
+            body="",
+            body_norm="",
+            raw_html_zstd=None,
+            language="en",
+            published_time=now,
+            minhash_sig=b"",
+            is_filtered=True,
+            filter_reason="out_of_scope",
+        )
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fake_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch)
+
+    art_id = uuid4()
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Outlet(
+                    id=outlet_id,
+                    name_en="OOS Edit Test",
+                    name_bn="ওওএস এডিট টেস্ট",
+                    domain=f"{outlet_id}.example.com",
+                    feed_url=f"https://{outlet_id}.example.com/rss.xml",
+                    feed_type="rss",
+                    language="en",
+                    scope="national",
+                    poll_interval_minutes=15,
+                    rate_limit_rpm=600,
+                    consecutive_failures=0,
+                    is_active=True,
+                )
+            )
+            await session.flush()
+            session.add(
+                NewsArticle(
+                    id=art_id,
+                    outlet_id=outlet_id,
+                    url=art_url,
+                    title="Original Dhaka transport story",
+                    title_norm="original dhaka transport story",
+                    title_clean_norm="original dhaka transport story",
+                    body=orig_body,
+                    body_norm=orig_body.lower(),
+                    language="en",
+                    published_time=now - timedelta(hours=1),
+                    minhash_sig=compute_minhash_bytes(
+                        "original dhaka transport story", orig_body.lower()
+                    ),
+                    pipeline_status="completed",
+                )
+            )
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            inserted_ids = await poll_due_outlets(
+                session, force_all=True, max_articles_per_outlet=5
+            )
+            await session.commit()
+
+        assert art_id not in inserted_ids
+        async with AsyncSessionLocal() as session:
+            art = await session.get(NewsArticle, art_id)
+            assert art is not None
+            assert art.pipeline_status == "filtered"
+            assert art.body == ""
+            assert art.minhash_sig == b""
+            seen = await session.get(SeenUrl, hash_url(art_url))
+            assert seen is not None
+            assert seen.status == "filtered"
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                delete(NewsArticle).where(NewsArticle.outlet_id == outlet_id)
+            )
+            await session.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await session.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mark_article_filtered_recomputes_cluster_and_promotes_wire_dup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When filtered article leaves wire duplicates behind, promote one and recompute cluster."""
+    from app import worker
+    from app.pipeline.classifier import ClassificationResult
+
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    outlet_a = _make_outlet(outlet_id="outlet-a")
+    outlet_b = _make_outlet(outlet_id="outlet-b")
+    cluster_id = uuid4()
+
+    filtered_art = _make_article_stub(
+        title="Original lead story",
+        body="Lead body text in Dhaka.",
+        published_time=now - timedelta(minutes=20),
+        outlet_id=outlet_a.id,
+    )
+    filtered_art.cluster_id = cluster_id
+    filtered_art.is_wire_duplicate = False
+    filtered_art.dense_embedding = [0.1] * 1024
+    filtered_art.title_embedding = [0.1] * 1024
+
+    wire_dup = _make_article_stub(
+        title="Surviving wire copy",
+        body="Surviving wire copy body text in Dhaka.",
+        published_time=now,
+        outlet_id=outlet_b.id,
+    )
+    wire_dup.cluster_id = cluster_id
+    wire_dup.is_wire_duplicate = True
+    wire_dup.duplicate_of_article_id = filtered_art.id
+    wire_dup.dense_embedding = [0.2] * 1024
+    wire_dup.title_embedding = [0.2] * 1024
+
+    cluster = NewsCluster(
+        id=cluster_id,
+        location_precision="National",
+        category="transport",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=filtered_art.published_time,
+        event_time_confidence="fallback",
+        published_time=filtered_art.published_time,
+        last_article_time=wire_dup.published_time,
+        headline_en="Original lead story",
+        headline_bn="মূল সংবাদ",
+        summary_en="Lead body text",
+        summary_bn="মূল সারসংক্ষেপ",
+        corroboration_index=Decimal("50.0"),
+        coverage_breakdown={"unique_original_count": 2},
+        fact_attributions=[],
+        centroid_embedding=[0.1] * 1024,
+        title_centroid_embedding=[0.1] * 1024,
+        cluster_languages=["en"],
+        mentioned_district_ids=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+
+    session = MagicMock()
+    session.flush = AsyncMock()
+    session.execute = AsyncMock(
+        return_value=MagicMock(scalar_one=MagicMock(return_value=1))
+    )
+    session.get = AsyncMock(return_value=cluster)
+
+    recompute_spy = AsyncMock(return_value=0.9)
+    summary_spy = AsyncMock(return_value=True)
+    seen_spy = AsyncMock()
+
+    monkeypatch.setattr(
+        worker,
+        "list_cluster_articles",
+        AsyncMock(return_value=[(wire_dup, outlet_b)]),
+    )
+    monkeypatch.setattr(worker, "_recompute_cluster_consensus", recompute_spy)
+    monkeypatch.setattr(worker, "apply_cluster_summary_and_emit", summary_spy)
+    monkeypatch.setattr(worker, "upsert_seen_urls", seen_spy)
+
+    cls_oos = ClassificationResult(
+        category="lifestyle",
+        subcategory=None,
+        content_type="feature",
+        is_travel_alert=False,
+        confidence=0.95,
+        source="rule",
+    )
+    await worker._mark_article_filtered(session, filtered_art, cls_oos)
+
+    assert filtered_art.pipeline_status == "filtered"
+    assert filtered_art.cluster_id is None
+    assert wire_dup.is_wire_duplicate is False
+    assert wire_dup.duplicate_of_article_id is None
+    recompute_spy.assert_awaited_once()
+    summary_spy.assert_awaited_once()
+    seen_spy.assert_awaited_once()
+
 
 

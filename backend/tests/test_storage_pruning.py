@@ -72,7 +72,7 @@ async def test_prune_stale_storage_runs_all_retention_queries(
 ) -> None:
     """prune_stale_storage executes HTML, article, outbox, and cluster-vector cleanup."""
     monkeypatch.setattr(settings, "STORE_RAW_HTML", False)
-    counts = [12, 34, 56, 7, 9]
+    counts = [12, 34, 56, 7, 9, 15, 22]
     calls: list[str] = []
 
     class _FakeResult:
@@ -94,11 +94,15 @@ async def test_prune_stale_storage_runs_all_retention_queries(
         "deleted_outbox": 56,
         "pruned_cluster_vectors": 7,
         "deleted_filtered": 9,
+        "deleted_seen_urls": 15,
+        "deleted_frontier": 22,
     }
-    assert len(calls) == 5
+    assert len(calls) == 7
     assert "news_articles" in calls[0]
     assert "news_articles" in calls[1]
     assert "realtime_outbox" in calls[2]
     assert "news_clusters" in calls[3]
     assert "news_articles" in calls[4]
+    assert "seen_urls" in calls[5]
+    assert "feed_frontier" in calls[6]
     assert (now - timedelta(hours=72)).year == 2026

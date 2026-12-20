@@ -36,10 +36,12 @@ from app.config import settings
 from app.db.models import (
     ClusterMerge,
     DevelopingEvent,
+    FeedFrontier,
     NewsArticle,
     NewsCluster,
     Outlet,
     RealtimeOutbox,
+    SeenUrl,
 )
 from app.db.repositories import (
     claim_pending_summary_clusters,
@@ -52,6 +54,7 @@ from app.db.repositories import (
     record_cluster_merge,
     record_llm_usage,
     release_summary_claim,
+    upsert_seen_urls,
 )
 from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.alerts.news_extractor import retire_incident_alerts_for_refs
@@ -853,6 +856,7 @@ async def _mark_article_filtered(
     *,
     cluster_index: ClusterVectorIndex | None = None,
     staged_cluster_ops: list[tuple[str, Any]] | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
 ) -> None:
     """Convert an out-of-scope article into a lightweight filtered URL tombstone."""
     old_cluster_id = article.cluster_id
@@ -942,6 +946,99 @@ async def _mark_article_filtered(
                     staged_cluster_ops.append(("remove", old_cluster_id))
                 elif cluster_index is not None:
                     cluster_index.remove(old_cluster_id)
+        else:
+            old_cluster = await session.get(NewsCluster, old_cluster_id)
+            if old_cluster is not None and not old_cluster.is_seeded_mock:
+                remaining_all = await list_cluster_articles(
+                    session,
+                    old_cluster_id,
+                    include_wire_duplicates=True,
+                )
+                originals = [
+                    (art, out)
+                    for art, out in remaining_all
+                    if not art.is_wire_duplicate
+                ]
+                wire_dups = [
+                    (art, out) for art, out in remaining_all if art.is_wire_duplicate
+                ]
+                if not originals and wire_dups:
+                    # Promote the best surviving wire duplicate (full over snippet, earliest pub).
+                    wire_dups.sort(
+                        key=lambda pair: (
+                            0 if pair[0].body_quality == "full" else 1,
+                            pair[0].published_time,
+                            str(pair[0].id),
+                        )
+                    )
+                    promoted_art, promoted_out = wire_dups[0]
+                    promoted_art.is_wire_duplicate = False
+                    promoted_art.duplicate_of_article_id = None
+                    for other_dup, _ in wire_dups[1:]:
+                        if other_dup.duplicate_of_article_id in (None, article.id):
+                            other_dup.duplicate_of_article_id = promoted_art.id
+                    originals = [(promoted_art, promoted_out)]
+                elif originals and wire_dups:
+                    lead_id = originals[0][0].id
+                    for dup_art, _ in wire_dups:
+                        if dup_art.duplicate_of_article_id == article.id:
+                            dup_art.duplicate_of_article_id = lead_id
+
+                if originals:
+                    prev_event_time = old_cluster.event_time
+                    prev_precision = old_cluster.location_precision
+                    prev_district_id = old_cluster.district_id
+
+                    new_body_centroid = _compute_mean_centroid(
+                        [art.dense_embedding for art, _ in originals]
+                    )
+                    new_title_centroid = _compute_mean_centroid(
+                        [
+                            art.title_embedding
+                            if art.title_embedding is not None
+                            else art.dense_embedding
+                            for art, _ in originals
+                        ]
+                    )
+                    if new_body_centroid is not None:
+                        old_cluster.centroid_embedding = new_body_centroid
+                    if new_title_centroid is not None:
+                        old_cluster.title_centroid_embedding = new_title_centroid
+
+                    old_cluster.last_article_time = max(
+                        art.published_time for art, _ in remaining_all
+                    )
+                    old_cluster.updated_at = datetime.now(UTC)
+                    await _recompute_cluster_consensus(
+                        old_cluster,
+                        originals,
+                        emb_classifier=emb_classifier,
+                    )
+                    await session.flush()
+                    await apply_cluster_summary_and_emit(
+                        session,
+                        old_cluster,
+                        trigger_article_ids=[art.id for art, _ in originals],
+                        previous_event_time=prev_event_time,
+                        previous_location_precision=prev_precision,
+                        previous_district_id=prev_district_id,
+                        force_revision=True,
+                        allow_llm=False,
+                    )
+                    if (
+                        getattr(old_cluster, "content_type", "news") == "news"
+                        and len(originals) >= 2
+                    ):
+                        old_cluster.summary_status = "pending_llm"
+                        old_cluster.summary_attempts = 0
+                        old_cluster.summary_last_error_at = None
+                    if staged_cluster_ops is not None:
+                        staged_cluster_ops.append(("upsert", old_cluster))
+                        staged_cluster_ops.append(
+                            ("subcentroids", (old_cluster.id, originals))
+                        )
+                    elif cluster_index is not None:
+                        cluster_index.upsert(old_cluster, originals=originals)
 
     article.pipeline_status = "filtered"
     article.content_type = cls_res.content_type
@@ -960,6 +1057,11 @@ async def _mark_article_filtered(
     article.primary_landmark_id = None
     article.extracted_locality_en = None
     article.extracted_locality_bn = None
+    if article.url:
+        await upsert_seen_urls(
+            session,
+            [(article.url, article.outlet_id, "filtered")],
+        )
     await session.flush()
 
 
@@ -1365,6 +1467,7 @@ async def _process_single_article(
                 cls_res,
                 cluster_index=cluster_index,
                 staged_cluster_ops=staged_cluster_ops,
+                emb_classifier=emb_classifier,
             )
             return
 
@@ -3784,12 +3887,27 @@ async def prune_stale_storage(
         )
     )
 
+    seen_cutoff = ref_now - timedelta(days=90)
+    seen_del = await session.execute(
+        delete(SeenUrl).where(SeenUrl.seen_at < seen_cutoff)
+    )
+
+    frontier_cutoff = ref_now - timedelta(days=14)
+    frontier_del = await session.execute(
+        delete(FeedFrontier).where(
+            FeedFrontier.status.in_(("fetched", "failed")),
+            FeedFrontier.discovered_at < frontier_cutoff,
+        )
+    )
+
     summary = {
         "cleared_html": cleared_html,
         "pruned_articles": int(art_res.rowcount or 0),
         "deleted_outbox": int(outbox_res.rowcount or 0),
         "pruned_cluster_vectors": int(cluster_res.rowcount or 0),
         "deleted_filtered": int(filtered_del.rowcount or 0),
+        "deleted_seen_urls": int(seen_del.rowcount or 0),
+        "deleted_frontier": int(frontier_del.rowcount or 0),
     }
     if any(summary.values()):
         logger.info("Storage pruning summary: %s", summary)

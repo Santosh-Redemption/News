@@ -13,6 +13,7 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     DateTime,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -643,6 +644,9 @@ class NewsArticle(Base):
         String(20), nullable=False, default="news", server_default="news"
     )
     subcategory: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    article_category: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    article_subcategory: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    article_cls_confidence: Mapped[float | None] = mapped_column(Double, nullable=True)
     raw_html_zstd: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     language: Mapped[str] = mapped_column(String(2), nullable=False)
     published_time: Mapped[datetime] = mapped_column(
@@ -812,5 +816,68 @@ class LlmModelDailyUsage(Base):
         DateTime(timezone=True), nullable=True
     )
     updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SeenUrl(Base):
+    """Lightweight SHA-256 URL tombstone suppressing re-fetches for 90 days."""
+
+    __tablename__ = "seen_urls"
+    __table_args__ = (Index("ix_seen_urls_seen_at", "seen_at"),)
+
+    url_hash: Mapped[bytes] = mapped_column(LargeBinary, primary_key=True)
+    outlet_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("outlets.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class FeedFrontier(Base):
+    """Durable per-outlet URL discovery queue decoupling feed polls from HTML fetches."""
+
+    __tablename__ = "feed_frontier"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','fetched','failed')",
+            name="ck_feed_frontier_status",
+        ),
+        Index(
+            "ix_feed_frontier_queued",
+            "outlet_id",
+            "next_retry_at",
+            "discovered_at",
+            postgresql_where=text("status = 'queued'"),
+        ),
+    )
+
+    url_hash: Mapped[bytes] = mapped_column(LargeBinary, primary_key=True)
+    outlet_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("outlets.id", ondelete="CASCADE"), nullable=False
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_hint: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lastmod_hint: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    rss_categories: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=list, server_default="{}"
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="queued", server_default="queued"
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    discovered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    next_retry_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

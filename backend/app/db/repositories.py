@@ -1,13 +1,14 @@
 """Core database repository helpers for geo lookups, outlets, clusters, and ledger."""
 
-from collections.abc import Sequence
+import hashlib
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
 from geoalchemy2.elements import WKBElement, WKTElement
 from geoalchemy2.shape import to_shape
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -20,6 +21,7 @@ from app.db.models import (
     DevelopingEvent,
     District,
     Division,
+    FeedFrontier,
     GazetteerLandmark,
     LlmModelDailyUsage,
     LlmUsageLedger,
@@ -27,6 +29,7 @@ from app.db.models import (
     NewsCluster,
     Outlet,
     RealtimeOutbox,
+    SeenUrl,
     UnionArea,
     Upazila,
 )
@@ -959,3 +962,211 @@ async def get_developing_event_with_clusters(
         for cluster, dist_en, dist_bn, upz_en, upz_bn, lon, lat in raw_rows
     ]
     return (event, cluster_rows)
+
+
+_FRONTIER_BATCH_SIZE = 500
+
+
+def hash_url(url: str) -> bytes:
+    """Return raw 32-byte SHA-256 digest of a canonicalized (stripped) URL."""
+    return hashlib.sha256(url.strip().encode("utf-8")).digest()
+
+
+async def upsert_seen_urls(
+    session: AsyncSession,
+    entries: Sequence[tuple[str, str, str]],
+    *,
+    seen_at: datetime | None = None,
+    chunk_size: int = _FRONTIER_BATCH_SIZE,
+) -> int:
+    """Upsert (url, outlet_id, status) rows into seen_urls keyed by SHA-256 url_hash."""
+    if not entries:
+        return 0
+    ref_ts = seen_at or datetime.now(UTC)
+    deduped: dict[bytes, dict[str, Any]] = {}
+    for url, outlet_id, status in entries:
+        cleaned = url.strip()
+        if not cleaned:
+            continue
+        url_digest = hash_url(cleaned)
+        deduped[url_digest] = {
+            "url_hash": url_digest,
+            "outlet_id": outlet_id,
+            "status": status,
+            "seen_at": ref_ts,
+        }
+    rows = list(deduped.values())
+    if not rows:
+        return 0
+    step = max(1, int(chunk_size))
+    for start in range(0, len(rows), step):
+        batch = rows[start : start + step]
+        stmt = pg_insert(SeenUrl).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[SeenUrl.url_hash],
+            set_={
+                "status": stmt.excluded.status,
+                "seen_at": stmt.excluded.seen_at,
+            },
+        )
+        await session.execute(stmt)
+    return len(rows)
+
+
+async def enqueue_feed_frontier_candidates(
+    session: AsyncSession,
+    outlet_id: str,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    discovered_at: datetime | None = None,
+    chunk_size: int = _FRONTIER_BATCH_SIZE,
+) -> int:
+    """Bulk-enqueue unseen Gate-1-passing candidates into feed_frontier (ON CONFLICT DO NOTHING)."""
+    if not candidates:
+        return 0
+    base_ts = discovered_at or datetime.now(UTC)
+    deduped: dict[bytes, dict[str, Any]] = {}
+    for idx, cand in enumerate(candidates):
+        raw_url = str(cand.get("url") or "").strip()
+        if not raw_url:
+            continue
+        digest = hash_url(raw_url)
+        if digest in deduped:
+            continue
+        # Offset by microseconds to preserve feed order when draining batches.
+        disc_ts = base_ts + timedelta(microseconds=idx)
+        raw_cats = cand.get("rss_categories") or []
+        deduped[digest] = {
+            "url_hash": digest,
+            "outlet_id": outlet_id,
+            "url": raw_url,
+            "title": cand.get("title"),
+            "published_hint": cand.get("published_hint"),
+            "lastmod_hint": cand.get("lastmod_hint"),
+            "rss_categories": list(raw_cats),
+            "status": "queued",
+            "attempts": 0,
+            "discovered_at": disc_ts,
+            "next_retry_at": base_ts,
+        }
+    rows = list(deduped.values())
+    if not rows:
+        return 0
+    inserted = 0
+    step = max(1, int(chunk_size))
+    for start in range(0, len(rows), step):
+        batch = rows[start : start + step]
+        stmt = (
+            pg_insert(FeedFrontier)
+            .values(batch)
+            .on_conflict_do_nothing(index_elements=[FeedFrontier.url_hash])
+            .returning(FeedFrontier.url_hash)
+        )
+        res = await session.execute(stmt)
+        inserted += len(res.all())
+    return inserted
+
+
+async def dequeue_feed_frontier_batch(
+    session: AsyncSession,
+    outlet_id: str,
+    limit: int,
+    *,
+    now_utc: datetime | None = None,
+    max_attempts: int = 3,
+) -> list[FeedFrontier]:
+    """Select due queued feed_frontier rows for an outlet ordered for fair FIFO draining."""
+    if limit <= 0:
+        return []
+    ref_now = now_utc or datetime.now(UTC)
+    stmt = (
+        select(FeedFrontier)
+        .where(
+            FeedFrontier.outlet_id == outlet_id,
+            FeedFrontier.status == "queued",
+            FeedFrontier.next_retry_at <= ref_now,
+            FeedFrontier.attempts < max_attempts,
+        )
+        .order_by(
+            FeedFrontier.next_retry_at.asc(),
+            FeedFrontier.discovered_at.asc(),
+            FeedFrontier.url_hash.asc(),
+        )
+        .limit(limit)
+    )
+    res = await session.execute(stmt)
+    return list(res.scalars().all())
+
+
+async def mark_feed_frontier_fetched(
+    session: AsyncSession,
+    url_hashes: Sequence[bytes],
+    *,
+    chunk_size: int = _FRONTIER_BATCH_SIZE,
+) -> int:
+    """Mark feed_frontier rows as fetched."""
+    unique_hashes = list(dict.fromkeys(url_hashes))
+    if not unique_hashes:
+        return 0
+    updated = 0
+    step = max(1, int(chunk_size))
+    for start in range(0, len(unique_hashes), step):
+        chunk = unique_hashes[start : start + step]
+        res = await session.execute(
+            update(FeedFrontier)
+            .where(FeedFrontier.url_hash.in_(chunk))
+            .values(status="fetched")
+        )
+        updated += int(res.rowcount or 0)
+    return updated
+
+
+async def mark_feed_frontier_failed_or_retry(
+    session: AsyncSession,
+    url_hashes: Sequence[bytes],
+    *,
+    now_utc: datetime | None = None,
+    max_attempts: int = 3,
+    base_backoff_minutes: int = 10,
+    chunk_size: int = _FRONTIER_BATCH_SIZE,
+) -> int:
+    """Increment attempts and schedule exponential backoff or mark failed at max_attempts."""
+    unique_hashes = list(dict.fromkeys(url_hashes))
+    if not unique_hashes:
+        return 0
+    ref_now = now_utc or datetime.now(UTC)
+    next_retry_expr = case(
+        (
+            FeedFrontier.attempts <= 0,
+            ref_now + timedelta(minutes=base_backoff_minutes),
+        ),
+        (
+            FeedFrontier.attempts == 1,
+            ref_now + timedelta(minutes=base_backoff_minutes * 2),
+        ),
+        else_=ref_now + timedelta(minutes=base_backoff_minutes * 4),
+    )
+    updated = 0
+    step = max(1, int(chunk_size))
+    for start in range(0, len(unique_hashes), step):
+        chunk = unique_hashes[start : start + step]
+        res = await session.execute(
+            update(FeedFrontier)
+            .where(FeedFrontier.url_hash.in_(chunk))
+            .values(
+                attempts=FeedFrontier.attempts + 1,
+                status=case(
+                    (FeedFrontier.attempts + 1 >= max_attempts, "failed"),
+                    else_="queued",
+                ),
+                next_retry_at=case(
+                    (
+                        FeedFrontier.attempts + 1 >= max_attempts,
+                        FeedFrontier.next_retry_at,
+                    ),
+                    else_=next_retry_expr,
+                ),
+            )
+        )
+        updated += int(res.rowcount or 0)
+    return updated
