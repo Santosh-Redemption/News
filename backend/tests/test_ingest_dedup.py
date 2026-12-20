@@ -2746,5 +2746,293 @@ async def test_mark_article_filtered_repoints_wire_dups_when_another_original_re
     assert "clear_cross_cluster_dups" in events
 
 
+# ---------------------------------------------------------------------------
+# Task 2: Bangla ZWJ preservation, Trafilatura favor_precision, nav/junk fixes
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_bangla_preserves_zwj_in_rayaphala() -> None:
+    from app.pipeline.normalize import normalize_bangla, strip_article_boilerplate
+
+    assert normalize_bangla("র‍্যাব ও র‍্যালি ও র‍্যাংকিং") == "র‍্যাব ও র‍্যালি ও র‍্যাংকিং"
+    assert "র‍্যাব" in strip_article_boilerplate("র‍্যাব অভিযানে আটক ২।")
+    # Stray ZWJ outside র + ্ + \u200d + য context must be stripped.
+    assert normalize_bangla("ক\u200dখ") == "কখ"
+    assert normalize_bangla("র্\u200dক") == "র্ক"
+    assert normalize_bangla("\u200dয") == "য"
+    assert "\u200d" not in strip_article_boilerplate("ক\u200dখ এবং র্\u200dক।")
+    # Both standard (র + ZWJ + ্ + য) and alternate (র + ্ + ZWJ + য) orders are preserved.
+    assert normalize_bangla("\u09b0\u200d\u09cd\u09af\u09be\u09ac") == "র‍্যাব"
+    alt_rab = "\u09b0\u09cd\u200d\u09af\u09be\u09ac"
+    assert normalize_bangla(alt_rab) == alt_rab
+    # Decomposed ব় (ব + ়) normalized to র before ZWJ check preserves র‍্যাব.
+    assert normalize_bangla("\u09ac\u09bc\u200d\u09cd\u09af\u09be\u09ac") == "র‍্যাব"
+    # ZWNJ and BOM continue to be stripped.
+    assert normalize_bangla("\ufeffক\u200cখ\u200b") == "কখ"
+
+
+def test_prothom_alo_navbar_boilerplate_rejected() -> None:
+    from app.pipeline.normalize import (
+        is_junk_section_page,
+        normalize_bangla,
+        strip_article_boilerplate,
+    )
+
+    nav = "Login\nসর্বশেষ\nবাংলাদেশ\nরাজনীতি\nবিশ্ব\nখেলা\nবাণিজ্য\nমতামত"
+    cleaned = strip_article_boilerplate(nav)
+    assert len(cleaned.strip()) < 40
+    assert is_junk_section_page("স্বাগতম", nav) is True
+
+    mixed = (
+        "Login\nসর্বশেষ\nবাংলাদেশ\nরাজনীতি\nবিশ্ব\nখেলা\n"
+        "ঢাকায় আজ সকালে ভারী বৃষ্টি হয়েছে। এতে বিভিন্ন সড়কে জলাবদ্ধতা সৃষ্টি হয়।"
+    )
+    cleaned_mixed = strip_article_boilerplate(mixed)
+    assert "Login" not in cleaned_mixed
+    assert "সর্বশেষ" not in cleaned_mixed
+    assert normalize_bangla("ঢাকায় আজ সকালে ভারী বৃষ্টি হয়েছে।") in cleaned_mixed
+
+
+def test_bullet_takeaways_preserved_unless_preceded_by_nav_or_ticker() -> None:
+    from app.pipeline.normalize import normalize_bangla, strip_article_boilerplate
+
+    # Legitimate opening prose followed by bulleted takeaways must remain intact.
+    with_prose = (
+        "রাজধানীতে নতুন মেট্রোরেল চালু হচ্ছে।\n"
+        "● প্রথম ধাপে ৬টি স্টেশন\n"
+        "● দৈনিক যাত্রী সংখ্যা ৫০ হাজার\n"
+        "এর আগে পরীক্ষামূলক চলাচল শেষ হয়।"
+    )
+    cleaned_prose = strip_article_boilerplate(with_prose)
+    assert normalize_bangla("রাজধানীতে নতুন মেট্রোরেল চালু হচ্ছে।") in cleaned_prose
+    assert normalize_bangla("● প্রথম ধাপে ৬টি স্টেশন") in cleaned_prose
+    assert normalize_bangla("এর আগে পরীক্ষামূলক চলাচল শেষ হয়।") in cleaned_prose
+
+    # Leading bulleted takeaways box (no nav header before it) is preserved.
+    leading_bullets = (
+        "● বন্যায় ৫ জেলায় পানিবন্দি দুই লাখ মানুষ\n"
+        "● উদ্ধারকাজে সেনাবাহিনী ও ফায়ার সার্ভিস\n"
+        "সিলেট ও সুনামগঞ্জে টানা বৃষ্টিতে পানি বাড়ছে।"
+    )
+    cleaned_leading = strip_article_boilerplate(leading_bullets)
+    assert normalize_bangla("● বন্যায় ৫ জেলায় পানিবন্দি দুই লাখ মানুষ") in cleaned_leading
+    assert normalize_bangla("সিলেট ও সুনামগঞ্জে টানা বৃষ্টিতে পানি বাড়ছে।") in cleaned_leading
+
+    # Takeaway intro line ending in ':' keeps intro and bullets.
+    intro_bullets = (
+        "এক নজরে:\n"
+        "● প্রথম ধাপে ৬টি স্টেশন\n"
+        "সিলেটে নতুন প্রকল্প চালু হয়েছে।"
+    )
+    cleaned_intro = strip_article_boilerplate(intro_bullets)
+    assert "এক নজরে:" in cleaned_intro
+    assert "● প্রথম ধাপে ৬টি স্টেশন" in cleaned_intro
+
+    # Nav headers followed by bullet ticker block are stripped.
+    nav_then_ticker = (
+        "Login\nসর্বশেষ\nবাংলাদেশ\n"
+        "● আরেকটি ব্রেকিং শিরোনাম\n"
+        "মূল সংবাদ প্রতিবেদন এখানে শুরু হয়েছে।"
+    )
+    cleaned_nav_ticker = strip_article_boilerplate(nav_then_ticker)
+    assert "Login" not in cleaned_nav_ticker
+    assert "আরেকটি ব্রেকিং শিরোনাম" not in cleaned_nav_ticker
+    assert cleaned_nav_ticker == normalize_bangla("মূল সংবাদ প্রতিবেদন এখানে শুরু হয়েছে।")
+
+
+def test_is_junk_section_page_extended_patterns() -> None:
+    from app.pipeline.normalize import is_junk_section_page
+
+    junk_cases = [
+        ("Caption 1", "Photo caption text"),
+        ("Caption 12", ""),
+        ("Caption ১২", "ছবির ক্যাপশন"),
+        ("আজকের কার্টুন", "কার্টুন দেখুন"),
+        ("আজকের কার্টুন | প্রথম আলো", "আজকের কার্টুন"),
+        ("এই দিনে", "ইতিহাস"),
+        ("এই দিনে | ১৪ ডিসেম্বর", "সংক্ষিপ্ত বিবরণ"),
+        ("ইতিহাসের এই দিনে", "ঘটনাবলি"),
+        ("12345", "short"),
+        ("২০২৬", "ছোট লেখা"),
+        ("বরিশাল - প্রথম আলো", "আর্কাইভ পাতা"),
+        ("ঢাকা - সমকাল", "সংবাদ"),
+        ("বরিশাল - সর্বশেষ খবর", "তালিকা"),
+        ("বরিশাল - ...", "বরিশাল"),
+        ("Barishal - The Daily Star", "archive"),
+        ("বরিশাল", "সংক্ষিপ্ত"),
+    ]
+    for title, body in junk_cases:
+        assert is_junk_section_page(title, body) is True, f"Expected junk: {title!r}"
+
+    valid_cases = [
+        ("বরিশাল - ঢাকায় নতুন লঞ্চ চালু", "বরিশাল থেকে ঢাকার উদ্দেশে নতুন লঞ্চ যাত্রা শুরু করেছে।"),
+        ("ঢাকা - চট্টগ্রাম মহাসড়কে যানজট", "দাউদকান্দিতে দুর্ঘটনার পর দীর্ঘ যানজট সৃষ্টি হয়েছে।"),
+        ("Caption of the protest photo reveals key evidence", "Protesters gathered in Dhaka."),
+        (
+            "এই দিনে ঢাকায় ভারী বৃষ্টিপাতের পূর্বাভাস দিয়েছে আবহাওয়া অফিস",
+            "আবহাওয়া অধিদপ্তর জানিয়েছে ঢাকাসহ দেশের বিভিন্ন অঞ্চলে আজ ভারী বৃষ্টি হতে পারে। " * 8,
+        ),
+    ]
+    for title, body in valid_cases:
+        assert is_junk_section_page(title, body) is False, f"Expected valid: {title!r}"
+
+
+def test_clean_headline_preserves_generic_single_word_after_colon() -> None:
+    from app.pipeline.normalize import clean_headline_for_matching, normalize_bangla
+
+    expected_bn = normalize_bangla("বৈঠক শেষে সতর্কতা: সময়")
+    expected_bn_head = normalize_bangla("বৈঠক শেষে সতর্কতা")
+    assert clean_headline_for_matching("বৈঠক শেষে সতর্কতা: সময়") == expected_bn
+    assert (
+        clean_headline_for_matching(
+            "বৈঠক শেষে সতর্কতা: সময়",
+            outlet_name_en="Somoy News",
+            outlet_name_bn="সময় নিউজ",
+        )
+        == expected_bn
+    )
+    assert clean_headline_for_matching("Heatwave alert: Sun") == "Heatwave alert: Sun"
+    assert (
+        clean_headline_for_matching(
+            "Heatwave alert: Sun",
+            outlet_name_en="Daily Sun",
+            domain="daily-sun.com",
+        )
+        == "Heatwave alert: Sun"
+    )
+    assert clean_headline_for_matching("Best actor award: Star") == "Best actor award: Star"
+    assert (
+        clean_headline_for_matching(
+            "Best actor award: Star",
+            outlet_name_en="The Daily Star",
+            domain="thedailystar.net",
+        )
+        == "Best actor award: Star"
+    )
+    # Full known mastheads must still be stripped.
+    assert clean_headline_for_matching("বৈঠক শেষে সতর্কতা | সময় নিউজ") == expected_bn_head
+    assert clean_headline_for_matching("Heatwave alert | Daily Sun") == "Heatwave alert"
+    assert clean_headline_for_matching("Best actor award | The Daily Star") == "Best actor award"
+    # Exact match against an outlet's own single-word masthead still strips.
+    assert (
+        clean_headline_for_matching("Best actor award: Star", outlet_name_en="Star")
+        == "Best actor award"
+    )
+
+
+def test_extract_html_sync_uses_favor_precision_and_rejects_short_nav_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, list[dict[str, Any]]] = {"bare": [], "extract": []}
+
+    def _fake_bare(*_args: Any, **kwargs: Any) -> None:
+        calls["bare"].append(kwargs)
+        return None
+
+    def _fake_extract(*_args: Any, **kwargs: Any) -> None:
+        calls["extract"].append(kwargs)
+        return None
+
+    monkeypatch.setattr(ingest.trafilatura, "bare_extraction", _fake_bare)
+    monkeypatch.setattr(ingest.trafilatura, "extract", _fake_extract)
+
+    class _NavNewspaperArticle:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.title = "স্বাগতম"
+            self.text = "Login\nসর্বশেষ\nবাংলাদেশ\nরাজনীতি\nবিশ্ব\nখেলা\nবাণিজ্য\nমতামত"
+            self.publish_date = None
+
+        def download(self, *, input_html: str) -> None:
+            assert input_html
+
+        def parse(self) -> None:
+            return None
+
+    monkeypatch.setattr(ingest.newspaper, "Article", _NavNewspaperArticle)
+    _title, body, _dt = _extract_html_sync("<html><body>nav</body></html>", "https://example.com/n")
+    assert calls["bare"] and calls["bare"][0].get("favor_precision") is True
+    assert calls["extract"] and calls["extract"][0].get("favor_precision") is True
+    assert body is None
+
+    class _DenseUnknownMenuArticle:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.title = "Desk"
+            self.text = "Menu\nTop\nFeed\nDesk\nApps\nHelp\nMore\nLinks"
+            self.publish_date = None
+
+        def download(self, *, input_html: str) -> None:
+            assert input_html
+
+        def parse(self) -> None:
+            return None
+
+    monkeypatch.setattr(ingest.newspaper, "Article", _DenseUnknownMenuArticle)
+    _t2, body2, _dt2 = _extract_html_sync("<html><body>m</body></html>", "https://example.com/m")
+    assert body2 is None
+
+    class _ValidShortProseArticle:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.title = "Dhaka Raid"
+            self.text = "Police arrested two suspects in Dhaka early today during a Mirpur raid."
+            self.publish_date = None
+
+        def download(self, *, input_html: str) -> None:
+            assert input_html
+
+        def parse(self) -> None:
+            return None
+
+    monkeypatch.setattr(ingest.newspaper, "Article", _ValidShortProseArticle)
+    _t3, body3, _dt3 = _extract_html_sync("<html><body>ok</body></html>", "https://example.com/ok")
+    assert body3 == "Police arrested two suspects in Dhaka early today during a Mirpur raid."
+
+
+def test_clean_rss_snippet_keeps_valid_short_lead_substrings() -> None:
+    from app.pipeline.ingest import _clean_rss_snippet
+    from app.pipeline.normalize import normalize_bangla
+
+    outlet = _make_outlet(
+        outlet_id="prothom-alo",
+        feed_type="rss",
+        feed_url="https://www.prothomalo.com/feed",
+    )
+    outlet.name_en = "Prothom Alo"
+    outlet.name_bn = "প্রথম আলো"
+    outlet.domain = "www.prothomalo.com"
+
+    # Valid short lead substring must not be dropped by substring collision.
+    assert (
+        _clean_rss_snippet(
+            "আজ সকালে ঢাকায়",
+            "আজ সকালে ঢাকায় ভারী বৃষ্টিপাতে তীব্র যানজট",
+            outlet,
+        )
+        == normalize_bangla("আজ সকালে ঢাকায়")
+    )
+    assert (
+        _clean_rss_snippet(
+            "Dhaka fire",
+            "Dhaka fire leaves five dead at Mirpur warehouse",
+            outlet,
+        )
+        == "Dhaka fire"
+    )
+    # Full / near-full echoes and outlet-only strings are still dropped.
+    title = "Shahjalal airport gold seizure: 47 bars recovered by customs"
+    assert _clean_rss_snippet(f"{title} Prothom Alo", title, outlet) == ""
+    assert (
+        _clean_rss_snippet(
+            "Shahjalal airport gold seizure: 47 bars recovered by",
+            title,
+            outlet,
+        )
+        == ""
+    )
+
+
+
 
 

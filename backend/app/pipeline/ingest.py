@@ -429,6 +429,41 @@ def _is_js_gate_or_block(title: str | None, body: str | None, html_text: str) ->
     return False
 
 
+_SHORT_FALLBACK_URL_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
+_SHORT_FALLBACK_SENT_END_RE = re.compile(
+    r"[।?!]\s*$|[a-z0-9)\"']\.\s*$", re.IGNORECASE | re.UNICODE
+)
+
+
+def _fails_short_fallback_boilerplate_check(text: str) -> bool:
+    """Return True if a <100-char newspaper4k fallback looks like nav/link boilerplate."""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    cleaned = strip_article_boilerplate(raw)
+    if not cleaned or len(cleaned) < 20:
+        return True
+
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        short_no_punct = sum(
+            1
+            for ln in lines
+            if len(ln) <= 28
+            and len(ln.split()) <= 4
+            and _SHORT_FALLBACK_SENT_END_RE.search(ln) is None
+        )
+        avg_len = sum(len(ln) for ln in lines) / len(lines)
+        has_sentence = any(_SHORT_FALLBACK_SENT_END_RE.search(ln) for ln in lines)
+        if short_no_punct / len(lines) >= 0.60 or (not has_sentence and avg_len < 22):
+            return True
+
+    url_hits = len(_SHORT_FALLBACK_URL_RE.findall(raw))
+    if url_hits >= 2 or (url_hits >= 1 and len(raw.split()) <= 8):
+        return True
+    return False
+
+
 def _extract_html_sync(
     html_text: str, url: str
 ) -> tuple[str | None, str | None, datetime | None]:
@@ -444,6 +479,7 @@ def _extract_html_sync(
             include_comments=False,
             include_tables=False,
             with_metadata=True,
+            favor_precision=True,
         )
         if doc is not None:
             if isinstance(doc, dict):
@@ -465,6 +501,7 @@ def _extract_html_sync(
                 include_comments=False,
                 include_tables=False,
                 no_fallback=False,
+                favor_precision=True,
             )
             if text_only and len(text_only.strip()) > len((extracted_body or "").strip()):
                 extracted_body = text_only.strip()
@@ -478,8 +515,13 @@ def _extract_html_sync(
             art.parse()
             if art.title and not extracted_title:
                 extracted_title = art.title.strip()
-            if art.text and len(art.text.strip()) > len((extracted_body or "").strip()):
-                extracted_body = art.text.strip()
+            raw_np = (art.text or "").strip()
+            if raw_np and not (
+                len(raw_np) < 100 and _fails_short_fallback_boilerplate_check(raw_np)
+            ):
+                cleaned_np = strip_article_boilerplate(raw_np)
+                if cleaned_np and len(cleaned_np) > len((extracted_body or "").strip()):
+                    extracted_body = cleaned_np
             if art.publish_date and not extracted_date_raw:
                 extracted_date_raw = art.publish_date
         except Exception:
@@ -1027,7 +1069,12 @@ def _clean_rss_snippet(snippet: str, title: str, outlet: Outlet) -> str:
     final_cf = final_norm.casefold()
     if not final_cf or final_cf in outlet_norm_set or final_cf in title_norm_set:
         return ""
-    if any(final_cf in t_cf for t_cf in title_norm_set):
+    if any(
+        len(final_cf) >= 20
+        and final_cf in t_cf
+        and len(final_cf) >= int(0.8 * len(t_cf))
+        for t_cf in title_norm_set
+    ):
         return ""
     return final_norm
 
