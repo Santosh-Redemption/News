@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
@@ -1636,7 +1637,8 @@ async def test_worker_standalone_non_news_flush_and_rollback_safety(
         async with AsyncSessionLocal() as session:
             db_fail = await session.get(NewsArticle, art_fail.id)
             db_ok = await session.get(NewsArticle, art_ok.id)
-            assert db_fail is not None and db_fail.pipeline_status == "failed"
+            assert db_fail is not None and db_fail.pipeline_status == "transient_error"
+            assert db_fail.retry_count == 1
             assert db_ok is not None and db_ok.pipeline_status == "completed"
             if db_ok.cluster_id is not None:
                 created_cluster_ids.append(db_ok.cluster_id)
@@ -2448,3 +2450,316 @@ async def test_worker_run_pipeline_once_sync_cache_and_rollback_invalidation(
     assert not Path(f"{stem}.npz").exists()
     assert len(shared_idx) == 0
     assert shared_idx._dirty is True
+
+
+@pytest.mark.asyncio
+async def test_poll_due_outlets_batches_article_inserts_in_bulk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inserting 25 new articles across 5 outlets must execute <= 2 bulk INSERT statements."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy.dialects import postgresql
+
+    from app.db.models import FeedFrontier
+    from app.db.repositories import hash_url
+    from app.pipeline import ingest
+    from app.pipeline.ingest import _FeedCandidate, _FetchedArticle, poll_due_outlets
+
+    now_utc = datetime.now(UTC)
+    outlets = [
+        Outlet(
+            id=f"bulk-outlet-{i}",
+            name_en=f"Bulk Outlet {i}",
+            name_bn=f"বাল্ক আউটলেট {i}",
+            domain=f"bulk{i}.example.com",
+            feed_url=f"https://bulk{i}.example.com/rss.xml",
+            feed_type="rss",
+            language="en",
+            scope="national",
+            is_active=True,
+            poll_interval_minutes=15,
+            last_polled_at=None,
+            consecutive_failures=0,
+            rate_limit_rpm=60,
+        )
+        for i in range(5)
+    ]
+
+    frontier_by_outlet: dict[str, list[FeedFrontier]] = {}
+    fetched_by_url: dict[str, _FetchedArticle] = {}
+    for o_idx, outlet in enumerate(outlets):
+        rows: list[FeedFrontier] = []
+        for a_idx in range(5):
+            url = f"https://bulk{o_idx}.example.com/story-{a_idx}"
+            rows.append(
+                FeedFrontier(
+                    url_hash=hash_url(url),
+                    outlet_id=outlet.id,
+                    url=url,
+                    title=f"Story {o_idx}-{a_idx}",
+                    published_hint=now_utc,
+                    lastmod_hint=None,
+                    rss_categories=[],
+                    status="queued",
+                    attempts=0,
+                    discovered_at=now_utc,
+                    next_retry_at=now_utc,
+                )
+            )
+            fetched_by_url[url] = _FetchedArticle(
+                outlet_id=outlet.id,
+                url=url,
+                title=f"Story {o_idx}-{a_idx}",
+                title_norm=f"story {o_idx}-{a_idx}",
+                body="Dhaka news body text for bulk insert test.",
+                body_norm="dhaka news body text for bulk insert test.",
+                raw_html_zstd=None,
+                language="en",
+                published_time=now_utc,
+                minhash_sig=b"\x01" * 16,
+                is_filtered=(o_idx == 4 and a_idx == 4),
+            )
+        frontier_by_outlet[outlet.id] = rows
+
+    insert_sqls: list[str] = []
+    inserted_ids_by_url: dict[str, UUID] = {}
+    tx_open = False
+    tx_open_during_http: list[str] = []
+
+    class _FakeRes:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def scalars(self) -> SimpleNamespace:
+            return SimpleNamespace(all=lambda: self._rows)
+
+        def all(self) -> list[Any]:
+            return self._rows
+
+    async def _fake_execute(stmt: Any, *_args: Any, **_kwargs: Any) -> _FakeRes:
+        nonlocal tx_open
+        tx_open = True
+        sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+        if "FROM outlets" in sql_str:
+            return _FakeRes(outlets)
+        if "INSERT INTO news_articles" in sql_str:
+            insert_sqls.append(sql_str)
+            compiled = stmt.compile(dialect=postgresql.dialect())
+            params = compiled.params or {}
+            urls_in_stmt = [
+                v
+                for k, v in params.items()
+                if k.startswith("url") and isinstance(v, str) and v in fetched_by_url
+            ]
+            ids_in_stmt = [
+                v
+                for k, v in params.items()
+                if k.startswith("id") and isinstance(v, UUID)
+            ]
+            paired: list[tuple[UUID, str]] = []
+            for cid, curl in zip(ids_in_stmt, urls_in_stmt, strict=False):
+                inserted_ids_by_url[curl] = cid
+                paired.append((cid, curl))
+            return _FakeRes(paired)
+        return _FakeRes([])
+
+    async def _fake_commit() -> None:
+        nonlocal tx_open
+        tx_open = False
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.flush = AsyncMock()
+    session.commit = AsyncMock(side_effect=_fake_commit)
+    session.rollback = AsyncMock(side_effect=_fake_commit)
+    session.in_transaction = MagicMock(side_effect=lambda: tx_open)
+
+    async def _fake_collect(_client: Any, _lim: Any, outlet: Outlet, *_a: Any, **_kw: Any):
+        if tx_open:
+            tx_open_during_http.append(f"collect:{outlet.id}")
+        cands = [
+            _FeedCandidate(
+                url=r.url,
+                title=r.title or "",
+                published_time=now_utc,
+                rss_snippet="",
+            )
+            for r in frontier_by_outlet[outlet.id]
+        ]
+        return (True, '"etag"', None, cands)
+
+    async def _fake_fetch(
+        _client: Any,
+        _lim: Any,
+        _outlet: Outlet,
+        cand: _FeedCandidate,
+        **_kw: Any,
+    ):
+        if tx_open:
+            tx_open_during_http.append(f"fetch:{cand.url}")
+        return fetched_by_url[cand.url]
+
+    async def _fake_enqueue(*_a: Any, **_kw: Any) -> int:
+        nonlocal tx_open
+        tx_open = True
+        return 5
+
+    async def _fake_dequeue(_sess: Any, outlet_id: str, _limit: int, **_kw: Any):
+        nonlocal tx_open
+        tx_open = True
+        return frontier_by_outlet[outlet_id]
+
+    async def _fake_noop_async(*_a: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fake_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch)
+    monkeypatch.setattr(ingest, "_fetch_existing_urls", AsyncMock(return_value=set()))
+    monkeypatch.setattr(ingest, "enqueue_feed_frontier_candidates", _fake_enqueue)
+    monkeypatch.setattr(ingest, "dequeue_feed_frontier_batch", _fake_dequeue)
+    monkeypatch.setattr(ingest, "upsert_seen_urls", _fake_noop_async)
+    monkeypatch.setattr(ingest, "mark_feed_frontier_fetched", _fake_noop_async)
+    monkeypatch.setattr(ingest, "mark_feed_frontier_failed_or_retry", _fake_noop_async)
+    monkeypatch.setattr(ingest, "emit", lambda *_a, **_kw: None)
+
+    inserted = await poll_due_outlets(session, force_all=True, max_articles_per_outlet=10)
+
+    assert len(insert_sqls) <= 2, f"Expected <=2 bulk INSERTs, got {len(insert_sqls)}"
+    assert len(insert_sqls) == 1
+    assert "RETURNING news_articles.id, news_articles.url" in insert_sqls[0]
+    assert len(inserted) == 24
+    assert tx_open_during_http == []
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_once_closes_db_session_during_embed_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero DB sessions may be open while BgeM3Embedder.encode runs on CPU."""
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    art_id = uuid4()
+    outlet_obj = _make_outlet("No Session ML Outlet")
+    pending_art = SimpleNamespace(
+        id=art_id,
+        outlet_id=outlet_obj.id,
+        url="https://example.com/ml-1",
+        title="Major power outage reported in Dhaka",
+        title_norm="major power outage reported in dhaka",
+        title_clean_norm="major power outage reported in dhaka",
+        body="Electricity supply was disrupted across parts of Dhaka on Sunday morning.",
+        body_norm="electricity supply was disrupted across parts of dhaka on sunday morning.",
+        body_quality="full",
+        rss_categories=[],
+        language="en",
+        published_time=now,
+        minhash_sig=compute_minhash_bytes(
+            "major power outage reported in dhaka",
+            "electricity supply was disrupted across parts of dhaka on sunday morning.",
+        ),
+        pipeline_status="ingested",
+        cluster_id=None,
+        update_count=0,
+        dense_embedding=None,
+        title_embedding=None,
+        content_type="news",
+        is_wire_duplicate=False,
+    )
+
+    active_sessions = 0
+    sessions_open_during_encode: list[int] = []
+
+    class _FakeNested:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.is_active = True
+
+        async def __aenter__(self):
+            nonlocal active_sessions
+            active_sessions += 1
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            nonlocal active_sessions
+            active_sessions -= 1
+            return False
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "JOIN outlets" in sql:
+                return SimpleNamespace(all=lambda: [(pending_art, outlet_obj)])
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def get(self, model, key):
+            if model is NewsArticle and key == art_id:
+                return pending_art
+            return None
+
+        def begin_nested(self):
+            return _FakeNested()
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    class _TrackingEmbedder:
+        active_backend = "mock"
+
+        def encode(self, texts: list[str]) -> list[list[float]]:
+            sessions_open_during_encode.append(active_sessions)
+            return [_unit_vec(1024, 0) for _ in texts]
+
+    async def _noop(*_a, **_kw):
+        return []
+
+    async def _noop_none(*_a, **_kw):
+        return None
+
+    async def _noop_dict(*_a, **_kw):
+        return {}
+
+    async def _noop_zero(*_a, **_kw):
+        return 0
+
+    async def _noop_float(*_a, **_kw):
+        return 0.0
+
+    async def _fake_process(*_a, **_kw):
+        pending_art.pipeline_status = "filtered"
+
+    empty_gaz = GeoGazetteer([], [], [], [], [], [])
+    monkeypatch.setattr(worker, "AsyncSessionLocal", lambda: _FakeSession())
+    monkeypatch.setattr(worker, "poll_due_outlets", _noop)
+    monkeypatch.setattr(worker, "hydrate_model_quota_state", _noop_none)
+    monkeypatch.setattr(worker, "reset_pair_verifier_tick_counters", lambda: None)
+    monkeypatch.setattr(worker, "prune_stale_storage", _noop_dict)
+    monkeypatch.setattr(worker, "prune_archived_event_vectors", _noop_zero)
+    monkeypatch.setattr(worker, "get_today_llm_spend_usd", _noop_float)
+    monkeypatch.setattr(worker, "sync_developing_events", _noop_dict)
+    monkeypatch.setattr(worker, "_process_single_article", _fake_process)
+    monkeypatch.setattr(
+        worker.GeoGazetteer,
+        "from_db",
+        classmethod(lambda _cls, _s: asyncio.sleep(0, result=empty_gaz)),
+    )
+    monkeypatch.setattr(worker, "emit", lambda *_a, **_kw: None)
+
+    await worker.run_pipeline_once(
+        embedder=_TrackingEmbedder(),  # type: ignore[arg-type]
+        ner=NullLocationNer(),
+        verifier=SimpleNamespace(),  # type: ignore[arg-type]
+        run_alerts=False,
+    )
+
+    assert sessions_open_during_encode, "Expected embedder.encode to be called"
+    assert all(count == 0 for count in sessions_open_during_encode), (
+        f"Expected 0 DB sessions open during BGE-M3 encode, got {sessions_open_during_encode}"
+    )

@@ -30,12 +30,12 @@ from datasketch import MinHash
 from lxml import etree
 from lxml import html as lxml_html
 from sqlalchemy import select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import FeedFrontier, NewsArticle, Outlet, SeenUrl
 from app.db.repositories import (
+    bulk_insert_news_articles,
     dequeue_feed_frontier_batch,
     enqueue_feed_frontier_candidates,
     hash_url,
@@ -109,6 +109,7 @@ _ARTICLE_SITEMAP_RE = re.compile(r"(post|article|story|stories|content|daily)", 
 _DIGITS_RE = re.compile(r"(\d+)")
 _DATE_IN_URL_RE = re.compile(r"(20\d{2})[-_/]?(\d{2})?(?:[-_/]?(\d{2}))?")
 _URL_DEDUP_BATCH_SIZE = 500
+_ARTICLE_INSERT_BATCH_SIZE = 200
 _OUTLET_POLL_TIMEOUT_S = 45.0
 _FAILED_FEED_RETRY_MINUTES = 10
 _FUTURE_TIMESTAMP_TOLERANCE = timedelta(minutes=15)
@@ -1609,6 +1610,9 @@ async def poll_due_outlets(
         .order_by(Outlet.scope.asc(), Outlet.id.asc())
     )
     all_outlets = list(outlets_res.scalars().all())
+    # End the read transaction before Phase 1 HTTP feed polling (no idle-in-tx).
+    if callable(getattr(session, "in_transaction", None)) and session.in_transaction() is True:
+        await session.commit()
 
     due_outlets: list[Outlet] = []
     for outlet in all_outlets:
@@ -1855,6 +1859,10 @@ async def poll_due_outlets(
             if rows:
                 queued_by_outlet[feed_res.outlet.id] = rows
 
+        # End the DB transaction before Phase 2 HTTP HTML fetching & extraction.
+        if callable(getattr(session, "in_transaction", None)) and session.in_transaction() is True:
+            await session.commit()
+
         html_t0 = time.monotonic()
         emit(
             JobEvent(
@@ -2049,6 +2057,12 @@ async def poll_due_outlets(
     has_content_type = hasattr(NewsArticle, "content_type")
     has_subcategory = hasattr(NewsArticle, "subcategory")
 
+    pending_insert_rows: list[dict[str, Any]] = []
+    pending_insert_meta: dict[str, tuple[str, str, bool]] = {}
+    outlet_inserted_counts: dict[str, int] = defaultdict(int)
+    outlet_filtered_counts: dict[str, int] = defaultdict(int)
+    ok_poll_results: list[_OutletPollResult] = []
+
     for db_idx, result in enumerate(poll_outputs, start=1):
         if isinstance(result, Exception):
             logger.warning("Unexpected outlet poll exception: %s", result)
@@ -2067,18 +2081,15 @@ async def poll_due_outlets(
         outlet = outlet_by_id[result.outlet_id]
         all_fetched_hashes.extend(result.fetched_frontier_hashes)
         all_failed_hashes.extend(result.failed_frontier_hashes)
-
-        outlet_inserted = 0
-        outlet_filtered = 0
+        ok_poll_results.append(result)
 
         for art in result.articles:
             if art.url in batch_seen_urls:
                 continue
             batch_seen_urls.add(art.url)
 
-            article_id = uuid4()
             insert_values: dict[str, Any] = {
-                "id": article_id,
+                "id": uuid4(),
                 "outlet_id": art.outlet_id,
                 "url": art.url,
                 "title": art.title,
@@ -2111,32 +2122,39 @@ async def poll_due_outlets(
                     or art.title_norm
                 )
 
-            stmt = (
-                pg_insert(NewsArticle)
-                .values(**insert_values)
-                .on_conflict_do_nothing(index_elements=[NewsArticle.url])
-                .returning(NewsArticle.id)
-            )
-            res = await session.execute(stmt)
-            created_id = res.scalar_one_or_none()
-            if created_id is not None:
-                if art.is_filtered:
-                    filtered_count += 1
-                    outlet_filtered += 1
-                    seen_url_entries.append((art.url, art.outlet_id, "filtered"))
-                else:
-                    inserted_ids.append(created_id)
-                    outlet_inserted += 1
-                    seen_url_entries.append((art.url, art.outlet_id, "fetched"))
+            pending_insert_rows.append(insert_values)
+            pending_insert_meta[art.url] = (outlet.id, art.outlet_id, art.is_filtered)
 
+    if pending_insert_rows:
+        created_rows = await bulk_insert_news_articles(
+            session,
+            pending_insert_rows,
+            chunk_size=_ARTICLE_INSERT_BATCH_SIZE,
+        )
+        for created_id, created_url in created_rows:
+            meta = pending_insert_meta.get(created_url)
+            if meta is None:
+                continue
+            poll_outlet_id, art_outlet_id, is_filtered = meta
+            if is_filtered:
+                filtered_count += 1
+                outlet_filtered_counts[poll_outlet_id] += 1
+                seen_url_entries.append((created_url, art_outlet_id, "filtered"))
+            else:
+                inserted_ids.append(created_id)
+                outlet_inserted_counts[poll_outlet_id] += 1
+                seen_url_entries.append((created_url, art_outlet_id, "fetched"))
+
+    for db_idx, result in enumerate(ok_poll_results, start=1):
+        outlet = outlet_by_id[result.outlet_id]
         emit(
             OutletPollEvent(
                 outlet_id=outlet.id,
                 feed_type=outlet.feed_type,
                 status="ok" if result.succeeded else "error",
                 candidates=cand_count_by_outlet.get(outlet.id, 0),
-                inserted=outlet_inserted,
-                filtered=outlet_filtered,
+                inserted=outlet_inserted_counts.get(outlet.id, 0),
+                filtered=outlet_filtered_counts.get(outlet.id, 0),
                 error=(
                     ""
                     if result.succeeded

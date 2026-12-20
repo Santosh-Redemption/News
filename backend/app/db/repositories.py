@@ -1223,3 +1223,56 @@ async def mark_feed_frontier_failed_or_retry(
         )
         updated += int(res.rowcount or 0)
     return updated
+
+
+async def bulk_insert_news_articles(
+    session: AsyncSession,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    chunk_size: int = 200,
+) -> list[tuple[UUID, str]]:
+    """Bulk-insert NewsArticle rows with ON CONFLICT (url) DO NOTHING RETURNING id, url."""
+    if not rows:
+        return []
+    created: list[tuple[UUID, str]] = []
+    step = max(1, int(chunk_size))
+    for start in range(0, len(rows), step):
+        batch = [dict(r) for r in rows[start : start + step]]
+        stmt = (
+            pg_insert(NewsArticle)
+            .values(batch)
+            .on_conflict_do_nothing(index_elements=[NewsArticle.url])
+            .returning(NewsArticle.id, NewsArticle.url)
+        )
+        res = await session.execute(stmt)
+        for created_id, created_url in res.all():
+            created.append((created_id, created_url))
+    return created
+
+
+async def mark_articles_transient_or_failed(
+    session: AsyncSession,
+    article_ids: Sequence[UUID],
+    *,
+    max_attempts: int = 3,
+) -> int:
+    """Bulk-mark chunk articles as 'transient_error' (retrying) or 'failed' at max_attempts."""
+    unique_ids = list(dict.fromkeys(article_ids))
+    if not unique_ids:
+        return 0
+    stmt = text(
+        """
+        UPDATE news_articles
+        SET pipeline_status = CASE
+                WHEN retry_count + 1 >= :max_attempts THEN 'failed'
+                ELSE 'transient_error'
+            END,
+            retry_count = retry_count + 1
+        WHERE id = ANY(:ids)
+        """
+    )
+    res = await session.execute(
+        stmt,
+        {"ids": unique_ids, "max_attempts": max_attempts},
+    )
+    return int(res.rowcount or 0)

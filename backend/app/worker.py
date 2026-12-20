@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
@@ -54,6 +54,7 @@ from app.db.repositories import (
     list_cluster_revisions,
     list_clusters_articles_bulk,
     list_clusters_revisions_bulk,
+    mark_articles_transient_or_failed,
     record_cluster_merge,
     record_llm_usage,
     release_summary_claim,
@@ -150,6 +151,7 @@ _SUMMARY_CLAIM_LIMIT = 64
 _SUMMARY_STALE_MINUTES = 10
 _VECTOR_INDEX_MIN_PENDING = 8
 _PROCESS_COMMIT_BATCH_SIZE = 20
+_ARTICLE_TRANSIENT_MAX_ATTEMPTS = 3
 
 BST = ZoneInfo("Asia/Dhaka")
 _TIME_CONF_RANK: dict[str, int] = {"fallback": 0, "medium": 1, "high": 2}
@@ -2830,6 +2832,12 @@ async def _run_coalesced_llm_summaries(
                 except Exception as exc:
                     return batch, {}, [], [], exc
 
+        # Close read-only transaction before launching concurrent LLM HTTP calls
+        # (expunge first so loaded ORM snapshots stay readable without lazy loads).
+        if isinstance(session, AsyncSession) and session.in_transaction():
+            session.expunge_all()
+            await session.rollback()
+
         tasks = [asyncio.create_task(_run_one_batch(b)) for b in batches]
         completed_count = 0
 
@@ -2927,6 +2935,24 @@ async def _run_coalesced_llm_summaries(
                                 if can_bulk_db
                                 else await session.get(NewsCluster, item.cluster_id)
                             )
+                            if (
+                                cluster is not None
+                                and isinstance(session, AsyncSession)
+                                and cluster not in session
+                            ):
+                                cluster = await session.merge(cluster, load=False)
+                                clusters_by_id[item.cluster_id] = cluster
+                            if (
+                                isinstance(session, AsyncSession)
+                                and can_bulk_db
+                                and item.cluster_id in revs_by_cid
+                            ):
+                                revs_by_cid[item.cluster_id] = [
+                                    await session.merge(rev_obj, load=False)
+                                    if rev_obj not in session
+                                    else rev_obj
+                                    for rev_obj in revs_by_cid[item.cluster_id]
+                                ]
                             if (
                                 cluster is not None
                                 and getattr(cluster, "content_type", "news") == "news"
@@ -4216,20 +4242,43 @@ async def run_alert_pipeline_once(
             return dict(_EMPTY_ALERT_STATS)
 
 
+def _build_pending_articles_stmt() -> Any:
+    """Build pending articles query including transient_error retries and deferred HTML."""
+    return (
+        select(NewsArticle, Outlet)
+        .join(Outlet, NewsArticle.outlet_id == Outlet.id)
+        .options(defer(NewsArticle.raw_html_zstd))
+        .where(
+            NewsArticle.pipeline_status.in_(
+                ("ingested", "embedded", "transient_error")
+            )
+        )
+        .order_by(
+            NewsArticle.published_time.asc(),
+            NewsArticle.id.asc(),
+        )
+    )
+
+
 async def _mark_articles_failed_safe(article_ids: Sequence[UUID]) -> None:
-    """Best-effort mark failed article IDs in an isolated session without raising."""
+    """Best-effort bulk-mark chunk articles as transient_error or failed without raising."""
     unique_ids = list(dict.fromkeys(article_ids))
     if not unique_ids:
         return
     try:
         async with AsyncSessionLocal() as err_session:
-            for aid in unique_ids:
-                failed_row = await err_session.get(NewsArticle, aid)
-                if failed_row is not None:
-                    failed_row.pipeline_status = "failed"
+            await mark_articles_transient_or_failed(
+                err_session,
+                unique_ids,
+                max_attempts=_ARTICLE_TRANSIENT_MAX_ATTEMPTS,
+            )
             await err_session.commit()
     except Exception as err_exc:
-        logger.warning("Failed to mark articles %s as failed: %s", unique_ids, err_exc)
+        logger.warning(
+            "Failed to mark articles %s as transient_error/failed: %s",
+            unique_ids,
+            err_exc,
+        )
 
 
 async def _commit_article_chunk(
@@ -4281,6 +4330,8 @@ async def _commit_article_chunk(
                 lsh_index.demote_snippet(lsh_kwargs["article_id"])
             else:
                 lsh_index.add_article(**lsh_kwargs)
+    if hasattr(session, "expunge_all"):
+        session.expunge_all()
     return cluster_index
 
 
@@ -4574,22 +4625,26 @@ async def _run_pipeline_once_unlocked(
                 )
                 logger.exception("Feed polling pass failed; continuing to pending articles.")
 
+        # Unit 2 (short read session): hydrate quota, load gazetteer, fetch pending batch
+        # (with raw_html_zstd deferred) and completed LSH seed rows, then close BEFORE ML/CPU I/O.
+        reset_pair_verifier_tick_counters()
+        active_profile = get_llm_profile(
+            settings.LLM_PROFILE,
+            settings.CLOUD_LLM_MODEL,
+            task_models=settings.llm_task_models,
+        )
+        coalesce_summaries = bool(active_profile.coalesce_summaries_per_tick)
+        allow_llm_summary = not coalesce_summaries
+        dirty_summary_clusters: dict[UUID, dict[str, Any]] = {}
+        merged_into: dict[UUID, UUID] = {}
+        completed_lsh_rows: list[tuple[Any, ...]] = []
+
         async with AsyncSessionLocal() as session:
-            reset_pair_verifier_tick_counters()
             await hydrate_model_quota_state(
                 session,
                 profile_name=settings.LLM_PROFILE,
                 api_key=settings.LLM_API_KEY,
             )
-            active_profile = get_llm_profile(
-                settings.LLM_PROFILE,
-                settings.CLOUD_LLM_MODEL,
-                task_models=settings.llm_task_models,
-            )
-            coalesce_summaries = bool(active_profile.coalesce_summaries_per_tick)
-            allow_llm_summary = not coalesce_summaries
-            dirty_summary_clusters: dict[UUID, dict[str, Any]] = {}
-            merged_into: dict[UUID, UUID] = {}
 
             if shared_gazetteer is not None:
                 active_gazetteer = shared_gazetteer
@@ -4632,17 +4687,12 @@ async def _run_pipeline_once_unlocked(
                 )
             gazetteer = active_gazetteer
 
-            pending_stmt = (
-                select(NewsArticle, Outlet)
-                .join(Outlet, NewsArticle.outlet_id == Outlet.id)
-                .where(NewsArticle.pipeline_status.in_(("ingested", "embedded")))
-                .order_by(
-                    NewsArticle.published_time.asc(),
-                    NewsArticle.id.asc(),
-                )
-            )
+            pending_stmt = _build_pending_articles_stmt()
             pending_rows = list((await session.execute(pending_stmt)).all())
             pending_ids = [art.id for art, _ in pending_rows]
+            earliest_pub = (
+                min(art.published_time for art, _ in pending_rows) if pending_rows else None
+            )
             detached_outlets: dict[Any, Outlet] = {}
             outlet_by_id: dict[UUID, Outlet] = {}
             for art, outlet in pending_rows:
@@ -4651,21 +4701,8 @@ async def _run_pipeline_once_unlocked(
                     detached_outlets[outlet_key] = _snapshot_detached_outlet(outlet)
                 outlet_by_id[art.id] = detached_outlets[outlet_key]
 
-            # §6: Build one outlet-aware MinHashLSH index over the prior 48h and run wire-dedup +
-            # classification BEFORE dual-vector batch encoding so wire dups & non-news skip ML.
-            lsh_index = WireDedupIndex()
-            pre_cls_by_id: dict[UUID, ClassificationResult] = {}
-            pre_dup_of_by_id: dict[UUID, UUID] = {}
-            pre_promote_snippet_id_by_id: dict[UUID, UUID] = {}
-            vec_by_id: dict[UUID, list[float]] = {}
-            title_vec_by_id: dict[UUID, list[float]] = {}
-
-            if pending_rows:
-                pre_t0 = time.monotonic()
-                emit(StageEvent("pre_dedup", "started", current=0, total=len(pending_rows)))
-                earliest_pub = min(art.published_time for art, _ in pending_rows)
+            if pending_rows and earliest_pub is not None:
                 cutoff = earliest_pub - timedelta(hours=WIRE_DEDUP_WINDOW_HOURS)
-
                 # Pre-load ONLY already-completed news originals so unprocessed pending rows
                 # cannot shadow an already-completed original with a later timestamp.
                 completed_stmt = (
@@ -4689,111 +4726,84 @@ async def _run_pipeline_once_unlocked(
                     )
                     .order_by(NewsArticle.published_time.asc(), NewsArticle.id.asc())
                 )
-                for (
+                completed_lsh_rows = list((await session.execute(completed_stmt)).all())
+
+            # Detach loaded ORM snapshots so attributes stay readable after session closes.
+            if hasattr(session, "expunge_all"):
+                session.expunge_all()
+
+        # No-DB stage: wire-dedup + classification + BGE-M3 batch encoding (zero DB session open).
+        lsh_index = WireDedupIndex()
+        pre_cls_by_id: dict[UUID, ClassificationResult] = {}
+        pre_dup_of_by_id: dict[UUID, UUID] = {}
+        pre_promote_snippet_id_by_id: dict[UUID, UUID] = {}
+        vec_by_id: dict[UUID, list[float]] = {}
+        title_vec_by_id: dict[UUID, list[float]] = {}
+
+        if pending_rows:
+            pre_t0 = time.monotonic()
+            emit(StageEvent("pre_dedup", "started", current=0, total=len(pending_rows)))
+
+            for (
+                cand_id,
+                cand_sig,
+                cand_pub,
+                cand_outlet_id,
+                cand_title_clean,
+                cand_title_norm,
+                cand_body_quality,
+                cand_body_norm,
+                cand_cluster_id,
+            ) in completed_lsh_rows:
+                if not cand_sig:
+                    continue
+                resolved_cand_title = (
+                    cand_title_clean
+                    or clean_headline_for_matching(cand_title_norm or "")
+                    or ""
+                )
+                lsh_index.add_article(
                     cand_id,
                     cand_sig,
                     cand_pub,
-                    cand_outlet_id,
-                    cand_title_clean,
-                    cand_title_norm,
-                    cand_body_quality,
-                    cand_body_norm,
-                    cand_cluster_id,
-                ) in (await session.execute(completed_stmt)).all():
-                    if not cand_sig:
-                        continue
-                    resolved_cand_title = (
-                        cand_title_clean
-                        or clean_headline_for_matching(cand_title_norm or "")
-                        or ""
-                    )
-                    lsh_index.add_article(
-                        cand_id,
-                        cand_sig,
-                        cand_pub,
-                        outlet_id=cand_outlet_id,
-                        title_clean_norm=resolved_cand_title,
-                        body_quality=cand_body_quality or "full",
-                        body_norm=cand_body_norm or "",
-                        cluster_id=cand_cluster_id,
-                    )
+                    outlet_id=cand_outlet_id,
+                    title_clean_norm=resolved_cand_title,
+                    body_quality=cand_body_quality or "full",
+                    body_norm=cand_body_norm or "",
+                    cluster_id=cand_cluster_id,
+                )
 
-                # (article_id, kind: "both" | "title" | "body", text)
-                encode_jobs: list[tuple[UUID, str, str]] = []
+            # (article_id, kind: "both" | "title" | "body", text)
+            encode_jobs: list[tuple[UUID, str, str]] = []
 
-                total_pre = len(pending_rows)
-                for pre_idx, (art, outlet) in enumerate(pending_rows, start=1):
-                    title_clean = _resolve_title_clean_norm(art, outlet)
-                    cls_res = await _run_tracked_thread(
-                        "task:pre_dedup_classify",
-                        "classify_article",
-                        classify_article,
-                        art.title,
-                        art.body,
-                        url=art.url,
-                        rss_categories=art.rss_categories,
-                        outlet_id=art.outlet_id,
-                        parent="pre_dedup",
-                        detail=art.outlet_id,
-                        current=pre_idx,
-                        total=total_pre,
-                    )
-                    pre_cls_by_id[art.id] = cls_res
+            total_pre = len(pending_rows)
+            for pre_idx, (art, outlet) in enumerate(pending_rows, start=1):
+                title_clean = _resolve_title_clean_norm(art, outlet)
+                cls_res = await _run_tracked_thread(
+                    "task:pre_dedup_classify",
+                    "classify_article",
+                    classify_article,
+                    art.title,
+                    art.body,
+                    url=art.url,
+                    rss_categories=art.rss_categories,
+                    outlet_id=art.outlet_id,
+                    parent="pre_dedup",
+                    detail=art.outlet_id,
+                    current=pre_idx,
+                    total=total_pre,
+                )
+                pre_cls_by_id[art.id] = cls_res
 
-                    scope_dec = check_article_scope(
-                        art.title,
-                        art.body,
-                        url=art.url,
-                        rss_categories=art.rss_categories,
-                        outlet_id=art.outlet_id,
-                        classification=cls_res,
-                    )
-                    if not scope_dec.in_scope:
-                        emit(
-                            StageEvent(
-                                stage="pre_dedup",
-                                status="progress",
-                                current=pre_idx,
-                                total=total_pre,
-                                detail=art.outlet_id,
-                                elapsed_s=time.monotonic() - pre_t0,
-                            )
-                        )
-                        continue
-
-                    is_inplace_edit = art.cluster_id is not None and (art.update_count or 0) > 0
-                    if not is_inplace_edit and cls_res.content_type == "news":
-                        dup_res = await check_wire_duplicate(
-                            session, art, lsh_index=lsh_index, detailed=True
-                        )
-                        if isinstance(dup_res, WireDedupMatch):
-                            if dup_res.promote_incoming_over_snippet:
-                                dup_of_id = None
-                                pre_promote_snippet_id_by_id[art.id] = (
-                                    dup_res.original_article_id
-                                )
-                                lsh_index.demote_snippet(dup_res.original_article_id)
-                            else:
-                                dup_of_id = dup_res.original_article_id
-                        else:
-                            dup_of_id = dup_res
-
-                        if dup_of_id is not None:
-                            while dup_of_id in pre_dup_of_by_id:
-                                dup_of_id = pre_dup_of_by_id[dup_of_id]
-                            pre_dup_of_by_id[art.id] = dup_of_id
-                            emit(
-                                StageEvent(
-                                    stage="pre_dedup",
-                                    status="progress",
-                                    current=pre_idx,
-                                    total=total_pre,
-                                    detail=f"dup:{art.outlet_id}",
-                                    elapsed_s=time.monotonic() - pre_t0,
-                                )
-                            )
-                            continue
-
+                scope_dec = check_article_scope(
+                    art.title,
+                    art.body,
+                    url=art.url,
+                    rss_categories=art.rss_categories,
+                    outlet_id=art.outlet_id,
+                    classification=cls_res,
+                )
+                if not scope_dec.in_scope:
                     emit(
                         StageEvent(
                             stage="pre_dedup",
@@ -4804,145 +4814,194 @@ async def _run_pipeline_once_unlocked(
                             elapsed_s=time.monotonic() - pre_t0,
                         )
                     )
+                    continue
 
-                    if cls_res.content_type != "news":
-                        continue
-
-                    lsh_index.add_article(
-                        art.id,
-                        art.minhash_sig,
-                        art.published_time,
-                        outlet_id=art.outlet_id,
-                        title_clean_norm=title_clean,
-                        body_quality=art.body_quality,
-                        body_norm=art.body_norm,
-                        cluster_id=art.cluster_id,
+                is_inplace_edit = art.cluster_id is not None and (art.update_count or 0) > 0
+                if not is_inplace_edit and cls_res.content_type == "news":
+                    dup_res = await check_wire_duplicate(
+                        cast(AsyncSession, None), art, lsh_index=lsh_index, detailed=True
                     )
+                    if isinstance(dup_res, WireDedupMatch):
+                        if dup_res.promote_incoming_over_snippet:
+                            dup_of_id = None
+                            pre_promote_snippet_id_by_id[art.id] = (
+                                dup_res.original_article_id
+                            )
+                            lsh_index.demote_snippet(dup_res.original_article_id)
+                        else:
+                            dup_of_id = dup_res.original_article_id
+                    else:
+                        dup_of_id = dup_res
 
-                    need_body = is_inplace_edit or art.dense_embedding is None
-                    need_title = is_inplace_edit or art.title_embedding is None
-                    if not need_body and not need_title:
+                    if dup_of_id is not None:
+                        while dup_of_id in pre_dup_of_by_id:
+                            dup_of_id = pre_dup_of_by_id[dup_of_id]
+                        pre_dup_of_by_id[art.id] = dup_of_id
+                        emit(
+                            StageEvent(
+                                stage="pre_dedup",
+                                status="progress",
+                                current=pre_idx,
+                                total=total_pre,
+                                detail=f"dup:{art.outlet_id}",
+                                elapsed_s=time.monotonic() - pre_t0,
+                            )
+                        )
                         continue
 
-                    if _should_reuse_title_embedding(
-                        title_clean, art.title_norm, art.body_norm, art.body_quality
-                    ):
-                        if need_body and need_title:
-                            encode_jobs.append((art.id, "both", title_clean))
-                        elif need_title and art.dense_embedding is not None:
-                            title_vec_by_id[art.id] = [float(x) for x in art.dense_embedding]
-                        elif need_body and art.title_embedding is not None:
-                            vec_by_id[art.id] = [float(x) for x in art.title_embedding]
-                        else:
-                            encode_jobs.append((art.id, "both", title_clean))
-                    else:
-                        if need_title:
-                            encode_jobs.append((art.id, "title", title_clean))
-                        if need_body:
-                            encode_jobs.append(
-                                (art.id, "body", build_embedding_text(title_clean, art.body_norm))
-                            )
-
-                # Pre-compute dual embeddings in length-sorted batches of 32 for original news only
-                encode_jobs.sort(key=lambda item: len(item[2]))
                 emit(
                     StageEvent(
                         stage="pre_dedup",
-                        status="done",
-                        current=len(pending_rows),
-                        total=len(pending_rows),
-                        detail=(
-                            f"{len(encode_jobs)} embed inputs, "
-                            f"{len(pre_dup_of_by_id)} wire dups"
-                        ),
+                        status="progress",
+                        current=pre_idx,
+                        total=total_pre,
+                        detail=art.outlet_id,
                         elapsed_s=time.monotonic() - pre_t0,
                     )
                 )
-                if encode_jobs:
-                    emb_t0 = time.monotonic()
-                    total_jobs = len(encode_jobs)
-                    emit(StageEvent("embed", "started", current=0, total=total_jobs))
-                    logger.info(
-                        "Batch-encoding %d embedding inputs for original news...",
-                        total_jobs,
-                    )
-                    try:
-                        for start in range(0, total_jobs, 32):
-                            chunk = encode_jobs[start : start + 32]
-                            texts = [row[2] for row in chunk]
-                            done_so_far = min(start + 32, total_jobs)
-                            encoded = await _run_tracked_thread(
-                                "task:embed_batch",
-                                "BGE-M3 batch encode",
-                                active_embedder.encode,
-                                texts,
-                                parent="embed",
-                                detail=f"{done_so_far}/{total_jobs}",
-                                current=done_so_far,
-                                total=total_jobs,
-                            )
-                            for (art_id, kind, _), vec in zip(chunk, encoded, strict=True):
-                                vec_list = [float(x) for x in vec]
-                                if kind == "both":
-                                    vec_by_id[art_id] = vec_list
-                                    title_vec_by_id[art_id] = list(vec_list)
-                                elif kind == "title":
-                                    title_vec_by_id[art_id] = vec_list
-                                else:
-                                    vec_by_id[art_id] = vec_list
-                            emit(
-                                StageEvent(
-                                    stage="embed",
-                                    status="progress",
-                                    current=done_so_far,
-                                    total=total_jobs,
-                                    elapsed_s=time.monotonic() - emb_t0,
-                                )
-                            )
-                    except Exception as exc:
+
+                if cls_res.content_type != "news":
+                    continue
+
+                lsh_index.add_article(
+                    art.id,
+                    art.minhash_sig,
+                    art.published_time,
+                    outlet_id=art.outlet_id,
+                    title_clean_norm=title_clean,
+                    body_quality=art.body_quality,
+                    body_norm=art.body_norm,
+                    cluster_id=art.cluster_id,
+                )
+
+                need_body = is_inplace_edit or art.dense_embedding is None
+                need_title = is_inplace_edit or art.title_embedding is None
+                if not need_body and not need_title:
+                    continue
+
+                if _should_reuse_title_embedding(
+                    title_clean, art.title_norm, art.body_norm, art.body_quality
+                ):
+                    if need_body and need_title:
+                        encode_jobs.append((art.id, "both", title_clean))
+                    elif need_title and art.dense_embedding is not None:
+                        title_vec_by_id[art.id] = [float(x) for x in art.dense_embedding]
+                    elif need_body and art.title_embedding is not None:
+                        vec_by_id[art.id] = [float(x) for x in art.title_embedding]
+                    else:
+                        encode_jobs.append((art.id, "both", title_clean))
+                else:
+                    if need_title:
+                        encode_jobs.append((art.id, "title", title_clean))
+                    if need_body:
+                        encode_jobs.append(
+                            (art.id, "body", build_embedding_text(title_clean, art.body_norm))
+                        )
+
+            # Pre-compute dual embeddings in length-sorted batches of 32 for original news only
+            encode_jobs.sort(key=lambda item: len(item[2]))
+            emit(
+                StageEvent(
+                    stage="pre_dedup",
+                    status="done",
+                    current=len(pending_rows),
+                    total=len(pending_rows),
+                    detail=(
+                        f"{len(encode_jobs)} embed inputs, "
+                        f"{len(pre_dup_of_by_id)} wire dups"
+                    ),
+                    elapsed_s=time.monotonic() - pre_t0,
+                )
+            )
+            if encode_jobs:
+                emb_t0 = time.monotonic()
+                total_jobs = len(encode_jobs)
+                emit(StageEvent("embed", "started", current=0, total=total_jobs))
+                logger.info(
+                    "Batch-encoding %d embedding inputs for original news...",
+                    total_jobs,
+                )
+                try:
+                    for start in range(0, total_jobs, 32):
+                        chunk = encode_jobs[start : start + 32]
+                        texts = [row[2] for row in chunk]
+                        done_so_far = min(start + 32, total_jobs)
+                        encoded = await _run_tracked_thread(
+                            "task:embed_batch",
+                            "BGE-M3 batch encode",
+                            active_embedder.encode,
+                            texts,
+                            parent="embed",
+                            detail=f"{done_so_far}/{total_jobs}",
+                            current=done_so_far,
+                            total=total_jobs,
+                        )
+                        for (art_id, kind, _), vec in zip(chunk, encoded, strict=True):
+                            vec_list = [float(x) for x in vec]
+                            if kind == "both":
+                                vec_by_id[art_id] = vec_list
+                                title_vec_by_id[art_id] = list(vec_list)
+                            elif kind == "title":
+                                title_vec_by_id[art_id] = vec_list
+                            else:
+                                vec_by_id[art_id] = vec_list
                         emit(
                             StageEvent(
                                 stage="embed",
-                                status="error",
-                                detail=str(exc) or type(exc).__name__,
+                                status="progress",
+                                current=done_so_far,
+                                total=total_jobs,
                                 elapsed_s=time.monotonic() - emb_t0,
                             )
                         )
-                        raise
+                except Exception as exc:
                     emit(
                         StageEvent(
                             stage="embed",
-                            status="done",
-                            current=total_jobs,
-                            total=total_jobs,
-                            detail=f"{total_jobs} vectors encoded",
+                            status="error",
+                            detail=str(exc) or type(exc).__name__,
                             elapsed_s=time.monotonic() - emb_t0,
                         )
                     )
-                    logger.info("Batch encoding complete.")
-                else:
-                    emit(
-                        StageEvent(
-                            stage="embed",
-                            status="done",
-                            current=0,
-                            total=0,
-                            detail="0 embed inputs",
-                        )
+                    raise
+                emit(
+                    StageEvent(
+                        stage="embed",
+                        status="done",
+                        current=total_jobs,
+                        total=total_jobs,
+                        detail=f"{total_jobs} vectors encoded",
+                        elapsed_s=time.monotonic() - emb_t0,
                     )
+                )
+                logger.info("Batch encoding complete.")
             else:
-                emit(StageEvent("pre_dedup", "done", current=0, total=0, detail="0 pending"))
-                emit(StageEvent("embed", "done", current=0, total=0, detail="0 pending"))
+                emit(
+                    StageEvent(
+                        stage="embed",
+                        status="done",
+                        current=0,
+                        total=0,
+                        detail="0 embed inputs",
+                    )
+                )
+        else:
+            emit(StageEvent("pre_dedup", "done", current=0, total=0, detail="0 pending"))
+            emit(StageEvent("embed", "done", current=0, total=0, detail="0 pending"))
 
-            total_pending = len(pending_ids)
-            cluster_index = None
-            cache_stem = (
-                vector_index_cache_path(settings.PG_DSN, settings.VECTOR_INDEX_CACHE_DIR)
-                if settings.VECTOR_INDEX_CACHE_ENABLED
-                else None
-            )
-            if total_pending >= _VECTOR_INDEX_MIN_PENDING:
-                earliest_pub = min(art.published_time for art, _ in pending_rows)
+        total_pending = len(pending_ids)
+        cluster_index = None
+        cache_stem = (
+            vector_index_cache_path(settings.PG_DSN, settings.VECTOR_INDEX_CACHE_DIR)
+            if settings.VECTOR_INDEX_CACHE_ENABLED
+            else None
+        )
+        touched_cluster_ids: list[UUID] = []
+        seen_touched: set[UUID] = set()
+
+        # Unit 3 (DB session): sync ClusterVectorIndex, process 20-article chunks, consolidate.
+        async with AsyncSessionLocal() as session:
+            if total_pending >= _VECTOR_INDEX_MIN_PENDING and earliest_pub is not None:
                 vec_cutoff = earliest_pub - timedelta(days=PARENT_CLUSTER_LOOKBACK_DAYS)
                 idx_t0 = time.monotonic()
                 emit(
@@ -5007,8 +5066,6 @@ async def _run_pipeline_once_unlocked(
                 stats["filtered"] = stats.get("filtered", 0) + cleaned_oos
                 await session.commit()
 
-            touched_cluster_ids: list[UUID] = []
-            seen_touched: set[UUID] = set()
             proc_t0 = time.monotonic()
             if total_pending:
                 emit(StageEvent("process", "started", current=0, total=total_pending))
@@ -5019,136 +5076,118 @@ async def _run_pipeline_once_unlocked(
             chunk_dirty_clusters: dict[UUID, dict[str, Any]] = {}
             chunk_touched_ids: list[UUID] = []
             chunk_lsh_ops: list[dict[str, Any]] = []
-            for idx, article_id in enumerate(pending_ids, start=1):
-                article = await session.get(NewsArticle, article_id)
-                if article is None or article.pipeline_status in ("completed", "filtered"):
-                    continue
-                try:
-                    article_dirty: dict[UUID, dict[str, Any]] = {}
-                    article_cluster_ops: list[tuple[str, Any]] = []
-                    article_lsh_ops: list[dict[str, Any]] = []
-                    known_initial_extractive_ids = (
-                        _extract_initial_extractive_ids(
-                            dirty_summary_clusters, chunk_dirty_clusters
+            global_idx = 0
+            for chunk_start in range(0, total_pending, _PROCESS_COMMIT_BATCH_SIZE):
+                chunk_slice = pending_ids[chunk_start : chunk_start + _PROCESS_COMMIT_BATCH_SIZE]
+                chunk_articles_by_id: dict[UUID, NewsArticle] = {}
+                if isinstance(session, AsyncSession):
+                    chunk_rows = (
+                        await session.execute(
+                            select(NewsArticle)
+                            .options(defer(NewsArticle.raw_html_zstd))
+                            .where(NewsArticle.id.in_(chunk_slice))
                         )
-                        if coalesce_summaries
-                        else None
-                    )
-                    async with session.begin_nested():
-                        await _process_single_article(
-                            session,
-                            article,
-                            gazetteer,
-                            active_embedder,
-                            precomputed_vec=vec_by_id.get(article_id),
-                            precomputed_title_vec=title_vec_by_id.get(article_id),
-                            precomputed_cls=pre_cls_by_id.get(article_id),
-                            precomputed_dup_of_id=pre_dup_of_by_id.get(article_id),
-                            precomputed_promote_snippet_id=pre_promote_snippet_id_by_id.get(
-                                article_id
-                            ),
-                            skip_dup_check=True,
-                            lsh_index=lsh_index,
-                            ner=active_ner,
-                            outlet=outlet_by_id.get(article_id),
-                            emb_classifier=active_emb_cls,
-                            verifier=active_verifier,
-                            allow_llm_summary=allow_llm_summary,
-                            dirty_summary_clusters=article_dirty if coalesce_summaries else None,
-                            initial_extractive_cluster_ids=known_initial_extractive_ids,
-                            cluster_index=cluster_index,
-                            staged_cluster_ops=(
-                                article_cluster_ops if cluster_index is not None else None
-                            ),
-                            staged_lsh_ops=article_lsh_ops,
-                        )
-                    if cluster_index is not None:
-                        for op, payload in article_cluster_ops:
-                            if op == "remove":
-                                cluster_index.remove(payload)
-                            elif op == "upsert":
-                                if isinstance(payload, tuple) and len(payload) == 3:
-                                    cl_obj, b_vec, t_vec = payload
-                                    cluster_index.upsert(
-                                        cl_obj,
-                                        body_embedding=b_vec,
-                                        title_embedding=t_vec,
-                                        preserve_existing_vectors=(b_vec is None),
-                                    )
-                                else:
-                                    cluster_index.upsert(payload)
-                            elif op == "subcentroids":
-                                cid, origs = payload
-                                cluster_index.update_subcentroids(cid, origs)
-                    chunk_article_ids.append(article_id)
-                    if article.pipeline_status == "filtered":
-                        chunk_filtered += 1
+                    ).scalars().all()
+                    chunk_articles_by_id = {row.id: row for row in chunk_rows}
+
+                for article_id in chunk_slice:
+                    global_idx += 1
+                    idx = global_idx
+                    if article_id in chunk_articles_by_id:
+                        article: NewsArticle | None = chunk_articles_by_id[article_id]
                     else:
-                        chunk_processed += 1
-                    if article_dirty:
-                        for cid, entry in article_dirty.items():
-                            _merge_dirty_cluster_entry(chunk_dirty_clusters, cid, entry)
-                    if (
-                        article.cluster_id is not None
-                        and article.content_type == "news"
-                        and article.cluster_id not in seen_touched
-                        and article.cluster_id not in chunk_touched_ids
-                    ):
-                        chunk_touched_ids.append(article.cluster_id)
-                    if article_lsh_ops:
-                        chunk_lsh_ops.extend(article_lsh_ops)
-                    emit(
-                        StageEvent(
-                            stage="process",
-                            status="progress",
-                            current=idx,
-                            total=total_pending,
-                            detail=article.outlet_id,
-                            elapsed_s=time.monotonic() - proc_t0,
+                        article = await session.get(NewsArticle, article_id)
+                    if article is None or article.pipeline_status in ("completed", "filtered"):
+                        continue
+                    try:
+                        article_dirty: dict[UUID, dict[str, Any]] = {}
+                        article_cluster_ops: list[tuple[str, Any]] = []
+                        article_lsh_ops: list[dict[str, Any]] = []
+                        known_initial_extractive_ids = (
+                            _extract_initial_extractive_ids(
+                                dirty_summary_clusters, chunk_dirty_clusters
+                            )
+                            if coalesce_summaries
+                            else None
                         )
-                    )
-                    if idx % 50 == 0 or idx == total_pending:
-                        logger.info("Processed %d/%d pending articles...", idx, total_pending)
-                    if len(chunk_article_ids) >= _PROCESS_COMMIT_BATCH_SIZE:
-                        prev_had_index = cluster_index is not None
-                        cluster_index = await _commit_article_chunk(
-                            session,
-                            chunk_article_ids=chunk_article_ids,
-                            chunk_processed=chunk_processed,
-                            chunk_filtered=chunk_filtered,
-                            chunk_dirty_clusters=chunk_dirty_clusters,
-                            chunk_touched_ids=chunk_touched_ids,
-                            chunk_lsh_ops=chunk_lsh_ops,
-                            stats=stats,
-                            dirty_summary_clusters=dirty_summary_clusters,
-                            touched_cluster_ids=touched_cluster_ids,
-                            seen_touched=seen_touched,
-                            lsh_index=lsh_index,
-                            cluster_index=cluster_index,
-                        )
-                        if prev_had_index and cluster_index is None:
-                            index_invalidated = True
-                        chunk_article_ids = []
-                        chunk_processed = 0
-                        chunk_filtered = 0
-                        chunk_dirty_clusters = {}
-                        chunk_touched_ids = []
-                        chunk_lsh_ops = []
-                except Exception as exc:
-                    logger.exception("Failed processing article %s: %s", article_id, exc)
-                    if not getattr(session, "is_active", True):
-                        try:
-                            await session.rollback()
-                        except Exception:
-                            pass
+                        async with session.begin_nested():
+                            await _process_single_article(
+                                session,
+                                article,
+                                gazetteer,
+                                active_embedder,
+                                precomputed_vec=vec_by_id.get(article_id),
+                                precomputed_title_vec=title_vec_by_id.get(article_id),
+                                precomputed_cls=pre_cls_by_id.get(article_id),
+                                precomputed_dup_of_id=pre_dup_of_by_id.get(article_id),
+                                precomputed_promote_snippet_id=pre_promote_snippet_id_by_id.get(
+                                    article_id
+                                ),
+                                skip_dup_check=True,
+                                lsh_index=lsh_index,
+                                ner=active_ner,
+                                outlet=outlet_by_id.get(article_id),
+                                emb_classifier=active_emb_cls,
+                                verifier=active_verifier,
+                                allow_llm_summary=allow_llm_summary,
+                                dirty_summary_clusters=(
+                                    article_dirty if coalesce_summaries else None
+                                ),
+                                initial_extractive_cluster_ids=known_initial_extractive_ids,
+                                cluster_index=cluster_index,
+                                staged_cluster_ops=(
+                                    article_cluster_ops if cluster_index is not None else None
+                                ),
+                                staged_lsh_ops=article_lsh_ops,
+                            )
                         if cluster_index is not None:
-                            index_invalidated = True
-                        cluster_index = None
-                        failed_ids = [*chunk_article_ids, article_id]
-                        await _mark_articles_failed_safe(failed_ids)
-                        stats["failed"] += len(failed_ids)
-                    else:
-                        if chunk_article_ids:
+                            for op, payload in article_cluster_ops:
+                                if op == "remove":
+                                    cluster_index.remove(payload)
+                                elif op == "upsert":
+                                    if isinstance(payload, tuple) and len(payload) == 3:
+                                        cl_obj, b_vec, t_vec = payload
+                                        cluster_index.upsert(
+                                            cl_obj,
+                                            body_embedding=b_vec,
+                                            title_embedding=t_vec,
+                                            preserve_existing_vectors=(b_vec is None),
+                                        )
+                                    else:
+                                        cluster_index.upsert(payload)
+                                elif op == "subcentroids":
+                                    cid, origs = payload
+                                    cluster_index.update_subcentroids(cid, origs)
+                        chunk_article_ids.append(article_id)
+                        if article.pipeline_status == "filtered":
+                            chunk_filtered += 1
+                        else:
+                            chunk_processed += 1
+                        if article_dirty:
+                            for cid, entry in article_dirty.items():
+                                _merge_dirty_cluster_entry(chunk_dirty_clusters, cid, entry)
+                        if (
+                            article.cluster_id is not None
+                            and article.content_type == "news"
+                            and article.cluster_id not in seen_touched
+                            and article.cluster_id not in chunk_touched_ids
+                        ):
+                            chunk_touched_ids.append(article.cluster_id)
+                        if article_lsh_ops:
+                            chunk_lsh_ops.extend(article_lsh_ops)
+                        emit(
+                            StageEvent(
+                                stage="process",
+                                status="progress",
+                                current=idx,
+                                total=total_pending,
+                                detail=article.outlet_id,
+                                elapsed_s=time.monotonic() - proc_t0,
+                            )
+                        )
+                        if idx % 50 == 0 or idx == total_pending:
+                            logger.info("Processed %d/%d pending articles...", idx, total_pending)
+                        if len(chunk_article_ids) >= _PROCESS_COMMIT_BATCH_SIZE:
                             prev_had_index = cluster_index is not None
                             cluster_index = await _commit_article_chunk(
                                 session,
@@ -5167,24 +5206,65 @@ async def _run_pipeline_once_unlocked(
                             )
                             if prev_had_index and cluster_index is None:
                                 index_invalidated = True
-                        await _mark_articles_failed_safe([article_id])
-                        stats["failed"] += 1
-                    chunk_article_ids = []
-                    chunk_processed = 0
-                    chunk_filtered = 0
-                    chunk_dirty_clusters = {}
-                    chunk_touched_ids = []
-                    chunk_lsh_ops = []
-                    emit(
-                        StageEvent(
-                            stage="process",
-                            status="progress",
-                            current=idx,
-                            total=total_pending,
-                            detail=f"failed:{article_id}",
-                            elapsed_s=time.monotonic() - proc_t0,
+                            chunk_articles_by_id.clear()
+                            chunk_article_ids = []
+                            chunk_processed = 0
+                            chunk_filtered = 0
+                            chunk_dirty_clusters = {}
+                            chunk_touched_ids = []
+                            chunk_lsh_ops = []
+                    except Exception as exc:
+                        logger.exception("Failed processing article %s: %s", article_id, exc)
+                        if not getattr(session, "is_active", True):
+                            try:
+                                await session.rollback()
+                            except Exception:
+                                pass
+                            if cluster_index is not None:
+                                index_invalidated = True
+                            cluster_index = None
+                            failed_ids = [*chunk_article_ids, article_id]
+                            await _mark_articles_failed_safe(failed_ids)
+                            stats["failed"] += len(failed_ids)
+                        else:
+                            if chunk_article_ids:
+                                prev_had_index = cluster_index is not None
+                                cluster_index = await _commit_article_chunk(
+                                    session,
+                                    chunk_article_ids=chunk_article_ids,
+                                    chunk_processed=chunk_processed,
+                                    chunk_filtered=chunk_filtered,
+                                    chunk_dirty_clusters=chunk_dirty_clusters,
+                                    chunk_touched_ids=chunk_touched_ids,
+                                    chunk_lsh_ops=chunk_lsh_ops,
+                                    stats=stats,
+                                    dirty_summary_clusters=dirty_summary_clusters,
+                                    touched_cluster_ids=touched_cluster_ids,
+                                    seen_touched=seen_touched,
+                                    lsh_index=lsh_index,
+                                    cluster_index=cluster_index,
+                                )
+                                if prev_had_index and cluster_index is None:
+                                    index_invalidated = True
+                            await _mark_articles_failed_safe([article_id])
+                            stats["failed"] += 1
+                        chunk_articles_by_id.clear()
+                        chunk_article_ids = []
+                        chunk_processed = 0
+                        chunk_filtered = 0
+                        chunk_dirty_clusters = {}
+                        chunk_touched_ids = []
+                        chunk_lsh_ops = []
+                        emit(
+                            StageEvent(
+                                stage="process",
+                                status="progress",
+                                current=idx,
+                                total=total_pending,
+                                detail=f"failed:{article_id}",
+                                elapsed_s=time.monotonic() - proc_t0,
+                            )
                         )
-                    )
 
             if chunk_article_ids:
                 prev_had_index = cluster_index is not None
@@ -5284,7 +5364,9 @@ async def _run_pipeline_once_unlocked(
                     )
                 )
 
-            if coalesce_summaries:
+        # Unit 4 (dedicated session): coalesced LLM summaries (tx closed before LLM HTTP calls).
+        if coalesce_summaries:
+            async with AsyncSessionLocal() as session:
                 coalesce_kwargs: dict[str, Any] = {}
                 if cluster_index is not None:
                     coalesce_kwargs["cluster_index"] = cluster_index
@@ -5295,17 +5377,19 @@ async def _run_pipeline_once_unlocked(
                     gazetteer,
                     **coalesce_kwargs,
                 )
-            else:
-                emit(
-                    StageEvent(
-                        stage="summarize",
-                        status="done",
-                        current=0,
-                        total=0,
-                        detail="inline mode",
-                    )
+        else:
+            emit(
+                StageEvent(
+                    stage="summarize",
+                    status="done",
+                    current=0,
+                    total=0,
+                    detail="inline mode",
                 )
+            )
 
+        # Unit 5 (dedicated session): developing events, storage pruning, daily spend.
+        async with AsyncSessionLocal() as session:
             effective_event_sync_mode: Literal["full", "lifecycle", "skip"] = event_sync_mode
             if daemon_state is not None and event_sync_mode == "full":
                 if (

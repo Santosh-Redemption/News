@@ -513,7 +513,7 @@ async def test_poll_due_outlets_queries_only_candidate_urls_and_skips_existing(
         if "INSERT INTO seen_urls" in sql_str:
             return _FakeResult([])
         if "INSERT INTO news_articles" in sql_str:
-            return _FakeResult([], single=inserted_row_id)
+            return _FakeResult([(inserted_row_id, "https://example.com/brand-new")])
         raise AssertionError(f"Unexpected SQL: {sql_str}")
 
     session = MagicMock()

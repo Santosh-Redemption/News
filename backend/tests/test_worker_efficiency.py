@@ -664,3 +664,126 @@ async def test_idle_countdown_tracks_real_news_and_alert_schedules_in_tui(
         assert "alerts in" in stage_meta
         await app.action_quit()
 
+
+@pytest.mark.asyncio
+async def test_commit_article_chunk_marks_transient_error_and_retries_up_to_3_times(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient chunk errors mark 'transient_error' (retry_count += 1) and 'failed' at >= 3."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.models import NewsArticle
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    outlet_id = f"retry-outlet-{uuid.uuid4().hex[:8]}"
+    art_id = uuid.uuid4()
+    art_two_id = uuid.uuid4()
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Outlet(
+                    id=outlet_id,
+                    name_en="Retry Test Outlet",
+                    name_bn="রিট্রাই টেস্ট আউটলেট",
+                    domain=f"{outlet_id}.example.com",
+                    feed_url=f"https://{outlet_id}.example.com/rss.xml",
+                    feed_type="rss",
+                    language="en",
+                    scope="national",
+                )
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    NewsArticle(
+                        id=art_id,
+                        outlet_id=outlet_id,
+                        title="Retry Article 1",
+                        title_norm="retry article 1",
+                        body="Body text for retry test article 1.",
+                        body_norm="body text for retry test article 1.",
+                        url=f"https://{outlet_id}.example.com/1",
+                        language="en",
+                        published_time=now,
+                        minhash_sig=b"\x01" * 16,
+                        pipeline_status="ingested",
+                    ),
+                    NewsArticle(
+                        id=art_two_id,
+                        outlet_id=outlet_id,
+                        title="Retry Article 2",
+                        title_norm="retry article 2",
+                        body="Body text for retry test article 2.",
+                        body_norm="body text for retry test article 2.",
+                        url=f"https://{outlet_id}.example.com/2",
+                        language="en",
+                        published_time=now,
+                        minhash_sig=b"\x02" * 16,
+                        pipeline_status="ingested",
+                    ),
+                ]
+            )
+            await session.commit()
+
+        executed_updates: list[str] = []
+        orig_execute = AsyncSession.execute
+
+        async def _spy_execute(self: AsyncSession, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+            sql_text = str(stmt)
+            if "UPDATE NEWS_ARTICLES" in sql_text.upper():
+                executed_updates.append(sql_text)
+            return await orig_execute(self, stmt, *args, **kwargs)
+
+        monkeypatch.setattr(AsyncSession, "execute", _spy_execute)
+
+        # Attempt 1: ONE bulk UPDATE -> transient_error, retry_count=1
+        await worker._mark_articles_failed_safe([art_id, art_two_id])
+        assert len(executed_updates) == 1, f"Expected 1 bulk UPDATE, got {len(executed_updates)}"
+
+        async with AsyncSessionLocal() as session:
+            db_a1 = await session.get(NewsArticle, art_id)
+            db_a2 = await session.get(NewsArticle, art_two_id)
+            assert db_a1 is not None and db_a1.pipeline_status == "transient_error"
+            assert db_a1.retry_count == 1
+            assert db_a2 is not None and db_a2.pipeline_status == "transient_error"
+            assert db_a2.retry_count == 1
+
+            # pending_stmt must pick transient_error back up
+            pending_stmt = worker._build_pending_articles_stmt()
+            picked_ids = {
+                row[0].id for row in (await session.execute(pending_stmt)).all()
+            }
+            assert art_id in picked_ids
+            assert art_two_id in picked_ids
+
+        # Attempt 2: transient_error, retry_count=2
+        await worker._mark_articles_failed_safe([art_id])
+        async with AsyncSessionLocal() as session:
+            db_a1 = await session.get(NewsArticle, art_id)
+            assert db_a1 is not None and db_a1.pipeline_status == "transient_error"
+            assert db_a1.retry_count == 2
+
+        # Attempt 3: retry_count + 1 >= 3 -> failed, no longer picked up
+        await worker._mark_articles_failed_safe([art_id])
+        async with AsyncSessionLocal() as session:
+            db_a1 = await session.get(NewsArticle, art_id)
+            assert db_a1 is not None and db_a1.pipeline_status == "failed"
+            assert db_a1.retry_count == 3
+
+            pending_stmt = worker._build_pending_articles_stmt()
+            picked_ids = {
+                row[0].id for row in (await session.execute(pending_stmt)).all()
+            }
+            assert art_id not in picked_ids
+            assert art_two_id in picked_ids
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([art_id, art_two_id]))
+            )
+            await cleanup.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await cleanup.commit()
+
