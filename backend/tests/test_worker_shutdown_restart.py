@@ -923,3 +923,255 @@ async def test_boot_pass_runs_recent_cluster_consolidation_when_touched_empty(
         async with AsyncSessionLocal() as cleanup:
             await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
             await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_heartbeat_reconnects_and_reacquires_after_disconnect() -> None:
+    """Heartbeat closes dead conn, opens fresh AUTOCOMMIT conn, and re-acquires advisory lock."""
+    from app.db.worker_lock import WorkerAdvisoryLock
+
+    held_keys: set[int] = set()
+    events: list[tuple[str, Any]] = []
+    hb_ok_on_conn2 = asyncio.Event()
+
+    class _FakeResult:
+        def __init__(self, val: Any) -> None:
+            self._val = val
+
+        def scalar(self) -> Any:
+            return self._val
+
+    class _FakeConn:
+        def __init__(self, cid: int) -> None:
+            self._cid = cid
+            self.autocommit = False
+            self.invalidated = False
+            self.closed = False
+            self.hb_count = 0
+
+        async def execution_options(self, **opts: Any) -> _FakeConn:
+            if opts.get("isolation_level") == "AUTOCOMMIT":
+                self.autocommit = True
+            return self
+
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeResult:
+            sql = str(stmt)
+            if "pg_try_advisory_lock" in sql:
+                assert self.autocommit is True
+                key = int((params or {})["key"])
+                events.append(("try_lock", (self._cid, key)))
+                if key in held_keys:
+                    return _FakeResult(False)
+                held_keys.add(key)
+                return _FakeResult(True)
+            if "pg_advisory_unlock" in sql:
+                key = int((params or {})["key"])
+                events.append(("unlock", (self._cid, key)))
+                held_keys.discard(key)
+                return _FakeResult(True)
+            if "SELECT 1" in sql:
+                self.hb_count += 1
+                events.append(("select_1", (self._cid, self.hb_count)))
+                if self._cid == 1:
+                    # Simulate server dropping connection (and releasing lock).
+                    held_keys.clear()
+                    raise RuntimeError(
+                        "cannot call PreparedStatement.fetch(): the underlying connection is closed"
+                    )
+                if self._cid == 2:
+                    hb_ok_on_conn2.set()
+                return _FakeResult(1)
+            return _FakeResult(1)
+
+        async def invalidate(self) -> None:
+            self.invalidated = True
+            events.append(("invalidate", self._cid))
+
+        async def close(self) -> None:
+            self.closed = True
+            events.append(("close", self._cid))
+
+    conns: list[_FakeConn] = []
+
+    class _FakePgEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        async def connect(self) -> _FakeConn:
+            c = _FakeConn(len(conns) + 1)
+            conns.append(c)
+            return c
+
+    async with WorkerAdvisoryLock(
+        "alerts",
+        engine=_FakePgEngine(),  # type: ignore[arg-type]
+        heartbeat_interval_s=0.01,
+        raise_on_busy=True,
+    ) as acquired:
+        assert acquired is True
+        await asyncio.wait_for(hb_ok_on_conn2.wait(), timeout=2.0)
+        assert len(conns) == 2
+        assert conns[0].invalidated is True
+        assert conns[0].closed is True
+        assert conns[0].hb_count == 1
+        assert conns[1].autocommit is True
+        assert conns[1].hb_count >= 1
+        assert len(held_keys) == 1
+
+    assert held_keys == set()
+    assert conns[1].closed is True
+    assert any(ev[0] == "try_lock" and ev[1][0] == 2 for ev in events)
+    assert any(ev[0] == "unlock" and ev[1][0] == 2 for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_heartbeat_retries_after_transient_reconnect_error() -> None:
+    """Transient connect() error during reconnect retries cleanly on the next heartbeat."""
+    from app.db.worker_lock import WorkerAdvisoryLock
+
+    held_keys: set[int] = set()
+    connect_attempts = 0
+    recovered_hb = asyncio.Event()
+
+    class _FakeResult:
+        def __init__(self, val: Any) -> None:
+            self._val = val
+
+        def scalar(self) -> Any:
+            return self._val
+
+    class _FakeConn:
+        def __init__(self, cid: int) -> None:
+            self._cid = cid
+            self.autocommit = False
+            self.closed = False
+
+        async def execution_options(self, **opts: Any) -> _FakeConn:
+            if opts.get("isolation_level") == "AUTOCOMMIT":
+                self.autocommit = True
+            return self
+
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> _FakeResult:
+            sql = str(stmt)
+            if "pg_try_advisory_lock" in sql:
+                key = int((params or {})["key"])
+                held_keys.add(key)
+                return _FakeResult(True)
+            if "pg_advisory_unlock" in sql:
+                key = int((params or {})["key"])
+                held_keys.discard(key)
+                return _FakeResult(True)
+            if "SELECT 1" in sql:
+                if self._cid == 1:
+                    held_keys.clear()
+                    raise RuntimeError("connection dropped")
+                recovered_hb.set()
+            return _FakeResult(1)
+
+        async def invalidate(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    conns: list[_FakeConn] = []
+
+    class _FlakyPgEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        async def connect(self) -> _FakeConn:
+            nonlocal connect_attempts
+            connect_attempts += 1
+            if connect_attempts == 2:
+                raise OSError("network unreachable")
+            c = _FakeConn(len(conns) + 1)
+            conns.append(c)
+            return c
+
+    lock = WorkerAdvisoryLock(
+        "news",
+        engine=_FlakyPgEngine(),  # type: ignore[arg-type]
+        heartbeat_interval_s=0.01,
+        raise_on_busy=True,
+    )
+    async with lock as acquired:
+        assert acquired is True
+        await asyncio.wait_for(recovered_hb.wait(), timeout=2.0)
+        assert lock.acquired is True
+        assert connect_attempts == 3
+        assert len(conns) == 2
+        assert conns[0].closed is True
+        assert len(held_keys) == 1
+
+    assert held_keys == set()
+    assert conns[1].closed is True
+
+
+@pytest.mark.asyncio
+async def test_advisory_lock_heartbeat_detects_lock_stolen_and_invokes_callback() -> None:
+    """When another worker grabs the lock after disconnect, mark lost and call on_lock_lost."""
+    from app.db.worker_lock import WorkerAdvisoryLock
+
+    lost_calls: list[int] = []
+    lock_lost_ev = asyncio.Event()
+
+    def _on_lost() -> None:
+        lost_calls.append(1)
+        lock_lost_ev.set()
+
+    class _FakeResult:
+        def __init__(self, val: Any) -> None:
+            self._val = val
+
+        def scalar(self) -> Any:
+            return self._val
+
+    class _FakeConn:
+        def __init__(self, cid: int) -> None:
+            self._cid = cid
+            self.closed = False
+
+        async def execution_options(self, **_opts: Any) -> _FakeConn:
+            return self
+
+        async def execute(self, stmt: Any, _params: dict[str, Any] | None = None) -> _FakeResult:
+            sql = str(stmt)
+            if "pg_try_advisory_lock" in sql:
+                return _FakeResult(self._cid == 1)
+            if "SELECT 1" in sql and self._cid == 1:
+                raise RuntimeError("connection dropped")
+            return _FakeResult(1)
+
+        async def invalidate(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    conns: list[_FakeConn] = []
+
+    class _StolenPgEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        async def connect(self) -> _FakeConn:
+            c = _FakeConn(len(conns) + 1)
+            conns.append(c)
+            return c
+
+    lock = WorkerAdvisoryLock(
+        "alerts",
+        engine=_StolenPgEngine(),  # type: ignore[arg-type]
+        heartbeat_interval_s=0.01,
+        raise_on_busy=True,
+        on_lock_lost=_on_lost,
+    )
+    async with lock as acquired:
+        assert acquired is True
+        await asyncio.wait_for(lock_lost_ev.wait(), timeout=2.0)
+        assert lock.acquired is False
+        assert len(lost_calls) == 1
+        assert len(conns) == 2
+        assert conns[0].closed is True
+        assert conns[1].closed is True
+        # Heartbeat task should exit cleanly once lock is stolen.
+        assert lock._heartbeat_task is not None
+        await asyncio.wait_for(lock._heartbeat_task, timeout=2.0)

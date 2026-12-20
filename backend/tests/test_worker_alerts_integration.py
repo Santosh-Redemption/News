@@ -711,3 +711,354 @@ async def test_run_alert_pipeline_once_skips_overlapping_call_with_lock(
     assert first_stats["polled_sources"] == 2
     assert first_stats["upserted_alerts"] == 3
     assert poll_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_run_alert_pipeline_once_closes_hydration_tx_before_polling(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_alert_pipeline_once closes hydration read tx before calling poll_due_alert_sources."""
+    seen_in_tx: list[bool] = []
+
+    async def _inspect_poll(
+        session: Any,
+        *,
+        gazetteer: GeoGazetteer | None = None,
+        force_all: bool = False,
+        client_factory: Any = None,
+    ) -> dict[str, int]:
+        seen_in_tx.append(bool(session.in_transaction()))
+        return {
+            "polled_sources": 0,
+            "succeeded_sources": 0,
+            "failed_sources": 0,
+            "not_modified_sources": 0,
+            "upserted_alerts": 0,
+            "changed_alerts": 0,
+            "expired_alerts": 0,
+        }
+
+    from app import worker
+
+    monkeypatch.setattr(worker, "poll_due_alert_sources", _inspect_poll)
+    try:
+        await run_alert_pipeline_once(force_all=False, advisory_lock_held=True)
+        assert seen_in_tx == [False]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_poll_due_alert_sources_closes_transaction_before_http_and_llm_io(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alert poller and batch translator hold zero open DB transaction during HTTP/LLM I/O."""
+    import json
+    from contextlib import asynccontextmanager
+    from datetime import UTC, timedelta
+    from types import SimpleNamespace
+
+    import instructor
+    import litellm
+    from sqlalchemy import func
+
+    from app.db.models import Alert, AlertSource
+    from app.pipeline import llm_utils
+    from app.pipeline.alerts import AdapterFetchResult, RawAlertItem
+    from app.pipeline.alerts import normalizer as alert_normalizer
+    from app.pipeline.alerts import poller as alert_poller
+
+    src_id = f"test-tx-hygiene-{uuid4().hex[:8]}"
+    src = AlertSource(
+        id=src_id,
+        name_en="TX Hygiene Test",
+        name_bn="পরীক্ষা উৎস",
+        agency_en="Test Agency",
+        agency_bn="টেস্ট এজেন্সি",
+        domain="tx-hygiene.example.com",
+        source_url="https://tx-hygiene.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+    )
+
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(alert_normalizer.settings, "LLM_PROFILE", "paid")
+    monkeypatch.setattr(alert_normalizer.settings, "DAILY_LLM_BUDGET_USD", 10.0)
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: 5000.0)
+
+    http_in_tx: list[bool] = []
+    translate_in_tx: list[bool] = []
+    llm_call_in_tx: list[bool] = []
+
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as setup_sess:
+            max_outbox_seq = int(
+                (
+                    await setup_sess.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+                ).scalar_one()
+            )
+            setup_sess.add(src)
+            await setup_sess.commit()
+
+        orig_list_sources = alert_poller.list_active_alert_sources
+
+        async def _scoped_list_sources(sess: Any) -> list[AlertSource]:
+            return [s for s in await orig_list_sources(sess) if s.id == src_id]
+
+        async def _no_expire(_sess: Any, _now: Any) -> list[Alert]:
+            return []
+
+        @asynccontextmanager
+        async def _dummy_client_factory(**_kw: Any):
+            yield object()
+
+        async with AsyncSessionLocal() as poll_session:
+            assert poll_session.in_transaction() is False
+
+            class _InspectAdapter:
+                async def fetch_result(self, _client: Any, _source: Any) -> AdapterFetchResult:
+                    http_in_tx.append(bool(poll_session.in_transaction()))
+                    now = datetime.now(UTC)
+                    return AdapterFetchResult(
+                        items=[
+                            RawAlertItem(
+                                external_id="tx-item-1",
+                                title="Severe coastal storm alert",
+                                summary="Take immediate shelter along coast.",
+                                issued_at=now,
+                                expires_at=now + timedelta(hours=6),
+                            )
+                        ]
+                    )
+
+            async def _inspect_translate(
+                sess: Any,
+                payloads: list[dict[str, Any]],
+                **_kw: Any,
+            ) -> list[dict[str, Any]]:
+                translate_in_tx.append(bool(sess.in_transaction()))
+                return payloads
+
+            monkeypatch.setattr(alert_poller, "get_adapter", lambda _t: _InspectAdapter())
+            monkeypatch.setattr(alert_poller, "list_active_alert_sources", _scoped_list_sources)
+            monkeypatch.setattr(alert_poller, "expire_stale_alerts", _no_expire)
+            monkeypatch.setattr(alert_poller, "maybe_translate_alert_batch", _inspect_translate)
+
+            stats = await alert_poller.poll_due_alert_sources(
+                poll_session,
+                gazetteer=GeoGazetteer.from_json(),
+                force_all=True,
+                client_factory=_dummy_client_factory,
+            )
+            assert stats["succeeded_sources"] == 1
+            assert http_in_tx == [False]
+            assert translate_in_tx == [False]
+            assert poll_session.in_transaction() is False
+
+        # Direct test of maybe_translate_alert_batch with real AsyncSession + budget check.
+        async with AsyncSessionLocal() as llm_session:
+            assert llm_session.in_transaction() is False
+
+            async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+                llm_call_in_tx.append(bool(llm_session.in_transaction()))
+                items_in = json.loads(kwargs["messages"][1]["content"])
+                translated = [
+                    alert_normalizer._TranslatedAlertItem(
+                        id=item["id"],
+                        headline=f"BN:{item['headline']}",
+                        summary=f"BN:{item['summary']}",
+                        instruction=None,
+                    )
+                    for item in items_in
+                ]
+                usage = SimpleNamespace(
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=10)
+                )
+                return alert_normalizer._TranslatedAlertBatch(items=translated), usage
+
+            fake_client = SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(
+                        create_with_completion=_fake_create_with_completion
+                    )
+                )
+            )
+            monkeypatch.setattr(instructor, "from_litellm", lambda _fn: fake_client)
+            monkeypatch.setattr(litellm, "completion_cost", lambda **_kw: 0.0001)
+
+            payload = {
+                "external_id": "llm-tx-1",
+                "headline_en": "Flood warning",
+                "headline_bn": "Flood warning",
+                "summary_en": "Water rising fast.",
+                "summary_bn": "Water rising fast.",
+                "instruction_en": None,
+                "instruction_bn": None,
+                "is_active": True,
+            }
+            await alert_normalizer.maybe_translate_alert_batch(
+                llm_session,
+                [payload],
+                source_language="en",
+            )
+            assert llm_call_in_tx == [False]
+            assert llm_session.in_transaction() is False
+            assert payload["headline_bn"] == "BN:Flood warning"
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(Alert).where(Alert.source_id == src_id))
+            await cleanup.execute(delete(AlertSource).where(AlertSource.id == src_id))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_poll_due_alert_sources_recovers_after_db_disconnect_without_pending_rollback_cascade(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-loop invalid DB transaction rolls back cleanly so subsequent sources still succeed."""
+    from contextlib import asynccontextmanager
+    from datetime import UTC, timedelta
+
+    from sqlalchemy import func, text
+
+    from app.db.models import Alert, AlertSource
+    from app.pipeline.alerts import AdapterFetchResult, RawAlertItem
+    from app.pipeline.alerts import poller as alert_poller
+
+    tag = uuid4().hex[:8]
+    src_fail = AlertSource(
+        id=f"test-fail-db-{tag}",
+        name_en="DB Fail Source",
+        name_bn="ব্যর্থ উৎস",
+        agency_en="Agency Fail",
+        agency_bn="এজেন্সি",
+        domain="fail.example.com",
+        source_url="https://fail.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+    )
+    src_ok = AlertSource(
+        id=f"test-ok-db-{tag}",
+        name_en="DB OK Source",
+        name_bn="সফল উৎস",
+        agency_en="Agency OK",
+        agency_bn="এজেন্সি",
+        domain="ok.example.com",
+        source_url="https://ok.example.com/feed",
+        adapter_type="html_bulletin",
+        alert_category="weather_cyclone",
+        priority_tier=1,
+        default_severity="moderate",
+        language="en",
+        is_active=True,
+        poll_interval_minutes=15,
+    )
+    src_ids = [src_fail.id, src_ok.id]
+
+    monkeypatch.setattr(alert_poller.settings, "LLM_API_KEY", "")
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as setup_sess:
+            max_outbox_seq = int(
+                (
+                    await setup_sess.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+                ).scalar_one()
+            )
+            setup_sess.add_all([src_fail, src_ok])
+            await setup_sess.commit()
+
+        orig_list_sources = alert_poller.list_active_alert_sources
+        orig_prepare = alert_poller._prepare_source_items_with_existing
+
+        async def _scoped_list_sources(sess: Any) -> list[AlertSource]:
+            rows = [s for s in await orig_list_sources(sess) if s.id in set(src_ids)]
+            return sorted(rows, key=lambda s: 0 if s.id == src_fail.id else 1)
+
+        async def _no_expire(_sess: Any, _now: Any) -> list[Alert]:
+            return []
+
+        class _SimpleAdapter:
+            async def fetch_result(self, _client: Any, source: Any) -> AdapterFetchResult:
+                now = datetime.now(UTC)
+                return AdapterFetchResult(
+                    items=[
+                        RawAlertItem(
+                            external_id=f"item-{source.id}",
+                            title=f"Alert from {source.id}",
+                            summary="Test summary body.",
+                            issued_at=now,
+                            expires_at=now + timedelta(hours=6),
+                        )
+                    ]
+                )
+
+        async def _broken_prepare_for_first(
+            sess: Any, source: AlertSource, *args: Any, **kwargs: Any
+        ) -> Any:
+            if source.id == src_fail.id:
+                try:
+                    await sess.execute(text("SELECT * FROM __nonexistent_alert_table__"))
+                except Exception:
+                    pass
+                raise RuntimeError("connection is closed")
+            return await orig_prepare(sess, source, *args, **kwargs)
+
+        @asynccontextmanager
+        async def _dummy_client_factory(**_kw: Any):
+            yield object()
+
+        monkeypatch.setattr(alert_poller, "get_adapter", lambda _t: _SimpleAdapter())
+        monkeypatch.setattr(alert_poller, "list_active_alert_sources", _scoped_list_sources)
+        monkeypatch.setattr(alert_poller, "expire_stale_alerts", _no_expire)
+        monkeypatch.setattr(
+            alert_poller, "_prepare_source_items_with_existing", _broken_prepare_for_first
+        )
+
+        async with AsyncSessionLocal() as poll_session:
+            summary = await alert_poller.poll_due_alert_sources(
+                poll_session,
+                gazetteer=GeoGazetteer.from_json(),
+                force_all=True,
+                client_factory=_dummy_client_factory,
+            )
+
+        assert summary["polled_sources"] == 2
+        assert summary["failed_sources"] == 1
+        assert summary["succeeded_sources"] == 1
+        assert summary["upserted_alerts"] >= 1
+
+        async with AsyncSessionLocal() as check_sess:
+            reloaded_fail = await check_sess.get(AlertSource, src_fail.id)
+            reloaded_ok = await check_sess.get(AlertSource, src_ok.id)
+            ok_alerts = (
+                await check_sess.execute(select(Alert).where(Alert.source_id == src_ok.id))
+            ).scalars().all()
+            assert reloaded_fail is not None
+            assert reloaded_fail.consecutive_failures == 1
+            assert reloaded_ok is not None
+            assert reloaded_ok.consecutive_failures == 0
+            assert len(ok_alerts) == 1
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(Alert).where(Alert.source_id.in_(src_ids)))
+            await cleanup.execute(delete(AlertSource).where(AlertSource.id.in_(src_ids)))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+        await engine.dispose()

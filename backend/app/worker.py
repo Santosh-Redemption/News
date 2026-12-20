@@ -4730,6 +4730,8 @@ async def _run_alert_pipeline_once_unlocked(
                 profile_name=settings.LLM_PROFILE,
                 api_key=settings.LLM_API_KEY,
             )
+            if isinstance(session, AsyncSession) and session.in_transaction():
+                await session.rollback()
             alert_stats = await poll_due_alert_sources(
                 session,
                 gazetteer=gazetteer,
@@ -4777,7 +4779,10 @@ async def _run_alert_pipeline_once_unlocked(
             logger.info("Alert pipeline pass complete: %s", alert_stats)
             return alert_stats
         except Exception as exc:
-            await session.rollback()
+            try:
+                await session.rollback()
+            except Exception:
+                pass
             err_detail = str(exc) or type(exc).__name__
             elapsed = time.monotonic() - t0
             emit(
@@ -6361,12 +6366,22 @@ async def run_daemon(
     async with AsyncExitStack() as lock_stack:
         if not alerts_only:
             await lock_stack.enter_async_context(
-                WorkerAdvisoryLock("news", engine=engine, raise_on_busy=True)
+                WorkerAdvisoryLock(
+                    "news",
+                    engine=engine,
+                    raise_on_busy=True,
+                    on_lock_lost=active_stop.set,
+                )
             )
             await _recover_orphaned_summaries_safe(require_real_session=False)
         if run_alerts or alerts_only:
             await lock_stack.enter_async_context(
-                WorkerAdvisoryLock("alerts", engine=engine, raise_on_busy=True)
+                WorkerAdvisoryLock(
+                    "alerts",
+                    engine=engine,
+                    raise_on_busy=True,
+                    on_lock_lost=active_stop.set,
+                )
             )
 
         return await _run_daemon_locked(

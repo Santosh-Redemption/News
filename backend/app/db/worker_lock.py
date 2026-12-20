@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any, Literal
 
 from sqlalchemy import text
@@ -42,6 +43,7 @@ class WorkerAdvisoryLock:
         engine: AsyncEngine | None = None,
         heartbeat_interval_s: float = 90.0,
         raise_on_busy: bool = False,
+        on_lock_lost: Callable[[], Any] | None = None,
     ) -> None:
         if scope not in _SCOPE_LOCK_KEYS:
             raise ValueError(f"Unsupported advisory lock scope: {scope!r}")
@@ -50,9 +52,11 @@ class WorkerAdvisoryLock:
         self._engine: AsyncEngine = default_engine if engine is None else engine
         self._heartbeat_interval_s = heartbeat_interval_s
         self._raise_on_busy = raise_on_busy
+        self._on_lock_lost = on_lock_lost
         self._conn: AsyncConnection | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._acquired = False
+        self._released = False
         self._dialect_noop = False
 
     @property
@@ -63,16 +67,8 @@ class WorkerAdvisoryLock:
     def acquired(self) -> bool:
         return self._acquired
 
-    async def acquire(self) -> bool:
-        """Acquire the session-level advisory lock, or no-op on non-Postgres dialects."""
-        if self._acquired:
-            return True
-        dialect_name = getattr(getattr(self._engine, "dialect", None), "name", None)
-        if dialect_name != "postgresql":
-            self._acquired = True
-            self._dialect_noop = True
-            return True
-
+    async def _connect_and_try_lock(self) -> tuple[AsyncConnection | None, bool]:
+        """Open a dedicated AUTOCOMMIT connection and attempt pg_try_advisory_lock."""
         conn = await self._engine.connect()
         autocommit_conn = conn
         try:
@@ -88,6 +84,22 @@ class WorkerAdvisoryLock:
 
         if not locked:
             await self._safe_close(autocommit_conn)
+            return (None, False)
+        return (autocommit_conn, True)
+
+    async def acquire(self) -> bool:
+        """Acquire the session-level advisory lock, or no-op on non-Postgres dialects."""
+        if self._acquired:
+            return True
+        dialect_name = getattr(getattr(self._engine, "dialect", None), "name", None)
+        if dialect_name != "postgresql":
+            self._acquired = True
+            self._released = False
+            self._dialect_noop = True
+            return True
+
+        autocommit_conn, locked = await self._connect_and_try_lock()
+        if not locked or autocommit_conn is None:
             if self._raise_on_busy:
                 raise WorkerLockBusyError(
                     f"Another {self._scope} worker process holds advisory lock {self._key}."
@@ -96,12 +108,14 @@ class WorkerAdvisoryLock:
 
         self._conn = autocommit_conn
         self._acquired = True
+        self._released = False
         if self._heartbeat_interval_s > 0:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         return True
 
     async def release(self) -> None:
         """Stop keepalive heartbeat, unlock advisory lock, and close dedicated connection."""
+        self._released = True
         was_acquired = self._acquired
         self._acquired = False
 
@@ -140,21 +154,84 @@ class WorkerAdvisoryLock:
 
     async def _heartbeat_loop(self) -> None:
         try:
-            while self._acquired and self._conn is not None:
+            while not self._released:
                 await asyncio.sleep(self._heartbeat_interval_s)
-                if not self._acquired or self._conn is None:
+                if self._released:
                     break
+                if self._conn is not None:
+                    try:
+                        await self._conn.execute(text("SELECT 1"))
+                        continue
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Advisory lock heartbeat failed (scope=%s, key=%d): %s; "
+                            "attempting reconnect and lock re-acquisition.",
+                            self._scope,
+                            self._key,
+                            exc,
+                        )
+                        old_conn = self._conn
+                        self._conn = None
+                        await self._safe_close(old_conn)
+                        if self._released:
+                            break
+
                 try:
-                    await self._conn.execute(text("SELECT 1"))
+                    new_conn, locked = await self._connect_and_try_lock()
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except Exception as re_exc:
+                    self._acquired = False
                     logger.warning(
-                        "Advisory lock heartbeat failed (scope=%s, key=%d): %s",
+                        "Advisory lock reconnect failed (scope=%s, key=%d): %s; "
+                        "will retry on next heartbeat.",
                         self._scope,
                         self._key,
-                        exc,
+                        re_exc,
                     )
+                    continue
+
+                if self._released:
+                    if new_conn is not None:
+                        if locked:
+                            try:
+                                await new_conn.execute(
+                                    text("SELECT pg_advisory_unlock(:key)"),
+                                    {"key": self._key},
+                                )
+                            except Exception:
+                                pass
+                        await self._safe_close(new_conn)
+                    break
+
+                if locked and new_conn is not None:
+                    self._conn = new_conn
+                    self._acquired = True
+                    logger.info(
+                        "Reconnected and re-acquired advisory lock (scope=%s, key=%d).",
+                        self._scope,
+                        self._key,
+                    )
+                else:
+                    self._acquired = False
+                    logger.error(
+                        "Failed to re-acquire advisory lock after disconnect "
+                        "(scope=%s, key=%d): another process holds the lock.",
+                        self._scope,
+                        self._key,
+                    )
+                    if self._on_lock_lost is not None:
+                        try:
+                            self._on_lock_lost()
+                        except Exception:
+                            logger.exception(
+                                "on_lock_lost callback failed (scope=%s, key=%d).",
+                                self._scope,
+                                self._key,
+                            )
+                    break
         except asyncio.CancelledError:
             return
 

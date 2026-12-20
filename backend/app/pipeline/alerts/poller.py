@@ -193,6 +193,47 @@ def _build_expired_outbox_payload(alert: Alert) -> dict[str, Any]:
     }
 
 
+async def _record_source_failure(
+    session: AsyncSession,
+    source: AlertSource,
+    *,
+    source_id: str,
+    now_utc: datetime,
+    owns_tx: bool,
+) -> bool:
+    """Persist alert source failure metadata, rolling back a broken owned session first."""
+    if owns_tx:
+        try:
+            if session.in_transaction() or not getattr(session, "is_active", True):
+                await session.rollback()
+        except Exception:
+            pass
+        try:
+            fresh_source = await session.get(AlertSource, source_id)
+            if fresh_source is not None:
+                fresh_source.last_polled_at = now_utc
+                fresh_source.consecutive_failures = (
+                    int(fresh_source.consecutive_failures or 0) + 1
+                )
+                await session.commit()
+        except Exception as rec_exc:
+            logger.warning(
+                "Failed to persist alert source failure state for %s: %s",
+                source_id,
+                rec_exc,
+            )
+            try:
+                await session.rollback()
+            except Exception:
+                pass
+        return True
+
+    if getattr(session, "is_active", True):
+        source.last_polled_at = now_utc
+        source.consecutive_failures = int(source.consecutive_failures or 0) + 1
+    return False
+
+
 async def poll_due_alert_sources(
     session: AsyncSession,
     *,
@@ -202,6 +243,7 @@ async def poll_due_alert_sources(
 ) -> dict[str, int]:
     """Poll active due alert sources, upsert alerts, emit outbox events, and expire stale rows."""
     now_utc = datetime.now(UTC)
+    owns_tx = isinstance(session, AsyncSession) and not session.in_transaction()
     stats: dict[str, int] = {
         "polled_sources": 0,
         "succeeded_sources": 0,
@@ -223,27 +265,41 @@ async def poll_due_alert_sources(
         active_gazetteer = loaded if loaded.districts else GeoGazetteer.from_json()
 
     if due_sources and active_gazetteer is not None:
-        total_due = len(due_sources)
+        source_entries: list[tuple[AlertSource, str, str, str, dict[str, Any]]] = [
+            (
+                src,
+                str(src.id),
+                str(src.source_url),
+                str(src.adapter_type),
+                dict(src.adapter_config or {}),
+            )
+            for src in due_sources
+        ]
+        # Release read transaction before HTTP prefetch so slow sources never hit
+        # idle_in_transaction_session_timeout.
+        if owns_tx and session.in_transaction():
+            await session.commit()
+
+        total_due = len(source_entries)
         poll_t0 = time.monotonic()
         async with AsyncExitStack() as stack:
             clients_by_verify: dict[bool, httpx.AsyncClient] = {}
-            http_sources: list[AlertSource] = []
-            for source in due_sources:
-                if source.adapter_type == "news_derived":
+            http_entries: list[tuple[AlertSource, str, dict[str, Any]]] = []
+            for source, source_id, _source_url, adapter_type, cfg in source_entries:
+                if adapter_type == "news_derived":
                     continue
-                cfg = source.adapter_config or {}
                 verify_ssl = bool(cfg.get("verify_ssl", True))
                 if verify_ssl not in clients_by_verify:
                     clients_by_verify[verify_ssl] = await stack.enter_async_context(
                         _build_client(client_factory, verify_ssl=verify_ssl)
                     )
-                http_sources.append(source)
+                http_entries.append((source, source_id, cfg))
 
             async def _fetch_one_http(
                 source: AlertSource,
+                cfg: dict[str, Any],
             ) -> tuple[AdapterFetchResult | None, Exception | None, float]:
                 src_fetch_t0 = time.monotonic()
-                cfg = source.adapter_config or {}
                 verify_ssl = bool(cfg.get("verify_ssl", True))
                 client = clients_by_verify[verify_ssl]
                 try:
@@ -255,26 +311,34 @@ async def poll_due_alert_sources(
             prefetched_http: dict[
                 str, tuple[AdapterFetchResult | None, Exception | None, float]
             ] = {}
-            if http_sources:
+            if http_entries:
                 fetch_results = await asyncio.gather(
-                    *(_fetch_one_http(src) for src in http_sources)
+                    *(_fetch_one_http(src, cfg) for src, _sid, cfg in http_entries)
                 )
-                for src, res_tuple in zip(http_sources, fetch_results, strict=True):
-                    prefetched_http[src.id] = res_tuple
+                for (_src, src_id, _cfg), res_tuple in zip(
+                    http_entries, fetch_results, strict=True
+                ):
+                    prefetched_http[src_id] = res_tuple
 
-            for idx, source in enumerate(due_sources, start=1):
+            session_was_rolled_back = False
+            for idx, (source, source_id, source_url, adapter_type, cfg) in enumerate(
+                source_entries, start=1
+            ):
+                if owns_tx and session_was_rolled_back:
+                    reloaded = await session.get(AlertSource, source_id)
+                    if reloaded is not None:
+                        source = reloaded
                 src_t0 = time.monotonic()
                 before_up = stats["upserted_alerts"]
                 before_chg = stats["changed_alerts"]
                 before_exp = stats["expired_alerts"]
                 stats["polled_sources"] += 1
-                cfg = source.adapter_config or {}
-                if source.adapter_type == "news_derived":
+                if adapter_type == "news_derived":
                     try:
                         async with session.begin_nested():
                             ext_stats = await extract_news_incident_alerts(
                                 session,
-                                source_id=source.id,
+                                source_id=source_id,
                                 lookback_hours=int(cfg.get("lookback_hours", 72)),
                                 expiry_hours=int(cfg.get("expiry_hours", 48)),
                                 min_corroboration=float(cfg.get("min_corroboration", 50.0)),
@@ -284,11 +348,13 @@ async def poll_due_alert_sources(
                         stats["expired_alerts"] += ext_stats["expired_alerts"]
                         source.last_polled_at = now_utc
                         source.consecutive_failures = 0
+                        if owns_tx and session.in_transaction():
+                            await session.commit()
                         stats["succeeded_sources"] += 1
                         emit(
                             AlertSourceEvent(
-                                source_id=source.id,
-                                adapter_type=source.adapter_type,
+                                source_id=source_id,
+                                adapter_type=adapter_type,
                                 status="ok",
                                 upserted=ext_stats["upserted_alerts"],
                                 changed=ext_stats["changed_alerts"],
@@ -297,19 +363,28 @@ async def poll_due_alert_sources(
                             )
                         )
                     except Exception as exc:
+                        stats["upserted_alerts"] = before_up
+                        stats["changed_alerts"] = before_chg
+                        stats["expired_alerts"] = before_exp
                         err_detail = str(exc) or type(exc).__name__
                         logger.warning(
                             "News-derived alert extraction failed for %s: %s",
-                            source.id,
+                            source_id,
                             err_detail,
                         )
-                        source.last_polled_at = now_utc
-                        source.consecutive_failures = int(source.consecutive_failures or 0) + 1
+                        if await _record_source_failure(
+                            session,
+                            source,
+                            source_id=source_id,
+                            now_utc=now_utc,
+                            owns_tx=owns_tx,
+                        ):
+                            session_was_rolled_back = True
                         stats["failed_sources"] += 1
                         emit(
                             AlertSourceEvent(
-                                source_id=source.id,
-                                adapter_type=source.adapter_type,
+                                source_id=source_id,
+                                adapter_type=adapter_type,
                                 status="error",
                                 duration_s=time.monotonic() - src_t0,
                                 error=err_detail,
@@ -321,13 +396,13 @@ async def poll_due_alert_sources(
                             status="progress",
                             current=idx,
                             total=total_due,
-                            detail=source.id,
+                            detail=source_id,
                             elapsed_s=time.monotonic() - poll_t0,
                         )
                     )
                     continue
 
-                fetch_res, fetch_exc, fetch_dur = prefetched_http[source.id]
+                fetch_res, fetch_exc, fetch_dur = prefetched_http[source_id]
                 try:
                     if fetch_exc is not None:
                         raise fetch_exc
@@ -354,6 +429,7 @@ async def poll_due_alert_sources(
                                 filtered_items,
                                 active_gazetteer,
                                 translation_failed_out=translation_failed_flag,
+                                release_tx_before_llm=owns_tx,
                             )
                         )
                         async with session.begin_nested():
@@ -366,7 +442,7 @@ async def poll_due_alert_sources(
                             if cancelled_ids:
                                 retired = await retire_cancelled_alerts(
                                     session,
-                                    source_id=source.id,
+                                    source_id=source_id,
                                     identifiers=sorted(cancelled_ids),
                                     now_utc=now_utc,
                                 )
@@ -388,11 +464,13 @@ async def poll_due_alert_sources(
                             source.last_etag = fetch_res.etag
                         if fetch_res.last_modified:
                             source.last_modified = fetch_res.last_modified
+                    if owns_tx and session.in_transaction():
+                        await session.commit()
                     stats["succeeded_sources"] += 1
                     emit(
                         AlertSourceEvent(
-                            source_id=source.id,
-                            adapter_type=source.adapter_type,
+                            source_id=source_id,
+                            adapter_type=adapter_type,
                             status="not_modified" if fetch_res.not_modified else "ok",
                             upserted=stats["upserted_alerts"] - before_up,
                             changed=stats["changed_alerts"] - before_chg,
@@ -401,20 +479,29 @@ async def poll_due_alert_sources(
                         )
                     )
                 except Exception as exc:
+                    stats["upserted_alerts"] = before_up
+                    stats["changed_alerts"] = before_chg
+                    stats["expired_alerts"] = before_exp
                     err_detail = str(exc) or type(exc).__name__
                     logger.warning(
                         "Alert source poll failed for %s (%s): %s",
-                        source.id,
-                        source.source_url,
+                        source_id,
+                        source_url,
                         err_detail,
                     )
-                    source.last_polled_at = now_utc
-                    source.consecutive_failures = int(source.consecutive_failures or 0) + 1
+                    if await _record_source_failure(
+                        session,
+                        source,
+                        source_id=source_id,
+                        now_utc=now_utc,
+                        owns_tx=owns_tx,
+                    ):
+                        session_was_rolled_back = True
                     stats["failed_sources"] += 1
                     emit(
                         AlertSourceEvent(
-                            source_id=source.id,
-                            adapter_type=source.adapter_type,
+                            source_id=source_id,
+                            adapter_type=adapter_type,
                             status="error",
                             duration_s=fetch_dur + (time.monotonic() - src_t0),
                             error=err_detail,
@@ -426,7 +513,7 @@ async def poll_due_alert_sources(
                         status="progress",
                         current=idx,
                         total=total_due,
-                        detail=source.id,
+                        detail=source_id,
                         elapsed_s=time.monotonic() - poll_t0,
                     )
                 )
@@ -491,7 +578,10 @@ async def poll_due_alert_sources(
         )
         raise
 
-    await session.flush()
+    if owns_tx and session.in_transaction():
+        await session.commit()
+    else:
+        await session.flush()
     return stats
 
 
@@ -503,6 +593,7 @@ async def _prepare_source_items_with_existing(
     *,
     max_backfill_translations: int | None = None,
     translation_failed_out: list[bool] | None = None,
+    release_tx_before_llm: bool = False,
 ) -> tuple[
     list[tuple[dict[str, Any], tuple[float, float] | None, bool | None]],
     dict[str, Alert] | None,
@@ -631,6 +722,12 @@ async def _prepare_source_items_with_existing(
         prepared.append((payload, coords, existing_was_active))
 
     if llm_enabled and to_translate:
+        if (
+            release_tx_before_llm
+            and isinstance(session, AsyncSession)
+            and session.in_transaction()
+        ):
+            await session.commit()
         await maybe_translate_alert_batch(
             session,
             to_translate,

@@ -826,6 +826,8 @@ async def maybe_translate_alert_batch(
     if not grouped:
         return payloads
 
+    owns_tx = isinstance(session, AsyncSession) and not session.in_transaction()
+
     profile = get_llm_profile(
         settings.LLM_PROFILE,
         settings.CLOUD_LLM_MODEL,
@@ -864,6 +866,8 @@ async def maybe_translate_alert_batch(
     if profile.enforce_usd_budget:
         try:
             today_spend = await get_today_llm_spend_usd(session)
+            if owns_tx and session.in_transaction():
+                await session.commit()
             if today_spend >= settings.DAILY_LLM_BUDGET_USD:
                 emit(
                     LlmCallEvent(
@@ -946,6 +950,11 @@ async def maybe_translate_alert_batch(
                         model=candidate_model,
                         exhausted_until=until_utc,
                     )
+                    if owns_tx and session.in_transaction():
+                        try:
+                            await session.commit()
+                        except Exception:
+                            pass
             emit(
                 LlmCallEvent(
                     caller="alert_batch",
@@ -1041,6 +1050,11 @@ async def maybe_translate_alert_batch(
                 )
         except Exception as exc:
             logger.warning("Failed to record batch alert translation usage: %s", exc)
+        if owns_tx and session.in_transaction():
+            try:
+                await session.commit()
+            except Exception:
+                pass
         emit(
             LlmCallEvent(
                 caller="alert_batch",
