@@ -1966,39 +1966,38 @@ async def _persist_llm_ledger_isolated(
     usage_recs: Sequence[Any],
     exh_list: Sequence[tuple[str, datetime]],
 ) -> None:
-    """Persist and immediately commit LLM usage/exhaustion ledger rows before cluster writes."""
+    """Persist and immediately commit LLM usage/exhaustion ledger rows before cluster writes.
+
+    Leaves rollback handling to the caller so callers can inspect ``session.is_active``,
+    roll back, and invalidate any session-bound ORM caches atomically.
+    """
     if not usage_recs and not exh_list:
         return
-    try:
-        async with session.begin_nested():
-            for u in usage_recs:
-                await persist_model_usage_safe(
-                    session,
-                    profile_name=profile_name,
-                    api_key=api_key,
-                    model=u.model,
-                    prompt_tokens=u.prompt_tokens,
-                    completion_tokens=u.completion_tokens,
-                )
-                await record_llm_usage(
-                    session,
-                    prompt_tokens=u.prompt_tokens,
-                    completion_tokens=u.completion_tokens,
-                    cost_usd=u.cost_usd,
-                )
-            for exh_model, until_utc in exh_list:
-                await persist_model_exhausted_safe(
-                    session,
-                    profile_name=profile_name,
-                    api_key=api_key,
-                    model=exh_model,
-                    exhausted_until=until_utc,
-                )
-        await session.commit()
-    except Exception:
-        if not getattr(session, "is_active", True):
-            await session.rollback()
-        raise
+    async with session.begin_nested():
+        for u in usage_recs:
+            await persist_model_usage_safe(
+                session,
+                profile_name=profile_name,
+                api_key=api_key,
+                model=u.model,
+                prompt_tokens=u.prompt_tokens,
+                completion_tokens=u.completion_tokens,
+            )
+            await record_llm_usage(
+                session,
+                prompt_tokens=u.prompt_tokens,
+                completion_tokens=u.completion_tokens,
+                cost_usd=u.cost_usd,
+            )
+        for exh_model, until_utc in exh_list:
+            await persist_model_exhausted_safe(
+                session,
+                profile_name=profile_name,
+                api_key=api_key,
+                model=exh_model,
+                exhausted_until=until_utc,
+            )
+    await session.commit()
 
 
 def _extract_initial_extractive_ids(
@@ -2474,6 +2473,7 @@ async def _run_coalesced_llm_summaries(
                     )
                 except Exception as exc:
                     if not getattr(session, "is_active", True):
+                        await session.rollback()
                         clusters_by_id.clear()
                         articles_by_cid.clear()
                         revs_by_cid.clear()

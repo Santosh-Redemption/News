@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import litellm
 import pytest
@@ -1250,5 +1250,175 @@ async def test_worker_commits_llm_ledger_isolated_from_cluster_rollback(
     assert "usage:openai/auto:bangla" in sess.committed_ledger
     assert "cost:0.01" in sess.committed_ledger
     assert "exh:gemini/gemini-3.5-flash-lite" in sess.committed_ledger
+
+
+@pytest.mark.asyncio
+async def test_worker_clears_bulk_caches_and_rolls_back_when_ledger_commit_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When isolated ledger commit fails, caller rolls back and clears bulk caches."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app import worker
+
+    monkeypatch.setattr(worker.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(worker.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(worker.settings, "LLM_API_KEY", "proxy-test-key")
+    monkeypatch.setattr(worker.settings, "LLM_SUMMARY_CONCURRENCY", 1)
+    monkeypatch.setattr(worker.settings, "LLM_SUMMARY_BATCH_ITEMS", 2)
+    monkeypatch.setattr(worker.settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+
+    cid = uuid4()
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    cluster = SimpleNamespace(
+        id=cid,
+        event_time=now,
+        location_precision="National",
+        district_id=None,
+        content_type="news",
+        summary_en="",
+        summary_attempts=0,
+        updated_at=now,
+        current_revision_no=1,
+        cluster_languages=["en"],
+    )
+    articles = _make_summary_articles()
+
+    class _FakeScalarResult:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def scalars(self) -> _FakeScalarResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return list(self._rows)
+
+        def first(self) -> Any:
+            return self._rows[0] if self._rows else None
+
+    class _BulkFakeAsyncSession(AsyncSession):
+        def __init__(self) -> None:
+            self._active = True
+            self.rollbacks = 0
+            self.ledger_commit_failed = False
+            self.cluster_commits = 0
+            self.get_calls: list[Any] = []
+            self.pending_ledger: list[str] = []
+            self.pending_clusters: list[str] = []
+
+        @property
+        def is_active(self) -> bool:  # type: ignore[override]
+            return self._active
+
+        async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> _FakeScalarResult:
+            text = str(stmt)
+            if text.startswith("SELECT news_clusters.summary_status,"):
+                return _FakeScalarResult([("in_progress", now)])
+            return _FakeScalarResult([cluster])
+
+        async def get(self, _model: Any, pk: Any, **_kwargs: Any) -> Any:
+            self.get_calls.append(pk)
+            return cluster if pk == cid else None
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield self
+
+        async def flush(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def commit(self) -> None:
+            if self.pending_ledger and not self.ledger_commit_failed:
+                self.ledger_commit_failed = True
+                self._active = False
+                raise RuntimeError("simulated ledger commit failure")
+            if self.pending_clusters:
+                self.cluster_commits += 1
+                self.pending_clusters.clear()
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self.pending_ledger.clear()
+            self.pending_clusters.clear()
+            self._active = True
+
+    sess = _BulkFakeAsyncSession()
+
+    async def _fake_claim(*_args: Any, **_kwargs: Any) -> list[UUID]:
+        return []
+
+    async def _fake_bulk_articles(*_args: Any, **_kwargs: Any) -> dict[UUID, list[Any]]:
+        return {cid: articles}
+
+    async def _fake_bulk_revs(*_args: Any, **_kwargs: Any) -> dict[UUID, list[Any]]:
+        return {cid: []}
+
+    async def _fake_batch_llm(
+        batch: list[summarizer.ClusterSummaryInput], **_kw: Any
+    ) -> tuple[dict[Any, summarizer.SummarySynthesisResult], list[Any], list[Any]]:
+        out = {
+            item.cluster_id: summarizer.SummarySynthesisResult(
+                headline_en="H",
+                headline_bn="শ",
+                summary_en="Summary [Prothom Alo].",
+                summary_bn="সারাংশ [প্রথম আলো]।",
+                what_changed_en="Initial",
+                what_changed_bn="প্রাথমিক",
+                fact_attributions=[],
+                used_llm=True,
+            )
+            for item in batch
+        }
+        usage = [
+            summarizer.LlmUsageRecord(
+                model="openai/auto:bangla",
+                prompt_tokens=100,
+                completion_tokens=40,
+                cost_usd=0.01,
+                items=len(batch),
+            )
+        ]
+        return out, usage, []
+
+    async def _fake_persist_usage(s: Any, *, model: str, **_kw: Any) -> None:
+        s.pending_ledger.append(f"usage:{model}")
+
+    async def _fake_record_llm(s: Any, **_kw: Any) -> None:
+        s.pending_ledger.append("cost:0.01")
+
+    async def _fake_apply(s: Any, _cluster: Any, **_kw: Any) -> bool:
+        s.pending_clusters.append(str(cid))
+        return True
+
+    async def _fake_mark_outcome(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _fake_bulk_articles)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _fake_bulk_revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "persist_model_usage_safe", _fake_persist_usage)
+    monkeypatch.setattr(worker, "record_llm_usage", _fake_record_llm)
+    monkeypatch.setattr(worker, "apply_cluster_summary_and_emit", _fake_apply)
+    monkeypatch.setattr(worker, "_DEFAULT_APPLY_CLUSTER_SUMMARY", _fake_apply)
+    monkeypatch.setattr(worker, "_mark_summary_outcome_db", _fake_mark_outcome)
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        sess,
+        {cid: {"trigger_article_ids": [uuid4()]}},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert sess.ledger_commit_failed is True
+    assert sess.rollbacks == 1
+    assert sess.is_active is True
+    # Because can_bulk_db was reset to False and clusters_by_id was cleared after failed ledger
+    # commit, the subsequent cluster write must re-fetch via session.get() instead of stale cache.
+    assert sess.get_calls == [cid]
+    assert sess.cluster_commits == 1
+    assert summarized == 1
+
 
 
