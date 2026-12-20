@@ -305,3 +305,73 @@ async def test_run_pipeline_once_does_not_open_concurrent_nested_session(
                 delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq)
             )
             await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_mark_articles_transient_or_failed_never_regresses_terminal_statuses(
+    seeded_db: None,
+) -> None:
+    """mark_articles_transient_or_failed must skip completed and filtered articles."""
+    from app.db.repositories import mark_articles_transient_or_failed
+
+    now = datetime.now(UTC)
+    outlet_id = f"term-guard-{uuid4().hex[:8]}"
+    outlet = Outlet(
+        id=outlet_id,
+        name_en="Terminal Guard Outlet",
+        name_bn="টার্মিনাল গার্ড",
+        domain=f"{outlet_id}.example.com",
+        feed_url=f"https://{outlet_id}.example.com/rss.xml",
+        feed_type="rss",
+        language="en",
+        scope="national",
+    )
+    statuses = ["completed", "filtered", "ingested", "transient_error"]
+    arts = [
+        NewsArticle(
+            id=uuid4(),
+            outlet_id=outlet_id,
+            title=f"Article {st}",
+            title_norm=f"article {st}",
+            body="Body text.",
+            body_norm="body text.",
+            url=f"https://{outlet_id}.example.com/{st}-{uuid4().hex}",
+            language="en",
+            published_time=now,
+            minhash_sig=b"\x00" * 16,
+            pipeline_status=st,
+            retry_count=0,
+        )
+        for st in statuses
+    ]
+    ids = [a.id for a in arts]
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(outlet)
+            await session.flush()
+            session.add_all(arts)
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            changed = await mark_articles_transient_or_failed(session, ids, max_attempts=2)
+            await session.commit()
+            assert changed == 2
+
+        async with AsyncSessionLocal() as session:
+            by_id = {
+                row.id: (row.pipeline_status, row.retry_count)
+                for row in (
+                    await session.execute(select(NewsArticle).where(NewsArticle.id.in_(ids)))
+                )
+                .scalars()
+                .all()
+            }
+            assert by_id[arts[0].id] == ("completed", 0)
+            assert by_id[arts[1].id] == ("filtered", 0)
+            assert by_id[arts[2].id] == ("transient_error", 1)
+            assert by_id[arts[3].id] == ("transient_error", 1)
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_(ids)))
+            await cleanup.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await cleanup.commit()

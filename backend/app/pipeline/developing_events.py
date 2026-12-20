@@ -1951,16 +1951,27 @@ def _evaluate_step_a2_pair(
         return None
 
     if check_verifier and sim_adj < _BORDERLINE_MAX_COSINE:
+        c_has_en = bool((c_headline_en or "").strip())
+        c_has_bn = bool((c_headline_bn or "").strip())
+        ev_has_en = bool((ev_title_en or "").strip())
+        ev_has_bn = bool((ev_title_bn or "").strip())
+        if c_has_en and ev_has_en:
+            lang_a = lang_b = "en"
+        elif c_has_bn and ev_has_bn:
+            lang_a = lang_b = "bn"
+        else:
+            lang_a = "en" if c_has_en else "bn"
+            lang_b = "en" if ev_has_en else "bn"
         ctx = PairContext(
             title_a=f"{c_headline_en} {c_headline_bn}".strip(),
             body_a=_BRACKET_TAG_RE.sub("", f"{c_summary_en} {c_summary_bn}").strip(),
-            lang_a="en" if (c_headline_en or "").strip() else "bn",
+            lang_a=lang_a,
             pub_a=cluster_time or datetime.now(UTC),
             district_a=c_district_id,
             extracted_districts_a=list(c_mentioned_districts or ()),
             title_b=f"{ev_title_en} {ev_title_bn}".strip(),
             body_b=_BRACKET_TAG_RE.sub("", f"{ev_summary_en} {ev_summary_bn}").strip(),
-            lang_b="en" if (ev_title_en or "").strip() else "bn",
+            lang_b=lang_b,
             pub_b=event_last_dev,
             district_b=ev_primary_district_id,
             mentioned_districts_b=list(event_dists),
@@ -1969,7 +1980,9 @@ def _evaluate_step_a2_pair(
             sem_score=sim_adj,
         )
         decision, is_ambiguous = _STEP_A2_PAIR_VERIFIER.decide_with_confidence(ctx)
-        if not (decision == "same_event" and not is_ambiguous):
+        if decision == "different":
+            return None
+        if decision == "same_event" and is_ambiguous and sim_adj < 0.785:
             return None
 
     return sim_adj

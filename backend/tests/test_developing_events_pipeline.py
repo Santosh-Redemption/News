@@ -11,7 +11,14 @@ from unittest.mock import AsyncMock, patch
 import numpy as np
 from sqlalchemy import delete, select
 
-from app.db.models import DevelopingEvent, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+from app.db.models import (
+    DevelopingEvent,
+    NewsArticle,
+    NewsCluster,
+    NewsClusterVector,
+    Outlet,
+    RealtimeOutbox,
+)
 from app.db.session import AsyncSessionLocal
 from app.pipeline.developing_events import (
     classify_event_cluster_eligibility,
@@ -329,6 +336,9 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                 )
                 session.add(c1)
                 await session.flush()
+                session.add(
+                    NewsClusterVector(cluster_id=c1_id, centroid_embedding=base_vec)
+                )
 
                 for idx, outlet in enumerate(outlets[:4]):
                     session.add(
@@ -453,6 +463,12 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                 )
                 session.add_all([c2, c3])
                 await session.flush()
+                session.add_all(
+                    [
+                        NewsClusterVector(cluster_id=c2_id, centroid_embedding=followup_vec),
+                        NewsClusterVector(cluster_id=c3_id, centroid_embedding=briefing_vec),
+                    ]
+                )
 
                 # Reuse outlets[0] on Day 3 to verify deduplicated outlet counting across days!
                 session.add_all(
@@ -2162,6 +2178,22 @@ async def test_step_a2_lineage_repropagation_step_b_retired_skip_and_archive_bef
                     ]
                 )
                 await session.flush()
+                session.add_all(
+                    [
+                        NewsClusterVector(
+                            cluster_id=c_active_root_id,
+                            centroid_embedding=c_active_root.centroid_embedding,
+                        ),
+                        NewsClusterVector(
+                            cluster_id=c_a2_parent_id,
+                            centroid_embedding=c_a2_parent.centroid_embedding,
+                        ),
+                        NewsClusterVector(
+                            cluster_id=c_a2_child_id,
+                            centroid_embedding=c_a2_child.centroid_embedding,
+                        ),
+                    ]
+                )
                 ev_active.root_cluster_id = c_active_root_id
                 ev_active.latest_cluster_id = c_active_root_id
 
@@ -2364,3 +2396,76 @@ def test_worker_sync_developing_events_guards_empty_llm_api_key() -> None:
     src = inspect.getsource(worker._run_pipeline_once_unlocked)
     assert "sync_developing_events" in src
     assert "bool(settings.LLM_API_KEY.strip())" in src
+
+
+def test_step_a2_accepts_followup_and_fixes_bilingual_lang_pairing() -> None:
+    """Step A2 accepts reaction/multi-day followup and avoids bogus cross-lingual pairing."""
+    from app.pipeline.developing_events import _evaluate_step_a2_pair
+    from app.pipeline.pair_verifier import _RARE_NUM_PREFIX_RE
+
+    now = datetime.now(UTC)
+    vec = _unit_vec(71)
+
+    # 1. Reaction/protest framing shift in [0.72, 0.82) -> followup -> accepted.
+    sim_reaction = _evaluate_step_a2_pair(
+        sim=0.75,
+        cluster_vec=vec,
+        cluster_cat="crime",
+        cluster_subcat="",
+        cluster_dists={"BD3026"},
+        is_national_or_dhaka=True,
+        cluster_tokens={"dhaka", "mirpur"},
+        cluster_time=now,
+        c_headline_en="Protest held in Mirpur Dhaka after attack",
+        c_headline_bn="মিরপুরে হামলার প্রতিবাদে বিক্ষোভ",
+        c_summary_en="Locals protested in Mirpur Dhaka.",
+        c_summary_bn="মিরপুরে স্থানীয়রা বিক্ষোভ করেছেন।",
+        c_district_id="BD3026",
+        c_mentioned_districts=("BD3026",),
+        event_cat="crime",
+        event_tier="crisis",
+        event_dists={"BD3026"},
+        event_tokens={"dhaka", "mirpur"},
+        event_last_dev=now - timedelta(hours=6),
+        root_medoid_vec=vec,
+        ev_title_en="Attack reported in Mirpur Dhaka",
+        ev_title_bn="মিরপুরে হামলার ঘটনা",
+        ev_summary_en="Police investigated the Mirpur Dhaka attack.",
+        ev_summary_bn="পুলিশ মিরপুরে হামলার তদন্ত করছে।",
+        ev_primary_district_id="BD3026",
+    )
+    assert sim_reaction is not None
+
+    # 2. Ambiguous same_event below 0.785 with EN+BN vs BN-only (shared BN -> not cross-lingual).
+    sim_ambig = _evaluate_step_a2_pair(
+        sim=0.76,
+        cluster_vec=vec,
+        cluster_cat="economy",
+        cluster_subcat="",
+        cluster_dists={"BD2015"},
+        is_national_or_dhaka=False,
+        cluster_tokens={"chattogram", "tariff"},
+        cluster_time=now - timedelta(hours=2),
+        c_headline_en="Chattogram port tariff committee formed",
+        c_headline_bn="চট্টগ্রাম বন্দর ট্যারিফ কমিটি গঠন",
+        c_summary_en="Meeting held in Chattogram.",
+        c_summary_bn="চট্টগ্রামে বৈঠক হয়েছে।",
+        c_district_id="BD2015",
+        c_mentioned_districts=("BD2015",),
+        event_cat="economy",
+        event_tier="trending",
+        event_dists={"BD2015"},
+        event_tokens={"chattogram", "tariff"},
+        event_last_dev=now - timedelta(hours=4),
+        root_medoid_vec=vec,
+        ev_title_en="",
+        ev_title_bn="চট্টগ্রাম বন্দর ট্যারিফ বৈঠক",
+        ev_summary_en="",
+        ev_summary_bn="চট্টগ্রাম বন্দরে ট্যারিফ নিয়ে আলোচনা।",
+        ev_primary_district_id="BD2015",
+    )
+    assert sim_ambig is None
+
+    # 3. Taka symbol prefix regex matches '৳' without word-boundary failure.
+    assert _RARE_NUM_PREFIX_RE.search("৳") is not None
+    assert _RARE_NUM_PREFIX_RE.search("price ৳ ") is not None

@@ -129,6 +129,7 @@ async def test_poll_due_outlets_stagger_polls_spreads_last_polled_at(
     session = MagicMock()
     session.execute = AsyncMock(return_value=_FakeExecResult())
     session.flush = AsyncMock()
+    session.commit = AsyncMock()
 
     async def _fake_collect(*_args: Any, **_kwargs: Any) -> tuple[bool, None, None, list[Any]]:
         return (True, None, None, [])

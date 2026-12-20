@@ -478,6 +478,9 @@ async def test_run_pipeline_once_wires_hydration_tick_reset_and_coalescing(
         def all(self) -> list[Any]:
             return list(self._rows)
 
+        def scalars(self) -> _FakeExecResult:
+            return self
+
     class _FakePipelineSession:
         def __init__(self) -> None:
             self._exec_calls = 0
@@ -488,10 +491,11 @@ async def test_run_pipeline_once_wires_hydration_tick_reset_and_coalescing(
         async def __aexit__(self, *_exc: Any) -> None:
             return None
 
-        async def execute(self, _stmt: Any) -> _FakeExecResult:
-            self._exec_calls += 1
-            if self._exec_calls == 1:
-                return _FakeExecResult([(article, outlet)])
+        async def execute(self, stmt: Any) -> _FakeExecResult:
+            if "JOIN outlets" in str(stmt):
+                self._exec_calls += 1
+                if self._exec_calls == 1:
+                    return _FakeExecResult([(article, outlet)])
             return _FakeExecResult([])
 
         async def get(self, _model: Any, pk: UUID) -> Any:
@@ -2039,6 +2043,18 @@ async def test_coalesced_queue_persists_retry_terminal_failure_and_budget_skip(
             await session.flush()
             session.add_all(all_clusters)
             await session.flush()
+            from app.db.models import NewsClusterVector
+
+            session.add_all(
+                [
+                    NewsClusterVector(
+                        cluster_id=cl.id,
+                        centroid_embedding=cl.centroid_embedding,
+                        title_centroid_embedding=cl.title_centroid_embedding,
+                    )
+                    for cl in all_clusters
+                ]
+            )
             session.add_all(all_arts)
             await session.commit()
 
@@ -2606,6 +2622,18 @@ async def test_cross_tick_defer_preserves_rev1_and_appends_rev2(
             await session.flush()
             session.add_all(all_clusters)
             await session.flush()
+            from app.db.models import NewsClusterVector
+
+            session.add_all(
+                [
+                    NewsClusterVector(
+                        cluster_id=cl.id,
+                        centroid_embedding=cl.centroid_embedding,
+                        title_centroid_embedding=cl.title_centroid_embedding,
+                    )
+                    for cl in all_clusters
+                ]
+            )
             session.add_all(all_arts)
             session.add_all(all_revs)
             await session.commit()
@@ -2852,6 +2880,384 @@ async def test_unclaimed_pending_llm_dirty_row_resolves_to_llm_ready(
             await cleanup.execute(delete(Outlet).where(Outlet.id.in_([o.id for o in outlets])))
             await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
             await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_coalesced_concurrent_cancelled_error_cancels_tasks_and_releases_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CancelledError cancels remaining batch tasks, releases unsettled claims, and re-raises."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 2)
+    monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 1)
+    monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+
+    cid_1 = uuid4()
+    cid_2 = uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    clusters = {
+        cid: SimpleNamespace(
+            id=cid,
+            content_type="news",
+            summary_en="",
+            current_revision_no=1,
+            summary_attempts=1,
+            updated_at=now,
+            location_precision="National",
+            district_id=None,
+            event_time=now,
+            cluster_languages=["en"],
+        )
+        for cid in (cid_1, cid_2)
+    }
+    released: list[tuple[list[UUID], str]] = []
+    started = asyncio.Event()
+    started_count = 0
+    never_finish = asyncio.Event()
+    cancelled_batch_count = 0
+
+    class _FakeExecRes:
+        def scalars(self) -> _FakeExecRes:
+            return self
+
+        def all(self) -> list[Any]:
+            return list(clusters.values())
+
+        def first(self) -> Any:
+            return ("in_progress", now)
+
+    class _FakeSess(AsyncSession):
+        def __init__(self) -> None:
+            self._active = True
+
+        @property
+        def is_active(self) -> bool:  # type: ignore[override]
+            return self._active
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        async def execute(self, *_a: Any, **_kw: Any) -> _FakeExecRes:
+            return _FakeExecRes()
+
+        async def get(self, _model: Any, pk: UUID) -> Any:
+            return clusters.get(pk)
+
+        async def rollback(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return []
+
+    async def _fake_bulk_articles(*_a: Any, **_kw: Any) -> dict[UUID, list[Any]]:
+        outlet_a = SimpleNamespace(
+            id="pa", tier=1, name_en="PA", name_bn="পা", scope="national"
+        )
+        outlet_b = SimpleNamespace(
+            id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national"
+        )
+        return {
+            cid: [
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="pa",
+                        language="en",
+                        title="Headline A",
+                        body="Body A",
+                        url="https://example.com/a",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                    ),
+                    outlet_a,
+                ),
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="ds",
+                        language="en",
+                        title="Headline B",
+                        body="Body B",
+                        url="https://example.com/b",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                    ),
+                    outlet_b,
+                ),
+            ]
+            for cid in (cid_1, cid_2)
+        }
+
+    async def _fake_bulk_revs(*_a: Any, **_kw: Any) -> dict[UUID, list[Any]]:
+        return {cid_1: [], cid_2: []}
+
+    async def _hanging_batch(
+        _batch: Any, **_kw: Any
+    ) -> tuple[dict[Any, Any], list[Any], list[Any]]:
+        nonlocal cancelled_batch_count, started_count
+        started_count += 1
+        if started_count >= 2:
+            started.set()
+        try:
+            await never_finish.wait()
+        except asyncio.CancelledError:
+            cancelled_batch_count += 1
+            raise
+        return {}, [], []
+
+    async def _fake_release(_s: Any, cids: list[UUID], *, outcome: str, **_kw: Any) -> None:
+        released.append((list(cids), outcome))
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _fake_bulk_articles)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _fake_bulk_revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _hanging_batch)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _fake_release)
+
+    task = asyncio.create_task(
+        worker._run_coalesced_llm_summaries(
+            _FakeSess(),
+            {cid_1: {"trigger_article_ids": []}, cid_2: {"trigger_article_ids": []}},
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+
+    assert cancelled_batch_count == 2
+    assert released and set(released[0][0]) == {cid_1, cid_2}
+    assert released[0][1] == "retry_or_fail"
+
+
+@pytest.mark.asyncio
+async def test_coalesced_sequential_llm_releases_transaction_before_llm_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sequential LLM fallback must close/rollback its read txn before calling external LLM."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.pipeline import summarizer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 1)
+    monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 1)
+
+    cid = uuid4()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    cluster = SimpleNamespace(
+        id=cid,
+        content_type="news",
+        headline_en="",
+        headline_bn="",
+        summary_en="",
+        summary_bn="",
+        coverage_breakdown={},
+        corroboration_index=None,
+        fact_attributions=[],
+        last_revised_max_update_count=0,
+        summary_status="in_progress",
+        current_revision_no=1,
+        summary_attempts=1,
+        updated_at=now,
+        location_precision="National",
+        district_id=None,
+        event_time=now,
+        cluster_languages=["en"],
+    )
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    articles = [
+        (
+            SimpleNamespace(
+                id=uuid4(),
+                outlet_id="pa",
+                language="en",
+                title="Dhaka transit update",
+                body="Bus routes adjusted in Dhaka.",
+                url="https://example.com/1",
+                published_time=now,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+            ),
+            outlet_a,
+        ),
+        (
+            SimpleNamespace(
+                id=uuid4(),
+                outlet_id="ds",
+                language="en",
+                title="Dhaka bus routes updated",
+                body="Commuters used revised routes in Dhaka.",
+                url="https://example.com/2",
+                published_time=now,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+            ),
+            outlet_b,
+        ),
+    ]
+
+    class _FakeResult:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def first(self) -> Any:
+            return self._rows[0] if self._rows else None
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return list(self._rows)
+
+        def scalar_one(self) -> int:
+            return 0
+
+    class _SeqSess(AsyncSession):
+        def __init__(self) -> None:
+            self._in_txn = True
+            self.rollbacks = 0
+            self.commits = 0
+            self.for_update_calls = 0
+            self.events: list[str] = []
+
+        @property
+        def is_active(self) -> bool:  # type: ignore[override]
+            return True
+
+        def in_transaction(self) -> bool:
+            return self._in_txn
+
+        def expunge_all(self) -> None:
+            self.events.append("expunge")
+
+        async def get(self, _model: Any, pk: UUID) -> Any:
+            return cluster if pk == cid else None
+
+        async def execute(self, stmt: Any, *_a: Any, **_kw: Any) -> _FakeResult:
+            if "FOR UPDATE" in str(stmt):
+                self.for_update_calls += 1
+                self.events.append("for_update")
+                return _FakeResult([("in_progress", now)])
+            return _FakeResult([])
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield self
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self._in_txn = False
+            self.events.append("rollback")
+
+        async def commit(self) -> None:
+            self.commits += 1
+            self._in_txn = False
+            self.events.append("commit")
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def add(self, _obj: Any) -> None:
+            return None
+
+    sess = _SeqSess()
+    txn_open_during_llm: list[bool] = []
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return []
+
+    async def _fake_list_arts(*_a: Any, **_kw: Any) -> list[Any]:
+        return articles
+
+    async def _fake_list_revs(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        txn_open_during_llm.append(sess.in_transaction())
+        sess.events.append("llm")
+        return (
+            {
+                item.cluster_id: SummarySynthesisResult(
+                    headline_en="Seq LLM",
+                    headline_bn="সিক এলএলএম",
+                    summary_en="Summary [PA, DS].",
+                    summary_bn="সারাংশ [পা, ডিস]।",
+                    what_changed_en="Initial",
+                    what_changed_bn="প্রাথমিক",
+                    fact_attributions=[],
+                    used_llm=True,
+                )
+                for item in batch
+            },
+            [],
+            [],
+        )
+
+    async def _fake_build_payload(
+        _s: Any, cl: Any, *_a: Any, **_kw: Any
+    ) -> tuple[str, dict[str, Any]]:
+        return "cluster_upserted", {"id": str(cl.id)}
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(summarizer, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_build_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _noop)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_mark_summary_outcome_db", _noop)
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        sess,
+        {cid: {"trigger_article_ids": []}},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 1
+    assert txn_open_during_llm == [False]
+    assert sess.events.index("rollback") < sess.events.index("llm")
+    assert sess.events.index("llm") < sess.events.index("for_update")
+    assert sess.for_update_calls == 2
+    assert sess.commits == 1
 
 
 

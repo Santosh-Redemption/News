@@ -1311,6 +1311,19 @@ async def test_worker_clears_bulk_caches_and_rolls_back_when_ledger_commit_fails
         def is_active(self) -> bool:  # type: ignore[override]
             return self._active
 
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        def __contains__(self, _instance: object) -> bool:
+            return False
+
+        async def merge(self, obj: Any, load: bool = True) -> Any:
+            del load
+            return obj
+
         async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> _FakeScalarResult:
             text = str(stmt)
             if text.startswith("SELECT news_clusters.summary_status,"):

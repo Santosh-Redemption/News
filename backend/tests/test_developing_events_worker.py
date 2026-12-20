@@ -9,7 +9,14 @@ from decimal import Decimal
 import numpy as np
 from sqlalchemy import delete, select
 
-from app.db.models import DevelopingEvent, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+from app.db.models import (
+    DevelopingEvent,
+    NewsArticle,
+    NewsCluster,
+    NewsClusterVector,
+    Outlet,
+    RealtimeOutbox,
+)
 from app.db.session import AsyncSessionLocal
 from app.pipeline.pair_verifier import RuleBasedPairVerifier
 from app.worker import consolidate_recent_clusters, prune_archived_event_vectors
@@ -204,6 +211,16 @@ async def test_consolidate_recent_clusters_preserves_developing_event_id(
                 )
                 session.add_all([older, newer, locked_older, locked_newer])
                 await session.flush()
+                session.add_all(
+                    [
+                        NewsClusterVector(
+                            cluster_id=cl.id,
+                            centroid_embedding=cl.centroid_embedding,
+                            title_centroid_embedding=cl.title_centroid_embedding,
+                        )
+                        for cl in (older, newer, locked_older, locked_newer)
+                    ]
+                )
 
                 for cid, idx in [
                     (older_id, 0),
@@ -515,6 +532,16 @@ async def test_consolidate_clusters_from_two_events_migrates_and_retires(
                 )
                 session.add_all([older, newer, newer_sib, newer_locked])
                 await session.flush()
+                session.add_all(
+                    [
+                        NewsClusterVector(
+                            cluster_id=cl.id,
+                            centroid_embedding=cl.centroid_embedding,
+                            title_centroid_embedding=cl.title_centroid_embedding,
+                        )
+                        for cl in (older, newer, newer_sib, newer_locked)
+                    ]
+                )
 
                 for cid, outlet, idx in [
                     (older_id, outlets[0], 1),

@@ -9,7 +9,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from app.config import settings
-from app.db.models import Alert, DevelopingEvent, NewsCluster, RealtimeOutbox
+from app.db.models import Alert, DevelopingEvent, NewsCluster, NewsClusterVector, RealtimeOutbox
 from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.alerts.news_extractor import (
     _map_alert_precision,
@@ -1226,6 +1226,20 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
                 )
                 session.add_all([c_older, c_newer])
                 await session.flush()
+                session.add_all(
+                    [
+                        NewsClusterVector(
+                            cluster_id=c_older_id,
+                            centroid_embedding=vec_list,
+                            title_centroid_embedding=vec_list,
+                        ),
+                        NewsClusterVector(
+                            cluster_id=c_newer_id,
+                            centroid_embedding=vec_list,
+                            title_centroid_embedding=vec_list,
+                        ),
+                    ]
+                )
                 session.add_all(
                     [
                         NewsArticle(

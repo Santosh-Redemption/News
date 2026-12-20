@@ -1455,8 +1455,8 @@ async def test_worker_standalone_non_news_flush_and_rollback_safety(
     embedder = SimpleNamespace(encode=lambda texts: [_unit_vec(1024, 1) for _ in texts])
 
     outlet = _make_outlet("Standalone NonNews Outlet")
-    title_non_news = f"Editorial opinion on budget {uuid4().hex[:8]}"
-    body_non_news = "Columnists debate fiscal priorities and education spending."
+    title_non_news = f"Editorial opinion on Dhaka budget {uuid4().hex[:8]}"
+    body_non_news = "Bangladesh columnists debate fiscal priorities and education spending."
     non_news_art = NewsArticle(
         id=uuid4(),
         outlet_id=outlet.id,
@@ -1592,7 +1592,7 @@ async def test_worker_standalone_non_news_flush_and_rollback_safety(
                     raise RuntimeError("boom inside savepoint")
             # Savepoint rolled back before worker loop could flush staged_ops into idx.
             assert len(staged_ops) >= 1
-            phantom_cid = staged_ops[0][1].id  # type: ignore[union-attr]
+            phantom_cid = staged_ops[0][1][0].id  # type: ignore[index]
             assert len(idx) == 0
             assert await session.get(NewsCluster, phantom_cid) is None
             await session.rollback()
@@ -1795,7 +1795,10 @@ async def test_run_pipeline_once_shared_gazetteer_and_empty_db_fallback(
             return False
 
         async def execute(self, _stmt):
-            return SimpleNamespace(all=lambda: [])
+            return SimpleNamespace(
+                all=lambda: [],
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+            )
 
         async def commit(self) -> None:
             return None

@@ -439,7 +439,10 @@ async def test_run_daemon_registers_independent_alert_pipeline_tick(
     monkeypatch.setattr("app.worker.run_alert_pipeline_once", _noop_alerts)
     monkeypatch.setattr(asyncio.Event, "wait", _immediate_wait)
 
-    await run_daemon(interval_minutes=5)
+    try:
+        await run_daemon(interval_minutes=5)
+    finally:
+        await engine.dispose()
 
     assert "news_pipeline_tick" in recorded_jobs
     assert "alert_pipeline_tick" in recorded_jobs
@@ -490,7 +493,10 @@ async def test_run_daemon_starts_scheduler_after_initial_pass_and_skips_overlapp
     monkeypatch.setattr("app.worker.run_alert_pipeline_once", _startup_alerts)
     monkeypatch.setattr(asyncio.Event, "wait", _immediate_wait)
 
-    await run_daemon(interval_minutes=5, stop_event=stop_ev2)
+    try:
+        await run_daemon(interval_minutes=5, stop_event=stop_ev2)
+    finally:
+        await engine.dispose()
 
     assert call_order.index("initial_alerts") < call_order.index("scheduler.start")
     assert call_order.index("initial_news") < call_order.index("scheduler.start")
@@ -625,6 +631,7 @@ async def test_run_daemon_survives_boot_and_trigger_exceptions(
     finally:
         stop_ev.set()
         await asyncio.wait_for(daemon_task, timeout=2.0)
+        await engine.dispose()
 
     assert "alerts boom 1" in caplog.text
     assert "news boom 1" in caplog.text

@@ -1269,6 +1269,7 @@ async def mark_articles_transient_or_failed(
             END,
             retry_count = retry_count + 1
         WHERE id = ANY(:ids)
+          AND pipeline_status NOT IN ('completed', 'filtered')
         """
     )
     res = await session.execute(

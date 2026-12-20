@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -330,9 +330,10 @@ async def test_pending_duplicates_do_not_shadow_completed_original_in_lsh(
     monkeypatch.setattr("app.worker.prune_stale_storage", _no_prune)
 
     tag = uuid4().hex[:8]
-    t_a = datetime(2026, 11, 23, 10, 0, tzinfo=BST)
-    t_b = datetime(2026, 11, 23, 10, 1, tzinfo=BST)
-    t_c = datetime(2026, 11, 23, 10, 5, tzinfo=BST)
+    now_bst = datetime.now(BST).replace(second=0, microsecond=0) - timedelta(hours=1)
+    t_a = now_bst
+    t_b = now_bst + timedelta(minutes=1)
+    t_c = now_bst + timedelta(minutes=5)
     shared_title = f"চট্টগ্রামে বন্দরে কনটেইনার জট কমেছে {tag}"
     shared_body = (
         "চট্টগ্রাম বন্দরে নতুন স্ক্যানার চালু হওয়ায় পণ্য খালাস দ্রুত হয়েছে এবং "

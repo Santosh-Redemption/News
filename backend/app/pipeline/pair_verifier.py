@@ -79,7 +79,7 @@ _DURATION_EN_RE = re.compile(
 )
 _SOUTH_ASIAN_GROUPED_INT_RE = re.compile(r"\b\d{1,3}(?:,\d{2})+(?:,\d{3})\b")
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
-_RARE_NUM_PREFIX_RE = re.compile(r"(?:^|\b)(?:tk\.?|taka|৳)\s*$", re.IGNORECASE)
+_RARE_NUM_PREFIX_RE = re.compile(r"(?:(?:^|\b)(?:tk\.?|taka)|৳)\s*$", re.IGNORECASE)
 _RARE_NUM_SUFFIX_RE = re.compile(
     r"^\s*(?:[-–]?\s*(?:years?|yrs?|crore|cr|lakh|lakhs|million|billion|tk|taka)\b|%|কোটি|লাখ|লক্ষ|বছর)",
     re.IGNORECASE | re.UNICODE,
