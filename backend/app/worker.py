@@ -2863,7 +2863,6 @@ async def _run_coalesced_llm_summaries(
                     )
                     continue
 
-                settled_cids.update(item.cluster_id for item in batch_list)
                 if batch_exc is not None:
                     batch_fail_ids = [item.cluster_id for item in batch_list]
                     failed += len(batch_fail_ids) if batch_fail_ids else 1
@@ -2876,6 +2875,7 @@ async def _run_coalesced_llm_summaries(
                             attempts_by_cid=attempts_by_cid,
                             now_utc=now_utc,
                         )
+                    settled_cids.update(item.cluster_id for item in batch_list)
                     logger.error("Concurrent summary batch task failed: %s", batch_exc)
                     emit(
                         StageEvent(
@@ -3165,14 +3165,15 @@ async def _run_coalesced_llm_summaries(
                         can_bulk_db = False
                         logger.warning("Batch summary commit failed: %s", exc)
 
-                    if batch_failed_ids and isinstance(session, AsyncSession):
-                        await _release_summary_outcomes_safe(
-                            session,
-                            list(dict.fromkeys(batch_failed_ids)),
-                            outcome="retry_or_fail",
-                            attempts_by_cid=attempts_by_cid,
-                            now_utc=now_utc,
-                        )
+                if batch_failed_ids and isinstance(session, AsyncSession):
+                    await _release_summary_outcomes_safe(
+                        session,
+                        list(dict.fromkeys(batch_failed_ids)),
+                        outcome="retry_or_fail",
+                        attempts_by_cid=attempts_by_cid,
+                        now_utc=now_utc,
+                    )
+                settled_cids.update(item.cluster_id for item in batch_list)
         except asyncio.CancelledError:
             for t in tasks:
                 if not t.done():
@@ -3185,6 +3186,8 @@ async def _run_coalesced_llm_summaries(
             ]
             if unsettled_cids and isinstance(session, AsyncSession):
                 try:
+                    if session.in_transaction():
+                        await session.rollback()
                     await _release_summary_outcomes_safe(
                         session,
                         unsettled_cids,
@@ -3203,7 +3206,6 @@ async def _run_coalesced_llm_summaries(
                 len(unsettled_cids),
             )
             raise
-
 
         emit(
             StageEvent(

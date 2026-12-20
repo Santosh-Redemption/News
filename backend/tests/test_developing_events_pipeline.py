@@ -2437,34 +2437,51 @@ def test_step_a2_accepts_followup_and_fixes_bilingual_lang_pairing() -> None:
     assert sim_reaction is not None
 
     # 2. Ambiguous same_event below 0.785 with EN+BN vs BN-only (shared BN -> not cross-lingual).
-    sim_ambig = _evaluate_step_a2_pair(
-        sim=0.76,
-        cluster_vec=vec,
-        cluster_cat="economy",
-        cluster_subcat="",
-        cluster_dists={"BD2015"},
-        is_national_or_dhaka=False,
-        cluster_tokens={"chattogram", "tariff"},
-        cluster_time=now - timedelta(hours=2),
-        c_headline_en="Chattogram port tariff committee formed",
-        c_headline_bn="চট্টগ্রাম বন্দর ট্যারিফ কমিটি গঠন",
-        c_summary_en="Meeting held in Chattogram.",
-        c_summary_bn="চট্টগ্রামে বৈঠক হয়েছে।",
-        c_district_id="BD2015",
-        c_mentioned_districts=("BD2015",),
-        event_cat="economy",
-        event_tier="trending",
-        event_dists={"BD2015"},
-        event_tokens={"chattogram", "tariff"},
-        event_last_dev=now - timedelta(hours=4),
-        root_medoid_vec=vec,
-        ev_title_en="",
-        ev_title_bn="চট্টগ্রাম বন্দর ট্যারিফ বৈঠক",
-        ev_summary_en="",
-        ev_summary_bn="চট্টগ্রাম বন্দরে ট্যারিফ নিয়ে আলোচনা।",
-        ev_primary_district_id="BD2015",
-    )
+    from app.pipeline import developing_events as dev_events
+
+    seen_ctxs: list[Any] = []
+    orig_decide = dev_events._STEP_A2_PAIR_VERIFIER.decide_with_confidence
+
+    def _capture_decide(ctx: Any) -> tuple[str, bool]:
+        seen_ctxs.append(ctx)
+        return orig_decide(ctx)
+
+    with patch.object(
+        dev_events._STEP_A2_PAIR_VERIFIER,
+        "decide_with_confidence",
+        side_effect=_capture_decide,
+    ):
+        sim_ambig = _evaluate_step_a2_pair(
+            sim=0.76,
+            cluster_vec=vec,
+            cluster_cat="economy",
+            cluster_subcat="",
+            cluster_dists={"BD2015"},
+            is_national_or_dhaka=False,
+            cluster_tokens={"chattogram", "tariff"},
+            cluster_time=now - timedelta(hours=2),
+            c_headline_en="Chattogram port tariff committee formed",
+            c_headline_bn="চট্টগ্রাম বন্দর ট্যারিফ কমিটি গঠন",
+            c_summary_en="Meeting held in Chattogram.",
+            c_summary_bn="চট্টগ্রামে বৈঠক হয়েছে।",
+            c_district_id="BD2015",
+            c_mentioned_districts=("BD2015",),
+            event_cat="economy",
+            event_tier="trending",
+            event_dists={"BD2015"},
+            event_tokens={"chattogram", "tariff"},
+            event_last_dev=now - timedelta(hours=4),
+            root_medoid_vec=vec,
+            ev_title_en="",
+            ev_title_bn="চট্টগ্রাম বন্দর ট্যারিফ বৈঠক",
+            ev_summary_en="",
+            ev_summary_bn="চট্টগ্রাম বন্দরে ট্যারিফ নিয়ে আলোচনা।",
+            ev_primary_district_id="BD2015",
+        )
     assert sim_ambig is None
+    assert len(seen_ctxs) == 1
+    assert seen_ctxs[0].lang_a == "bn"
+    assert seen_ctxs[0].lang_b == "bn"
 
     # 3. Taka symbol prefix regex matches '৳' without word-boundary failure.
     assert _RARE_NUM_PREFIX_RE.search("৳") is not None
