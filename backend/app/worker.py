@@ -4041,6 +4041,7 @@ async def prune_stale_storage(
     """Prune expired HTML archives, stale embeddings/bodies, and old outbox frames."""
     ref_now = now_utc or datetime.now(UTC)
     article_cutoff = ref_now - timedelta(hours=max(1, settings.PRUNE_ARTICLE_RETENTION_HOURS))
+    backfill_cutoff = ref_now - timedelta(hours=24)
     outbox_cutoff = ref_now - timedelta(hours=max(1, settings.PRUNE_OUTBOX_RETENTION_HOURS))
     cluster_cutoff = ref_now - timedelta(
         days=max(1, settings.PRUNE_CLUSTER_VECTOR_RETENTION_DAYS)
@@ -4055,11 +4056,27 @@ async def prune_stale_storage(
         )
         cleared_html = int(html_res.rowcount or 0)
 
+    active_cluster_exists = (
+        select(1)
+        .select_from(NewsCluster)
+        .where(
+            NewsCluster.id == NewsArticle.cluster_id,
+            func.coalesce(
+                NewsCluster.last_article_time,
+                NewsCluster.published_time,
+            )
+            >= article_cutoff,
+        )
+        .exists()
+    )
+
     art_res = await session.execute(
         update(NewsArticle)
         .where(
             NewsArticle.pipeline_status == "completed",
             NewsArticle.published_time < article_cutoff,
+            NewsArticle.created_at <= backfill_cutoff,
+            ~active_cluster_exists,
             or_(
                 NewsArticle.dense_embedding.is_not(None),
                 NewsArticle.title_embedding.is_not(None),
@@ -4084,7 +4101,23 @@ async def prune_stale_storage(
     cluster_res = await session.execute(
         delete(NewsClusterVector).where(
             NewsClusterVector.cluster_id.in_(
-                select(NewsCluster.id).where(NewsCluster.published_time < cluster_cutoff)
+                select(NewsCluster.id)
+                .outerjoin(
+                    DevelopingEvent,
+                    DevelopingEvent.id == NewsCluster.developing_event_id,
+                )
+                .where(
+                    NewsCluster.is_seeded_mock.is_(False),
+                    func.coalesce(
+                        NewsCluster.last_article_time,
+                        NewsCluster.published_time,
+                    )
+                    < cluster_cutoff,
+                    or_(
+                        NewsCluster.developing_event_id.is_(None),
+                        DevelopingEvent.status == "archived",
+                    ),
+                )
             )
         )
     )
