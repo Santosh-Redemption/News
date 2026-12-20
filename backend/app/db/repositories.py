@@ -686,6 +686,94 @@ async def touch_cluster_updated_at(
     )
 
 
+async def claim_pending_summary_clusters(
+    session: AsyncSession,
+    *,
+    limit: int,
+    max_attempts: int = 3,
+    stale_minutes: int = 10,
+    now_utc: datetime | None = None,
+) -> list[UUID]:
+    """Claim pending or stale in-progress clusters for LLM summarization via SKIP LOCKED."""
+    if limit <= 0:
+        return []
+    now = now_utc or datetime.now(UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    stale_cutoff = now - timedelta(minutes=stale_minutes)
+
+    stmt = (
+        select(NewsCluster.id)
+        .where(
+            or_(
+                NewsCluster.summary_status == "pending_llm",
+                and_(
+                    NewsCluster.summary_status == "in_progress",
+                    NewsCluster.summary_last_error_at.is_not(None),
+                    NewsCluster.summary_last_error_at < stale_cutoff,
+                ),
+            ),
+            NewsCluster.summary_attempts < max_attempts,
+        )
+        .order_by(NewsCluster.updated_at.asc(), NewsCluster.id.asc())
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    claimed_ids = list((await session.execute(stmt)).scalars().all())
+    if not claimed_ids:
+        return []
+
+    await session.execute(
+        update(NewsCluster)
+        .where(NewsCluster.id.in_(claimed_ids))
+        .values(
+            summary_status="in_progress",
+            summary_attempts=NewsCluster.summary_attempts + 1,
+            summary_last_error_at=now,
+        )
+    )
+    await session.flush()
+    return claimed_ids
+
+
+async def mark_cluster_summary_pending(
+    session: AsyncSession,
+    cluster_id: UUID,
+    *,
+    reset_attempts: bool = False,
+) -> None:
+    """Enqueue a cluster for durable LLM summarization."""
+    values: dict[str, Any] = {"summary_status": "pending_llm"}
+    if reset_attempts:
+        values["summary_attempts"] = 0
+        values["summary_last_error_at"] = None
+    await session.execute(
+        update(NewsCluster).where(NewsCluster.id == cluster_id).values(**values)
+    )
+    await session.flush()
+
+
+async def release_summary_claim(
+    session: AsyncSession,
+    cluster_id: UUID,
+    *,
+    status: Literal["pending_llm", "llm_ready", "extractive_only", "failed"],
+    last_error_at: datetime | None = None,
+    reset_attempts: bool = False,
+) -> None:
+    """Transition a claimed cluster out of 'in_progress' to its terminal or retry status."""
+    values: dict[str, Any] = {
+        "summary_status": status,
+        "summary_last_error_at": last_error_at,
+    }
+    if reset_attempts:
+        values["summary_attempts"] = 0
+    await session.execute(
+        update(NewsCluster).where(NewsCluster.id == cluster_id).values(**values)
+    )
+    await session.flush()
+
+
 async def resolve_merged_cluster_id(
     session: AsyncSession,
     cluster_id: UUID,

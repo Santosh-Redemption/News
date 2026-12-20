@@ -1292,3 +1292,229 @@ async def test_run_pipeline_once_new_multi_outlet_cluster_ends_with_one_rev_and_
             await cleanup.commit()
 
 
+def _make_national_db_cluster(
+    *,
+    updated_at: datetime,
+    summary_status: str = "extractive_only",
+    summary_attempts: int = 0,
+    summary_last_error_at: datetime | None = None,
+    last_revised_max_update_count: int = 0,
+) -> Any:
+    from decimal import Decimal
+
+    from app.db.models import NewsCluster
+
+    return NewsCluster(
+        id=uuid4(),
+        location_precision="National",
+        category="civic",
+        event_time=updated_at,
+        event_time_confidence="fallback",
+        published_time=updated_at,
+        headline_en="Queue test cluster",
+        headline_bn="কিউ পরীক্ষা ক্লাস্টার",
+        summary_en="Summary placeholder.",
+        summary_bn="সারাংশ।",
+        corroboration_index=Decimal("0.50"),
+        coverage_breakdown={"unique_original_count": 1},
+        fact_attributions=[],
+        summary_status=summary_status,
+        summary_attempts=summary_attempts,
+        summary_last_error_at=summary_last_error_at,
+        last_revised_max_update_count=last_revised_max_update_count,
+        updated_at=updated_at,
+    )
+
+
+@pytest.mark.asyncio
+async def test_claim_pending_summary_clusters_uses_skip_locked_and_recovers_stale(
+    seeded_db: None,
+) -> None:
+    """claim_pending_summary_clusters claims pending, reclaims stale, skips locked/exhausted."""
+    from datetime import timedelta
+
+    from sqlalchemy import delete, select
+
+    from app.db.models import NewsCluster
+    from app.db.repositories import claim_pending_summary_clusters
+    from app.db.session import AsyncSessionLocal
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    base_ts = datetime(2020, 1, 1, 12, 0, tzinfo=UTC)
+
+    c_pending_old = _make_national_db_cluster(
+        updated_at=base_ts,
+        summary_status="pending_llm",
+        summary_attempts=0,
+    )
+    c_stale = _make_national_db_cluster(
+        updated_at=base_ts + timedelta(minutes=1),
+        summary_status="in_progress",
+        summary_attempts=1,
+        summary_last_error_at=now - timedelta(minutes=15),
+    )
+    c_pending_new = _make_national_db_cluster(
+        updated_at=base_ts + timedelta(minutes=2),
+        summary_status="pending_llm",
+        summary_attempts=2,
+    )
+    c_fresh = _make_national_db_cluster(
+        updated_at=base_ts + timedelta(minutes=3),
+        summary_status="in_progress",
+        summary_attempts=1,
+        summary_last_error_at=now - timedelta(minutes=5),
+    )
+    c_exhausted = _make_national_db_cluster(
+        updated_at=base_ts - timedelta(minutes=10),
+        summary_status="pending_llm",
+        summary_attempts=3,
+    )
+    c_locked = _make_national_db_cluster(
+        updated_at=base_ts - timedelta(minutes=5),
+        summary_status="pending_llm",
+        summary_attempts=0,
+    )
+    all_clusters = [c_pending_old, c_stale, c_pending_new, c_fresh, c_exhausted, c_locked]
+    all_ids = [c.id for c in all_clusters]
+
+    try:
+        async with AsyncSessionLocal() as setup_session:
+            setup_session.add_all(all_clusters)
+            await setup_session.commit()
+
+        # Hold a row-level lock on c_locked in session 1; session 2 must SKIP LOCKED it.
+        async with AsyncSessionLocal() as locker_session:
+            await locker_session.execute(
+                select(NewsCluster.id).where(NewsCluster.id == c_locked.id).with_for_update()
+            )
+            async with AsyncSessionLocal() as claimer_session:
+                claimed_ids = await claim_pending_summary_clusters(
+                    claimer_session,
+                    limit=10,
+                    max_attempts=3,
+                    stale_minutes=10,
+                    now_utc=now,
+                )
+                await claimer_session.commit()
+            await locker_session.rollback()
+
+        test_claimed = [cid for cid in claimed_ids if cid in all_ids]
+        assert test_claimed == [c_pending_old.id, c_stale.id, c_pending_new.id]
+        assert c_locked.id not in test_claimed
+        assert c_fresh.id not in test_claimed
+        assert c_exhausted.id not in test_claimed
+
+        async with AsyncSessionLocal() as verify_session:
+            rows = {
+                row.id: row
+                for row in (
+                    await verify_session.execute(
+                        select(NewsCluster).where(NewsCluster.id.in_(all_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            }
+        assert rows[c_pending_old.id].summary_status == "in_progress"
+        assert rows[c_pending_old.id].summary_attempts == 1
+        assert rows[c_pending_old.id].summary_last_error_at == now
+
+        assert rows[c_stale.id].summary_status == "in_progress"
+        assert rows[c_stale.id].summary_attempts == 2
+        assert rows[c_stale.id].summary_last_error_at == now
+
+        assert rows[c_pending_new.id].summary_status == "in_progress"
+        assert rows[c_pending_new.id].summary_attempts == 3
+        assert rows[c_pending_new.id].summary_last_error_at == now
+
+        assert rows[c_fresh.id].summary_status == "in_progress"
+        assert rows[c_fresh.id].summary_attempts == 1
+
+        assert rows[c_exhausted.id].summary_status == "pending_llm"
+        assert rows[c_exhausted.id].summary_attempts == 3
+
+        assert rows[c_locked.id].summary_status == "pending_llm"
+        assert rows[c_locked.id].summary_attempts == 0
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(all_ids)))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_mark_cluster_summary_pending_and_release_summary_claim(
+    seeded_db: None,
+) -> None:
+    """mark_cluster_summary_pending, release_summary_claim, and CHECK constraint behave cleanly."""
+    from sqlalchemy import delete
+    from sqlalchemy.exc import IntegrityError
+
+    from app.db.models import NewsCluster
+    from app.db.repositories import mark_cluster_summary_pending, release_summary_claim
+    from app.db.session import AsyncSessionLocal
+
+    err_ts = datetime(2026, 12, 20, 11, 30, tzinfo=UTC)
+    cluster = _make_national_db_cluster(
+        updated_at=err_ts,
+        summary_status="in_progress",
+        summary_attempts=2,
+        summary_last_error_at=err_ts,
+    )
+    bad_cluster = _make_national_db_cluster(
+        updated_at=err_ts,
+        summary_status="invalid_status",
+    )
+
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(cluster)
+            await session.commit()
+
+            # reset_attempts=False preserves attempts and last error timestamp.
+            await mark_cluster_summary_pending(session, cluster.id, reset_attempts=False)
+            await session.commit()
+            await session.refresh(cluster)
+            assert cluster.summary_status == "pending_llm"
+            assert cluster.summary_attempts == 2
+            assert cluster.summary_last_error_at == err_ts
+
+            # reset_attempts=True clears attempts and last error timestamp.
+            await mark_cluster_summary_pending(session, cluster.id, reset_attempts=True)
+            await session.commit()
+            await session.refresh(cluster)
+            assert cluster.summary_status == "pending_llm"
+            assert cluster.summary_attempts == 0
+            assert cluster.summary_last_error_at is None
+
+            # release_summary_claim marks terminal failure with timestamp.
+            await release_summary_claim(
+                session, cluster.id, status="failed", last_error_at=err_ts
+            )
+            await session.commit()
+            await session.refresh(cluster)
+            assert cluster.summary_status == "failed"
+            assert cluster.summary_last_error_at == err_ts
+
+            # release_summary_claim marks llm_ready and clears error/attempts when requested.
+            await release_summary_claim(
+                session, cluster.id, status="llm_ready", reset_attempts=True
+            )
+            await session.commit()
+            await session.refresh(cluster)
+            assert cluster.summary_status == "llm_ready"
+            assert cluster.summary_attempts == 0
+            assert cluster.summary_last_error_at is None
+
+            # CHECK constraint rejects unknown status.
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(bad_cluster)
+                    await session.flush()
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(NewsCluster).where(NewsCluster.id.in_([cluster.id, bad_cluster.id]))
+            )
+            await cleanup.commit()
+
+

@@ -496,7 +496,18 @@ class NewsCluster(Base):
             "content_type IN ('news','opinion','editorial','feature','analysis')",
             name="ck_news_clusters_content_type",
         ),
+        CheckConstraint(
+            "summary_status IN "
+            "('pending_llm','in_progress','llm_ready','extractive_only','failed')",
+            name="ck_news_clusters_summary_status",
+        ),
         Index("ix_news_clusters_developing_event_id", "developing_event_id"),
+        Index(
+            "ix_news_clusters_summary_pending",
+            "updated_at",
+            "id",
+            postgresql_where=text("summary_status IN ('pending_llm', 'in_progress')"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -567,6 +578,21 @@ class NewsCluster(Base):
     )
     current_revision_no: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default="1"
+    )
+    summary_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="extractive_only",
+        server_default="extractive_only",
+    )
+    summary_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    summary_last_error_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_revised_max_update_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
