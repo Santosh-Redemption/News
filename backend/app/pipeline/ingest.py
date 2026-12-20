@@ -1552,6 +1552,7 @@ async def poll_due_outlets(
     max_articles_per_outlet: int = 10,
     target_date: date | None = None,
     stagger_polls: bool = False,
+    out_of_scope_edit_ids: list[UUID] | None = None,
 ) -> list[UUID]:
     """Poll active due outlets, extract & archive HTML, and insert ingested articles."""
     now_utc = datetime.now(UTC)
@@ -2139,11 +2140,13 @@ async def poll_due_outlets(
             update_values["subcategory"] = refetched.subcategory
         if refetched.is_filtered:
             update_values["raw_html_zstd"] = None
-            update_values["dense_embedding"] = None
-            update_values["title_embedding"] = None
-            update_values["cluster_id"] = None
-            update_values["is_wire_duplicate"] = False
-            update_values["duplicate_of_article_id"] = None
+            if ec.cluster_id is None:
+                update_values["dense_embedding"] = None
+                update_values["title_embedding"] = None
+                update_values["is_wire_duplicate"] = False
+                update_values["duplicate_of_article_id"] = None
+            elif out_of_scope_edit_ids is not None:
+                out_of_scope_edit_ids.append(ec.article_id)
             seen_url_entries.append((ec.candidate.url, ec.outlet_id, "filtered"))
             filtered_count += 1
         elif refetched.raw_html_zstd is not None:

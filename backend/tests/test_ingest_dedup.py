@@ -2411,4 +2411,340 @@ async def test_mark_article_filtered_recomputes_cluster_and_promotes_wire_dup(
     seen_spy.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_out_of_scope_clustered_edit_handoff_deletes_empty_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out-of-scope edit on clustered article preserves cluster_id for worker cleanup."""
+    from sqlalchemy import delete, select
+
+    from app import worker
+    from app.db.models import RealtimeOutbox, SeenUrl
+    from app.db.repositories import hash_url
+    from app.db.session import AsyncSessionLocal, engine
+
+    outlet_id = f"oos-cluster-{uuid4().hex[:8]}"
+    art_url = f"https://{outlet_id}.example.com/news/sole-story"
+    now = datetime.now(UTC)
+    orig_body = "Original Dhaka metro story body for sole cluster member test. " * 4
+
+    async def _fake_collect(
+        _client: Any,
+        _limiter: Any,
+        outlet: Outlet,
+        _max_candidates: int,
+        **_kwargs: Any,
+    ) -> tuple[bool, str | None, str | None, list[_FeedCandidate]]:
+        if outlet.id != outlet_id:
+            return (True, outlet.last_etag, outlet.last_modified, [])
+        return (
+            True,
+            '"etag-oos-cluster"',
+            None,
+            [
+                _FeedCandidate(
+                    url=art_url,
+                    title="Updated lifestyle horoscope piece",
+                    published_time=now,
+                    rss_snippet="",
+                    has_feed_date=True,
+                )
+            ],
+        )
+
+    async def _fake_fetch(
+        _client: Any,
+        _limiter: Any,
+        out: Outlet,
+        cand: _FeedCandidate,
+        **_kwargs: Any,
+    ) -> ingest._FetchedArticle:
+        return ingest._FetchedArticle(
+            outlet_id=out.id,
+            url=cand.url,
+            title=cand.title,
+            title_norm=cand.title.lower(),
+            title_clean_norm=cand.title.lower(),
+            body="",
+            body_norm="",
+            raw_html_zstd=None,
+            language="en",
+            published_time=now,
+            minhash_sig=b"",
+            is_filtered=True,
+            filter_reason="out_of_scope",
+        )
+
+    monkeypatch.setattr(ingest, "_collect_outlet_candidates", _fake_collect)
+    monkeypatch.setattr(ingest, "_fetch_and_build_article", _fake_fetch)
+
+    cluster_id = uuid4()
+    art_id = uuid4()
+    outbox_ids_before: set[int] = set()
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Outlet(
+                    id=outlet_id,
+                    name_en="OOS Cluster Test",
+                    name_bn="ওওএস ক্লাস্টার টেস্ট",
+                    domain=f"{outlet_id}.example.com",
+                    feed_url=f"https://{outlet_id}.example.com/rss.xml",
+                    feed_type="rss",
+                    language="en",
+                    scope="national",
+                    poll_interval_minutes=15,
+                    rate_limit_rpm=600,
+                    consecutive_failures=0,
+                    is_active=True,
+                )
+            )
+            session.add(
+                NewsCluster(
+                    id=cluster_id,
+                    district_id="BD3026",
+                    location_precision="District-wide",
+                    geom="SRID=4326;POINT(90.4125 23.8103)",
+                    category="transport",
+                    content_type="news",
+                    is_travel_alert=False,
+                    event_time=now - timedelta(hours=1),
+                    event_time_confidence="fallback",
+                    published_time=now - timedelta(hours=1),
+                    last_article_time=now - timedelta(hours=1),
+                    headline_en="Original Dhaka metro story",
+                    headline_bn="ঢাকা মেট্রো সংবাদ",
+                    summary_en="Original summary",
+                    summary_bn="মূল সারসংক্ষেপ",
+                    corroboration_index=Decimal("30.0"),
+                    coverage_breakdown={"unique_original_count": 1},
+                    fact_attributions=[],
+                    cluster_languages=["en"],
+                    mentioned_district_ids=["BD3026"],
+                    is_seeded_mock=False,
+                    current_revision_no=1,
+                )
+            )
+            await session.flush()
+            session.add(
+                NewsArticle(
+                    id=art_id,
+                    outlet_id=outlet_id,
+                    url=art_url,
+                    title="Original Dhaka metro story",
+                    title_norm="original dhaka metro story",
+                    title_clean_norm="original dhaka metro story",
+                    body=orig_body,
+                    body_norm=orig_body.lower(),
+                    language="en",
+                    published_time=now - timedelta(hours=1),
+                    minhash_sig=compute_minhash_bytes(
+                        "original dhaka metro story", orig_body.lower()
+                    ),
+                    dense_embedding=[0.1] * 1024,
+                    title_embedding=[0.1] * 1024,
+                    cluster_id=cluster_id,
+                    pipeline_status="completed",
+                )
+            )
+            outbox_ids_before = set(
+                (await session.execute(select(RealtimeOutbox.seq))).scalars().all()
+            )
+            await session.commit()
+
+        oos_ids: list[UUID] = []
+        async with AsyncSessionLocal() as session:
+            inserted_ids = await poll_due_outlets(
+                session,
+                force_all=True,
+                max_articles_per_outlet=5,
+                out_of_scope_edit_ids=oos_ids,
+            )
+            await session.commit()
+
+        assert art_id not in inserted_ids
+        assert oos_ids == [art_id]
+
+        # Before worker handoff, cluster_id stays intact so _mark_article_filtered sees it.
+        async with AsyncSessionLocal() as session:
+            art = await session.get(NewsArticle, art_id)
+            assert art is not None
+            assert art.pipeline_status == "filtered"
+            assert art.cluster_id == cluster_id
+            seen = await session.get(SeenUrl, hash_url(art_url))
+            assert seen is not None and seen.status == "filtered"
+
+        # Worker handoff deletes the orphaned empty cluster and emits cluster_removed.
+        async with AsyncSessionLocal() as session:
+            cleaned = await worker._cleanup_filtered_clustered_articles(
+                session,
+                out_of_scope_edit_ids=oos_ids,
+            )
+            await session.commit()
+
+        assert cleaned == 1
+        async with AsyncSessionLocal() as session:
+            art_after = await session.get(NewsArticle, art_id)
+            assert art_after is not None
+            assert art_after.cluster_id is None
+            assert art_after.dense_embedding is None
+            assert await session.get(NewsCluster, cluster_id) is None
+
+            new_outbox = list(
+                (
+                    await session.execute(
+                        select(RealtimeOutbox).where(
+                            RealtimeOutbox.event_type == "cluster_removed"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            emitted = [
+                ev
+                for ev in new_outbox
+                if ev.seq not in outbox_ids_before
+                and ev.payload.get("id") == str(cluster_id)
+            ]
+            assert len(emitted) == 1
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                delete(RealtimeOutbox).where(
+                    ~RealtimeOutbox.seq.in_(outbox_ids_before)
+                )
+                if outbox_ids_before
+                else delete(RealtimeOutbox)
+            )
+            await session.execute(
+                delete(NewsArticle).where(NewsArticle.outlet_id == outlet_id)
+            )
+            await session.execute(
+                delete(NewsCluster).where(NewsCluster.id == cluster_id)
+            )
+            await session.execute(delete(Outlet).where(Outlet.id == outlet_id))
+            await session.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mark_article_filtered_repoints_wire_dups_when_another_original_remains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When another original remains, surviving wire dups repoint to lead_id (not NULL)."""
+    from app import worker
+    from app.pipeline.classifier import ClassificationResult
+
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    outlet_a = _make_outlet(outlet_id="outlet-a")
+    outlet_b = _make_outlet(outlet_id="outlet-b")
+    outlet_c = _make_outlet(outlet_id="outlet-c")
+    cluster_id = uuid4()
+
+    filtered_art = _make_article_stub(
+        title="Original lead story edited out of scope",
+        body="Lead body text in Dhaka.",
+        published_time=now - timedelta(minutes=30),
+        outlet_id=outlet_a.id,
+    )
+    filtered_art.cluster_id = cluster_id
+    filtered_art.is_wire_duplicate = False
+    filtered_art.dense_embedding = [0.1] * 1024
+    filtered_art.title_embedding = [0.1] * 1024
+
+    surviving_orig = _make_article_stub(
+        title="Surviving original report",
+        body="Surviving original report body in Dhaka.",
+        published_time=now - timedelta(minutes=15),
+        outlet_id=outlet_b.id,
+    )
+    surviving_orig.cluster_id = cluster_id
+    surviving_orig.is_wire_duplicate = False
+    surviving_orig.dense_embedding = [0.2] * 1024
+    surviving_orig.title_embedding = [0.2] * 1024
+
+    wire_dup = _make_article_stub(
+        title="Wire copy pointing to filtered lead",
+        body="Wire copy body text in Dhaka.",
+        published_time=now,
+        outlet_id=outlet_c.id,
+    )
+    wire_dup.cluster_id = cluster_id
+    wire_dup.is_wire_duplicate = True
+    wire_dup.duplicate_of_article_id = filtered_art.id
+    wire_dup.dense_embedding = [0.3] * 1024
+    wire_dup.title_embedding = [0.3] * 1024
+
+    cluster = NewsCluster(
+        id=cluster_id,
+        location_precision="National",
+        category="transport",
+        content_type="news",
+        is_travel_alert=False,
+        event_time=filtered_art.published_time,
+        event_time_confidence="fallback",
+        published_time=filtered_art.published_time,
+        last_article_time=wire_dup.published_time,
+        headline_en="Original lead story",
+        headline_bn="মূল সংবাদ",
+        summary_en="Lead body text",
+        summary_bn="মূল সারসংক্ষেপ",
+        corroboration_index=Decimal("60.0"),
+        coverage_breakdown={"unique_original_count": 2},
+        fact_attributions=[],
+        centroid_embedding=[0.1] * 1024,
+        title_centroid_embedding=[0.1] * 1024,
+        cluster_languages=["en"],
+        mentioned_district_ids=[],
+        is_seeded_mock=False,
+        current_revision_no=1,
+    )
+
+    events: list[str] = []
+
+    async def _fake_execute(stmt: Any) -> Any:
+        sql_str = str(stmt.compile(dialect=postgresql.dialect()))
+        if "UPDATE news_articles SET duplicate_of_article_id" in sql_str:
+            events.append("clear_cross_cluster_dups")
+            # Must happen AFTER repointing in-cluster wire_dup to surviving_orig.id
+            assert wire_dup.duplicate_of_article_id == surviving_orig.id
+        return MagicMock(scalar_one=MagicMock(return_value=2))
+
+    async def _fake_flush() -> None:
+        events.append("flush")
+
+    session = MagicMock()
+    session.flush = AsyncMock(side_effect=_fake_flush)
+    session.execute = AsyncMock(side_effect=_fake_execute)
+    session.get = AsyncMock(return_value=cluster)
+
+    monkeypatch.setattr(
+        worker,
+        "list_cluster_articles",
+        AsyncMock(return_value=[(surviving_orig, outlet_b), (wire_dup, outlet_c)]),
+    )
+    monkeypatch.setattr(worker, "_recompute_cluster_consensus", AsyncMock(return_value=0.9))
+    monkeypatch.setattr(worker, "apply_cluster_summary_and_emit", AsyncMock(return_value=True))
+    monkeypatch.setattr(worker, "upsert_seen_urls", AsyncMock())
+
+    cls_oos = ClassificationResult(
+        category="lifestyle",
+        subcategory=None,
+        content_type="feature",
+        is_travel_alert=False,
+        confidence=0.95,
+        source="rule",
+    )
+    await worker._mark_article_filtered(session, filtered_art, cls_oos)
+
+    assert filtered_art.pipeline_status == "filtered"
+    assert filtered_art.cluster_id is None
+    assert surviving_orig.is_wire_duplicate is False
+    assert wire_dup.is_wire_duplicate is True
+    assert wire_dup.duplicate_of_article_id == surviving_orig.id
+    assert "clear_cross_cluster_dups" in events
+
+
+
 

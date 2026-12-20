@@ -27,7 +27,7 @@ from apscheduler.events import (
     EVENT_JOB_SUBMITTED,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -862,11 +862,12 @@ async def _mark_article_filtered(
     old_cluster_id = article.cluster_id
     if old_cluster_id is not None:
         article.cluster_id = None
-    await session.execute(
-        update(NewsArticle)
-        .where(NewsArticle.duplicate_of_article_id == article.id)
-        .values(duplicate_of_article_id=None)
-    )
+    else:
+        await session.execute(
+            update(NewsArticle)
+            .where(NewsArticle.duplicate_of_article_id == article.id)
+            .values(duplicate_of_article_id=None)
+        )
     await session.flush()
 
     if old_cluster_id is not None:
@@ -881,6 +882,11 @@ async def _mark_article_filtered(
             or 0
         )
         if remaining_cnt == 0:
+            await session.execute(
+                update(NewsArticle)
+                .where(NewsArticle.duplicate_of_article_id == article.id)
+                .values(duplicate_of_article_id=None)
+            )
             old_cluster = await session.get(NewsCluster, old_cluster_id)
             if old_cluster is not None and not old_cluster.is_seeded_mock:
                 if old_cluster.parent_cluster_id is not None:
@@ -984,6 +990,14 @@ async def _mark_article_filtered(
                         if dup_art.duplicate_of_article_id == article.id:
                             dup_art.duplicate_of_article_id = lead_id
 
+                # Flush repoints before clearing any remaining cross-cluster references.
+                await session.flush()
+                await session.execute(
+                    update(NewsArticle)
+                    .where(NewsArticle.duplicate_of_article_id == article.id)
+                    .values(duplicate_of_article_id=None)
+                )
+
                 if originals:
                     prev_event_time = old_cluster.event_time
                     prev_precision = old_cluster.location_precision
@@ -1039,6 +1053,12 @@ async def _mark_article_filtered(
                         )
                     elif cluster_index is not None:
                         cluster_index.upsert(old_cluster, originals=originals)
+            else:
+                await session.execute(
+                    update(NewsArticle)
+                    .where(NewsArticle.duplicate_of_article_id == article.id)
+                    .values(duplicate_of_article_id=None)
+                )
 
     article.pipeline_status = "filtered"
     article.content_type = cls_res.content_type
@@ -1063,6 +1083,50 @@ async def _mark_article_filtered(
             [(article.url, article.outlet_id, "filtered")],
         )
     await session.flush()
+
+
+async def _cleanup_filtered_clustered_articles(
+    session: AsyncSession,
+    *,
+    out_of_scope_edit_ids: Sequence[UUID] = (),
+    cluster_index: ClusterVectorIndex | None = None,
+    emb_classifier: EmbeddingCategoryClassifier | None = None,
+) -> int:
+    """Run _mark_article_filtered on out-of-scope edits that still hold a cluster_id."""
+    cond = and_(
+        NewsArticle.pipeline_status == "filtered",
+        NewsArticle.cluster_id.is_not(None),
+    )
+    if out_of_scope_edit_ids:
+        cond = or_(
+            cond,
+            and_(
+                NewsArticle.id.in_(list(dict.fromkeys(out_of_scope_edit_ids))),
+                NewsArticle.cluster_id.is_not(None),
+            ),
+        )
+    rows = list((await session.execute(select(NewsArticle).where(cond))).scalars().all())
+    if not rows:
+        return 0
+    cleaned = 0
+    for art in rows:
+        art_cls = ClassificationResult(
+            category="other",
+            subcategory=art.subcategory,
+            content_type=art.content_type or "news",
+            is_travel_alert=False,
+            confidence=1.0,
+            source="rule",
+        )
+        await _mark_article_filtered(
+            session,
+            art,
+            art_cls,
+            cluster_index=cluster_index,
+            emb_classifier=emb_classifier,
+        )
+        cleaned += 1
+    return cleaned
 
 
 def _stage_lsh_add_article(
@@ -4357,6 +4421,7 @@ async def _run_pipeline_once_unlocked(
             )
         )
 
+        out_of_scope_edit_ids: list[UUID] = []
         async with AsyncSessionLocal() as session:
             poll_t0 = time.monotonic()
             try:
@@ -4366,6 +4431,7 @@ async def _run_pipeline_once_unlocked(
                     max_articles_per_outlet=max_articles_per_outlet,
                     target_date=target_date,
                     stagger_polls=stagger_polls,
+                    out_of_scope_edit_ids=out_of_scope_edit_ids,
                 )
                 stats["ingested"] = len(new_ids)
                 await session.commit()
@@ -4802,6 +4868,17 @@ async def _run_pipeline_once_unlocked(
                     )
                     cluster_index = None
                     index_invalidated = True
+
+            # Clean up any out-of-scope edits that still reference a cluster (crash-safe).
+            cleaned_oos = await _cleanup_filtered_clustered_articles(
+                session,
+                out_of_scope_edit_ids=out_of_scope_edit_ids,
+                cluster_index=cluster_index,
+                emb_classifier=active_emb_cls,
+            )
+            if cleaned_oos:
+                stats["filtered"] = stats.get("filtered", 0) + cleaned_oos
+                await session.commit()
 
             touched_cluster_ids: list[UUID] = []
             seen_touched: set[UUID] = set()
