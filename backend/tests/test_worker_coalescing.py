@@ -780,6 +780,7 @@ async def test_apply_cluster_summary_replace_initial_revision_updates_rev1_in_pl
 
     added_objs: list[Any] = []
     fake_session = AsyncMock(spec=AsyncSession)
+    fake_session.execute = AsyncMock(return_value=SimpleNamespace(scalar_one=lambda: 1))
     fake_session.add = MagicMock(side_effect=added_objs.append)
     fake_session.flush = AsyncMock()
 
@@ -1516,5 +1517,814 @@ async def test_mark_cluster_summary_pending_and_release_summary_claim(
                 delete(NewsCluster).where(NewsCluster.id.in_([cluster.id, bad_cluster.id]))
             )
             await cleanup.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_name", ["proxy", "free"])
+async def test_same_tick_single_outlet_two_article_cluster_completes_llm_without_missing_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    profile_name: str,
+) -> None:
+    """1-outlet 2-article same-tick cluster on proxy/free completes LLM without C3 drop."""
+    import logging
+
+    from app.pipeline import summarizer
+    from app.pipeline.summarizer import (
+        ClusterSummaryInput,
+        SummarySourceSnapshot,
+        _LlmBatchClusterSummaryItem,
+        _LlmClaimItem,
+        _LlmClusterSummary,
+        _LlmClusterSummaryBatch,
+    )
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", profile_name)
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    if profile_name == "proxy":
+        monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+        monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 2)
+        monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+        monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+    else:
+        monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+        monkeypatch.setattr(settings, "LLM_SUMMARY_CONCURRENCY", 1)
+        monkeypatch.setattr(settings, "LLM_SUMMARY_BATCH_ITEMS", 1)
+
+    now = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+    cid = uuid4()
+    art1_id = uuid4()
+    art2_id = uuid4()
+    snaps = [
+        SummarySourceSnapshot(
+            id=art1_id,
+            outlet_id="prothom-alo",
+            outlet_name_en="Prothom Alo",
+            outlet_name_bn="প্রথম আলো",
+            outlet_scope="national",
+            language="en",
+            title="Initial blast report in Chattogram",
+            body="Officials reported a factory fire in Chattogram.",
+            url="https://prothomalo.com/a1",
+            published_time=now,
+        ),
+        SummarySourceSnapshot(
+            id=art2_id,
+            outlet_id="prothom-alo",
+            outlet_name_en="Prothom Alo",
+            outlet_name_bn="প্রথম আলো",
+            outlet_scope="national",
+            language="en",
+            title="Firefighters control Chattogram factory blaze",
+            body="Six fire units brought the Chattogram blaze under control.",
+            url="https://prothomalo.com/a2",
+            published_time=now,
+        ),
+    ]
+
+    async def _fake_create_with_completion(**kwargs: Any) -> tuple[Any, Any]:
+        resp_model = kwargs["response_model"]
+        claim = _LlmClaimItem(
+            claim_en="Firefighters controlled the factory blaze.",
+            claim_bn="দমকল কর্মীরা কারখানার আগুন নিয়ন্ত্রণে এনেছেন।",
+            outlet_ids=["prothom-alo"],
+            quote="Six fire units brought the Chattogram blaze under control.",
+        )
+        completion = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50))
+        if resp_model is _LlmClusterSummaryBatch:
+            return (
+                _LlmClusterSummaryBatch(
+                    items=[
+                        _LlmBatchClusterSummaryItem(
+                            cluster_ref="0",
+                            headline_en="Chattogram factory blaze controlled",
+                            headline_bn="চট্টগ্রামে কারখানার আগুন নিয়ন্ত্রণে",
+                            summary_en="Firefighters controlled the blaze [Prothom Alo].",
+                            summary_bn="দমকল আগুন নিয়ন্ত্রণে এনেছে [প্রথম আলো]।",
+                            what_changed_en="Blaze brought under control.",
+                            what_changed_bn="আগুন নিয়ন্ত্রণে।",
+                            claims=[claim],
+                        )
+                    ]
+                ),
+                completion,
+            )
+        return (
+            _LlmClusterSummary(
+                headline_en="Chattogram factory blaze controlled",
+                headline_bn="চট্টগ্রামে কারখানার আগুন নিয়ন্ত্রণে",
+                summary_en="Firefighters controlled the blaze [Prothom Alo].",
+                summary_bn="দমকল আগুন নিয়ন্ত্রণে এনেছে [প্রথম আলো]।",
+                what_changed_en="Blaze brought under control.",
+                what_changed_bn="আগুন নিয়ন্ত্রণে।",
+                claims=[claim],
+            ),
+            completion,
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create_with_completion=_fake_create_with_completion,
+            )
+        )
+    )
+
+    async def _fake_candidates(*_a: Any, **_kw: Any) -> list[str]:
+        return ["auto:bangla-high-tpm"]
+
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0)
+    monkeypatch.setattr(summarizer, "select_or_wait_candidates_for_task", _fake_candidates)
+    monkeypatch.setattr(summarizer, "record_llm_usage", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(
+        summarizer, "get_today_llm_spend_usd", lambda *_a, **_kw: asyncio.sleep(0, result=0.0)
+    )
+
+    # Direct batch call with C3 condition: is_update=False, existing_summary_en=None,
+    # allow_single_outlet_multi_article=True.
+    batch_item = ClusterSummaryInput(
+        cluster_id=cid,
+        sources=snaps,
+        existing_summary_en=None,
+        is_update=False,
+        allow_single_outlet_multi_article=True,
+    )
+    res_map, _, _ = await summarizer.synthesize_cluster_batch_llm([batch_item])
+    assert cid in res_map
+    assert res_map[cid].used_llm is True
+
+    # Direct single-cluster _call_llm_summarizer with same condition.
+    outlet_pa = SimpleNamespace(
+        id="prothom-alo", tier=1, name_en="Prothom Alo", name_bn="প্রথম আলো", scope="national"
+    )
+    art_pair = [
+        (
+            SimpleNamespace(
+                id=s.id,
+                outlet_id=s.outlet_id,
+                language=s.language,
+                title=s.title,
+                body=s.body,
+                url=s.url,
+                published_time=s.published_time,
+                content_updated_at=None,
+                update_count=0,
+                is_wire_duplicate=False,
+                body_quality="full",
+            ),
+            outlet_pa,
+        )
+        for s in snaps
+    ]
+    single_res = await summarizer._call_llm_summarizer(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        art_pair,
+        existing_summary_en=None,
+        is_update=False,
+        allow_single_outlet_multi_article=True,
+    )
+    assert single_res is not None
+    assert single_res.used_llm is True
+
+    # End-to-end _run_coalesced_llm_summaries check (must log zero missing warning).
+    cluster = _make_cluster(
+        cid,
+        summary_en="Extractive lead [Prothom Alo].",
+        current_revision_no=1,
+        cluster_languages=["en"],
+    )
+    cluster.coverage_breakdown = {"unique_original_count": 2}
+    cluster.corroboration_index = 1
+    cluster.fact_attributions = []
+    cluster.headline_en = "Initial"
+    cluster.headline_bn = "প্রাথমিক"
+    cluster.summary_bn = "প্রাথমিক [প্রথম আলো]।"
+    cluster.updated_at = now
+    rev1 = SimpleNamespace(
+        id=uuid4(),
+        cluster_id=cid,
+        revision_no=1,
+        trigger_article_ids=[art1_id, art2_id],
+        what_changed_en="Initial.",
+        what_changed_bn="প্রাথমিক।",
+        headline_en="Initial",
+        headline_bn="প্রাথমিক",
+        summary_en="Extractive lead [Prothom Alo].",
+        summary_bn="প্রাথমিক [প্রথম আলো]।",
+        corroboration_index=1,
+        coverage_breakdown={"unique_original_count": 2},
+        fact_attributions=[],
+    )
+    revs_in_db = [rev1]
+    fake_session = _FakeAsyncSession({cid: cluster})
+    fake_session.add = lambda obj: revs_in_db.append(obj)  # type: ignore[attr-defined]
+    fake_session.flush = lambda: asyncio.sleep(0)  # type: ignore[attr-defined]
+
+    async def _fake_list_arts(_s: Any, target_cid: UUID, **_kw: Any) -> list[Any]:
+        return art_pair if target_cid == cid else []
+
+    async def _fake_list_revs(_s: Any, target_cid: UUID) -> list[Any]:
+        return list(revs_in_db) if target_cid == cid else []
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def _fake_outbox(_s: Any, cl: Any, *_a: Any, **_kw: Any) -> tuple[str, dict[str, Any]]:
+        return "cluster_upserted", {"id": str(cl.id)}
+
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "list_cluster_articles", _fake_list_arts)
+    monkeypatch.setattr(summarizer, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_outbox)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", _noop)
+    monkeypatch.setattr(worker, "persist_model_usage_safe", _noop)
+    monkeypatch.setattr(worker, "record_llm_usage", _noop)
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+
+    caplog.set_level(logging.WARNING, logger="app.worker")
+    summarized = await worker._run_coalesced_llm_summaries(
+        fake_session,  # type: ignore[arg-type]
+        {
+            cid: {
+                "trigger_article_ids": [art1_id, art2_id],
+                "language": "en",
+                "is_update": True,
+                "initial_extractive_rev": True,
+            }
+        },
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert summarized == 1
+    assert not any("Coalesced LLM summary missing" in r.message for r in caplog.records)
+    assert len(revs_in_db) == 1
+    assert revs_in_db[0].headline_en == "Chattogram factory blaze controlled"
+
+
+@pytest.mark.asyncio
+async def test_cross_tick_join_on_proxy_skips_intermediate_extractive_revision(
+    seeded_db: None,
+) -> None:
+    """Existing llm_ready cluster receiving a 3rd article skips extractive revision & keeps text."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from sqlalchemy import delete, select
+
+    from app.db.models import ClusterRevision, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+    from app.db.session import AsyncSessionLocal
+    from app.pipeline.summarizer import apply_cluster_summary_and_emit
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    tag = uuid4().hex[:8]
+    outlets = [
+        Outlet(
+            id=f"xrev-{i}-{tag}",
+            name_en=f"Outlet {i}",
+            name_bn=f"পত্রিকা {i}",
+            domain=f"xrev{i}-{tag}.example.com",
+            feed_url=f"https://xrev{i}-{tag}.example.com/rss",
+            feed_type="rss",
+            language="en",
+            scope="national",
+        )
+        for i in range(3)
+    ]
+    cluster = NewsCluster(
+        id=uuid4(),
+        location_precision="National",
+        category="civic",
+        event_time=now,
+        event_time_confidence="fallback",
+        published_time=now,
+        headline_en="Clean LLM Headline",
+        headline_bn="পরিচ্ছন্ন এলএলএম শিরোনাম",
+        summary_en="Clean LLM summary [Outlet 0, Outlet 1].",
+        summary_bn="পরিচ্ছন্ন এলএলএম সারাংশ [পত্রিকা ০, পত্রিকা ১]।",
+        corroboration_index=Decimal("1.00"),
+        coverage_breakdown={"unique_original_count": 2, "national_count": 2},
+        fact_attributions=[],
+        current_revision_no=1,
+        summary_status="llm_ready",
+        summary_attempts=0,
+        updated_at=now,
+    )
+    arts = [
+        NewsArticle(
+            id=uuid4(),
+            outlet_id=outlets[i].id,
+            url=f"https://xrev{i}-{tag}.example.com/a",
+            title=f"Story part {i} {tag}",
+            title_norm=f"story part {i} {tag}",
+            title_clean_norm=f"story part {i} {tag}",
+            body=f"Report {i} about the national event.",
+            body_norm=f"report {i} about the national event.",
+            body_quality="full",
+            rss_categories=[],
+            language="en",
+            published_time=now + timedelta(minutes=i),
+            minhash_sig=b"",
+            cluster_id=cluster.id,
+            pipeline_status="completed",
+        )
+        for i in range(3)
+    ]
+    rev1 = ClusterRevision(
+        id=uuid4(),
+        cluster_id=cluster.id,
+        revision_no=1,
+        trigger_article_ids=[arts[0].id, arts[1].id],
+        what_changed_en="Initial LLM synthesis.",
+        what_changed_bn="প্রাথমিক এলএলএম সারাংশ।",
+        headline_en=cluster.headline_en,
+        headline_bn=cluster.headline_bn,
+        summary_en=cluster.summary_en,
+        summary_bn=cluster.summary_bn,
+        corroboration_index=Decimal("1.00"),
+        coverage_breakdown={"unique_original_count": 2, "national_count": 2},
+        fact_attributions=[],
+    )
+
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            from sqlalchemy import func
+
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all(outlets)
+            await session.flush()
+            session.add(cluster)
+            await session.flush()
+            session.add_all(arts)
+            session.add(rev1)
+            await session.commit()
+
+            # Cross-tick join helper must defer on proxy/free, never on paid or tick-local rev 1.
+            pairs = [(a, o) for a, o in zip(arts, outlets, strict=True)]
+            assert (
+                worker._should_defer_llm_revision(
+                    cluster,
+                    pairs,
+                    allow_llm_summary=False,
+                    dirty_summary_clusters={},
+                    initial_extractive_cluster_ids=set(),
+                )
+                is True
+            )
+            assert (
+                worker._should_defer_llm_revision(
+                    cluster,
+                    pairs,
+                    allow_llm_summary=True,
+                    dirty_summary_clusters={},
+                    initial_extractive_cluster_ids=set(),
+                )
+                is False
+            )
+            assert (
+                worker._should_defer_llm_revision(
+                    cluster,
+                    pairs,
+                    allow_llm_summary=False,
+                    dirty_summary_clusters={cluster.id: {"initial_extractive_rev": True}},
+                    initial_extractive_cluster_ids={cluster.id},
+                )
+                is False
+            )
+
+            diff_detected = await apply_cluster_summary_and_emit(
+                session,
+                cluster,
+                trigger_article_ids=[arts[2].id],
+                allow_llm=False,
+                defer_llm_revision=True,
+            )
+            await session.commit()
+
+            assert diff_detected is True
+            await session.refresh(cluster)
+            assert cluster.summary_status == "pending_llm"
+            assert cluster.current_revision_no == 1
+            assert cluster.headline_en == "Clean LLM Headline"
+            assert cluster.summary_en == "Clean LLM summary [Outlet 0, Outlet 1]."
+            assert cluster.summary_bn == "পরিচ্ছন্ন এলএলএম সারাংশ [পত্রিকা ০, পত্রিকা ১]।"
+            assert int(cluster.coverage_breakdown.get("unique_original_count", 0)) == 3
+
+            revs = (
+                await session.execute(
+                    select(ClusterRevision)
+                    .where(ClusterRevision.cluster_id == cluster.id)
+                    .order_by(ClusterRevision.revision_no.asc())
+                )
+            ).scalars().all()
+            assert len(revs) == 1
+            assert revs[0].revision_no == 1
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([a.id for a in arts]))
+            )
+            await cleanup.execute(
+                delete(ClusterRevision).where(ClusterRevision.cluster_id == cluster.id)
+            )
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id == cluster.id))
+            await cleanup.execute(delete(Outlet).where(Outlet.id.in_([o.id for o in outlets])))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_coalesced_queue_persists_retry_terminal_failure_and_budget_skip(
+    seeded_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queue persists pending_llm on failure/budget skip, fails at 3, succeeds next tick."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from sqlalchemy import delete, func, select
+
+    from app.db.models import ClusterRevision, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
+    from app.db.session import AsyncSessionLocal
+    from app.pipeline.geocoder import GeoGazetteer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "DAILY_LLM_BUDGET_USD", 1.0)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 1
+    )
+    monkeypatch.setattr(
+        type(settings), "effective_summary_batch_limits", lambda _self, _s: (4, 24_000)
+    )
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    tag = uuid4().hex[:8]
+    outlets = [
+        Outlet(
+            id=f"qout-{i}-{tag}",
+            name_en=f"QOutlet {i}",
+            name_bn=f"কিউ {i}",
+            domain=f"qout{i}-{tag}.example.com",
+            feed_url=f"https://qout{i}-{tag}.example.com/rss",
+            feed_type="rss",
+            language="en",
+            scope="national",
+        )
+        for i in range(2)
+    ]
+
+    def _mk_cluster(status: str, attempts: int) -> NewsCluster:
+        return NewsCluster(
+            id=uuid4(),
+            location_precision="National",
+            category="civic",
+            event_time=now,
+            event_time_confidence="fallback",
+            published_time=now,
+            headline_en="Old headline",
+            headline_bn="পুরনো",
+            summary_en="Old summary [QOutlet 0].",
+            summary_bn="পুরনো সারাংশ [কিউ ০]।",
+            corroboration_index=Decimal("1.00"),
+            coverage_breakdown={"unique_original_count": 2},
+            fact_attributions=[],
+            current_revision_no=1,
+            summary_status=status,
+            summary_attempts=attempts,
+            updated_at=now - timedelta(hours=1),
+        )
+
+    c_retry = _mk_cluster("pending_llm", 0)
+    c_exhaust = _mk_cluster("pending_llm", 2)
+    c_budget = _mk_cluster("extractive_only", 0)
+    all_clusters = [c_retry, c_exhaust, c_budget]
+    all_arts: list[NewsArticle] = []
+    for cl in all_clusters:
+        for i, o in enumerate(outlets):
+            all_arts.append(
+                NewsArticle(
+                    id=uuid4(),
+                    outlet_id=o.id,
+                    url=f"https://qout{i}-{tag}.example.com/{cl.id}",
+                    title=f"Event {cl.id} report {i}",
+                    title_norm=f"event {cl.id} report {i}",
+                    title_clean_norm=f"event {cl.id} report {i}",
+                    body=f"Detailed report {i}.",
+                    body_norm=f"detailed report {i}.",
+                    body_quality="full",
+                    rss_categories=[],
+                    language="en",
+                    published_time=now + timedelta(minutes=i),
+                    minhash_sig=b"",
+                    cluster_id=cl.id,
+                    pipeline_status="completed",
+                )
+            )
+
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    gaz = GeoGazetteer.from_json()
+    max_outbox_seq = 0
+    try:
+        async with AsyncSessionLocal() as session:
+            max_outbox_seq = (
+                await session.execute(select(func.coalesce(func.max(RealtimeOutbox.seq), 0)))
+            ).scalar_one()
+            session.add_all(outlets)
+            await session.flush()
+            session.add_all(all_clusters)
+            await session.flush()
+            session.add_all(all_arts)
+            await session.commit()
+
+        # Pass 1: LLM returns missing for c_retry and c_exhaust -> pending_llm (1) and failed (3).
+        async def _empty_batch(_b: Any, **_kw: Any) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+            return {}, [], []
+
+        monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _empty_batch)
+        monkeypatch.setattr(
+            worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+        )
+        stage_events: list[StageEvent] = []
+
+        def _on_ev(ev: Any) -> None:
+            if isinstance(ev, StageEvent) and ev.stage == "summarize":
+                stage_events.append(ev)
+
+        subscribe(_on_ev)
+        try:
+            async with AsyncSessionLocal() as session:
+                res = await worker._run_coalesced_llm_summaries(
+                    session,
+                    {
+                        c_retry.id: {"trigger_article_ids": []},
+                        c_exhaust.id: {"trigger_article_ids": []},
+                    },
+                    {},
+                    gaz,
+                )
+        finally:
+            unsubscribe(_on_ev)
+
+        assert res == 0
+        assert any("fail=2" in (e.detail or "") for e in stage_events)
+        async with AsyncSessionLocal() as session:
+            r_retry = await session.get(NewsCluster, c_retry.id)
+            r_exhaust = await session.get(NewsCluster, c_exhaust.id)
+            assert r_retry is not None and r_exhaust is not None
+            assert r_retry.summary_status == "pending_llm"
+            assert r_retry.summary_attempts == 1
+            assert r_exhaust.summary_status == "failed"
+            assert r_exhaust.summary_attempts == 3
+
+        # Pass 2: daily budget reached (enforce_usd_budget=True) -> pending_llm, attempts kept.
+        c_budget_id = c_budget.id
+        async with AsyncSessionLocal() as session:
+            db_budget = await session.get(NewsCluster, c_budget_id)
+            assert db_budget is not None
+            db_budget.summary_status = "pending_llm"
+            db_budget.summary_attempts = 0
+            await session.commit()
+
+        from dataclasses import replace as dc_replace
+
+        orig_get_profile = worker.get_llm_profile
+
+        def _budget_enforced_profile(*args: Any, **kwargs: Any) -> Any:
+            return dc_replace(orig_get_profile(*args, **kwargs), enforce_usd_budget=True)
+
+        monkeypatch.setattr(worker, "get_llm_profile", _budget_enforced_profile)
+        monkeypatch.setattr(
+            worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=5.0)
+        )
+        async with AsyncSessionLocal() as session:
+            res_budget = await worker._run_coalesced_llm_summaries(session, {}, {}, gaz)
+        assert res_budget == 0
+        async with AsyncSessionLocal() as session:
+            r_retry = await session.get(NewsCluster, c_retry.id)
+            r_budget = await session.get(NewsCluster, c_budget.id)
+            assert r_retry is not None and r_budget is not None
+            assert r_retry.summary_status == "pending_llm"
+            assert r_retry.summary_attempts == 1
+            assert r_budget.summary_status == "pending_llm"
+            assert r_budget.summary_attempts == 0
+        monkeypatch.setattr(worker, "get_llm_profile", orig_get_profile)
+
+        # Pass 3: empty dirty_clusters drains DB queue and completes both pending clusters.
+        async def _ok_batch(batch: Any, **_kw: Any) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+            return (
+                {
+                    item.cluster_id: SummarySynthesisResult(
+                        headline_en="Recovered LLM Headline",
+                        headline_bn="পুনরুদ্ধারকৃত শিরোনাম",
+                        summary_en="Recovered [QOutlet 0, QOutlet 1].",
+                        summary_bn="পুনরুদ্ধার [কিউ ০, কিউ ১]।",
+                        what_changed_en="Recovered.",
+                        what_changed_bn="পুনরুদ্ধার।",
+                        fact_attributions=[],
+                        used_llm=True,
+                    )
+                    for item in batch
+                },
+                [],
+                [],
+            )
+
+        monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _ok_batch)
+        monkeypatch.setattr(
+            worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+        )
+        async with AsyncSessionLocal() as session:
+            res_ok = await worker._run_coalesced_llm_summaries(session, {}, {}, gaz)
+        assert res_ok >= 2
+        async with AsyncSessionLocal() as session:
+            r_retry = await session.get(NewsCluster, c_retry.id)
+            r_budget = await session.get(NewsCluster, c_budget.id)
+            r_exhaust = await session.get(NewsCluster, c_exhaust.id)
+            assert r_retry is not None and r_budget is not None and r_exhaust is not None
+            assert r_retry.summary_status == "llm_ready"
+            assert r_retry.summary_attempts == 0
+            assert r_budget.summary_status == "llm_ready"
+            assert r_budget.summary_attempts == 0
+            assert r_exhaust.summary_status == "failed"
+
+        # Guard check: stale llm_ready must NOT overwrite a newly re-enqueued pending_llm row.
+        async with AsyncSessionLocal() as session:
+            r_retry = await session.get(NewsCluster, c_retry.id)
+            assert r_retry is not None
+            r_retry.summary_status = "pending_llm"
+            await session.commit()
+            await worker._mark_summary_outcome_db(
+                session, r_retry.id, outcome="llm_ready"
+            )
+            await session.commit()
+            await session.refresh(r_retry)
+            assert r_retry.summary_status == "pending_llm"
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            cids = [c.id for c in all_clusters]
+            await cleanup.execute(
+                delete(NewsArticle).where(NewsArticle.id.in_([a.id for a in all_arts]))
+            )
+            await cleanup.execute(
+                delete(ClusterRevision).where(ClusterRevision.cluster_id.in_(cids))
+            )
+            await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(cids)))
+            await cleanup.execute(delete(Outlet).where(Outlet.id.in_([o.id for o in outlets])))
+            await cleanup.execute(delete(RealtimeOutbox).where(RealtimeOutbox.seq > max_outbox_seq))
+            await cleanup.commit()
+
+
+@pytest.mark.asyncio
+async def test_revision_locking_never_mutates_rev1_when_db_max_gt_1() -> None:
+    """When DB already has rev > 1, replace_initial_revision never mutates rev 1."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.models import ClusterRevision
+    from app.pipeline.summarizer import apply_cluster_summary_and_emit
+
+    cid = uuid4()
+    art, outlet = _make_original("prothom-alo")
+    cluster = SimpleNamespace(
+        id=cid,
+        event_time=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+        published_time=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+        location_precision="National",
+        district_id=None,
+        upazila_id=None,
+        category="national",
+        is_travel_alert=False,
+        content_type="news",
+        headline_en="Old",
+        headline_bn="পুরনো",
+        summary_en="Old summary",
+        summary_bn="পুরনো সারাংশ",
+        fact_attributions=[],
+        corroboration_index=0,
+        coverage_breakdown={},
+        current_revision_no=1,
+        last_revised_max_update_count=0,
+        updated_at=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+    )
+    rev1 = SimpleNamespace(
+        id=uuid4(),
+        cluster_id=cid,
+        revision_no=1,
+        trigger_article_ids=[art.id],
+        headline_en="Keep Rev 1",
+        summary_en="Keep Rev 1 Summary",
+    )
+    added_objs: list[Any] = []
+    fake_session = AsyncMock(spec=AsyncSession)
+    fake_session.execute = AsyncMock(return_value=SimpleNamespace(scalar_one=lambda: 3))
+    fake_session.add = MagicMock(side_effect=added_objs.append)
+    fake_session.flush = AsyncMock()
+
+    synth = SummarySynthesisResult(
+        headline_en="New EN",
+        headline_bn="নতুন বিএন",
+        summary_en="Updated summary [Prothom Alo].",
+        summary_bn="হালনাগাদ সারাংশ [প্রথম আলো]।",
+        what_changed_en="Added update.",
+        what_changed_bn="হালনাগাদ যুক্ত।",
+        fact_attributions=[],
+        used_llm=True,
+    )
+    updated = await apply_cluster_summary_and_emit(
+        fake_session,
+        cluster,  # type: ignore[arg-type]
+        trigger_article_ids=[art.id],
+        force_revision=True,
+        replace_initial_revision=True,
+        emit_outbox=False,
+        precomputed_synthesis=synth,
+        preloaded_articles=[(art, outlet)],
+        preloaded_revisions=[rev1],  # type: ignore[list-item]
+    )
+    assert updated is True
+    assert rev1.headline_en == "Keep Rev 1"
+    assert rev1.summary_en == "Keep Rev 1 Summary"
+    new_revs = [o for o in added_objs if isinstance(o, ClusterRevision)]
+    assert len(new_revs) == 1
+    assert new_revs[0].revision_no == 4
+    assert cluster.current_revision_no == 4
+
+
+def test_has_material_fact_diff_uses_last_revised_max_update_count() -> None:
+    """has_material_fact_diff fires only when update_count exceeds last_revised_max_update_count."""
+    from app.pipeline.summarizer import has_material_fact_diff
+
+    now = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+    art_id = uuid4()
+    art = SimpleNamespace(
+        id=art_id,
+        outlet_id="prothom-alo",
+        is_wire_duplicate=False,
+        update_count=1,
+        published_time=now,
+        content_updated_at=now,
+        minhash_sig=b"",
+        title="Same title",
+    )
+    outlet = SimpleNamespace(id="prothom-alo", tier=1, name_en="Prothom Alo", name_bn="প্রথম আলো")
+    cluster = SimpleNamespace(
+        current_revision_no=1,
+        summary_en="Existing summary [Prothom Alo].",
+        coverage_breakdown={"unique_original_count": 1},
+        fact_attributions=[{"outlet_ids": ["prothom-alo"]}],
+        last_revised_max_update_count=0,
+    )
+    rev1 = SimpleNamespace(
+        revision_no=1,
+        trigger_article_ids=[art_id],
+        fact_attributions=[{"outlet_ids": ["prothom-alo"]}],
+    )
+    breakdown = {"unique_original_count": 1}
+
+    # update_count=1 > last_revised_max_update_count=0 -> True.
+    assert (
+        has_material_fact_diff(
+            cluster,  # type: ignore[arg-type]
+            [(art, outlet)],  # type: ignore[list-item]
+            breakdown,
+            trigger_article_ids=[art_id],
+            existing_revs=[rev1],  # type: ignore[list-item]
+        )
+        is True
+    )
+
+    # Once revised at update_count=1 -> False (no infinite spurious revision).
+    cluster.last_revised_max_update_count = 1
+    assert (
+        has_material_fact_diff(
+            cluster,  # type: ignore[arg-type]
+            [(art, outlet)],  # type: ignore[list-item]
+            breakdown,
+            trigger_article_ids=[art_id],
+            existing_revs=[rev1],  # type: ignore[list-item]
+        )
+        is False
+    )
+
+    # New edit bumps update_count=2 > 1 -> True again.
+    art.update_count = 2
+    assert (
+        has_material_fact_diff(
+            cluster,  # type: ignore[arg-type]
+            [(art, outlet)],  # type: ignore[list-item]
+            breakdown,
+            trigger_article_ids=[art_id],
+            existing_revs=[rev1],  # type: ignore[list-item]
+        )
+        is True
+    )
+
 
 

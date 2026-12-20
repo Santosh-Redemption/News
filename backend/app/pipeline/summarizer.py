@@ -132,6 +132,7 @@ class ClusterSummaryInput:
     sources: list[SummarySourceSnapshot]
     existing_summary_en: str | None = None
     is_update: bool = False
+    allow_single_outlet_multi_article: bool = False
 
 
 @dataclass(slots=True)
@@ -594,6 +595,10 @@ def has_material_fact_diff(
         if tid in originals_by_id:
             prior_rev_outlets.add(str(originals_by_id[tid].outlet_id))
 
+    last_revised_max_upd = int(
+        getattr(cluster, "last_revised_max_update_count", 0) or 0
+    )
+
     if trigger_article_ids is not None:
         candidates = [
             originals_by_id[tid]
@@ -605,7 +610,7 @@ def has_material_fact_diff(
             art
             for art in originals
             if art.id not in recorded_trigger_ids
-            or int(getattr(art, "update_count", 0) or 0) > 0
+            or int(getattr(art, "update_count", 0) or 0) > last_revised_max_upd
         ]
 
     # Synthesis caps prompts at 6 outlets (3 in fallback), so >=7-outlet clusters
@@ -622,8 +627,8 @@ def has_material_fact_diff(
             return True
 
     for cand in candidates:
-        # (a) Same-URL in-place edit detected during ingest.
-        if int(getattr(cand, "update_count", 0) or 0) > 0:
+        # (a) Same-URL in-place edit detected since last revision.
+        if int(getattr(cand, "update_count", 0) or 0) > last_revised_max_upd:
             return True
 
         # (b) Second+ non-wire article from an already-present outlet not yet in revisions.
@@ -1005,7 +1010,11 @@ async def synthesize_cluster_batch_llm(
         originals = [s for s in item.sources if not s.is_wire_duplicate]
         effective_update = item.is_update or bool(item.existing_summary_en)
         distinct_outlets = {s.outlet_id for s in originals}
-        if len(distinct_outlets) < 2 and not (effective_update and len(originals) >= 2):
+        eligible_for_llm = len(distinct_outlets) >= 2 or (
+            len(originals) >= 2
+            and (effective_update or item.allow_single_outlet_multi_article)
+        )
+        if not eligible_for_llm:
             continue
         selected = _select_snapshot_sources(
             originals, max_items=6, is_update=effective_update
@@ -1256,6 +1265,7 @@ async def _call_llm_summarizer(
     *,
     existing_summary_en: str | None = None,
     is_update: bool = False,
+    allow_single_outlet_multi_article: bool = False,
 ) -> SummarySynthesisResult | None:
     """Call Instructor + LiteLLM with explicit api_key, budget guard, and cost logging."""
     api_key = settings.LLM_API_KEY.strip()
@@ -1266,7 +1276,11 @@ async def _call_llm_summarizer(
     originals = [s for s in snapshots if not s.is_wire_duplicate]
     effective_update = is_update or bool(existing_summary_en)
     distinct_outlets = {s.outlet_id for s in originals}
-    if len(distinct_outlets) < 2 and not (effective_update and len(originals) >= 2):
+    eligible_for_llm = len(distinct_outlets) >= 2 or (
+        len(originals) >= 2
+        and (effective_update or allow_single_outlet_multi_article)
+    )
+    if not eligible_for_llm:
         return None
 
     selected = _select_snapshot_sources(
@@ -1457,6 +1471,7 @@ async def synthesize_cluster_summary(
     is_update: bool = False,
     existing_summary_en: str | None = None,
     allow_llm: bool = True,
+    allow_single_outlet_multi_article: bool = False,
 ) -> SummarySynthesisResult:
     """Synthesize bilingual summary via LLM if allowed & healthy, else offline fallback."""
     if allow_llm:
@@ -1465,6 +1480,7 @@ async def synthesize_cluster_summary(
             articles_with_outlets,
             existing_summary_en=existing_summary_en,
             is_update=is_update,
+            allow_single_outlet_multi_article=allow_single_outlet_multi_article,
         )
         if llm_result is not None:
             return llm_result
@@ -1640,6 +1656,7 @@ async def apply_cluster_summary_and_emit(
     preloaded_revisions: Sequence[ClusterRevision] | None = None,
     precomputed_coords: tuple[float, float] | None = None,
     replace_initial_revision: bool = False,
+    defer_llm_revision: bool = False,
     emit_outbox: bool = True,
 ) -> bool:
     """Recompute corroboration index, synthesize summary on fact-diff, append revision, emit outbox.
@@ -1648,7 +1665,12 @@ async def apply_cluster_summary_and_emit(
     ``revision_no == 1``, updates that initial revision in place instead of
     appending revision 2 (keeping ``cluster.current_revision_no == 1``).
 
-    Returns True if a revision was appended or updated.
+    When ``defer_llm_revision`` is True and the cluster already has a revision
+    that is not being replaced in place, updates coverage/corroboration metrics
+    and marks ``summary_status='pending_llm'`` without inserting an intermediate
+    extractive ``ClusterRevision`` or overwriting existing summary text.
+
+    Returns True if a revision was appended, updated, or deferred for LLM synthesis.
     """
     articles_with_outlets = (
         list(preloaded_articles)
@@ -1691,18 +1713,36 @@ async def apply_cluster_summary_and_emit(
             existing_revs=existing_revs,
         )
     )
+    should_defer_revision = (
+        defer_llm_revision
+        and precomputed_synthesis is None
+        and not treat_as_initial
+        and getattr(cluster, "content_type", "news") == "news"
+    )
 
     synth: SummarySynthesisResult | None = None
-    if diff_detected:
+    if diff_detected and not should_defer_revision:
         if precomputed_synthesis is not None:
             synth = precomputed_synthesis
         else:
+            originals_for_elig = [
+                art for art, _ in articles_with_outlets if not art.is_wire_duplicate
+            ]
+            distinct_outlets_for_elig = {str(art.outlet_id) for art in originals_for_elig}
+            extra_synth_kwargs: dict[str, Any] = {}
+            if (
+                should_replace_initial
+                and len(distinct_outlets_for_elig) < 2
+                and len(originals_for_elig) >= 2
+            ):
+                extra_synth_kwargs["allow_single_outlet_multi_article"] = True
             synth = await synthesize_cluster_summary(
                 session,
                 articles_with_outlets,
                 is_update=not treat_as_initial,
                 existing_summary_en=None if treat_as_initial else cluster.summary_en,
                 allow_llm=allow_llm,
+                **extra_synth_kwargs,
             )
         if require_llm and not synth.used_llm:
             return False
@@ -1730,17 +1770,60 @@ async def apply_cluster_summary_and_emit(
     if diff_detected or breakdown_changed or corroboration_changed:
         cluster.updated_at = datetime.now(UTC)
 
-    if diff_detected and synth is not None:
+    if should_defer_revision and diff_detected:
+        prior_status = getattr(cluster, "summary_status", None)
+        cluster.summary_status = "pending_llm"
+        if prior_status not in ("pending_llm", "in_progress"):
+            cluster.summary_attempts = 0
+            cluster.summary_last_error_at = None
+    elif diff_detected and synth is not None:
         cluster.headline_en = synth.headline_en
         cluster.headline_bn = synth.headline_bn
         cluster.summary_en = synth.summary_en
         cluster.summary_bn = synth.summary_bn
         cluster.fact_attributions = synth.fact_attributions
 
+        current_max_upd = max(
+            (
+                int(getattr(art, "update_count", 0) or 0)
+                for art, _ in articles_with_outlets
+                if not getattr(art, "is_wire_duplicate", False)
+            ),
+            default=0,
+        )
+        cluster.last_revised_max_update_count = max(
+            int(getattr(cluster, "last_revised_max_update_count", 0) or 0),
+            current_max_upd,
+        )
+        if synth.used_llm and getattr(cluster, "summary_status", None) != "pending_llm":
+            cluster.summary_status = "llm_ready"
+            cluster.summary_attempts = 0
+            cluster.summary_last_error_at = None
+
         if on_synthesis is not None:
             maybe_coro = on_synthesis(synth)
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
+
+        db_max_rev: int | None = None
+        if isinstance(session, AsyncSession):
+            await session.execute(
+                select(NewsCluster.id)
+                .where(NewsCluster.id == cluster.id)
+                .with_for_update()
+            )
+            db_max_rev = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(
+                            ClusterRevision.cluster_id == cluster.id
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            if should_replace_initial and db_max_rev > 1:
+                should_replace_initial = False
 
         if should_replace_initial:
             initial_rev = existing_revs[0]
@@ -1762,20 +1845,9 @@ async def apply_cluster_summary_and_emit(
             initial_rev.fact_attributions = synth.fact_attributions
             cluster.current_revision_no = 1
         else:
-            if (
-                preloaded_revisions is not None
-                and precomputed_synthesis is not None
-                and isinstance(session, AsyncSession)
-            ):
-                db_max_rev = (
-                    await session.execute(
-                        select(func.coalesce(func.max(ClusterRevision.revision_no), 0)).where(
-                            ClusterRevision.cluster_id == cluster.id
-                        )
-                    )
-                ).scalar_one()
+            if db_max_rev is not None:
                 base_rev = max(
-                    int(db_max_rev or 0),
+                    db_max_rev,
                     existing_revs[-1].revision_no if existing_revs else 0,
                 )
                 next_rev_no = base_rev + 1
