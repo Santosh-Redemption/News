@@ -285,7 +285,7 @@ async def test_run_pipeline_once_local_outlet_passes_district_prior_to_geocoder(
     seeded_db: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Local outlets pass outlet_district_id to geocode and persist District-wide fallback."""
+    """Local outlets pass tie-breaker-only prior; zero-place headline stays National."""
     monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
 
     async def _no_alerts(*args: Any, **kwargs: Any) -> dict[str, int]:
@@ -382,15 +382,15 @@ async def test_run_pipeline_once_local_outlet_passes_district_prior_to_geocoder(
             db_local = await session.get(NewsArticle, local_art.id)
             assert db_local is not None
             assert db_local.pipeline_status == "completed"
-            assert db_local.primary_district_id == "BD3093"
-            assert db_local.extracted_district_ids == ["BD3093"]
+            assert db_local.primary_district_id is None
+            assert db_local.extracted_district_ids == []
             assert db_local.cluster_id is not None
 
             local_cluster = await session.get(NewsCluster, db_local.cluster_id)
             assert local_cluster is not None
-            assert local_cluster.location_precision == "District-wide"
-            assert local_cluster.district_id == "BD3093"
-            assert local_cluster.geom is not None
+            assert local_cluster.location_precision == "National"
+            assert local_cluster.district_id is None
+            assert local_cluster.geom is None
 
             db_nat = await session.get(NewsArticle, national_art.id)
             assert db_nat is not None
