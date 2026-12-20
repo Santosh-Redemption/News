@@ -108,7 +108,7 @@ def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
     assert spec.alert_max_batch_chars == 18_000
     assert spec.summary_max_batch_items == 6
     assert spec.summary_max_batch_chars == 24_000
-    assert spec.summary_max_output_tokens == 6_144
+    assert spec.summary_max_output_tokens == 16_384
 
     fallback_spec = llm_profiles.get_model_spec("openai/custom-alias", prof)
     assert fallback_spec.timeout_s == 60.0

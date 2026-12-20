@@ -93,7 +93,7 @@ def test_settings_effective_summary_knobs_overrides_and_defaults(
     assert default_settings.effective_summary_concurrency(proxy_prof) == 4
     assert default_settings.effective_summary_batch_limits(proxy_spec) == (6, 24_000)
     assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=1) == 2048
-    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=6) == 6144
+    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=6) == 8400
 
     assert default_settings.effective_summary_concurrency(free_prof) == 1
     assert default_settings.effective_summary_batch_limits(free_spec) == (1, 0)
@@ -101,6 +101,7 @@ def test_settings_effective_summary_knobs_overrides_and_defaults(
 
     overridden = Settings(
         _env_file=None,
+        LLM_PROFILE="paid",
         LLM_SUMMARY_CONCURRENCY=8,
         LLM_SUMMARY_BATCH_ITEMS=10,
         LLM_SUMMARY_BATCH_CHARS=40_000,
@@ -109,6 +110,14 @@ def test_settings_effective_summary_knobs_overrides_and_defaults(
     assert overridden.effective_summary_concurrency(proxy_prof) == 8
     assert overridden.effective_summary_batch_limits(proxy_spec) == (10, 40_000)
     assert overridden.effective_summary_max_tokens(proxy_spec, batch_size=1) == 8192
+
+    proxy_overridden = Settings(
+        _env_file=None,
+        LLM_PROFILE="proxy",
+        LLM_SUMMARY_MAX_TOKENS=8192,
+    )
+    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=1) == 2048
+    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=6) == 8400
 
 
 def test_slice_summary_batches_respects_item_and_char_caps() -> None:
@@ -222,7 +231,7 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
 
     assert len(calls) == 1
     assert calls[0]["response_model"] is summarizer._LlmClusterSummaryBatch
-    assert calls[0]["max_tokens"] == 4800  # 1200 * 4
+    assert calls[0]["max_tokens"] == 5600  # 1400 * 4
     user_prompt = calls[0]["messages"][1]["content"]
     assert "cluster_id=0" in user_prompt and "cluster_id=3" in user_prompt
     assert "article_id:" not in user_prompt

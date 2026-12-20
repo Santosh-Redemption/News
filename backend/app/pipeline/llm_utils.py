@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
+import sys
 import time
+import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -17,6 +20,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
+
+from pydantic import ValidationError as PydanticValidationError
 
 from app.db.repositories import (
     load_model_daily_usage,
@@ -37,7 +42,7 @@ from app.worker_telemetry import LlmCallEvent, emit
 logger = logging.getLogger(__name__)
 
 LlmErrorKind = Literal[
-    "daily_quota", "rate_limit", "transient", "bad_request", "not_found", "other"
+    "daily_quota", "rate_limit", "transient", "bad_request", "not_found", "schema", "other"
 ]
 
 _PT = ZoneInfo("America/Los_Angeles")
@@ -45,6 +50,13 @@ _DEFAULT_FAILURE_THRESHOLD = 3
 _DEFAULT_COOLDOWN_SECONDS = 120.0
 _WINDOW_SECONDS = 60.0
 _SHORT_WAIT_THRESHOLD_S = 5.0
+
+_MODEL_RESPONSE_MARKER = "ModelResponse("
+_WORD_404_RE = re.compile(r"\b404\b")
+_WORD_400_RE = re.compile(r"\b400\b")
+_WORD_429_RE = re.compile(r"\b429\b")
+_WORD_5XX_RE = re.compile(r"\b(?:500|502|503|504)\b")
+_WORD_NOT_FOUND_RE = re.compile(r"\bnot_found\b")
 
 _RETRY_DELAY_FIELD_RE = re.compile(
     r"""["']?retryDelay["']?\s*[:=]\s*["']?([^"',}\s]+)["']?""",
@@ -73,6 +85,7 @@ class ClassifiedLlmError:
 
 @dataclass(slots=True)
 class _WindowEntry:
+    slot_id: str
     ts: float
     tokens: int
     reserved: bool = False
@@ -80,11 +93,24 @@ class _WindowEntry:
 
 _model_consecutive_failures: dict[str, int] = {}
 _model_cooldown_until: dict[str, float] = {}
+_model_cooldown_set_at: dict[str, float] = {}
 _model_daily_exhausted_until: dict[str, datetime] = {}
 _model_rpd_calls: dict[str, int] = {}
 _model_request_window: dict[str, deque[_WindowEntry]] = {}
 _model_last_pt_date: date | None = None
 _active_quota_scope: tuple[date, str, str] | None = None
+_STATE_LOCK: asyncio.Lock | None = None
+_STATE_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_state_lock() -> asyncio.Lock:
+    """Return an asyncio.Lock bound to the currently running event loop."""
+    global _STATE_LOCK, _STATE_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if _STATE_LOCK is None or _STATE_LOCK_LOOP is not loop:
+        _STATE_LOCK = asyncio.Lock()
+        _STATE_LOCK_LOOP = loop
+    return _STATE_LOCK
 
 
 def current_pacific_date(now_utc: datetime | None = None) -> date:
@@ -180,41 +206,153 @@ def _extract_retry_after_seconds(text: str, exc: Exception) -> float | None:
     return None
 
 
+def _strip_model_response_repr(text: str) -> str:
+    """Remove serialized ``ModelResponse(...)`` repr blocks (balanced parens, quote-aware)."""
+    if not text or _MODEL_RESPONSE_MARKER not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    marker_len = len(_MODEL_RESPONSE_MARKER)
+    while i < n:
+        idx = text.find(_MODEL_RESPONSE_MARKER, i)
+        if idx == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:idx])
+        depth = 1
+        j = idx + marker_len
+        in_quote: str | None = None
+        escaped = False
+        while j < n and depth > 0:
+            ch = text[j]
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            j += 1
+        i = j
+    return "".join(out)
+
+
 def _extract_error_text(exc: Exception) -> str:
-    """Combine exception string, message, and response body for robust classification."""
-    pieces: list[str] = [str(exc)]
+    """Combine exception string, message, and response body with ModelResponse metadata stripped."""
+    pieces: list[str] = [_strip_model_response_repr(str(exc))]
     for attr in ("message", "body"):
         val = getattr(exc, attr, None)
         if val:
-            pieces.append(str(val))
+            pieces.append(_strip_model_response_repr(str(val)))
     response = getattr(exc, "response", None)
     if response is not None:
         resp_text = getattr(response, "text", None)
         if isinstance(resp_text, str) and resp_text:
-            pieces.append(resp_text)
+            pieces.append(_strip_model_response_repr(resp_text))
     return " ".join(pieces)
 
 
-def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
-    """Classify an LLM exception into quota, rate-limit, transient, bad-request, or other."""
-    cls_name = type(exc).__name__
-    cls_lower = cls_name.lower()
-    text = _extract_error_text(exc)
-    lowered = text.lower()
+def _loaded_litellm_and_instructor_types() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return already-imported litellm/instructor exception classes without importing them."""
+    litellm_mod = sys.modules.get("litellm")
+    litellm_types: dict[str, Any] = {}
+    if litellm_mod is not None:
+        for name in (
+            "RateLimitError",
+            "ServiceUnavailableError",
+            "NotFoundError",
+            "Timeout",
+            "BadRequestError",
+            "InternalServerError",
+            "APIConnectionError",
+            "JSONSchemaValidationError",
+        ):
+            cls = getattr(litellm_mod, name, None)
+            if isinstance(cls, type):
+                litellm_types[name] = cls
 
+    ie_mod = sys.modules.get("instructor.core.exceptions")
+    instructor_types: dict[str, Any] = {}
+    if ie_mod is not None:
+        for name in (
+            "InstructorRetryException",
+            "IncompleteOutputException",
+            "ValidationError",
+        ):
+            cls = getattr(ie_mod, name, None)
+            if isinstance(cls, type):
+                instructor_types[name] = cls
+
+    return litellm_types, instructor_types
+
+
+def _extract_status_code(exc: Exception) -> int | None:
+    """Extract numeric HTTP status code from exception or attached response."""
     status_code = getattr(exc, "status_code", None)
     if status_code is None:
         response = getattr(exc, "response", None)
         status_code = getattr(response, "status_code", None) if response is not None else None
+    if isinstance(status_code, int):
+        return status_code
+    return None
 
+
+def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
+    """Classify an LLM exception using typed errors first, never unanchored response IDs."""
+    litellm_types, instructor_types = _loaded_litellm_and_instructor_types()
+
+    retry_exc_cls = instructor_types.get("InstructorRetryException")
+    if retry_exc_cls is not None and isinstance(exc, retry_exc_cls):
+        # Inspect wrapped cause/context or failed attempts for genuine provider errors first.
+        candidate_causes: list[Exception] = []
+        if isinstance(exc.__cause__, Exception):
+            candidate_causes.append(exc.__cause__)
+        if isinstance(exc.__context__, Exception):
+            candidate_causes.append(exc.__context__)
+        failed_attempts = getattr(exc, "failed_attempts", None) or ()
+        for attempt in reversed(failed_attempts):
+            att_exc = getattr(attempt, "exception", None)
+            if isinstance(att_exc, Exception):
+                candidate_causes.append(att_exc)
+        for cause in candidate_causes:
+            if cause is exc:
+                continue
+            cause_cls = classify_llm_error(cause)
+            if cause_cls.kind in (
+                "daily_quota",
+                "rate_limit",
+                "transient",
+                "not_found",
+                "bad_request",
+            ):
+                return cause_cls
+        return ClassifiedLlmError(
+            kind="schema",
+            retry_after_s=None,
+            reason="instructor retry/validation error",
+        )
+
+    cls_name = type(exc).__name__
+    cls_lower = cls_name.lower()
+    text = _extract_error_text(exc)
+    lowered = text.lower()
+    status_code = _extract_status_code(exc)
     retry_after_s = _extract_retry_after_seconds(text, exc)
 
     # 1. Explicit 404 / NotFoundError (deprecated or unavailable model)
+    nf_cls = litellm_types.get("NotFoundError")
     if (
         status_code == 404
+        or (nf_cls is not None and isinstance(exc, nf_cls))
         or "notfound" in cls_lower
-        or "not_found" in lowered
-        or "no longer available" in lowered
     ):
         return ClassifiedLlmError(
             kind="not_found",
@@ -223,38 +361,39 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
         )
 
     # 2. Explicit 400 / BadRequestError
-    if status_code == 400 or any(
-        tok in cls_lower for tok in ("badrequest", "invalidrequest", "unprocessableentity")
+    br_cls = litellm_types.get("BadRequestError")
+    if (
+        status_code == 400
+        or (br_cls is not None and isinstance(exc, br_cls))
+        or any(
+            tok in cls_lower for tok in ("badrequest", "invalidrequest", "unprocessableentity")
+        )
     ):
         return ClassifiedLlmError(
             kind="bad_request", retry_after_s=None, reason="bad request (400)"
         )
 
-    # 2. Timeouts (transient)
+    # 3. Timeouts (typed)
+    to_cls = litellm_types.get("Timeout")
     if (
         isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+        or (to_cls is not None and isinstance(exc, to_cls))
         or "timeout" in cls_lower
-        or "timed out" in lowered
     ):
         return ClassifiedLlmError(kind="transient", retry_after_s=retry_after_s, reason="timeout")
 
-    # 3. 429 / Quota / Rate Limit
+    # 4. Typed 429 / RateLimitError
+    rl_cls = litellm_types.get("RateLimitError")
     is_daily_indicator = (
         "perday" in lowered
         or "requestsperday" in lowered
         or ("daily" in lowered and "quota" in lowered)
     )
-    is_429_or_quota = (
+    if (
         status_code == 429
+        or (rl_cls is not None and isinstance(exc, rl_cls))
         or "ratelimit" in cls_lower
-        or "resource_exhausted" in lowered
-        or "429" in lowered
-        or is_daily_indicator
-        or "exceeded your current quota" in lowered
-        or "rate limit" in lowered
-        or "too many requests" in lowered
-    )
-    if is_429_or_quota:
+    ):
         if is_daily_indicator or (retry_after_s is not None and retry_after_s >= 300.0):
             return ClassifiedLlmError(
                 kind="daily_quota",
@@ -267,23 +406,18 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
             reason="rate limit (RPM/TPM)",
         )
 
-    # 4. 5xx / Unavailable / High demand (transient)
+    # 5. Typed 5xx / ServiceUnavailable / InternalServer / APIConnection
+    su_cls = litellm_types.get("ServiceUnavailableError")
+    is_cls = litellm_types.get("InternalServerError")
+    conn_cls = litellm_types.get("APIConnectionError")
     if (
         status_code in (500, 502, 503, 504)
+        or (su_cls is not None and isinstance(exc, su_cls))
+        or (is_cls is not None and isinstance(exc, is_cls))
+        or (conn_cls is not None and isinstance(exc, conn_cls))
         or any(
             tok in cls_lower
             for tok in ("serviceunavailable", "internalserver", "apiconnection")
-        )
-        or any(
-            tok in lowered
-            for tok in (
-                "503",
-                "unavailable",
-                "high demand",
-                "overloaded",
-                "temporarily unavailable",
-                "connection error",
-            )
         )
     ):
         return ClassifiedLlmError(
@@ -292,13 +426,81 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
             reason="service unavailable / transient",
         )
 
-    # 5. Text-indicated 400
-    if "invalid_argument" in lowered or "bad request" in lowered or re.search(r"\b400\b", lowered):
+    # 6. Schema / validation / incomplete-output errors (zero provider-wide cooldown)
+    incomplete_cls = instructor_types.get("IncompleteOutputException")
+    inst_val_cls = instructor_types.get("ValidationError")
+    json_schema_cls = litellm_types.get("JSONSchemaValidationError")
+    if (
+        isinstance(exc, PydanticValidationError)
+        or (incomplete_cls is not None and isinstance(exc, incomplete_cls))
+        or (inst_val_cls is not None and isinstance(exc, inst_val_cls))
+        or (json_schema_cls is not None and isinstance(exc, json_schema_cls))
+        or cls_name in ("IncompleteOutputException", "ValidationError", "InstructorRetryException")
+        or "validationerror" in lowered
+        or "incompleteoutputexception" in lowered
+        or "output is incomplete" in lowered
+        or ("max_tokens" in lowered and ("incomplete" in lowered or "truncat" in lowered))
+    ):
+        return ClassifiedLlmError(
+            kind="schema",
+            retry_after_s=None,
+            reason=f"schema/validation ({cls_name})",
+        )
+
+    # 7. Anchored text-based fallbacks (after stripping ModelResponse metadata)
+    if _WORD_NOT_FOUND_RE.search(lowered) or "no longer available" in lowered:
+        return ClassifiedLlmError(
+            kind="not_found",
+            retry_after_s=None,
+            reason="model not found / unavailable (404)",
+        )
+
+    if "timed out" in lowered:
+        return ClassifiedLlmError(kind="transient", retry_after_s=retry_after_s, reason="timeout")
+
+    is_text_429 = (
+        "resource_exhausted" in lowered
+        or bool(_WORD_429_RE.search(lowered))
+        or is_daily_indicator
+        or "exceeded your current quota" in lowered
+        or "rate limit" in lowered
+        or "too many requests" in lowered
+    )
+    if is_text_429:
+        if is_daily_indicator or (retry_after_s is not None and retry_after_s >= 300.0):
+            return ClassifiedLlmError(
+                kind="daily_quota",
+                retry_after_s=retry_after_s,
+                reason="daily quota exhausted",
+            )
+        return ClassifiedLlmError(
+            kind="rate_limit",
+            retry_after_s=retry_after_s,
+            reason="rate limit (RPM/TPM)",
+        )
+
+    if _WORD_5XX_RE.search(lowered) or any(
+        tok in lowered
+        for tok in (
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "temporarily unavailable",
+            "connection error",
+        )
+    ):
+        return ClassifiedLlmError(
+            kind="transient",
+            retry_after_s=retry_after_s,
+            reason="service unavailable / transient",
+        )
+
+    if "invalid_argument" in lowered or "bad request" in lowered or _WORD_400_RE.search(lowered):
         return ClassifiedLlmError(
             kind="bad_request", retry_after_s=None, reason="bad request (400)"
         )
 
-    # 6. Prose retry delay without explicit 429 keyword (e.g. "Please retry in 18h34m...")
+    # 8. Prose retry delay without explicit 429 keyword (e.g. "Please retry in 18h34m...")
     if retry_after_s is not None:
         if retry_after_s >= 300.0:
             return ClassifiedLlmError(
@@ -390,14 +592,37 @@ def is_model_in_cooldown(model: str) -> bool:
     if time.monotonic() < until:
         return True
     _model_cooldown_until.pop(model, None)
+    _model_cooldown_set_at.pop(model, None)
     _model_consecutive_failures.pop(model, None)
     return False
 
 
-def _reconcile_pending_slot(model: str, actual_tokens: int | None = None) -> bool:
-    """Reconcile the oldest reserved sliding-window entry for ``model`` if one exists."""
+def _extend_cooldown(model: str, cooldown_seconds: float, *, now_mono: float | None = None) -> None:
+    """Monotonically extend ``model`` cooldown without overwriting a longer active window."""
+    ts = time.monotonic() if now_mono is None else now_mono
+    new_until = ts + cooldown_seconds
+    prev_until = _model_cooldown_until.get(model, 0.0)
+    if prev_until <= ts or new_until > prev_until:
+        _model_cooldown_until[model] = max(prev_until, new_until)
+        _model_cooldown_set_at[model] = max(_model_cooldown_set_at.get(model, 0.0), ts)
+
+
+def reconcile_model_slot(
+    model: str,
+    slot_id: str | None = None,
+    actual_tokens: int | None = None,
+) -> bool:
+    """Reconcile a reserved sliding-window entry by ``slot_id`` (or oldest reserved if None)."""
     window = _model_request_window.get(model)
     if not window:
+        return False
+    if slot_id is not None:
+        for entry in window:
+            if entry.slot_id == slot_id:
+                entry.reserved = False
+                if actual_tokens is not None and actual_tokens > 0:
+                    entry.tokens = actual_tokens
+                return True
         return False
     for entry in window:
         if entry.reserved:
@@ -406,6 +631,11 @@ def _reconcile_pending_slot(model: str, actual_tokens: int | None = None) -> boo
                 entry.tokens = actual_tokens
             return True
     return False
+
+
+def _reconcile_pending_slot(model: str, actual_tokens: int | None = None) -> bool:
+    """Reconcile the oldest reserved sliding-window entry for ``model`` if one exists."""
+    return reconcile_model_slot(model, None, actual_tokens=actual_tokens)
 
 
 def _prune_window(model: str, now_mono: float) -> deque[_WindowEntry]:
@@ -572,51 +802,54 @@ async def select_or_wait_candidates_for_task(
     max_cooldown_wait_s: float = 0.0,
     exclude_models: set[str] | frozenset[str] | None = None,
 ) -> list[str]:
-    """Select candidates for ``task``, optionally waiting out short proxy cooldowns."""
+    """Select candidates for ``task``, optionally waiting out short cooldowns with jitter."""
     excluded = set(exclude_models) if exclude_models else set()
-    candidates = [
-        m
-        for m in select_candidates_for_task(
-            task,
-            profile=profile,
-            estimated_tokens=estimated_tokens,
-            pair_verifier_gemma_used=pair_verifier_gemma_used,
-        )
-        if m not in excluded
-    ]
-    if candidates or max_cooldown_wait_s <= 0.0:
-        return candidates
+    async with _get_state_lock():
+        candidates = [
+            m
+            for m in select_candidates_for_task(
+                task,
+                profile=profile,
+                estimated_tokens=estimated_tokens,
+                pair_verifier_gemma_used=pair_verifier_gemma_used,
+            )
+            if m not in excluded
+        ]
+        if candidates or max_cooldown_wait_s <= 0.0:
+            return candidates
 
-    lane = profile.lanes.get(task, [])
-    now_mono = time.monotonic()
-    min_remaining: float | None = None
-    for model in lane:
-        if model in excluded or is_model_daily_exhausted(model):
-            continue
-        until = _model_cooldown_until.get(model, 0.0)
-        rem = until - now_mono
-        if rem > 0.0 and (min_remaining is None or rem < min_remaining):
-            min_remaining = rem
+        lane = profile.lanes.get(task, [])
+        now_mono = time.monotonic()
+        min_remaining: float | None = None
+        for model in lane:
+            if model in excluded or is_model_daily_exhausted(model):
+                continue
+            until = _model_cooldown_until.get(model, 0.0)
+            rem = until - now_mono
+            if rem > 0.0 and (min_remaining is None or rem < min_remaining):
+                min_remaining = rem
 
-    if min_remaining is None or min_remaining > max_cooldown_wait_s:
-        return []
+        if min_remaining is None or min_remaining > max_cooldown_wait_s:
+            return []
 
+    jitter = random.uniform(0.15, 0.85)
     logger.info(
-        "All %s LLM candidates in cooldown; waiting %.1fs for recovery...",
+        "All %s LLM candidates in cooldown; waiting %.2fs for recovery...",
         task,
-        min_remaining,
+        min_remaining + jitter,
     )
-    await asyncio.sleep(min_remaining + 0.1)
-    return [
-        m
-        for m in select_candidates_for_task(
-            task,
-            profile=profile,
-            estimated_tokens=estimated_tokens,
-            pair_verifier_gemma_used=pair_verifier_gemma_used,
-        )
-        if m not in excluded
-    ]
+    await asyncio.sleep(min_remaining + jitter)
+    async with _get_state_lock():
+        return [
+            m
+            for m in select_candidates_for_task(
+                task,
+                profile=profile,
+                estimated_tokens=estimated_tokens,
+                pair_verifier_gemma_used=pair_verifier_gemma_used,
+            )
+            if m not in excluded
+        ]
 
 
 async def acquire_model_slot(
@@ -625,39 +858,36 @@ async def acquire_model_slot(
     spec: ModelSpec,
     estimated_tokens: int = 0,
     max_wait_s: float = 5.0,
-) -> bool:
-    """Acquire an RPM/TPM sliding-window slot for ``model``, waiting up to ``max_wait_s``."""
-    _ensure_pacific_day_current()
-    if is_model_in_cooldown(model):
-        return False
-    if spec.rpd is not None and _model_rpd_calls.get(model, 0) >= spec.rpd:
-        return False
+) -> str | None:
+    """Acquire an RPM/TPM sliding-window slot under lock and return its unique ``slot_id``."""
+    deadline = time.monotonic() + max(0.0, float(max_wait_s))
+    for _ in range(8):
+        async with _get_state_lock():
+            _ensure_pacific_day_current()
+            if is_model_in_cooldown(model):
+                return None
+            if spec.rpd is not None and _model_rpd_calls.get(model, 0) >= spec.rpd:
+                return None
 
-    now_mono = time.monotonic()
-    wait_s = _compute_slot_wait_seconds(model, spec, estimated_tokens, now_mono)
-    if wait_s > max_wait_s:
-        return False
-
-    if wait_s > 0.0:
+            now_mono = time.monotonic()
+            wait_s = _compute_slot_wait_seconds(model, spec, estimated_tokens, now_mono)
+            if wait_s <= 0.0:
+                slot_id = uuid.uuid4().hex
+                window = _prune_window(model, now_mono)
+                window.append(
+                    _WindowEntry(
+                        slot_id=slot_id,
+                        ts=now_mono,
+                        tokens=max(0, int(estimated_tokens)),
+                        reserved=True,
+                    )
+                )
+                return slot_id
+            remaining_budget = deadline - now_mono
+            if wait_s > remaining_budget:
+                return None
         await asyncio.sleep(wait_s)
-        if is_model_in_cooldown(model):
-            return False
-        if spec.rpd is not None and _model_rpd_calls.get(model, 0) >= spec.rpd:
-            return False
-        now_mono = time.monotonic()
-        remaining_wait = _compute_slot_wait_seconds(model, spec, estimated_tokens, now_mono)
-        if remaining_wait > 0.25:
-            return False
-
-    window = _prune_window(model, now_mono)
-    window.append(
-        _WindowEntry(
-            ts=now_mono,
-            tokens=max(0, int(estimated_tokens)),
-            reserved=True,
-        )
-    )
-    return True
+    return None
 
 
 def _record_model_failure_inner(
@@ -670,7 +900,7 @@ def _record_model_failure_inner(
     failures = _model_consecutive_failures.get(model, 0) + 1
     _model_consecutive_failures[model] = failures
     if failures >= threshold:
-        _model_cooldown_until[model] = time.monotonic() + cooldown_seconds
+        _extend_cooldown(model, cooldown_seconds)
         logger.warning(
             "LLM model %s failed %d consecutive times; cooling down %.0fs",
             model,
@@ -694,9 +924,10 @@ def record_model_failure(
     *,
     threshold: int = _DEFAULT_FAILURE_THRESHOLD,
     cooldown_seconds: float = _DEFAULT_COOLDOWN_SECONDS,
+    slot_id: str | None = None,
 ) -> bool:
     """Increment failure count for ``model`` and activate cooldown once threshold is hit."""
-    _reconcile_pending_slot(model)
+    reconcile_model_slot(model, slot_id)
     return _record_model_failure_inner(
         model, threshold=threshold, cooldown_seconds=cooldown_seconds
     )
@@ -708,19 +939,27 @@ def record_model_error(
     *,
     spec: ModelSpec | None = None,
     allow_daily_parking: bool = True,
+    slot_id: str | None = None,
 ) -> ClassifiedLlmError:
     """Classify ``exc`` and apply error-aware parking or cooldown policy for ``model``."""
     del spec  # Reserved for future per-model error policy tuning.
-    _reconcile_pending_slot(model)
+    reconcile_model_slot(model, slot_id)
     classified = classify_llm_error(exc)
+
+    if classified.kind == "schema":
+        logger.debug(
+            "LLM model %s schema/validation error (%s); skipping provider cooldown",
+            model,
+            classified.reason,
+        )
+        return classified
+
+    now_mono = time.monotonic()
 
     if not allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
         cooldown_s = 60.0
         _model_consecutive_failures[model] = _model_consecutive_failures.get(model, 0) + 1
-        _model_cooldown_until[model] = max(
-            _model_cooldown_until.get(model, 0.0),
-            time.monotonic() + cooldown_s,
-        )
+        _extend_cooldown(model, cooldown_s, now_mono=now_mono)
         logger.warning(
             "Proxy LLM model %s hit %s; cooling down %.0fs without daily parking",
             model,
@@ -745,6 +984,7 @@ def record_model_error(
         else:
             until_utc = midnight_utc
         mark_model_daily_exhausted_local(model, until_utc=until_utc)
+        _model_cooldown_set_at[model] = max(_model_cooldown_set_at.get(model, 0.0), now_mono)
         _model_consecutive_failures.pop(model, None)
         logger.warning(
             "LLM model %s hit daily quota; parking until %s",
@@ -765,10 +1005,7 @@ def record_model_error(
         raw_delay = classified.retry_after_s if classified.retry_after_s is not None else 30.0
         cooldown_s = max(15.0, min(60.0, raw_delay))
         _model_consecutive_failures[model] = _model_consecutive_failures.get(model, 0) + 1
-        _model_cooldown_until[model] = max(
-            _model_cooldown_until.get(model, 0.0),
-            time.monotonic() + cooldown_s,
-        )
+        _extend_cooldown(model, cooldown_s, now_mono=now_mono)
         logger.warning(
             "LLM model %s hit rate limit; cooling down %.0fs",
             model,
@@ -791,7 +1028,7 @@ def record_model_error(
         if failures >= threshold:
             step = failures - threshold
             cooldown_s = min(120.0, 45.0 * (2**step))
-            _model_cooldown_until[model] = time.monotonic() + cooldown_s
+            _extend_cooldown(model, cooldown_s, now_mono=now_mono)
             logger.warning(
                 "LLM model %s transient failure #%d; cooling down %.0fs",
                 model,
@@ -811,6 +1048,7 @@ def record_model_error(
     if classified.kind == "not_found":
         until_utc = next_pacific_midnight_utc(datetime.now(UTC))
         mark_model_daily_exhausted_local(model, until_utc=until_utc)
+        _model_cooldown_set_at[model] = max(_model_cooldown_set_at.get(model, 0.0), now_mono)
         _model_consecutive_failures.pop(model, None)
         logger.warning(
             "LLM model %s returned 404/unavailable; parking until %s",
@@ -851,6 +1089,7 @@ def get_cooldown_snapshot() -> dict[str, float]:
             active[model] = round(remaining, 1)
         else:
             _model_cooldown_until.pop(model, None)
+            _model_cooldown_set_at.pop(model, None)
             _model_consecutive_failures.pop(model, None)
 
     for model, until_utc in list(_model_daily_exhausted_until.items()):
@@ -868,32 +1107,52 @@ def record_model_success(
     *,
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
+    slot_id: str | None = None,
+    request_started_at: float | None = None,
 ) -> None:
-    """Reset failure/cooldown state and record RPD and RPM/TPM usage for ``model``."""
+    """Reset cooldown (unless stale) and record RPD and RPM/TPM usage for ``model``."""
     _ensure_pacific_day_current()
-    _model_consecutive_failures.pop(model, None)
-    _model_cooldown_until.pop(model, None)
-    _model_daily_exhausted_until.pop(model, None)
+    cooldown_set_at = _model_cooldown_set_at.get(model, 0.0)
+    is_stale_success = (
+        request_started_at is not None
+        and cooldown_set_at > 0.0
+        and request_started_at < cooldown_set_at
+    )
+    if not is_stale_success:
+        _model_consecutive_failures.pop(model, None)
+        _model_cooldown_until.pop(model, None)
+        _model_cooldown_set_at.pop(model, None)
+        _model_daily_exhausted_until.pop(model, None)
 
     _model_rpd_calls[model] = _model_rpd_calls.get(model, 0) + 1
 
     total_tokens = max(0, int(prompt_tokens)) + max(0, int(completion_tokens))
     now_mono = time.monotonic()
     window = _prune_window(model, now_mono)
-    if not _reconcile_pending_slot(model, actual_tokens=total_tokens):
-        window.append(_WindowEntry(ts=now_mono, tokens=total_tokens, reserved=False))
+    if not reconcile_model_slot(model, slot_id, actual_tokens=total_tokens):
+        window.append(
+            _WindowEntry(
+                slot_id=slot_id or uuid.uuid4().hex,
+                ts=now_mono,
+                tokens=total_tokens,
+                reserved=False,
+            )
+        )
 
 
 def reset_model_cooldowns() -> None:
     """Clear all per-model failure counters, cooldowns, daily parks, RPD, and RPM/TPM windows."""
-    global _model_last_pt_date, _active_quota_scope
+    global _model_last_pt_date, _active_quota_scope, _STATE_LOCK, _STATE_LOCK_LOOP
     _model_consecutive_failures.clear()
     _model_cooldown_until.clear()
+    _model_cooldown_set_at.clear()
     _model_daily_exhausted_until.clear()
     _model_rpd_calls.clear()
     _model_request_window.clear()
     _model_last_pt_date = None
     _active_quota_scope = None
+    _STATE_LOCK = None
+    _STATE_LOCK_LOOP = None
 
 
 @asynccontextmanager
@@ -913,20 +1172,37 @@ async def hydrate_model_quota_state(
     profile_name: str,
     api_key: str,
 ) -> None:
-    """Load Pacific-Time per-model usage/exhaustion from DB, clearing state on scope changes."""
+    """Load Pacific-Time per-model usage/exhaustion from DB without wiping active cooldowns."""
     global _active_quota_scope
-    today_pt = _ensure_pacific_day_current()
     norm_profile = (profile_name or "paid").strip().lower()
     key_fp = compute_key_fingerprint(api_key)
-    scope = (today_pt, norm_profile, key_fp)
-
-    if _active_quota_scope != scope:
-        _model_rpd_calls.clear()
-        _model_daily_exhausted_until.clear()
-        _model_cooldown_until.clear()
-        _model_consecutive_failures.clear()
-        _model_request_window.clear()
-        _active_quota_scope = scope
+    async with _get_state_lock():
+        today_pt = _ensure_pacific_day_current()
+        scope = (today_pt, norm_profile, key_fp)
+        prev_scope = _active_quota_scope
+        if prev_scope is None or (prev_scope[1], prev_scope[2]) != (norm_profile, key_fp):
+            # Profile or API key changed: reset all scoped quota and cooldown state.
+            _model_rpd_calls.clear()
+            _model_daily_exhausted_until.clear()
+            _model_cooldown_until.clear()
+            _model_cooldown_set_at.clear()
+            _model_consecutive_failures.clear()
+            _model_request_window.clear()
+            _active_quota_scope = scope
+        elif prev_scope[0] != today_pt:
+            # PT-midnight rollover with same profile & key: clear RPD only, keep active cooldowns.
+            _model_rpd_calls.clear()
+            now_utc = datetime.now(UTC)
+            for model, until in list(_model_daily_exhausted_until.items()):
+                if now_utc >= until:
+                    _model_daily_exhausted_until.pop(model, None)
+            now_mono = time.monotonic()
+            for model, until_mono in list(_model_cooldown_until.items()):
+                if now_mono >= until_mono:
+                    _model_cooldown_until.pop(model, None)
+                    _model_cooldown_set_at.pop(model, None)
+                    _model_consecutive_failures.pop(model, None)
+            _active_quota_scope = scope
 
     if session is None:
         return
@@ -944,16 +1220,17 @@ async def hydrate_model_quota_state(
         return
 
     now_utc = datetime.now(UTC)
-    for model, (calls, exhausted_until) in rows.items():
-        _model_rpd_calls[model] = max(_model_rpd_calls.get(model, 0), int(calls))
-        if exhausted_until is not None:
-            until_utc = (
-                exhausted_until.replace(tzinfo=UTC)
-                if exhausted_until.tzinfo is None
-                else exhausted_until
-            )
-            if until_utc > now_utc:
-                mark_model_daily_exhausted_local(model, until_utc=until_utc)
+    async with _get_state_lock():
+        for model, (calls, exhausted_until) in rows.items():
+            _model_rpd_calls[model] = max(_model_rpd_calls.get(model, 0), int(calls))
+            if exhausted_until is not None:
+                until_utc = (
+                    exhausted_until.replace(tzinfo=UTC)
+                    if exhausted_until.tzinfo is None
+                    else exhausted_until
+                )
+                if until_utc > now_utc:
+                    mark_model_daily_exhausted_local(model, until_utc=until_utc)
 
 
 async def persist_model_usage_safe(

@@ -152,15 +152,17 @@ class Settings(BaseSettings):
 
     def effective_summary_max_tokens(self, spec: Any, *, batch_size: int = 1) -> int | None:
         """Return explicit output-token cap scaled to batch size, or None when unset."""
-        if self.LLM_SUMMARY_MAX_TOKENS > 0:
-            return int(self.LLM_SUMMARY_MAX_TOKENS)
         cap = getattr(spec, "summary_max_output_tokens", None)
         if cap is None:
-            return None
+            if self.LLM_PROFILE == "proxy" or self.LLM_SUMMARY_MAX_TOKENS <= 0:
+                return None
+            return int(self.LLM_SUMMARY_MAX_TOKENS)
         n = max(1, int(batch_size))
-        if n == 1:
-            return min(int(cap), 2048)
-        return min(int(cap), max(2048, 1200 * n))
+        if self.LLM_PROFILE == "proxy":
+            return min(16_384, max(2048, n * 1400))
+        if self.LLM_SUMMARY_MAX_TOKENS > 0:
+            return int(self.LLM_SUMMARY_MAX_TOKENS)
+        return min(int(cap), max(2048, 1400 * n))
 
 
 settings = Settings()

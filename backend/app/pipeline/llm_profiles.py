@@ -223,7 +223,7 @@ def _build_proxy_model_spec(model: str, *, timeout_s: float = 60.0) -> ModelSpec
         alert_max_batch_chars=18_000,
         summary_max_batch_items=6,
         summary_max_batch_chars=24_000,
-        summary_max_output_tokens=6_144,
+        summary_max_output_tokens=16_384,
     )
 
 

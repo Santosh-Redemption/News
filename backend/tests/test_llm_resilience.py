@@ -1000,3 +1000,255 @@ def test_llm_pair_decision_output_coerces_single_item_list_and_whitespace() -> N
         with pytest.raises(ValidationError):
             pair_verifier._LlmPairDecisionOutput(decision=bad)
 
+
+def _make_batch_cluster_input() -> summarizer.ClusterSummaryInput:
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    cid = uuid4()
+    s1 = summarizer.SummarySourceSnapshot(
+        id=uuid4(),
+        outlet_id="outlet-a",
+        outlet_name_en="Prothom Alo",
+        outlet_name_bn="প্রথম আলো",
+        outlet_scope="national",
+        language="en",
+        title="Headline A",
+        body="Body text A.",
+        url="https://example.org/a",
+        published_time=now,
+    )
+    s2 = summarizer.SummarySourceSnapshot(
+        id=uuid4(),
+        outlet_id="outlet-b",
+        outlet_name_en="The Daily Star",
+        outlet_name_bn="ডেইলি স্টার",
+        outlet_scope="national",
+        language="en",
+        title="Headline B",
+        body="Body text B.",
+        url="https://example.org/b",
+        published_time=now,
+    )
+    return summarizer.ClusterSummaryInput(cluster_id=cid, sources=[s1, s2])
+
+
+@pytest.mark.asyncio
+async def test_summarizer_does_not_bisect_on_rate_limit_transient_or_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch summarizer must not cascade 2N-1 calls on 429, 503, or Timeout errors."""
+    monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(summarizer.settings, "LLM_API_KEY", "proxy-test-key")
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    clusters = [_make_batch_cluster_input() for _ in range(4)]
+
+    for err in (
+        litellm.RateLimitError(
+            message="429 too many requests",
+            llm_provider="openai",
+            model="openai/auto:bangla",
+        ),
+        litellm.ServiceUnavailableError(
+            message="503 unavailable",
+            llm_provider="openai",
+            model="openai/auto:bangla",
+        ),
+        TimeoutError("request timed out"),
+    ):
+        llm_utils.reset_model_cooldowns()
+        call_count = [0]
+
+        async def _fail_create(
+            _cnt: list[int] = call_count,
+            _err: Exception = err,
+            **_kwargs: Any,
+        ) -> Any:
+            _cnt[0] += 1
+            raise _err
+
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_fail_create))
+        )
+        monkeypatch.setattr(
+            summarizer.instructor,
+            "from_litellm",
+            lambda _fn, _c=fake_client, **_kw: _c,
+        )
+
+        res, usage, _exh = await summarizer.synthesize_cluster_batch_llm(clusters)
+        assert res == {}
+        assert usage == []
+        assert call_count[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_summarizer_persists_not_found_404_parks_alongside_daily_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both batch and single summarizers persist 404 not_found parks when daily parking enabled."""
+    monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "free")
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setattr(summarizer.settings, "LLM_API_KEY", "free-test-key")
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    async def _fail_404(**kwargs: Any) -> Any:
+        raise litellm.NotFoundError(
+            message="404 model not found",
+            llm_provider="gemini",
+            model=kwargs["model"],
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_fail_404))
+    )
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+
+    # 1. Batch path returns exhausted_models entries for 404 parks
+    batch_items = [_make_batch_cluster_input()]
+    _res, _usage, exh = await summarizer.synthesize_cluster_batch_llm(batch_items)
+    assert any(m == "gemini/gemini-3.5-flash-lite" for m, _until in exh)
+
+    # 2. Single path persists 404 parks via persist_model_exhausted_safe
+    llm_utils.reset_model_cooldowns()
+    persisted: list[str] = []
+
+    async def _fake_persist(_sess: Any, *, model: str, **_kw: Any) -> None:
+        persisted.append(model)
+
+    monkeypatch.setattr(summarizer, "persist_model_exhausted_safe", _fake_persist)
+    single_res = await summarizer._call_llm_summarizer(
+        object(),  # type: ignore[arg-type]
+        _make_summary_articles(),
+    )
+    assert single_res is None
+    assert "gemini/gemini-3.5-flash-lite" in persisted
+
+
+@pytest.mark.asyncio
+async def test_worker_commits_llm_ledger_isolated_from_cluster_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM usage & exhaustion ledger commits survive a subsequent cluster commit rollback."""
+    from app import worker
+
+    monkeypatch.setattr(worker.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(worker.settings, "CLOUD_LLM_MODEL", "auto:bangla")
+    monkeypatch.setattr(worker.settings, "LLM_API_KEY", "proxy-test-key")
+    monkeypatch.setattr(worker.settings, "LLM_SUMMARY_CONCURRENCY", 1)
+    monkeypatch.setattr(worker.settings, "LLM_SUMMARY_BATCH_ITEMS", 2)
+    monkeypatch.setattr(worker.settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+
+    cid = uuid4()
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    cluster = SimpleNamespace(
+        id=cid,
+        event_time=now,
+        location_precision="District-wide",
+        district_id="BD3026",
+        content_type="news",
+        summary_en="",
+        current_revision_no=1,
+        cluster_languages=["en"],
+    )
+    articles = _make_summary_articles()
+
+    class _TransactionalFakeSession:
+        def __init__(self) -> None:
+            self.pending_ledger: list[str] = []
+            self.committed_ledger: list[str] = []
+            self.pending_clusters: list[str] = []
+            self.committed_clusters: list[str] = []
+            self.rollbacks = 0
+            self.is_active = True
+
+        async def get(self, _model: Any, pk: Any) -> Any:
+            return cluster if pk == cid else None
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield self
+
+        async def commit(self) -> None:
+            if self.pending_clusters:
+                raise RuntimeError("simulated cluster commit failure")
+            self.committed_ledger.extend(self.pending_ledger)
+            self.pending_ledger.clear()
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self.pending_ledger.clear()
+            self.pending_clusters.clear()
+            self.is_active = True
+
+    sess = _TransactionalFakeSession()
+
+    async def _fake_list_articles(_s: Any, _cid: Any, **_kw: Any) -> Any:
+        return articles
+
+    async def _fake_list_revs(_s: Any, _cid: Any) -> list[Any]:
+        return []
+
+    async def _fake_batch_llm(
+        batch: list[summarizer.ClusterSummaryInput], **_kw: Any
+    ) -> tuple[dict[Any, summarizer.SummarySynthesisResult], list[Any], list[Any]]:
+        out = {
+            item.cluster_id: summarizer.SummarySynthesisResult(
+                headline_en="H",
+                headline_bn="শ",
+                summary_en="Summary [Prothom Alo].",
+                summary_bn="সারাংশ [প্রথম আলো]।",
+                what_changed_en="Initial",
+                what_changed_bn="প্রাথমিক",
+                fact_attributions=[],
+                used_llm=True,
+            )
+            for item in batch
+        }
+        usage = [
+            summarizer.LlmUsageRecord(
+                model="openai/auto:bangla",
+                prompt_tokens=200,
+                completion_tokens=80,
+                cost_usd=0.01,
+                items=len(batch),
+            )
+        ]
+        exh = [("gemini/gemini-3.5-flash-lite", now + timedelta(hours=4))]
+        return out, usage, exh
+
+    async def _fake_persist_usage(s: Any, *, model: str, **_kw: Any) -> None:
+        s.pending_ledger.append(f"usage:{model}")
+
+    async def _fake_record_llm(s: Any, **_kw: Any) -> None:
+        s.pending_ledger.append("cost:0.01")
+
+    async def _fake_persist_exh(s: Any, *, model: str, **_kw: Any) -> None:
+        s.pending_ledger.append(f"exh:{model}")
+
+    async def _fake_apply(s: Any, _cluster: Any, **_kw: Any) -> bool:
+        s.pending_clusters.append(str(cid))
+        return True
+
+    monkeypatch.setattr(worker, "list_cluster_articles", _fake_list_articles)
+    monkeypatch.setattr(worker, "list_cluster_revisions", _fake_list_revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "persist_model_usage_safe", _fake_persist_usage)
+    monkeypatch.setattr(worker, "record_llm_usage", _fake_record_llm)
+    monkeypatch.setattr(worker, "persist_model_exhausted_safe", _fake_persist_exh)
+    monkeypatch.setattr(worker, "apply_cluster_summary_and_emit", _fake_apply)
+    monkeypatch.setattr(worker, "_DEFAULT_APPLY_CLUSTER_SUMMARY", _fake_apply)
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        sess,  # type: ignore[arg-type]
+        {cid: {"trigger_article_ids": [uuid4()]}},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert summarized == 0
+    assert sess.rollbacks == 1
+    assert "usage:openai/auto:bangla" in sess.committed_ledger
+    assert "cost:0.01" in sess.committed_ledger
+    assert "exh:gemini/gemini-3.5-flash-lite" in sess.committed_ledger
+
+

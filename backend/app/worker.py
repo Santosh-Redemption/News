@@ -1958,6 +1958,49 @@ async def _release_summary_outcomes_safe(
         logger.warning("Failed to persist summary queue outcome (%s): %s", outcome, exc)
 
 
+async def _persist_llm_ledger_isolated(
+    session: AsyncSession,
+    *,
+    profile_name: str,
+    api_key: str,
+    usage_recs: Sequence[Any],
+    exh_list: Sequence[tuple[str, datetime]],
+) -> None:
+    """Persist and immediately commit LLM usage/exhaustion ledger rows before cluster writes."""
+    if not usage_recs and not exh_list:
+        return
+    try:
+        async with session.begin_nested():
+            for u in usage_recs:
+                await persist_model_usage_safe(
+                    session,
+                    profile_name=profile_name,
+                    api_key=api_key,
+                    model=u.model,
+                    prompt_tokens=u.prompt_tokens,
+                    completion_tokens=u.completion_tokens,
+                )
+                await record_llm_usage(
+                    session,
+                    prompt_tokens=u.prompt_tokens,
+                    completion_tokens=u.completion_tokens,
+                    cost_usd=u.cost_usd,
+                )
+            for exh_model, until_utc in exh_list:
+                await persist_model_exhausted_safe(
+                    session,
+                    profile_name=profile_name,
+                    api_key=api_key,
+                    model=exh_model,
+                    exhausted_until=until_utc,
+                )
+        await session.commit()
+    except Exception:
+        if not getattr(session, "is_active", True):
+            await session.rollback()
+        raise
+
+
 def _extract_initial_extractive_ids(
     *dirty_maps: dict[UUID, dict[str, Any]] | None,
 ) -> set[UUID]:
@@ -2422,34 +2465,15 @@ async def _run_coalesced_llm_summaries(
             batch_succeeded_ids: list[UUID] = []
             if usage_recs or exh_list:
                 try:
-                    async with session.begin_nested():
-                        for u in usage_recs:
-                            await persist_model_usage_safe(
-                                session,
-                                profile_name=active_profile.name,
-                                api_key=api_key,
-                                model=u.model,
-                                prompt_tokens=u.prompt_tokens,
-                                completion_tokens=u.completion_tokens,
-                            )
-                            await record_llm_usage(
-                                session,
-                                prompt_tokens=u.prompt_tokens,
-                                completion_tokens=u.completion_tokens,
-                                cost_usd=u.cost_usd,
-                            )
-                        for exh_model, until_utc in exh_list:
-                            await persist_model_exhausted_safe(
-                                session,
-                                profile_name=active_profile.name,
-                                api_key=api_key,
-                                model=exh_model,
-                                exhausted_until=until_utc,
-                            )
-                    batch_dirty = True
+                    await _persist_llm_ledger_isolated(
+                        session,
+                        profile_name=active_profile.name,
+                        api_key=api_key,
+                        usage_recs=usage_recs,
+                        exh_list=exh_list,
+                    )
                 except Exception as exc:
                     if not getattr(session, "is_active", True):
-                        await session.rollback()
                         clusters_by_id.clear()
                         articles_by_cid.clear()
                         revs_by_cid.clear()

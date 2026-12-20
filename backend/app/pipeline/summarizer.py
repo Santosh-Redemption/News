@@ -6,6 +6,7 @@ import asyncio  # noqa: F401  # retained for test monkeypatch compatibility
 import inspect
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,7 @@ from app.pipeline.corroboration import count_original_outlets_and_breakdown
 from app.pipeline.ingest import minhash_from_bytes
 from app.pipeline.llm_profiles import LlmProfile, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
+    ClassifiedLlmError,
     acquire_model_slot,
     build_instructor_client,
     build_llm_request_kwargs,
@@ -48,6 +50,7 @@ from app.pipeline.llm_utils import (
     get_model_daily_exhausted_until,
     persist_model_exhausted_safe,
     persist_model_usage_safe,
+    reconcile_model_slot,
     record_model_error,
     record_model_success,
     resolve_instructor_mode,
@@ -1079,16 +1082,20 @@ async def synthesize_cluster_batch_llm(
     parsed: Any = None
     raw_completion: Any = None
     last_exc: Exception | None = None
+    last_classified: ClassifiedLlmError | None = None
     used_model = ""
+    used_slot_id: str | None = None
+    used_req_started_at: float | None = None
     exhausted_models: list[tuple[str, datetime]] = []
 
     for candidate_model in candidate_models:
         spec = get_model_spec(candidate_model, active_profile)
-        if not await acquire_model_slot(
+        slot_id = await acquire_model_slot(
             candidate_model,
             spec=spec,
             estimated_tokens=estimated_tokens,
-        ):
+        )
+        if not slot_id:
             continue
 
         max_tokens = settings.effective_summary_max_tokens(spec, batch_size=len(prepared))
@@ -1103,6 +1110,7 @@ async def synthesize_cluster_batch_llm(
             api_base=api_base,
             extra={"response_model": response_model},
         )
+        req_started_at = time.monotonic()
         try:
             candidate_parsed, raw_completion = await asyncio.wait_for(
                 client.chat.completions.create_with_completion(**llm_kwargs),
@@ -1115,8 +1123,13 @@ async def synthesize_cluster_batch_llm(
                 exc,
                 spec=spec,
                 allow_daily_parking=active_profile.allow_daily_parking,
+                slot_id=slot_id,
             )
-            if active_profile.allow_daily_parking and classified.kind == "daily_quota":
+            last_classified = classified
+            if active_profile.allow_daily_parking and classified.kind in (
+                "daily_quota",
+                "not_found",
+            ):
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     exhausted_models.append((candidate_model, until_utc))
@@ -1134,10 +1147,14 @@ async def synthesize_cluster_batch_llm(
         if candidate_parsed is not None:
             parsed = candidate_parsed
             used_model = candidate_model
+            used_slot_id = slot_id
+            used_req_started_at = req_started_at
             break
+        reconcile_model_slot(candidate_model, slot_id)
 
     if parsed is None:
-        if is_batch:
+        should_bisect = is_batch and _should_bisect_batch_error(last_classified, last_exc)
+        if should_bisect:
             mid = len(prepared) // 2
             left_items = [entry[0] for entry in prepared[:mid]]
             right_items = [entry[0] for entry in prepared[mid:]]
@@ -1180,6 +1197,8 @@ async def synthesize_cluster_batch_llm(
         active_model,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        slot_id=used_slot_id,
+        request_started_at=used_req_started_at,
     )
     try:
         cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
@@ -1344,14 +1363,17 @@ async def _call_llm_summarizer(
     raw_completion: Any = None
     last_exc: Exception | None = None
     used_model: str = ""
+    used_slot_id: str | None = None
+    used_req_started_at: float | None = None
 
     for candidate_model in candidate_models:
         spec = get_model_spec(candidate_model, profile)
-        if not await acquire_model_slot(
+        slot_id = await acquire_model_slot(
             candidate_model,
             spec=spec,
             estimated_tokens=estimated_tokens,
-        ):
+        )
+        if not slot_id:
             continue
 
         llm_kwargs = build_llm_request_kwargs(
@@ -1365,6 +1387,7 @@ async def _call_llm_summarizer(
             api_base=api_base,
             extra={"response_model": _LlmClusterSummary},
         )
+        req_started_at = time.monotonic()
         try:
             candidate_parsed, raw_completion = await asyncio.wait_for(
                 client.chat.completions.create_with_completion(**llm_kwargs),
@@ -1377,8 +1400,9 @@ async def _call_llm_summarizer(
                 exc,
                 spec=spec,
                 allow_daily_parking=profile.allow_daily_parking,
+                slot_id=slot_id,
             )
-            if profile.allow_daily_parking and classified.kind == "daily_quota":
+            if profile.allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     await persist_model_exhausted_safe(
@@ -1402,7 +1426,10 @@ async def _call_llm_summarizer(
         if candidate_parsed is not None:
             parsed = candidate_parsed
             used_model = candidate_model
+            used_slot_id = slot_id
+            used_req_started_at = req_started_at
             break
+        reconcile_model_slot(candidate_model, slot_id)
 
     if parsed is None:
         logger.warning(
@@ -1420,6 +1447,8 @@ async def _call_llm_summarizer(
         active_model,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        slot_id=used_slot_id,
+        request_started_at=used_req_started_at,
     )
     await persist_model_usage_safe(
         session,
@@ -1462,6 +1491,27 @@ async def _call_llm_summarizer(
         articles_by_outlet=articles_by_outlet,
         effective_update=effective_update,
     )
+
+
+def _should_bisect_batch_error(
+    classified: ClassifiedLlmError | None,
+    exc: Exception | None,
+) -> bool:
+    """Bisect multi-cluster batches only on schema/truncation failures, never 429/503/timeout."""
+    if classified is None:
+        return False
+    if classified.kind in ("rate_limit", "daily_quota", "transient", "not_found"):
+        return False
+    if classified.kind == "schema":
+        return True
+    if exc is not None:
+        low = str(exc).lower()
+        if any(
+            tok in low
+            for tok in ("max_tokens", "truncat", "incomplete", "length limit", "context length")
+        ):
+            return True
+    return False
 
 
 async def synthesize_cluster_summary(

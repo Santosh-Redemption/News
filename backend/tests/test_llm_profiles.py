@@ -392,11 +392,11 @@ async def test_acquire_model_slot_respects_tpm_and_spills_when_wait_exceeds_cap(
         "gemini/gemma-4-31b-it", prompt_tokens=5_000, completion_tokens=2_200
     )
 
-    # Third call right away needs ~60s wait > max_wait_s=5.0 -> returns False immediately
+    # Third call right away needs ~60s wait > max_wait_s=5.0 -> returns None immediately
     acquired = await llm_utils.acquire_model_slot(
         "gemini/gemma-4-31b-it", spec=gemma_spec, estimated_tokens=1_000, max_wait_s=5.0
     )
-    assert acquired is False
+    assert acquired is None
     assert slept == []
 
     # Advance 58s so wait is 2s <= 5.0 -> sleeps ~2s and succeeds
@@ -404,7 +404,7 @@ async def test_acquire_model_slot_respects_tpm_and_spills_when_wait_exceeds_cap(
     acquired_after = await llm_utils.acquire_model_slot(
         "gemini/gemma-4-31b-it", spec=gemma_spec, estimated_tokens=1_000, max_wait_s=5.0
     )
-    assert acquired_after is True
+    assert isinstance(acquired_after, str) and len(acquired_after) > 0
     assert len(slept) == 1 and slept[0] == pytest.approx(2.0, abs=0.05)
 
 
@@ -909,5 +909,267 @@ async def test_pair_verifier_free_profile_respects_reserve_floor_and_gemma_tick_
     decision_6 = await verifier.verify(None, ctx)
     assert decision_6 == "same_event"
     assert len(calls) == 5
+
+
+# ---------------------------------------------------------------------------
+# Plan 02 Task 3: Typed Classifier, asyncio.Lock Pacing & Dynamic Tokens
+# ---------------------------------------------------------------------------
+
+
+def test_classify_llm_error_ignores_429_and_503_inside_model_response_id() -> None:
+    """Validation/schema errors containing 429/503/not_found in ModelResponse must be schema."""
+    import instructor.core.exceptions as ie
+    from pydantic import BaseModel
+
+    class FakeRespErr(Exception):
+        status_code = None
+
+    err = FakeRespErr(
+        "ValidationError: ModelResponse(id='chatcmpl-1797460511429-gxr4oo') missing field"
+    )
+    classified = llm_utils.classify_llm_error(err)
+    assert classified.kind == "schema"
+    assert classified.retry_after_s is None
+
+    nested = FakeRespErr(
+        "ValidationError: ModelResponse(id='chatcmpl-503-not_found-429', "
+        "choices=[Choices(text='429 resource_exhausted')]) bad json"
+    )
+    assert llm_utils.classify_llm_error(nested).kind == "schema"
+
+    class _Dummy(BaseModel):
+        required_field: str
+
+    try:
+        _Dummy.model_validate({})
+    except ValidationError as pydantic_exc:
+        assert llm_utils.classify_llm_error(pydantic_exc).kind == "schema"
+        wrapped = ie.InstructorRetryException(
+            "ModelResponse(id='chatcmpl-1797460511429-abc') failed validation",
+            n_attempts=1,
+            total_usage=None,
+        )
+        wrapped.__cause__ = pydantic_exc
+        assert llm_utils.classify_llm_error(wrapped).kind == "schema"
+
+    incomplete = ie.IncompleteOutputException(
+        message="The output is incomplete due to a max_tokens length limit."
+    )
+    assert llm_utils.classify_llm_error(incomplete).kind == "schema"
+
+    # Typed provider cause wrapped inside InstructorRetryException still classifies properly.
+    rl_cause = litellm.RateLimitError(
+        message="429 too many requests",
+        llm_provider="gemini",
+        model="gemini/gemini-3.5-flash-lite",
+    )
+    wrapped_rl = ie.InstructorRetryException(
+        "failed after retries",
+        n_attempts=1,
+        total_usage=None,
+    )
+    wrapped_rl.__cause__ = rl_cause
+    assert llm_utils.classify_llm_error(wrapped_rl).kind == "rate_limit"
+
+    # Schema errors trigger ZERO provider-wide cooldown even after repeated failures.
+    model = "openai/auto:bangla"
+    for _ in range(5):
+        c = llm_utils.record_model_error(model, err, allow_daily_parking=True)
+        assert c.kind == "schema"
+    assert llm_utils.is_model_in_cooldown(model) is False
+    assert llm_utils.is_model_daily_exhausted(model) is False
+    assert llm_utils._model_consecutive_failures.get(model, 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cooldown_updates_are_monotonic_and_locked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """6 concurrent tasks serialize slot acquisition, use unique slot_ids, keep max cooldown."""
+    import asyncio
+
+    now_mono = [50_000.0]
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: now_mono[0])
+
+    # 1. Six concurrent tasks competing for a tight RPM=3 (effective RPM=2) model.
+    tight_spec = llm_profiles.ModelSpec(
+        model="openai/tight",
+        rpm=3,
+        tpm=100_000,
+        rpd=None,
+        timeout_s=15.0,
+        omit_temperature=False,
+        omit_thinking_params=False,
+        omit_max_tokens=False,
+        alert_max_batch_items=5,
+        alert_max_batch_chars=3800,
+    )
+
+    async def _try_acquire() -> str | None:
+        return await llm_utils.acquire_model_slot(
+            "openai/tight", spec=tight_spec, estimated_tokens=500, max_wait_s=0.0
+        )
+
+    slot_results = await asyncio.gather(*[_try_acquire() for _ in range(6)])
+    acquired_ids = [s for s in slot_results if s is not None]
+    assert len(acquired_ids) == 2
+    assert all(isinstance(s, str) and len(s) > 0 for s in acquired_ids)
+    assert len(set(acquired_ids)) == 2  # unique slot tokens
+
+    # Reconciling slot #2 must update entry #2, NOT FIFO entry #1!
+    slot_a, slot_b = acquired_ids[0], acquired_ids[1]
+    assert llm_utils.reconcile_model_slot("openai/tight", slot_b, actual_tokens=999) is True
+    window = list(llm_utils._model_request_window["openai/tight"])
+    by_id = {entry.slot_id: entry for entry in window}
+    assert by_id[slot_a].reserved is True and by_id[slot_a].tokens == 500
+    assert by_id[slot_b].reserved is False and by_id[slot_b].tokens == 999
+    # Unknown slot_id must not mutate any existing entry
+    assert llm_utils.reconcile_model_slot("openai/tight", "nonexistent", actual_tokens=1) is False
+    assert by_id[slot_a].reserved is True
+
+    # 2. Monotonic max() cooldowns across 6 concurrent errors (shorter must never overwrite longer)
+    model = "openai/auto:bangla"
+    llm_utils.record_model_error(
+        model,
+        RuntimeError("429 Rate limit retry in 60s"),
+        allow_daily_parking=False,
+    )
+    until_after_60 = llm_utils._model_cooldown_until[model]
+    set_at_60 = now_mono[0]
+
+    now_mono[0] += 1.0
+    # Shorter single rate_limit error must never shrink the 60s window
+    llm_utils.record_model_error(
+        model,
+        RuntimeError("429 Rate limit retry in 15s"),
+        allow_daily_parking=False,
+    )
+    assert llm_utils._model_cooldown_until[model] == pytest.approx(until_after_60)
+
+    # Shorter transient error (max 120s) must never shrink a longer active cooldown (200s)
+    gemma = "gemini/gemma-4-31b-it"
+    llm_utils._model_cooldown_until[gemma] = now_mono[0] + 200.0
+    llm_utils.record_model_error(gemma, RuntimeError("503 UNAVAILABLE"))
+    assert llm_utils._model_cooldown_until[gemma] == pytest.approx(now_mono[0] + 200.0)
+
+    # Repeated failures may only extend cooldown monotonically, never shrink it
+    prev_until = llm_utils._model_cooldown_until[model]
+    for _ in range(6):
+        llm_utils.record_model_error(
+            model,
+            RuntimeError("429 Rate limit retry in 15s"),
+            allow_daily_parking=False,
+        )
+        llm_utils.record_model_error(
+            model,
+            RuntimeError("503 UNAVAILABLE"),
+            allow_daily_parking=False,
+        )
+        cur_until = llm_utils._model_cooldown_until[model]
+        assert cur_until >= prev_until
+        prev_until = cur_until
+    assert prev_until >= until_after_60
+
+    # 3. Stale success (started before cooldown was set) must NOT clear active cooldown
+    llm_utils.record_model_success(
+        model,
+        prompt_tokens=10,
+        completion_tokens=5,
+        request_started_at=set_at_60 - 2.0,
+    )
+    assert llm_utils.is_model_in_cooldown(model) is True
+    assert llm_utils._model_cooldown_until[model] == pytest.approx(prev_until)
+    assert llm_utils.get_model_rpd_used(model) == 1
+
+    # Fresh success (started at/after latest cooldown was set) clears active cooldown
+    latest_set_at = llm_utils._model_cooldown_set_at[model]
+    llm_utils.record_model_success(
+        model,
+        prompt_tokens=10,
+        completion_tokens=5,
+        request_started_at=latest_set_at + 0.5,
+    )
+    assert llm_utils.is_model_in_cooldown(model) is False
+
+    # 4. Decorrelated jitter added on wakeup in select_or_wait_candidates_for_task
+    proxy_prof = llm_profiles.get_llm_profile("proxy", "auto:bangla")
+    llm_utils.record_model_error(
+        model,
+        RuntimeError("429 Rate limit retry in 15s"),
+        allow_daily_parking=False,
+    )
+    slept: list[float] = []
+
+    async def _fake_sleep(sec: float) -> None:
+        slept.append(sec)
+        now_mono[0] += sec
+
+    monkeypatch.setattr(llm_utils.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(llm_utils.random, "uniform", lambda a, b: 0.63)
+    recovered = await llm_utils.select_or_wait_candidates_for_task(
+        "summarizer", profile=proxy_prof, max_cooldown_wait_s=30.0
+    )
+    assert recovered == [model]
+    assert len(slept) == 1 and slept[0] == pytest.approx(15.63, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_hydrate_quota_state_pt_midnight_preserves_active_cooldowns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PT-midnight rollover clears RPD counts but preserves active cooldowns and future parks."""
+    now_mono = [80_000.0]
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: now_mono[0])
+
+    day1 = date(2026, 12, 9)
+    day2 = date(2026, 12, 10)
+    current_day = [day1]
+    monkeypatch.setattr(llm_utils, "current_pacific_date", lambda _dt=None: current_day[0])
+
+    async def _fake_load(_session: Any, **_kw: Any) -> dict[str, tuple[int, datetime | None]]:
+        return {}
+
+    monkeypatch.setattr(llm_utils, "load_model_daily_usage", _fake_load)
+
+    fake_session = object()
+    await llm_utils.hydrate_model_quota_state(fake_session, profile_name="free", api_key="k1")
+    llm_utils.record_model_success("gemini/gemini-3.5-flash-lite")
+    llm_utils.record_model_error(
+        "gemini/gemini-3.1-flash-lite",
+        RuntimeError("429 Rate limit retry in 45s"),
+    )
+    future_park = datetime.now(UTC) + timedelta(hours=3)
+    llm_utils.mark_model_daily_exhausted_local("gemini/gemini-3.8-flash", until_utc=future_park)
+
+    assert llm_utils.get_model_rpd_used("gemini/gemini-3.5-flash-lite") == 1
+    assert llm_utils.is_model_in_cooldown("gemini/gemini-3.1-flash-lite") is True
+    assert llm_utils.is_model_daily_exhausted("gemini/gemini-3.8-flash") is True
+
+    # Roll PT date forward while keeping same profile and API key
+    current_day[0] = day2
+    await llm_utils.hydrate_model_quota_state(fake_session, profile_name="free", api_key="k1")
+
+    assert llm_utils.get_model_rpd_used("gemini/gemini-3.5-flash-lite") == 0
+    assert llm_utils.is_model_in_cooldown("gemini/gemini-3.1-flash-lite") is True
+    assert llm_utils.is_model_daily_exhausted("gemini/gemini-3.8-flash") is True
+
+
+def test_proxy_dynamic_max_tokens_ignores_env_override() -> None:
+    """Proxy computes max_tokens = min(16384, max(2048, len(batch) * 1400)) ignoring env cap."""
+    proxy_prof = llm_profiles.get_llm_profile("proxy", "auto:bangla")
+    proxy_spec = llm_profiles.get_model_spec("openai/auto:bangla", proxy_prof)
+    assert proxy_spec.summary_max_output_tokens == 16_384
+
+    proxy_settings = Settings(
+        _env_file=None,
+        LLM_PROFILE="proxy",
+        LLM_SUMMARY_MAX_TOKENS=512,
+    )
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=1) == 2048
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=4) == 5600
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=6) == 8400
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=12) == 16384
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=20) == 16384
+
 
 
