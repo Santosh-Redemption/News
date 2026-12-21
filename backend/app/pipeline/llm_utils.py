@@ -7,6 +7,7 @@ can import it cleanly.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import re
@@ -63,7 +64,7 @@ _RETRY_DELAY_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 _RETRY_PROSE_RE = re.compile(
-    r"""retry\s+(?:in|after)\s+"""
+    r"""(?:retry\s+(?:in|after)|comes\s+back\s+in(?:\s+about)?)\s+"""
     r"""([0-9]+(?:\.[0-9]+)?\s*(?:hours?|hrs?|h|minutes?|mins?|ms|m|seconds?|secs?|s)"""
     r"""(?:\s*[0-9]+(?:\.[0-9]+)?\s*(?:minutes?|mins?|ms|m|seconds?|secs?|s))*)""",
     re.IGNORECASE,
@@ -260,17 +261,22 @@ def _extract_error_text(exc: Exception) -> str:
     return " ".join(pieces)
 
 
-def _loaded_litellm_and_instructor_types() -> tuple[dict[str, Any], dict[str, Any]]:
+def _loaded_litellm_and_instructor_types() -> tuple[
+    dict[str, type[Any]], dict[str, tuple[type[Any], ...]]
+]:
     """Return already-imported litellm/instructor exception classes without importing them."""
     litellm_mod = sys.modules.get("litellm")
-    litellm_types: dict[str, Any] = {}
+    litellm_types: dict[str, type[Any]] = {}
     if litellm_mod is not None:
         for name in (
             "RateLimitError",
             "ServiceUnavailableError",
+            "BadGatewayError",
             "NotFoundError",
             "Timeout",
+            "APITimeoutError",
             "BadRequestError",
+            "ContextWindowExceededError",
             "InternalServerError",
             "APIConnectionError",
             "JSONSchemaValidationError",
@@ -279,19 +285,64 @@ def _loaded_litellm_and_instructor_types() -> tuple[dict[str, Any], dict[str, An
             if isinstance(cls, type):
                 litellm_types[name] = cls
 
-    ie_mod = sys.modules.get("instructor.core.exceptions")
-    instructor_types: dict[str, Any] = {}
-    if ie_mod is not None:
+    instructor_buckets: dict[str, list[type[Any]]] = {}
+    for mod_name in (
+        "instructor.v2.core.errors",
+        "instructor.core.exceptions",
+        "instructor.exceptions",
+    ):
+        ie_mod = sys.modules.get(mod_name)
+        if ie_mod is None:
+            continue
         for name in (
             "InstructorRetryException",
             "IncompleteOutputException",
             "ValidationError",
+            "ResponseParsingError",
+            "AsyncValidationError",
         ):
             cls = getattr(ie_mod, name, None)
             if isinstance(cls, type):
-                instructor_types[name] = cls
+                bucket = instructor_buckets.setdefault(name, [])
+                if cls not in bucket:
+                    bucket.append(cls)
 
+    instructor_types = {name: tuple(classes) for name, classes in instructor_buckets.items()}
     return litellm_types, instructor_types
+
+
+_BISECT_ERROR_TOKENS = (
+    "max_tokens",
+    "truncat",
+    "incomplete",
+    "length limit",
+    "context length",
+    "context_length",
+    "context window",
+    "context_too_large",
+    "too many tokens",
+    "maximum context",
+)
+
+
+def should_bisect_batch_error(
+    classified: ClassifiedLlmError | None,
+    exc: Exception | None,
+) -> bool:
+    """Bisect multi-item batches on schema/truncation/context-size errors, never 429/5xx/timeout."""
+    if classified is None:
+        return False
+    if classified.kind in ("rate_limit", "daily_quota", "transient", "not_found"):
+        return False
+    if classified.kind == "schema":
+        return True
+    if exc is not None:
+        if type(exc).__name__ == "ContextWindowExceededError":
+            return True
+        low = str(exc).lower()
+        if any(tok in low for tok in _BISECT_ERROR_TOKENS):
+            return True
+    return False
 
 
 def _extract_status_code(exc: Exception) -> int | None:
@@ -305,12 +356,28 @@ def _extract_status_code(exc: Exception) -> int | None:
     return None
 
 
-def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
+def classify_llm_error(
+    exc: Exception,
+    *,
+    _seen: set[int] | None = None,
+) -> ClassifiedLlmError:
     """Classify an LLM exception using typed errors first, never unanchored response IDs."""
+    seen = set() if _seen is None else _seen
+    exc_id = id(exc)
+    if exc_id in seen:
+        return ClassifiedLlmError(kind="other", retry_after_s=None, reason="cyclic exception")
+    seen.add(exc_id)
+
     litellm_types, instructor_types = _loaded_litellm_and_instructor_types()
 
+    cls_name = type(exc).__name__
     retry_exc_cls = instructor_types.get("InstructorRetryException")
-    if retry_exc_cls is not None and isinstance(exc, retry_exc_cls):
+    is_retry_wrapper = (
+        (retry_exc_cls is not None and isinstance(exc, retry_exc_cls))
+        or cls_name == "InstructorRetryException"
+        or (hasattr(exc, "failed_attempts") and hasattr(exc, "n_attempts"))
+    )
+    if is_retry_wrapper:
         # Inspect wrapped cause/context or failed attempts for genuine provider errors first.
         candidate_causes: list[Exception] = []
         if isinstance(exc.__cause__, Exception):
@@ -323,9 +390,9 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
             if isinstance(att_exc, Exception):
                 candidate_causes.append(att_exc)
         for cause in candidate_causes:
-            if cause is exc:
+            if id(cause) in seen:
                 continue
-            cause_cls = classify_llm_error(cause)
+            cause_cls = classify_llm_error(cause, _seen=seen)
             if cause_cls.kind in (
                 "daily_quota",
                 "rate_limit",
@@ -340,7 +407,6 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
             reason="instructor retry/validation error",
         )
 
-    cls_name = type(exc).__name__
     cls_lower = cls_name.lower()
     text = _extract_error_text(exc)
     lowered = text.lower()
@@ -375,9 +441,11 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
 
     # 3. Timeouts (typed)
     to_cls = litellm_types.get("Timeout")
+    api_to_cls = litellm_types.get("APITimeoutError")
     if (
         isinstance(exc, (TimeoutError, asyncio.TimeoutError))
         or (to_cls is not None and isinstance(exc, to_cls))
+        or (api_to_cls is not None and isinstance(exc, api_to_cls))
         or "timeout" in cls_lower
     ):
         return ClassifiedLlmError(kind="transient", retry_after_s=retry_after_s, reason="timeout")
@@ -406,18 +474,21 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
             reason="rate limit (RPM/TPM)",
         )
 
-    # 5. Typed 5xx / ServiceUnavailable / InternalServer / APIConnection
+    # 5. Typed 5xx / BadGateway / ServiceUnavailable / InternalServer / APIConnection
     su_cls = litellm_types.get("ServiceUnavailableError")
+    bg_cls = litellm_types.get("BadGatewayError")
     is_cls = litellm_types.get("InternalServerError")
     conn_cls = litellm_types.get("APIConnectionError")
     if (
         status_code in (500, 502, 503, 504)
+        or isinstance(exc, ConnectionError)
         or (su_cls is not None and isinstance(exc, su_cls))
+        or (bg_cls is not None and isinstance(exc, bg_cls))
         or (is_cls is not None and isinstance(exc, is_cls))
         or (conn_cls is not None and isinstance(exc, conn_cls))
         or any(
             tok in cls_lower
-            for tok in ("serviceunavailable", "internalserver", "apiconnection")
+            for tok in ("serviceunavailable", "badgateway", "internalserver", "apiconnection")
         )
     ):
         return ClassifiedLlmError(
@@ -429,13 +500,24 @@ def classify_llm_error(exc: Exception) -> ClassifiedLlmError:
     # 6. Schema / validation / incomplete-output errors (zero provider-wide cooldown)
     incomplete_cls = instructor_types.get("IncompleteOutputException")
     inst_val_cls = instructor_types.get("ValidationError")
+    resp_parse_cls = instructor_types.get("ResponseParsingError")
+    async_val_cls = instructor_types.get("AsyncValidationError")
     json_schema_cls = litellm_types.get("JSONSchemaValidationError")
     if (
-        isinstance(exc, PydanticValidationError)
+        isinstance(exc, (PydanticValidationError, json.JSONDecodeError))
         or (incomplete_cls is not None and isinstance(exc, incomplete_cls))
         or (inst_val_cls is not None and isinstance(exc, inst_val_cls))
+        or (resp_parse_cls is not None and isinstance(exc, resp_parse_cls))
+        or (async_val_cls is not None and isinstance(exc, async_val_cls))
         or (json_schema_cls is not None and isinstance(exc, json_schema_cls))
-        or cls_name in ("IncompleteOutputException", "ValidationError", "InstructorRetryException")
+        or cls_name in (
+            "IncompleteOutputException",
+            "ValidationError",
+            "InstructorRetryException",
+            "ResponseParsingError",
+            "AsyncValidationError",
+            "JSONDecodeError",
+        )
         or "validationerror" in lowered
         or "incompleteoutputexception" in lowered
         or "output is incomplete" in lowered
@@ -940,6 +1022,7 @@ def record_model_error(
     spec: ModelSpec | None = None,
     allow_daily_parking: bool = True,
     slot_id: str | None = None,
+    request_started_at: float | None = None,
 ) -> ClassifiedLlmError:
     """Classify ``exc`` and apply error-aware parking or cooldown policy for ``model``."""
     del spec  # Reserved for future per-model error policy tuning.
@@ -955,9 +1038,19 @@ def record_model_error(
         return classified
 
     now_mono = time.monotonic()
+    cooldown_set_at = _model_cooldown_set_at.get(model, 0.0)
+    is_stale_wave = (
+        request_started_at is not None
+        and cooldown_set_at > 0.0
+        and request_started_at < cooldown_set_at
+        and is_model_in_cooldown(model)
+    )
 
     if not allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
         cooldown_s = 60.0
+        if is_stale_wave:
+            _extend_cooldown(model, cooldown_s, now_mono=now_mono)
+            return classified
         _model_consecutive_failures[model] = _model_consecutive_failures.get(model, 0) + 1
         _extend_cooldown(model, cooldown_s, now_mono=now_mono)
         logger.warning(
@@ -1004,6 +1097,9 @@ def record_model_error(
     if classified.kind == "rate_limit":
         raw_delay = classified.retry_after_s if classified.retry_after_s is not None else 30.0
         cooldown_s = max(15.0, min(60.0, raw_delay))
+        if is_stale_wave:
+            _extend_cooldown(model, cooldown_s, now_mono=now_mono)
+            return classified
         _model_consecutive_failures[model] = _model_consecutive_failures.get(model, 0) + 1
         _extend_cooldown(model, cooldown_s, now_mono=now_mono)
         logger.warning(
@@ -1022,6 +1118,8 @@ def record_model_error(
         return classified
 
     if classified.kind == "transient":
+        if is_stale_wave:
+            return classified
         failures = _model_consecutive_failures.get(model, 0) + 1
         _model_consecutive_failures[model] = failures
         threshold = 1 if is_gemma4_model(model) else 2
@@ -1066,9 +1164,13 @@ def record_model_error(
         return classified
 
     if classified.kind == "bad_request":
+        if is_stale_wave:
+            return classified
         _record_model_failure_inner(model, threshold=3, cooldown_seconds=60.0)
         return classified
 
+    if is_stale_wave:
+        return classified
     _record_model_failure_inner(
         model,
         threshold=_DEFAULT_FAILURE_THRESHOLD,

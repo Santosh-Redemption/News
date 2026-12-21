@@ -4438,5 +4438,175 @@ async def test_coalesced_cooldown_deferred_batch_preserves_summary_attempts(
     assert str(cid_deferred) not in missing_msgs[0]
 
 
+@pytest.mark.asyncio
+async def test_coalesced_sequential_cooldown_deferred_preserves_summary_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sequential summary path releases cooldown-deferred cluster with budget_skip."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.pipeline import llm_profiles, summarizer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 1
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (1, 24_000),
+    )
+
+    cid = uuid4()
+    now = datetime(2026, 12, 21, 14, 0, tzinfo=UTC)
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    cluster = SimpleNamespace(
+        id=cid,
+        content_type="news",
+        category="civic",
+        headline_en="Headline",
+        headline_bn="শিরোনাম",
+        summary_en="Prior summary.",
+        summary_bn="পূর্ববর্তী সারাংশ।",
+        coverage_breakdown={},
+        corroboration_index=None,
+        fact_attributions=[],
+        last_revised_max_update_count=0,
+        summary_status="pending_llm",
+        current_revision_no=1,
+        summary_attempts=2,
+        updated_at=now,
+        location_precision="National",
+        district_id=None,
+        mentioned_district_ids=[],
+        is_travel_alert=False,
+        subcategory=None,
+        event_time=now,
+        cluster_languages=["en"],
+    )
+
+    class _FakeAsyncSess(AsyncSession):
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        async def get(self, _model: Any, ident: Any, *_a: Any, **_kw: Any) -> Any:
+            return cluster if ident == cid else None
+
+        async def execute(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: [cluster])
+            )
+
+        async def rollback(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return []
+
+    async def _fake_bulk_arts(*_a: Any, **_kw: Any) -> dict[UUID, list[Any]]:
+        return {
+            cid: [
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="pa",
+                        language="en",
+                        title="Headline A",
+                        body="Body A about Dhaka event",
+                        url="https://example.com/seq/a",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                        article_cls_confidence=0.8,
+                    ),
+                    outlet_a,
+                ),
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="ds",
+                        language="en",
+                        title="Headline B",
+                        body="Body B about Dhaka event",
+                        url="https://example.com/seq/b",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                        article_cls_confidence=0.8,
+                    ),
+                    outlet_b,
+                ),
+            ]
+        }
+
+    async def _fake_bulk_revs(*_a: Any, **_kw: Any) -> dict[UUID, list[Any]]:
+        return {cid: []}
+
+    released_outcomes: list[tuple[list[UUID], str]] = []
+
+    async def _record_release(
+        _s: Any,
+        cids: list[UUID],
+        *,
+        outcome: str,
+        **_kw: Any,
+    ) -> None:
+        released_outcomes.append((list(cids), outcome))
+        if outcome == "budget_skip":
+            cluster.summary_status = "pending_llm"
+        elif outcome == "retry_or_fail":
+            cluster.summary_attempts += 1
+            if cluster.summary_attempts >= 3:
+                cluster.summary_status = "failed"
+
+    async def _no_candidates(*_a: Any, **_kw: Any) -> list[str]:
+        return []
+
+    async def _call_real_batch(batch: Any, **_kw: Any) -> Any:
+        return await summarizer.synthesize_cluster_batch_llm(
+            batch,
+            profile=llm_profiles.get_llm_profile("proxy", "auto:bangla-high-tpm"),
+            api_key="test-key",
+        )
+
+    monkeypatch.setattr(summarizer, "select_or_wait_candidates_for_task", _no_candidates)
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _fake_bulk_arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _fake_bulk_revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _call_real_batch)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _record_release)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        _FakeAsyncSess(),
+        {cid: {"trigger_article_ids": []}},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 0
+    assert released_outcomes == [([cid], "budget_skip")]
+    assert cluster.summary_status == "pending_llm"
+    assert cluster.summary_attempts == 2
+
+
 
 

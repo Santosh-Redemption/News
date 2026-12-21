@@ -3536,13 +3536,20 @@ async def _run_coalesced_llm_summaries(
                         )
                         continue
 
+                    seq_deferred_ids: set[UUID] = set()
                     if seq_item is not None:
-                        res_map, seq_usage_recs, seq_exh_list = await synthesize_cluster_batch_llm(
-                            [seq_item],
-                            profile=active_profile,
-                            api_key=api_key,
-                            cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
-                        )
+                        seq_token = begin_batch_deferred_tracking(seq_deferred_ids)
+                        try:
+                            res_map, seq_usage_recs, seq_exh_list = (
+                                await synthesize_cluster_batch_llm(
+                                    [seq_item],
+                                    profile=active_profile,
+                                    api_key=api_key,
+                                    cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
+                                )
+                            )
+                        finally:
+                            end_batch_deferred_tracking(seq_token)
                         pre_synth = res_map.get(survivor_id)
                         if seq_usage_recs or seq_exh_list:
                             try:
@@ -3584,6 +3591,32 @@ async def _run_coalesced_llm_summaries(
                         )
 
                     if pre_synth is None or not pre_synth.used_llm:
+                        if survivor_id in seq_deferred_ids:
+                            logger.info(
+                                "Coalesced LLM summary deferred for cluster %s due to model "
+                                "cooldown; preserving attempt budget.",
+                                survivor_id,
+                            )
+                            if isinstance(session, AsyncSession):
+                                await _release_summary_outcomes_safe(
+                                    session,
+                                    [survivor_id],
+                                    outcome="budget_skip",
+                                    attempts_by_cid=attempts_by_cid,
+                                    now_utc=now_utc,
+                                )
+                            settled_seq_cids.add(survivor_id)
+                            emit(
+                                StageEvent(
+                                    stage="summarize",
+                                    status="progress",
+                                    current=idx,
+                                    total=total,
+                                    detail=f"ok={summarized} fail={failed}",
+                                    elapsed_s=time.monotonic() - sum_t0,
+                                )
+                            )
+                            continue
                         failed += 1
                         if isinstance(session, AsyncSession):
                             await _release_summary_outcomes_safe(

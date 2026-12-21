@@ -1556,4 +1556,253 @@ async def test_summarizer_batch_tracks_deferred_ids_only_on_cooldown_skip(
     assert deferred_c == set()
 
 
+def test_classify_llm_error_unwraps_instructor_v2_without_v1_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Instructor v2 InstructorRetryException unwraps provider errors even without v1 module."""
+    import json
+    import sys
+
+    from instructor.v2.core.errors import (
+        IncompleteOutputException,
+        InstructorRetryException,
+        ResponseParsingError,
+    )
+
+    monkeypatch.delitem(sys.modules, "instructor.core.exceptions", raising=False)
+    assert "instructor.core.exceptions" not in sys.modules
+
+    def _wrap(cause: Exception) -> InstructorRetryException:
+        try:
+            try:
+                raise cause
+            except Exception as inner:
+                raise InstructorRetryException(
+                    str(inner),
+                    n_attempts=1,
+                    total_usage=0,
+                    messages=[],
+                    create_kwargs={},
+                ) from inner
+        except InstructorRetryException as wrapped:
+            return wrapped
+
+    to_exc = _wrap(
+        litellm.Timeout(
+            message="Request timed out",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        )
+    )
+    bg_exc = _wrap(
+        litellm.BadGatewayError(
+            message="502 upstream",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        )
+    )
+    rl_exc = _wrap(
+        litellm.RateLimitError(
+            message="429 rate limited",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        )
+    )
+    su_exc = _wrap(
+        litellm.ServiceUnavailableError(
+            message="503 unavailable",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        )
+    )
+
+    assert llm_utils.classify_llm_error(to_exc).kind == "transient"
+    assert llm_utils.classify_llm_error(bg_exc).kind == "transient"
+    assert llm_utils.classify_llm_error(su_exc).kind == "transient"
+    assert llm_utils.classify_llm_error(rl_exc).kind == "rate_limit"
+
+    assert llm_utils.classify_llm_error(IncompleteOutputException("cut")).kind == "schema"
+    assert llm_utils.classify_llm_error(ResponseParsingError("bad json")).kind == "schema"
+    assert llm_utils.classify_llm_error(json.JSONDecodeError("bad", "{", 1)).kind == "schema"
+    assert llm_utils.classify_llm_error(ValueError("unexpected parse error")).kind == "other"
+
+
+def test_classify_llm_error_duck_typed_retry_and_cycle_guard() -> None:
+    """Duck-typed InstructorRetryException unwraps __cause__ and tolerates exception cycles."""
+
+    class InstructorRetryException(Exception):
+        pass
+
+    try:
+        try:
+            raise litellm.BadGatewayError(
+                message="502 gateway",
+                llm_provider="openai",
+                model="openai/auto:bangla-high-tpm",
+            )
+        except Exception as inner:
+            raise InstructorRetryException("wrapped") from inner
+    except InstructorRetryException as wrapped:
+        assert llm_utils.classify_llm_error(wrapped).kind == "transient"
+
+    e1 = InstructorRetryException("a")
+    e2 = InstructorRetryException("b")
+    e1.__context__ = e2
+    e2.__context__ = e1
+    res = llm_utils.classify_llm_error(e1)
+    assert res.kind == "schema"
+
+
+def test_classify_freellmapi_payloads_and_should_bisect_batch_error() -> None:
+    """FreeLLMAPI 502/429 payloads do not bisect; direct ContextWindowExceededError does."""
+    from app.pipeline.llm_utils import should_bisect_batch_error
+
+    bg_502 = litellm.BadGatewayError(
+        message=(
+            "All 2 routed attempt(s) failed with upstream provider errors "
+            "(upstream_error x1, format_ignored x1). Attempt trail: "
+            "google/gemini-3.5-flash key2: format_ignored. "
+            "Last error: truncated JSON from Gemini 3.5 Flash (finish_reason=length)"
+        ),
+        llm_provider="openai",
+        model="openai/auto:bangla-high-tpm",
+    )
+    bg_cls = llm_utils.classify_llm_error(bg_502)
+    assert bg_cls.kind == "transient"
+    assert should_bisect_batch_error(bg_cls, bg_502) is False
+
+    rl_429 = litellm.RateLimitError(
+        message=(
+            "13 keys are paused by provider free limits, and the first comes back in "
+            "about 1 minute (retry time budget 45s exceeded)."
+        ),
+        llm_provider="openai",
+        model="openai/auto:bangla-high-tpm",
+    )
+    rl_cls = llm_utils.classify_llm_error(rl_429)
+    assert rl_cls.kind == "rate_limit"
+    assert rl_cls.retry_after_s == pytest.approx(60.0)
+    assert should_bisect_batch_error(rl_cls, rl_429) is False
+
+    ctx_err = litellm.ContextWindowExceededError(
+        message="context_too_large: request exceeds context window",
+        llm_provider="openai",
+        model="openai/auto:bangla-high-tpm",
+    )
+    ctx_cls = llm_utils.classify_llm_error(ctx_err)
+    assert should_bisect_batch_error(ctx_cls, ctx_err) is True
+
+
+@pytest.mark.asyncio
+async def test_summarizer_batch_no_bisect_on_instructor_v2_provider_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Instructor v2 wrapped 502/Timeout/429 never bisect and trigger cooldowns."""
+    import sys
+
+    monkeypatch.delitem(sys.modules, "instructor.core.exceptions", raising=False)
+    monkeypatch.setattr(summarizer.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(summarizer.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(summarizer.settings, "LLM_API_KEY", "freellmapi-test")
+    monkeypatch.setattr(summarizer.settings, "LLM_SUMMARY_BATCH_ITEMS", 0)
+    monkeypatch.setattr(summarizer.settings, "LLM_SUMMARY_BATCH_CHARS", 0)
+    monkeypatch.setattr(summarizer.litellm, "completion_cost", lambda **_kw: 0.0)
+
+    clusters = [_make_batch_cluster_input() for _ in range(4)]
+    model_name = "openai/auto:bangla-high-tpm"
+
+    orig_from_litellm = summarizer.instructor.from_litellm
+    for err in (
+        litellm.BadGatewayError(
+            message="502 upstream",
+            llm_provider="openai",
+            model=model_name,
+        ),
+        litellm.Timeout(
+            message="timed out",
+            llm_provider="openai",
+            model=model_name,
+        ),
+        litellm.RateLimitError(
+            message="429 rate limit",
+            llm_provider="openai",
+            model=model_name,
+        ),
+    ):
+        llm_utils.reset_model_cooldowns()
+        calls = [0]
+
+        async def _fail_raw(
+            _c: list[int] = calls,
+            _e: Exception = err,
+            **_kw: Any,
+        ) -> Any:
+            _c[0] += 1
+            raise _e
+
+        real_v2_client = orig_from_litellm(
+            _fail_raw, mode=summarizer.instructor.Mode.JSON
+        )
+        monkeypatch.setattr(
+            summarizer.instructor,
+            "from_litellm",
+            lambda _fn, _cl=real_v2_client, **_kw: _cl,
+        )
+
+        res, usage, _exh = await summarizer.synthesize_cluster_batch_llm(clusters)
+        assert res == {}
+        assert usage == []
+        assert calls[0] == 1, f"unexpected bisection on {type(err).__name__}"
+        if isinstance(err, litellm.RateLimitError):
+            assert llm_utils.is_model_in_cooldown(model_name) is True
+
+    # Two BadGatewayError calls must trigger transient cooldown
+    llm_utils.reset_model_cooldowns()
+    bg_err = litellm.BadGatewayError(
+        message="502 upstream",
+        llm_provider="openai",
+        model=model_name,
+    )
+
+    async def _fail_bg(**_kw: Any) -> Any:
+        raise bg_err
+
+    bg_client = orig_from_litellm(
+        _fail_bg, mode=summarizer.instructor.Mode.JSON
+    )
+    monkeypatch.setattr(
+        summarizer.instructor, "from_litellm", lambda _fn, **_kw: bg_client
+    )
+    await summarizer.synthesize_cluster_batch_llm(clusters)
+    await summarizer.synthesize_cluster_batch_llm(clusters)
+    assert llm_utils.is_model_in_cooldown(model_name) is True
+
+
+def test_record_model_error_stale_wave_guard_prevents_double_escalation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent failures from the same wave do not escalate cooldown 45s -> 90s -> 120s."""
+    llm_utils.reset_model_cooldowns()
+    model = "openai/auto:bangla-high-tpm"
+    clock = iter([145.0, 145.1, 145.2, 145.3, 145.3, 145.3])
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: next(clock, 145.3))
+
+    err = litellm.BadGatewayError(
+        message="502 upstream",
+        llm_provider="openai",
+        model=model,
+    )
+    for _ in range(4):
+        llm_utils.record_model_error(
+            model,
+            err,
+            allow_daily_parking=False,
+            request_started_at=100.0,
+        )
+
+    snap = llm_utils.get_cooldown_snapshot()
+    assert model in snap
+    assert snap[model] <= 46.0
+
+
 

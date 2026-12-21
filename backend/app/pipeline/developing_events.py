@@ -47,6 +47,7 @@ from app.pipeline.alerts.news_extractor import (
 from app.pipeline.dedup_cluster import cosine_similarity, update_centroid
 from app.pipeline.llm_profiles import LlmProfile, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
+    ClassifiedLlmError,
     acquire_model_slot,
     build_instructor_client,
     build_llm_request_kwargs,
@@ -54,10 +55,12 @@ from app.pipeline.llm_utils import (
     get_model_daily_exhausted_until,
     persist_model_exhausted_safe,
     persist_model_usage_safe,
+    reconcile_model_slot,
     record_model_error,
     record_model_success,
     resolve_instructor_mode,
     select_or_wait_candidates_for_task,
+    should_bisect_batch_error,
 )
 from app.pipeline.normalize import normalize_bangla
 from app.pipeline.pair_verifier import PairContext, RuleBasedPairVerifier, extract_entity_tokens
@@ -765,16 +768,23 @@ async def synthesize_event_dossier_batch_llm(
     parsed: Any = None
     raw_completion: Any = None
     used_model = ""
+    used_slot_id: str | None = None
+    used_req_started_at: float | None = None
+    last_exc: Exception | None = None
+    last_classified: ClassifiedLlmError | None = None
+    attempted_any = False
     exhausted_models: list[tuple[str, datetime]] = []
 
     for candidate_model in candidate_models:
         spec = get_model_spec(candidate_model, active_profile)
-        if not await acquire_model_slot(
+        slot_id = await acquire_model_slot(
             candidate_model,
             spec=spec,
             estimated_tokens=estimated_tokens,
-        ):
+        )
+        if not slot_id:
             continue
+        attempted_any = True
         max_tokens = settings.effective_summary_max_tokens(spec, batch_size=len(prepared))
         llm_kwargs = build_llm_request_kwargs(
             candidate_model,
@@ -787,19 +797,27 @@ async def synthesize_event_dossier_batch_llm(
             api_base=api_base,
             extra={"response_model": response_model},
         )
+        req_started_at = time.monotonic()
         try:
             candidate_parsed, raw_completion = await asyncio.wait_for(
                 client.chat.completions.create_with_completion(**llm_kwargs),
                 timeout=float(llm_kwargs["timeout"]) + 5.0,
             )
         except Exception as exc:
+            last_exc = exc
             classified = record_model_error(
                 candidate_model,
                 exc,
                 spec=spec,
                 allow_daily_parking=active_profile.allow_daily_parking,
+                slot_id=slot_id,
+                request_started_at=req_started_at,
             )
-            if active_profile.allow_daily_parking and classified.kind == "daily_quota":
+            last_classified = classified
+            if active_profile.allow_daily_parking and classified.kind in (
+                "daily_quota",
+                "not_found",
+            ):
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     exhausted_models.append((candidate_model, until_utc))
@@ -816,10 +834,14 @@ async def synthesize_event_dossier_batch_llm(
         if candidate_parsed is not None:
             parsed = candidate_parsed
             used_model = candidate_model
+            used_slot_id = slot_id
+            used_req_started_at = req_started_at
             break
+        reconcile_model_slot(candidate_model, slot_id)
 
     if parsed is None:
-        if is_batch:
+        can_shrink = attempted_any and should_bisect_batch_error(last_classified, last_exc)
+        if is_batch and can_shrink:
             mid = len(prepared) // 2
             l_res, l_usage, l_exh = await synthesize_event_dossier_batch_llm(
                 prepared[:mid],
@@ -838,7 +860,7 @@ async def synthesize_event_dossier_batch_llm(
                 _allow_step_trim=_allow_step_trim,
             )
             return {**l_res, **r_res}, [*l_usage, *r_usage], [*exhausted_models, *l_exh, *r_exh]
-        if _allow_step_trim and len(prepared[0].steps) > 4:
+        if _allow_step_trim and can_shrink and len(prepared[0].steps) > 4:
             only = prepared[0]
             trimmed_item = EventDossierInput(
                 event_id=only.event_id,
@@ -868,6 +890,8 @@ async def synthesize_event_dossier_batch_llm(
         active_model,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        slot_id=used_slot_id,
+        request_started_at=used_req_started_at,
     )
     try:
         cost_usd = float(litellm.completion_cost(completion_response=raw_completion))
@@ -1011,14 +1035,17 @@ async def synthesize_event_dossier_llm(
     parsed: _LlmEventSynthesis | None = None
     raw_completion: Any = None
     used_model = ""
+    used_slot_id: str | None = None
+    used_req_started_at: float | None = None
 
     for candidate_model in candidate_models:
         spec = get_model_spec(candidate_model, profile)
-        if not await acquire_model_slot(
+        slot_id = await acquire_model_slot(
             candidate_model,
             spec=spec,
             estimated_tokens=estimated_tokens,
-        ):
+        )
+        if not slot_id:
             continue
         llm_kwargs = build_llm_request_kwargs(
             candidate_model,
@@ -1031,6 +1058,7 @@ async def synthesize_event_dossier_llm(
             api_base=api_base,
             extra={"response_model": _LlmEventSynthesis},
         )
+        req_started_at = time.monotonic()
         try:
             candidate_parsed, raw_completion = await asyncio.wait_for(
                 client.chat.completions.create_with_completion(**llm_kwargs),
@@ -1042,8 +1070,10 @@ async def synthesize_event_dossier_llm(
                 exc,
                 spec=spec,
                 allow_daily_parking=profile.allow_daily_parking,
+                slot_id=slot_id,
+                request_started_at=req_started_at,
             )
-            if profile.allow_daily_parking and classified.kind == "daily_quota":
+            if profile.allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     await persist_model_exhausted_safe(
@@ -1066,7 +1096,10 @@ async def synthesize_event_dossier_llm(
         if candidate_parsed is not None:
             parsed = candidate_parsed
             used_model = candidate_model
+            used_slot_id = slot_id
+            used_req_started_at = req_started_at
             break
+        reconcile_model_slot(candidate_model, slot_id)
 
     if parsed is None:
         return None
@@ -1079,6 +1112,8 @@ async def synthesize_event_dossier_llm(
         active_model,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        slot_id=used_slot_id,
+        request_started_at=used_req_started_at,
     )
     await persist_model_usage_safe(
         session,

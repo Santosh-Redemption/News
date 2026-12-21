@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -27,6 +28,7 @@ from app.pipeline.llm_utils import (
     get_model_daily_exhausted_until,
     persist_model_exhausted_safe,
     persist_model_usage_safe,
+    reconcile_model_slot,
     record_model_error,
     record_model_success,
     resolve_instructor_mode,
@@ -1078,6 +1080,8 @@ class HybridLlmPairVerifier:
         raw_completion: Any = None
         last_exc: Exception | None = None
         used_model: str = ""
+        used_slot_id: str | None = None
+        used_req_started_at: float | None = None
 
         for candidate_model in candidate_models:
             is_gemma = is_gemma4_model(candidate_model)
@@ -1089,11 +1093,12 @@ class HybridLlmPairVerifier:
                 continue
 
             spec = get_model_spec(candidate_model, profile)
-            if not await acquire_model_slot(
+            slot_id = await acquire_model_slot(
                 candidate_model,
                 spec=spec,
                 estimated_tokens=estimated_tokens,
-            ):
+            )
+            if not slot_id:
                 continue
 
             extra: dict[str, Any] = {"response_model": _LlmPairDecisionOutput}
@@ -1117,6 +1122,7 @@ class HybridLlmPairVerifier:
                 llm_kwargs["timeout"] = min(float(llm_kwargs["timeout"]), 15.0)
             llm_kwargs["max_retries"] = 1
 
+            req_started_at = time.monotonic()
             try:
                 parsed, raw_completion = await asyncio.wait_for(
                     client.chat.completions.create_with_completion(**llm_kwargs),
@@ -1124,7 +1130,12 @@ class HybridLlmPairVerifier:
                 )
                 if is_gemma:
                     _pair_verifier_gemma_calls_this_tick += 1
+                if parsed is None:
+                    reconcile_model_slot(candidate_model, slot_id)
+                    continue
                 used_model = candidate_model
+                used_slot_id = slot_id
+                used_req_started_at = req_started_at
                 break
             except Exception as exc:
                 last_exc = exc
@@ -1133,8 +1144,10 @@ class HybridLlmPairVerifier:
                     exc,
                     spec=spec,
                     allow_daily_parking=profile.allow_daily_parking,
+                    slot_id=slot_id,
+                    request_started_at=req_started_at,
                 )
-                if profile.allow_daily_parking and classified.kind == "daily_quota":
+                if profile.allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
                     until_utc = get_model_daily_exhausted_until(candidate_model)
                     if until_utc is not None:
                         await persist_model_exhausted_safe(
@@ -1185,6 +1198,8 @@ class HybridLlmPairVerifier:
             active_model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            slot_id=used_slot_id,
+            request_started_at=used_req_started_at,
         )
         await persist_model_usage_safe(
             session,

@@ -56,6 +56,7 @@ from app.pipeline.llm_utils import (
     record_model_success,
     resolve_instructor_mode,
     select_or_wait_candidates_for_task,
+    should_bisect_batch_error,
 )
 from app.pipeline.normalize import normalize_bangla
 from app.pipeline.pair_verifier import extract_significant_numbers
@@ -1350,6 +1351,7 @@ async def synthesize_cluster_batch_llm(
                 spec=spec,
                 allow_daily_parking=active_profile.allow_daily_parking,
                 slot_id=slot_id,
+                request_started_at=req_started_at,
             )
             last_classified = classified
             if active_profile.allow_daily_parking and classified.kind in (
@@ -1634,6 +1636,7 @@ async def _call_llm_summarizer(
                 spec=spec,
                 allow_daily_parking=profile.allow_daily_parking,
                 slot_id=slot_id,
+                request_started_at=req_started_at,
             )
             if profile.allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
                 until_utc = get_model_daily_exhausted_until(candidate_model)
@@ -1726,25 +1729,7 @@ async def _call_llm_summarizer(
     )
 
 
-def _should_bisect_batch_error(
-    classified: ClassifiedLlmError | None,
-    exc: Exception | None,
-) -> bool:
-    """Bisect multi-cluster batches only on schema/truncation failures, never 429/503/timeout."""
-    if classified is None:
-        return False
-    if classified.kind in ("rate_limit", "daily_quota", "transient", "not_found"):
-        return False
-    if classified.kind == "schema":
-        return True
-    if exc is not None:
-        low = str(exc).lower()
-        if any(
-            tok in low
-            for tok in ("max_tokens", "truncat", "incomplete", "length limit", "context length")
-        ):
-            return True
-    return False
+_should_bisect_batch_error = should_bisect_batch_error
 
 
 async def synthesize_cluster_summary(

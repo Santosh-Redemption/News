@@ -859,3 +859,97 @@ async def test_cluster_batch_ignores_numeric_index_keys(
     assert results[c0.cluster_id].headline_en == "Recovered c0"
     assert results[c1.cluster_id].headline_en == "Right key 1"
 
+
+@pytest.mark.asyncio
+async def test_developing_events_batch_does_not_bisect_or_step_trim_on_provider_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Developing-events dossier batch neither bisects nor step-trims on provider errors."""
+    import sys
+
+    import litellm
+
+    from app.pipeline import llm_utils
+
+    monkeypatch.delitem(sys.modules, "instructor.core.exceptions", raising=False)
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "freellmapi-test")
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_ITEMS", 0)
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_CHARS", 0)
+
+    def _make_ev(num_steps: int, tag: str) -> developing_events.EventDossierInput:
+        return developing_events.EventDossierInput(
+            event_id=uuid4(),
+            sensitivity_tier="standard",
+            primary_category="civic",
+            steps=[
+                developing_events.EventTimelineStepSnapshot(
+                    day_no=i,
+                    date_iso=f"2026-12-{10 + i:02d}",
+                    loc_name="Dhaka",
+                    headline_en=f"{tag} step {i}",
+                    headline_bn=f"ধাপ {i}",
+                    summary_en=f"{tag} summary {i} [Prothom Alo].",
+                    summary_bn=f"সারাংশ {i} [প্রথম আলো]।",
+                )
+                for i in range(1, num_steps + 1)
+            ],
+            sources=[
+                {
+                    "outlet_id": "prothomalo",
+                    "outlet_name_en": "Prothom Alo",
+                    "outlet_name_bn": "প্রথম আলো",
+                }
+            ],
+            latest_headline_en=f"{tag} latest",
+            latest_headline_bn="সর্বশেষ",
+        )
+
+    ev_multi = [_make_ev(2, "A"), _make_ev(2, "B")]
+    ev_single_six_steps = [_make_ev(6, "Long")]
+
+    orig_from_litellm = developing_events.instructor.from_litellm
+    for items, err in (
+        (
+            ev_multi,
+            litellm.Timeout(
+                message="timeout",
+                llm_provider="openai",
+                model="openai/auto:bangla-high-tpm",
+            ),
+        ),
+        (
+            ev_single_six_steps,
+            litellm.BadGatewayError(
+                message="502 upstream",
+                llm_provider="openai",
+                model="openai/auto:bangla-high-tpm",
+            ),
+        ),
+    ):
+        llm_utils.reset_model_cooldowns()
+        calls = [0]
+
+        async def _fail_raw(
+            _c: list[int] = calls,
+            _e: Exception = err,
+            **_kw: Any,
+        ) -> Any:
+            _c[0] += 1
+            raise _e
+
+        real_v2_client = orig_from_litellm(
+            _fail_raw, mode=developing_events.instructor.Mode.JSON
+        )
+        monkeypatch.setattr(
+            developing_events.instructor,
+            "from_litellm",
+            lambda _fn, _cl=real_v2_client, **_kw: _cl,
+        )
+
+        res, usage, _exh = await developing_events.synthesize_event_dossier_batch_llm(items)
+        assert res == {}
+        assert usage == []
+        assert calls[0] == 1, f"unexpected shrink retry on {type(err).__name__}"
+

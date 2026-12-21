@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -33,6 +34,7 @@ from app.pipeline.llm_utils import (
     get_model_daily_exhausted_until,
     persist_model_exhausted_safe,
     persist_model_usage_safe,
+    reconcile_model_slot,
     record_model_error,
     record_model_success,
     resolve_instructor_mode,
@@ -649,13 +651,16 @@ async def maybe_translate_alert_payload(
         parsed: dict[str, Any] | None = None
         last_exc: Exception | None = None
         used_model: str = ""
+        used_slot_id: str | None = None
+        used_req_started_at: float | None = None
         for candidate_model in candidate_models:
             spec = get_model_spec(candidate_model, profile)
-            if not await acquire_model_slot(
+            slot_id = await acquire_model_slot(
                 candidate_model,
                 spec=spec,
                 estimated_tokens=estimated_tokens,
-            ):
+            )
+            if not slot_id:
                 continue
 
             llm_kwargs = build_llm_request_kwargs(
@@ -668,8 +673,12 @@ async def maybe_translate_alert_payload(
                 api_base=api_base,
                 extra={"response_format": {"type": "json_object"}},
             )
+            req_started_at = time.monotonic()
             try:
-                candidate_resp = await litellm.acompletion(**llm_kwargs)
+                candidate_resp = await asyncio.wait_for(
+                    litellm.acompletion(**llm_kwargs),
+                    timeout=float(llm_kwargs["timeout"]) + 2.0,
+                )
                 content = candidate_resp.choices[0].message.content  # type: ignore[union-attr]
                 candidate_parsed = json.loads(strip_json_markdown_fences(str(content)))
                 if not isinstance(candidate_parsed, dict):
@@ -677,6 +686,8 @@ async def maybe_translate_alert_payload(
                 resp = candidate_resp
                 parsed = candidate_parsed
                 used_model = candidate_model
+                used_slot_id = slot_id
+                used_req_started_at = req_started_at
                 break
             except Exception as exc:
                 last_exc = exc
@@ -685,8 +696,10 @@ async def maybe_translate_alert_payload(
                     exc,
                     spec=spec,
                     allow_daily_parking=profile.allow_daily_parking,
+                    slot_id=slot_id,
+                    request_started_at=req_started_at,
                 )
-                if profile.allow_daily_parking and classified.kind == "daily_quota":
+                if profile.allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
                     until_utc = get_model_daily_exhausted_until(candidate_model)
                     if until_utc is not None:
                         await persist_model_exhausted_safe(
@@ -735,6 +748,8 @@ async def maybe_translate_alert_payload(
             active_model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            slot_id=used_slot_id,
+            request_started_at=used_req_started_at,
         )
         await persist_model_usage_safe(
             session,
@@ -910,11 +925,12 @@ async def maybe_translate_alert_batch(
             chunk, src_lang=src_lang, target_name=target_name
         )
         estimated_tokens = estimate_messages_tokens(messages)
-        if not await acquire_model_slot(
+        slot_id = await acquire_model_slot(
             candidate_model,
             spec=spec,
             estimated_tokens=estimated_tokens,
-        ):
+        )
+        if not slot_id:
             return False, set(), None
 
         llm_kwargs = build_llm_request_kwargs(
@@ -928,6 +944,7 @@ async def maybe_translate_alert_batch(
             api_base=api_base,
             extra={"response_model": _TranslatedAlertBatch},
         )
+        req_started_at = time.monotonic()
         try:
             parsed, raw_completion = await asyncio.wait_for(
                 client.chat.completions.create_with_completion(**llm_kwargs),
@@ -939,8 +956,10 @@ async def maybe_translate_alert_batch(
                 exc,
                 spec=spec,
                 allow_daily_parking=profile.allow_daily_parking,
+                slot_id=slot_id,
+                request_started_at=req_started_at,
             )
-            if profile.allow_daily_parking and classified.kind == "daily_quota":
+            if profile.allow_daily_parking and classified.kind in ("daily_quota", "not_found"):
                 until_utc = get_model_daily_exhausted_until(candidate_model)
                 if until_utc is not None:
                     await persist_model_exhausted_safe(
@@ -972,6 +991,7 @@ async def maybe_translate_alert_batch(
             return False, set(), exc
 
         if parsed is None or not getattr(parsed, "items", None):
+            reconcile_model_slot(candidate_model, slot_id)
             err = RuntimeError("Alert batch translation returned 0 items")
             emit(
                 LlmCallEvent(
@@ -992,6 +1012,7 @@ async def maybe_translate_alert_batch(
             parsed, by_id, src_lang=src_lang, target_lang=target_lang
         )
         if not applied_ids:
+            reconcile_model_slot(candidate_model, slot_id)
             err = RuntimeError("Alert batch translation matched 0 batch items")
             emit(
                 LlmCallEvent(
@@ -1015,6 +1036,8 @@ async def maybe_translate_alert_batch(
             candidate_model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            slot_id=slot_id,
+            request_started_at=req_started_at,
         )
         await persist_model_usage_safe(
             session,
