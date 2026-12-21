@@ -514,3 +514,22 @@ def test_summary_collector_and_renderer_support_proxy_profile() -> None:
     rendered = rec_console.export_text()
     assert "profile=proxy" in rendered
     assert "Quota" not in rendered
+
+
+def test_build_llm_request_kwargs_disables_litellm_num_retries() -> None:
+    """build_llm_request_kwargs disables both Instructor max_retries and LiteLLM num_retries."""
+    model = "openai/auto:bangla-high-tpm"
+    spec = llm_profiles.get_model_spec(
+        model,
+        llm_profiles.get_llm_profile("proxy", model),
+    )
+    kw = llm_utils.build_llm_request_kwargs(
+        model,
+        spec=spec,
+        api_key="freellmapi-test",
+        messages=[{"role": "user", "content": "hi"}],
+        default_timeout=15.0,
+        api_base="http://127.0.0.1:3010/v1",
+    )
+    assert kw["max_retries"] == 0
+    assert kw["num_retries"] == 0

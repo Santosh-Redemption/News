@@ -129,7 +129,9 @@ from app.pipeline.summarizer import (
     ClusterSummaryInput,
     SummarySynthesisResult,
     apply_cluster_summary_and_emit,
+    begin_batch_deferred_tracking,
     compute_affected_dates,
+    end_batch_deferred_tracking,
     slice_summary_batches,
     snapshot_cluster_sources,
     synthesize_cluster_batch_llm,
@@ -2935,9 +2937,12 @@ async def _run_coalesced_llm_summaries(
             dict[UUID, SummarySynthesisResult],
             list[Any],
             list[tuple[str, datetime]],
+            set[UUID],
             Exception | None,
         ]:
             async with sem:
+                deferred_ids: set[UUID] = set()
+                token = begin_batch_deferred_tracking(deferred_ids)
                 try:
                     res_map, usage_recs, exh_list = await synthesize_cluster_batch_llm(
                         batch,
@@ -2945,9 +2950,11 @@ async def _run_coalesced_llm_summaries(
                         api_key=api_key,
                         cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
                     )
-                    return batch, res_map, usage_recs, exh_list, None
+                    return batch, res_map, usage_recs, exh_list, deferred_ids, None
                 except Exception as exc:
-                    return batch, {}, [], [], exc
+                    return batch, {}, [], [], set(), exc
+                finally:
+                    end_batch_deferred_tracking(token)
 
         # Close read-only transaction before launching concurrent LLM HTTP calls
         # (expunge first so loaded ORM snapshots stay readable without lazy loads).
@@ -2962,7 +2969,14 @@ async def _run_coalesced_llm_summaries(
         try:
             for done_task in asyncio.as_completed(tasks):
                 try:
-                    batch_list, res_map, usage_recs, exh_list, batch_exc = await done_task
+                    (
+                        batch_list,
+                        res_map,
+                        usage_recs,
+                        exh_list,
+                        batch_deferred_ids,
+                        batch_exc,
+                    ) = await done_task
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -3010,6 +3024,7 @@ async def _run_coalesced_llm_summaries(
                 batch_summarized = 0
                 batch_upserted_clusters: list[NewsCluster] = []
                 batch_failed_ids: list[UUID] = []
+                batch_deferred_cids: list[UUID] = []
                 batch_succeeded_ids: list[UUID] = []
                 if usage_recs or exh_list:
                     try:
@@ -3036,13 +3051,16 @@ async def _run_coalesced_llm_summaries(
                     meta = meta_by_id[item.cluster_id]
                     synth = res_map.get(item.cluster_id)
                     if synth is None:
-                        failed += 1
-                        batch_failed_ids.append(item.cluster_id)
-                        logger.warning(
-                            "Coalesced LLM summary missing for cluster %s; "
-                            "leaving existing summary unchanged.",
-                            item.cluster_id,
-                        )
+                        if item.cluster_id in batch_deferred_ids:
+                            batch_deferred_cids.append(item.cluster_id)
+                        else:
+                            failed += 1
+                            batch_failed_ids.append(item.cluster_id)
+                            logger.warning(
+                                "Coalesced LLM summary missing for cluster %s; "
+                                "leaving existing summary unchanged.",
+                                item.cluster_id,
+                            )
                     if synth is not None:
                         try:
                             updated = False
@@ -3317,6 +3335,22 @@ async def _run_coalesced_llm_summaries(
                         coords_by_cid.clear()
                         can_bulk_db = False
                         logger.warning("Batch summary commit failed: %s", exc)
+
+                if batch_deferred_cids:
+                    unique_deferred = list(dict.fromkeys(batch_deferred_cids))
+                    logger.info(
+                        "Coalesced LLM summary deferred for %d cluster(s) due to model cooldown; "
+                        "preserving attempt budget.",
+                        len(unique_deferred),
+                    )
+                    if isinstance(session, AsyncSession):
+                        await _release_summary_outcomes_safe(
+                            session,
+                            unique_deferred,
+                            outcome="budget_skip",
+                            attempts_by_cid=attempts_by_cid,
+                            now_utc=now_utc,
+                        )
 
                 if batch_failed_ids and isinstance(session, AsyncSession):
                     await _release_summary_outcomes_safe(

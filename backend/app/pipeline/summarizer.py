@@ -8,6 +8,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -61,6 +62,34 @@ from app.pipeline.pair_verifier import extract_significant_numbers
 from app.worker_telemetry import LlmCallEvent, emit
 
 logger = logging.getLogger(__name__)
+
+_BATCH_DEFERRED_CLUSTER_IDS_CV: ContextVar[set[UUID] | None] = ContextVar(
+    "_batch_deferred_cluster_ids",
+    default=None,
+)
+
+
+def begin_batch_deferred_tracking(deferred_ids: set[UUID]) -> Token[set[UUID] | None]:
+    """Bind a per-task set that records cluster IDs skipped due to LLM cooldown."""
+    return _BATCH_DEFERRED_CLUSTER_IDS_CV.set(deferred_ids)
+
+
+def end_batch_deferred_tracking(token: Token[set[UUID] | None]) -> None:
+    """Restore previous cooldown-deferred cluster tracking context."""
+    _BATCH_DEFERRED_CLUSTER_IDS_CV.reset(token)
+
+
+def _record_batch_deferred_ids(cluster_ids: Sequence[UUID]) -> None:
+    target = _BATCH_DEFERRED_CLUSTER_IDS_CV.get()
+    if target is not None:
+        target.update(cluster_ids)
+
+
+def _format_llm_exc(exc: BaseException | None) -> str:
+    if exc is None:
+        return "no candidates"
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 litellm.drop_params = True
 BST = ZoneInfo("Asia/Dhaka")
 _VALID_NEWS_CATEGORIES = frozenset(NEWS_CATEGORIES)
@@ -1265,6 +1294,7 @@ async def synthesize_cluster_batch_llm(
         max_cooldown_wait_s=wait_cap,
     )
     if not candidate_models:
+        _record_batch_deferred_ids([item.cluster_id for item, *_ in prepared])
         return {}, [], []
 
     client = build_instructor_client(
@@ -1281,6 +1311,7 @@ async def synthesize_cluster_batch_llm(
     used_slot_id: str | None = None
     used_req_started_at: float | None = None
     exhausted_models: list[tuple[str, datetime]] = []
+    attempted_any = False
 
     for candidate_model in candidate_models:
         spec = get_model_spec(candidate_model, active_profile)
@@ -1291,6 +1322,7 @@ async def synthesize_cluster_batch_llm(
         )
         if not slot_id:
             continue
+        attempted_any = True
 
         max_tokens = settings.effective_summary_max_tokens(spec, batch_size=len(prepared))
         llm_kwargs = build_llm_request_kwargs(
@@ -1347,6 +1379,9 @@ async def synthesize_cluster_batch_llm(
         reconcile_model_slot(candidate_model, slot_id)
 
     if parsed is None:
+        if not attempted_any:
+            _record_batch_deferred_ids([item.cluster_id for item, *_ in prepared])
+            return {}, [], exhausted_models
         should_bisect = is_batch and _should_bisect_batch_error(last_classified, last_exc)
         if should_bisect:
             mid = len(prepared) // 2
@@ -1378,7 +1413,7 @@ async def synthesize_cluster_batch_llm(
 
         logger.warning(
             "LLM summarization failed across candidate models; falling back offline: %s",
-            last_exc,
+            _format_llm_exc(last_exc),
         )
         return {}, [], exhausted_models
 
@@ -1632,7 +1667,7 @@ async def _call_llm_summarizer(
     if parsed is None:
         logger.warning(
             "LLM summarization failed across candidate models; falling back offline: %s",
-            last_exc,
+            _format_llm_exc(last_exc),
         )
         return None
 

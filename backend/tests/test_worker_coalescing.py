@@ -4218,5 +4218,225 @@ async def test_db_resumed_pending_llm_recovers_missing_trigger_article_ids(
     assert list(added_revs[0].trigger_article_ids) == [art2_id]
 
 
+@pytest.mark.asyncio
+async def test_coalesced_cooldown_deferred_batch_preserves_summary_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cooldown-skipped batch preserves attempt budget via budget_skip; real failure burns retry."""
+    import logging
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.pipeline import llm_profiles, summarizer
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (1, 24_000),
+    )
+
+    cid_deferred = uuid4()
+    cid_failed = uuid4()
+    now = datetime(2026, 12, 21, 14, 0, tzinfo=UTC)
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+
+    def _make_cluster(cid: UUID) -> Any:
+        return SimpleNamespace(
+            id=cid,
+            content_type="news",
+            category="civic",
+            headline_en="Headline",
+            headline_bn="শিরোনাম",
+            summary_en="Prior summary.",
+            summary_bn="পূর্ববর্তী সারাংশ।",
+            coverage_breakdown={},
+            corroboration_index=None,
+            fact_attributions=[],
+            last_revised_max_update_count=0,
+            summary_status="pending_llm",
+            current_revision_no=1,
+            summary_attempts=2,
+            updated_at=now,
+            location_precision="National",
+            district_id=None,
+            mentioned_district_ids=[],
+            is_travel_alert=False,
+            subcategory=None,
+            event_time=now,
+            cluster_languages=["en"],
+        )
+
+    clusters = {
+        cid_deferred: _make_cluster(cid_deferred),
+        cid_failed: _make_cluster(cid_failed),
+    }
+
+    class _FakeAsyncSess(AsyncSession):
+        def __init__(self, cmap: dict[UUID, Any]) -> None:
+            self._cmap = cmap
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        async def get(self, _model: Any, ident: Any, *_a: Any, **_kw: Any) -> Any:
+            return self._cmap.get(ident)
+
+        async def execute(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: list(self._cmap.values()))
+            )
+
+        async def rollback(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return []
+
+    async def _fake_bulk_arts(_s: Any, cids: list[UUID], **_kw: Any) -> dict[UUID, list[Any]]:
+        out: dict[UUID, list[Any]] = {}
+        for cid in cids:
+            out[cid] = [
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="pa",
+                        language="en",
+                        title=f"Headline A {cid}",
+                        body="Body A about Dhaka event",
+                        url=f"https://example.com/{cid}/a",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                        article_cls_confidence=0.8,
+                    ),
+                    outlet_a,
+                ),
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="ds",
+                        language="en",
+                        title=f"Headline B {cid}",
+                        body="Body B about Dhaka event",
+                        url=f"https://example.com/{cid}/b",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                        article_cls_confidence=0.8,
+                    ),
+                    outlet_b,
+                ),
+            ]
+        return out
+
+    async def _fake_bulk_revs(_s: Any, cids: list[UUID]) -> dict[UUID, list[Any]]:
+        return {cid: [] for cid in cids}
+
+    released_outcomes: list[tuple[list[UUID], str]] = []
+
+    async def _record_release(
+        _s: Any,
+        cids: list[UUID],
+        *,
+        outcome: str,
+        **_kw: Any,
+    ) -> None:
+        released_outcomes.append((list(cids), outcome))
+        for cid in cids:
+            cl = clusters[cid]
+            if outcome == "budget_skip":
+                cl.summary_status = "pending_llm"
+            elif outcome == "retry_or_fail":
+                cl.summary_attempts += 1
+                if cl.summary_attempts >= 3:
+                    cl.summary_status = "failed"
+
+    orig_select = summarizer.select_or_wait_candidates_for_task
+
+    async def _fake_select_for_batch(task: Any, **kw: Any) -> list[str]:
+        return []
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        item = batch[0]
+        if item.cluster_id == cid_deferred:
+            monkeypatch.setattr(
+                summarizer, "select_or_wait_candidates_for_task", _fake_select_for_batch
+            )
+            try:
+                return await summarizer.synthesize_cluster_batch_llm(
+                    batch,
+                    profile=llm_profiles.get_llm_profile("proxy", "auto:bangla-high-tpm"),
+                    api_key="test-key",
+                )
+            finally:
+                monkeypatch.setattr(
+                    summarizer, "select_or_wait_candidates_for_task", orig_select
+                )
+        return ({}, [], [])
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _fake_claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _fake_bulk_arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _fake_bulk_revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _record_release)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.worker"):
+        summarized = await worker._run_coalesced_llm_summaries(
+            _FakeAsyncSess(clusters),
+            {
+                cid_deferred: {"trigger_article_ids": []},
+                cid_failed: {"trigger_article_ids": []},
+            },
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+
+    assert summarized == 0
+    assert ([cid_deferred], "budget_skip") in released_outcomes
+    assert ([cid_failed], "retry_or_fail") in released_outcomes
+    assert clusters[cid_deferred].summary_status == "pending_llm"
+    assert clusters[cid_deferred].summary_attempts == 2
+    assert clusters[cid_failed].summary_status == "failed"
+    assert clusters[cid_failed].summary_attempts == 3
+    assert any(
+        "deferred" in rec.message.lower() and "cooldown" in rec.message.lower()
+        for rec in caplog.records
+    )
+    missing_msgs = [
+        rec.message
+        for rec in caplog.records
+        if "Coalesced LLM summary missing" in rec.message
+    ]
+    assert len(missing_msgs) == 1
+    assert str(cid_failed) in missing_msgs[0]
+    assert str(cid_deferred) not in missing_msgs[0]
+
+
 
 

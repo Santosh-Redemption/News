@@ -1329,6 +1329,8 @@ def build_llm_request_kwargs(
     kwargs["messages"] = list(messages)
     kwargs["timeout"] = max(default_timeout, spec.timeout_s)
     kwargs["max_retries"] = 0
+    # Disable LiteLLM/OpenAI SDK retries so outer wait_for stays exact.
+    kwargs["num_retries"] = 0
     if api_base and "api_base" not in kwargs:
         cleaned_base = api_base.strip()
         if cleaned_base:

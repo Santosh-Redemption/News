@@ -1434,4 +1434,126 @@ async def test_worker_clears_bulk_caches_and_rolls_back_when_ledger_commit_fails
     assert summarized == 1
 
 
+@pytest.mark.asyncio
+async def test_summarizer_batch_logs_exception_type_on_empty_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Empty TimeoutError() logs its exception type instead of a blank trailing message."""
+    import logging
+
+    from app.pipeline import llm_profiles
+
+    llm_utils.reset_model_cooldowns()
+    proxy_profile = llm_profiles.get_llm_profile("proxy", "auto:bangla-high-tpm")
+    item = _make_batch_cluster_input()
+
+    async def _select_one(*_a: Any, **_kw: Any) -> list[str]:
+        return ["openai/auto:bangla-high-tpm"]
+
+    async def _acquire_one(*_a: Any, **_kw: Any) -> str:
+        return "slot-1"
+
+    async def _timeout_create(**_kw: Any) -> Any:
+        raise TimeoutError()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_timeout_create))
+    )
+    monkeypatch.setattr(summarizer, "select_or_wait_candidates_for_task", _select_one)
+    monkeypatch.setattr(summarizer, "acquire_model_slot", _acquire_one)
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+
+    with caplog.at_level(logging.WARNING, logger="app.pipeline.summarizer"):
+        res, usage, _exh = await summarizer.synthesize_cluster_batch_llm(
+            [item], profile=proxy_profile, api_key="test-key"
+        )
+
+    assert res == {}
+    assert usage == []
+    assert any(
+        "falling back offline: TimeoutError" in rec.message for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_summarizer_batch_tracks_deferred_ids_only_on_cooldown_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cooldown-skipped batches record cluster IDs; real API failures do not."""
+    from app.pipeline import llm_profiles
+    from app.pipeline.summarizer import (
+        begin_batch_deferred_tracking,
+        end_batch_deferred_tracking,
+    )
+
+    llm_utils.reset_model_cooldowns()
+    proxy_profile = llm_profiles.get_llm_profile("proxy", "auto:bangla-high-tpm")
+
+    # Case A: no healthy candidates returned (all in cooldown)
+    item_a = _make_batch_cluster_input()
+
+    async def _no_candidates(*_a: Any, **_kw: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(summarizer, "select_or_wait_candidates_for_task", _no_candidates)
+    deferred_a: set[UUID] = set()
+    tok_a = begin_batch_deferred_tracking(deferred_a)
+    try:
+        res_a, _, _ = await summarizer.synthesize_cluster_batch_llm(
+            [item_a], profile=proxy_profile, api_key="test-key"
+        )
+    finally:
+        end_batch_deferred_tracking(tok_a)
+    assert res_a == {}
+    assert deferred_a == {item_a.cluster_id}
+
+    # Case B: candidate selected but acquire_model_slot returns None for all candidates
+    item_b = _make_batch_cluster_input()
+
+    async def _one_candidate(*_a: Any, **_kw: Any) -> list[str]:
+        return ["openai/auto:bangla-high-tpm"]
+
+    async def _no_slot(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(summarizer, "select_or_wait_candidates_for_task", _one_candidate)
+    monkeypatch.setattr(summarizer, "acquire_model_slot", _no_slot)
+    deferred_b: set[UUID] = set()
+    tok_b = begin_batch_deferred_tracking(deferred_b)
+    try:
+        res_b, _, _ = await summarizer.synthesize_cluster_batch_llm(
+            [item_b], profile=proxy_profile, api_key="test-key"
+        )
+    finally:
+        end_batch_deferred_tracking(tok_b)
+    assert res_b == {}
+    assert deferred_b == {item_b.cluster_id}
+
+    # Case C: candidate attempted and raised TimeoutError -> NOT deferred
+    item_c = _make_batch_cluster_input()
+
+    async def _got_slot(*_a: Any, **_kw: Any) -> str:
+        return "slot-1"
+
+    async def _timeout_create(**_kw: Any) -> Any:
+        raise TimeoutError()
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_timeout_create))
+    )
+    monkeypatch.setattr(summarizer, "acquire_model_slot", _got_slot)
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+    deferred_c: set[UUID] = set()
+    tok_c = begin_batch_deferred_tracking(deferred_c)
+    try:
+        res_c, _, _ = await summarizer.synthesize_cluster_batch_llm(
+            [item_c], profile=proxy_profile, api_key="test-key"
+        )
+    finally:
+        end_batch_deferred_tracking(tok_c)
+    assert res_c == {}
+    assert deferred_c == set()
+
+
 
