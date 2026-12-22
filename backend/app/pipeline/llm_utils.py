@@ -50,6 +50,9 @@ _PT = ZoneInfo("America/Los_Angeles")
 _DEFAULT_FAILURE_THRESHOLD = 3
 _DEFAULT_COOLDOWN_SECONDS = 120.0
 _WINDOW_SECONDS = 60.0
+_TRANSIENT_WINDOW_SECONDS = 120.0
+_TRANSIENT_WINDOW_THRESHOLD = 3
+_TRANSIENT_WINDOW_COOLDOWN_S = 30.0
 _SHORT_WAIT_THRESHOLD_S = 5.0
 
 _MODEL_RESPONSE_MARKER = "ModelResponse("
@@ -98,6 +101,7 @@ _model_cooldown_set_at: dict[str, float] = {}
 _model_daily_exhausted_until: dict[str, datetime] = {}
 _model_rpd_calls: dict[str, int] = {}
 _model_request_window: dict[str, deque[_WindowEntry]] = {}
+_model_transient_window: dict[str, deque[float]] = {}
 _model_last_pt_date: date | None = None
 _active_quota_scope: tuple[date, str, str] | None = None
 _STATE_LOCK: asyncio.Lock | None = None
@@ -325,13 +329,48 @@ _BISECT_ERROR_TOKENS = (
 )
 
 
+_PURE_GATEWAY_BISECT_POS_TOKENS = (
+    "format_ignored",
+    "finish_reason=length",
+    "truncated json",
+    "context_too_large",
+    "context window",
+    "context_length",
+)
+_PURE_GATEWAY_BISECT_NEG_TOKENS = (
+    "upstream_error",
+    "rate_limited",
+    "daily_quota_exhausted",
+    "timeout",
+    "timed out",
+    "overloaded",
+    "high demand",
+    "503",
+    "429",
+)
+
+
+def _is_pure_size_or_format_gateway_error(exc: Exception) -> bool:
+    """Return True for gateway errors caused purely by truncation/format or context size."""
+    low = _extract_error_text(exc).lower()
+    return any(pos in low for pos in _PURE_GATEWAY_BISECT_POS_TOKENS) and not any(
+        neg in low for neg in _PURE_GATEWAY_BISECT_NEG_TOKENS
+    )
+
+
 def should_bisect_batch_error(
     classified: ClassifiedLlmError | None,
     exc: Exception | None,
 ) -> bool:
-    """Bisect multi-item batches on schema/truncation/context-size errors, never 429/5xx/timeout."""
+    """Bisect multi-item batches on schema/truncation/context-size errors, never outages."""
     if classified is None:
         return False
+    if (
+        classified.kind == "transient"
+        and exc is not None
+        and _is_pure_size_or_format_gateway_error(exc)
+    ):
+        return True
     if classified.kind in ("rate_limit", "daily_quota", "transient", "not_found"):
         return False
     if classified.kind == "schema":
@@ -1120,6 +1159,11 @@ def record_model_error(
     if classified.kind == "transient":
         if is_stale_wave:
             return classified
+        tw = _model_transient_window.setdefault(model, deque())
+        cutoff = now_mono - _TRANSIENT_WINDOW_SECONDS
+        while tw and tw[0] <= cutoff:
+            tw.popleft()
+        tw.append(now_mono)
         failures = _model_consecutive_failures.get(model, 0) + 1
         _model_consecutive_failures[model] = failures
         threshold = 1 if is_gemma4_model(model) else 2
@@ -1139,6 +1183,26 @@ def record_model_error(
                     model=model,
                     status="cooldown",
                     detail=f"transient ({failures} failures), {cooldown_s:.0f}s cooldown",
+                )
+            )
+        elif len(tw) >= _TRANSIENT_WINDOW_THRESHOLD:
+            _extend_cooldown(model, _TRANSIENT_WINDOW_COOLDOWN_S, now_mono=now_mono)
+            logger.warning(
+                "LLM model %s hit %d transient failures in %.0fs window; cooling down %.0fs",
+                model,
+                len(tw),
+                _TRANSIENT_WINDOW_SECONDS,
+                _TRANSIENT_WINDOW_COOLDOWN_S,
+            )
+            emit(
+                LlmCallEvent(
+                    caller="llm_utils",
+                    model=model,
+                    status="cooldown",
+                    detail=(
+                        f"transient ({len(tw)} in {_TRANSIENT_WINDOW_SECONDS:.0f}s), "
+                        f"{_TRANSIENT_WINDOW_COOLDOWN_S:.0f}s cooldown"
+                    ),
                 )
             )
         return classified
@@ -1251,6 +1315,7 @@ def reset_model_cooldowns() -> None:
     _model_daily_exhausted_until.clear()
     _model_rpd_calls.clear()
     _model_request_window.clear()
+    _model_transient_window.clear()
     _model_last_pt_date = None
     _active_quota_scope = None
     _STATE_LOCK = None
@@ -1290,6 +1355,7 @@ async def hydrate_model_quota_state(
             _model_cooldown_set_at.clear()
             _model_consecutive_failures.clear()
             _model_request_window.clear()
+            _model_transient_window.clear()
             _active_quota_scope = scope
         elif prev_scope[0] != today_pt:
             # PT-midnight rollover with same profile & key: clear RPD only, keep active cooldowns.

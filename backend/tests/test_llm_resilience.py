@@ -1805,4 +1805,84 @@ def test_record_model_error_stale_wave_guard_prevents_double_escalation(
     assert snap[model] <= 46.0
 
 
+def test_rolling_transient_window_triggers_cooldown_despite_interleaved_successes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm_utils.reset_model_cooldowns()
+    model = "openai/auto:bangla-high-tpm"
+    t = [100.0]
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: t[0])
+    err = litellm.BadGatewayError(message="502 upstream", llm_provider="openai", model=model)
+
+    # fail -> ok -> fail -> ok -> fail within 120s must cool down 30s
+    llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=99.0)
+    assert llm_utils.is_model_in_cooldown(model) is False
+    t[0] = 110.0
+    llm_utils.record_model_success(model, request_started_at=105.0)
+    t[0] = 120.0
+    llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=115.0)
+    assert llm_utils.is_model_in_cooldown(model) is False
+    t[0] = 130.0
+    llm_utils.record_model_success(model, request_started_at=125.0)
+    t[0] = 140.0
+    llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=135.0)
+    assert llm_utils.is_model_in_cooldown(model) is True
+    snap = llm_utils.get_cooldown_snapshot()
+    assert 29.0 <= snap[model] <= 30.5
+
+
+def test_rolling_transient_window_ignores_stale_wave_and_expires_old_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm_utils.reset_model_cooldowns()
+    model = "openai/auto:bangla-high-tpm"
+    t = [100.0]
+    monkeypatch.setattr(llm_utils.time, "monotonic", lambda: t[0])
+    err = litellm.BadGatewayError(message="502 upstream", llm_provider="openai", model=model)
+
+    # Two consecutive failures trigger 45s cooldown at t=100;
+    # stale failures at t=101 must not append.
+    llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=90.0)
+    llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=91.0)
+    assert llm_utils.is_model_in_cooldown(model) is True
+    t[0] = 101.0
+    for _ in range(3):
+        llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=90.0)
+    # Advance past 120s window: old failures expire; 1 new failure must NOT trigger cooldown
+    t[0] = 250.0
+    assert llm_utils.is_model_in_cooldown(model) is False
+    llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=245.0)
+    assert llm_utils.is_model_in_cooldown(model) is False
+
+
+def test_should_bisect_pure_truncation_or_context_502_but_not_mixed_outage_502() -> None:
+    from app.pipeline.llm_utils import should_bisect_batch_error
+
+    pure_fmt = litellm.BadGatewayError(
+        message=(
+            "All 2 routed attempt(s) failed with upstream provider errors "
+            "(format_ignored x2). Last error: truncated JSON (finish_reason=length)"
+        ),
+        llm_provider="openai",
+        model="openai/auto:bangla-high-tpm",
+    )
+    pure_ctx = litellm.BadGatewayError(
+        message=(
+            "All 4 routed attempt(s) failed with upstream provider errors "
+            "(context_too_large x4)"
+        ),
+        llm_provider="openai",
+        model="openai/auto:bangla-high-tpm",
+    )
+    mixed = litellm.BadGatewayError(
+        message=(
+            "All 2 routed attempt(s) failed with upstream provider errors "
+            "(upstream_error x1, format_ignored x1)"
+        ),
+        llm_provider="openai",
+        model="openai/auto:bangla-high-tpm",
+    )
+    assert should_bisect_batch_error(llm_utils.classify_llm_error(pure_fmt), pure_fmt) is True
+    assert should_bisect_batch_error(llm_utils.classify_llm_error(pure_ctx), pure_ctx) is True
+    assert should_bisect_batch_error(llm_utils.classify_llm_error(mixed), mixed) is False
 
