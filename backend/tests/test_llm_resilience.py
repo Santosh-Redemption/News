@@ -1480,7 +1480,10 @@ async def test_summarizer_batch_logs_exception_type_on_empty_timeout_error(
 async def test_summarizer_batch_tracks_deferred_ids_only_on_cooldown_skip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cooldown-skipped batches record cluster IDs; real API failures do not."""
+    """Cooldown skips and provider failures defer; schema/bad-request/other errors do not."""
+    from pydantic import BaseModel
+    from pydantic import ValidationError as PydanticValidationError
+
     from app.pipeline import llm_profiles
     from app.pipeline.summarizer import (
         begin_batch_deferred_tracking,
@@ -1530,30 +1533,92 @@ async def test_summarizer_batch_tracks_deferred_ids_only_on_cooldown_skip(
     assert res_b == {}
     assert deferred_b == {item_b.cluster_id}
 
-    # Case C: candidate attempted and raised TimeoutError -> NOT deferred
-    item_c = _make_batch_cluster_input()
-
     async def _got_slot(*_a: Any, **_kw: Any) -> str:
         return "slot-1"
 
-    async def _timeout_create(**_kw: Any) -> Any:
-        raise TimeoutError()
-
-    fake_client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_timeout_create))
-    )
     monkeypatch.setattr(summarizer, "acquire_model_slot", _got_slot)
-    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
-    deferred_c: set[UUID] = set()
-    tok_c = begin_batch_deferred_tracking(deferred_c)
-    try:
-        res_c, _, _ = await summarizer.synthesize_cluster_batch_llm(
-            [item_c], profile=proxy_profile, api_key="test-key"
+
+    # Case C: provider transient/rate-limit errors -> deferred (preserve attempt budget)
+    case_c_errors: list[Exception] = [
+        TimeoutError(),
+        litellm.BadGatewayError(
+            message="502 upstream_error",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        ),
+        litellm.RateLimitError(
+            message="429 rate limited",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        ),
+    ]
+    for exc_c in case_c_errors:
+        llm_utils.reset_model_cooldowns()
+        item_c = _make_batch_cluster_input()
+
+        async def _raise_c(*_a: Any, _exc: Exception = exc_c, **_kw: Any) -> Any:
+            raise _exc
+
+        fake_client_c = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_raise_c))
         )
-    finally:
-        end_batch_deferred_tracking(tok_c)
-    assert res_c == {}
-    assert deferred_c == set()
+        monkeypatch.setattr(
+            summarizer.instructor, "from_litellm", lambda _fn, _c=fake_client_c, **_kw: _c
+        )
+        deferred_c: set[UUID] = set()
+        tok_c = begin_batch_deferred_tracking(deferred_c)
+        try:
+            res_c, _, _ = await summarizer.synthesize_cluster_batch_llm(
+                [item_c], profile=proxy_profile, api_key="test-key"
+            )
+        finally:
+            end_batch_deferred_tracking(tok_c)
+        assert res_c == {}
+        assert deferred_c == {item_c.cluster_id}, f"Expected defer for {type(exc_c).__name__}"
+
+    # Case D: schema/bad-request/unexpected errors -> NOT deferred
+    class _StrictModel(BaseModel):
+        required_field: int
+
+    try:
+        _StrictModel.model_validate({})
+    except PydanticValidationError as exc:
+        pydantic_err = exc
+    else:  # pragma: no cover
+        raise AssertionError("Expected PydanticValidationError")
+
+    case_d_errors: list[Exception] = [
+        pydantic_err,
+        litellm.BadRequestError(
+            message="400 invalid request",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        ),
+        RuntimeError("unexpected"),
+    ]
+    for exc_d in case_d_errors:
+        llm_utils.reset_model_cooldowns()
+        item_d = _make_batch_cluster_input()
+
+        async def _raise_d(*_a: Any, _exc: Exception = exc_d, **_kw: Any) -> Any:
+            raise _exc
+
+        fake_client_d = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_raise_d))
+        )
+        monkeypatch.setattr(
+            summarizer.instructor, "from_litellm", lambda _fn, _c=fake_client_d, **_kw: _c
+        )
+        deferred_d: set[UUID] = set()
+        tok_d = begin_batch_deferred_tracking(deferred_d)
+        try:
+            res_d, _, _ = await summarizer.synthesize_cluster_batch_llm(
+                [item_d], profile=proxy_profile, api_key="test-key"
+            )
+        finally:
+            end_batch_deferred_tracking(tok_d)
+        assert res_d == {}
+        assert deferred_d == set(), f"Expected no defer for {type(exc_d).__name__}"
 
 
 def test_classify_llm_error_unwraps_instructor_v2_without_v1_module(

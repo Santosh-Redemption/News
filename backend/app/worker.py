@@ -3339,8 +3339,8 @@ async def _run_coalesced_llm_summaries(
                 if batch_deferred_cids:
                     unique_deferred = list(dict.fromkeys(batch_deferred_cids))
                     logger.info(
-                        "Coalesced LLM summary deferred for %d cluster(s) due to model cooldown; "
-                        "preserving attempt budget.",
+                        "Coalesced LLM summary deferred for %d cluster(s) due to model "
+                        "cooldown/provider error; preserving attempt budget.",
                         len(unique_deferred),
                     )
                     if isinstance(session, AsyncSession):
@@ -3594,7 +3594,7 @@ async def _run_coalesced_llm_summaries(
                         if survivor_id in seq_deferred_ids:
                             logger.info(
                                 "Coalesced LLM summary deferred for cluster %s due to model "
-                                "cooldown; preserving attempt budget.",
+                                "cooldown/provider error; preserving attempt budget.",
                                 survivor_id,
                             )
                             if isinstance(session, AsyncSession):

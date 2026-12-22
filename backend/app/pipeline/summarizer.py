@@ -1417,6 +1417,13 @@ async def synthesize_cluster_batch_llm(
             "LLM summarization failed across candidate models; falling back offline: %s",
             _format_llm_exc(last_exc),
         )
+        if last_classified is not None and last_classified.kind in (
+            "transient",
+            "rate_limit",
+            "daily_quota",
+            "not_found",
+        ):
+            _record_batch_deferred_ids([item.cluster_id for item, *_ in prepared])
         return {}, [], exhausted_models
 
     usage = getattr(raw_completion, "usage", None)
