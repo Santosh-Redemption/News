@@ -207,7 +207,7 @@ def _build_default_model_spec(model: str) -> ModelSpec:
     )
 
 
-def _build_proxy_model_spec(model: str, *, timeout_s: float = 60.0) -> ModelSpec:
+def _build_proxy_model_spec(model: str, *, timeout_s: float = 95.0) -> ModelSpec:
     """Build a proxy ModelSpec allowing multi-provider failover latency and high-TPM batches."""
     gemma4 = is_gemma4_model(model)
     return ModelSpec(
@@ -221,8 +221,8 @@ def _build_proxy_model_spec(model: str, *, timeout_s: float = 60.0) -> ModelSpec
         omit_max_tokens=gemma4,
         alert_max_batch_items=18,
         alert_max_batch_chars=18_000,
-        summary_max_batch_items=6,
-        summary_max_batch_chars=24_000,
+        summary_max_batch_items=3,
+        summary_max_batch_chars=12_000,
         summary_max_output_tokens=16_384,
     )
 
@@ -320,7 +320,7 @@ def get_llm_profile(
             resolved = normalize_proxy_model(raw_override) if raw_override else base_model
             lanes[task] = [resolved]
             if resolved not in proxy_models:
-                task_timeout = 15.0 if task == "pair_verifier" else 60.0
+                task_timeout = 15.0 if task == "pair_verifier" else 95.0
                 proxy_models[resolved] = _build_proxy_model_spec(resolved, timeout_s=task_timeout)
         return LlmProfile(
             name="proxy",
@@ -333,7 +333,7 @@ def get_llm_profile(
             lanes=lanes,
             allow_daily_parking=False,
             default_instructor_mode="json",
-            summary_concurrency=4,
+            summary_concurrency=2,
             summary_cooldown_wait_cap_s=65.0,
         )
 

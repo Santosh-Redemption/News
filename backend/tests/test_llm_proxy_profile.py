@@ -91,7 +91,7 @@ def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
     assert prof.alert_backfill_cap_per_source == 15
     assert prof.allow_daily_parking is False
     assert prof.default_instructor_mode == "json"
-    assert prof.summary_concurrency == 4
+    assert prof.summary_concurrency == 2
     assert prof.summary_cooldown_wait_cap_s == 65.0
 
     assert prof.lanes["summarizer"] == ["openai/auto:bangla"]
@@ -103,17 +103,18 @@ def test_proxy_profile_lanes_specs_and_task_overrides() -> None:
     assert spec.rpm is None
     assert spec.tpm is None
     assert spec.rpd is None
-    assert spec.timeout_s == 60.0
+    assert spec.timeout_s == 95.0
     assert spec.alert_max_batch_items == 18
     assert spec.alert_max_batch_chars == 18_000
-    assert spec.summary_max_batch_items == 6
-    assert spec.summary_max_batch_chars == 24_000
+    assert spec.summary_max_batch_items == 3
+    assert spec.summary_max_batch_chars == 12_000
     assert spec.summary_max_output_tokens == 16_384
+    assert prof.models["openai/auto:fast"].timeout_s == 15.0
 
     fallback_spec = llm_profiles.get_model_spec("openai/custom-alias", prof)
-    assert fallback_spec.timeout_s == 60.0
+    assert fallback_spec.timeout_s == 95.0
     assert fallback_spec.alert_max_batch_items == 18
-    assert fallback_spec.summary_max_batch_items == 6
+    assert fallback_spec.summary_max_batch_items == 3
 
 
 def test_record_model_error_proxy_skips_daily_parking() -> None:

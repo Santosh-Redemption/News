@@ -1155,7 +1155,7 @@ async def test_hydrate_quota_state_pt_midnight_preserves_active_cooldowns(
 
 
 def test_proxy_dynamic_max_tokens_ignores_env_override() -> None:
-    """Proxy computes max_tokens = min(16384, max(2048, len(batch) * 1400)) ignoring env cap."""
+    """Proxy enforces min(cap, max(4096, n*2400)) and treats positive env override as a floor."""
     proxy_prof = llm_profiles.get_llm_profile("proxy", "auto:bangla")
     proxy_spec = llm_profiles.get_model_spec("openai/auto:bangla", proxy_prof)
     assert proxy_spec.summary_max_output_tokens == 16_384
@@ -1165,11 +1165,15 @@ def test_proxy_dynamic_max_tokens_ignores_env_override() -> None:
         LLM_PROFILE="proxy",
         LLM_SUMMARY_MAX_TOKENS=512,
     )
-    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=1) == 2048
-    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=4) == 5600
-    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=6) == 8400
-    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=12) == 16384
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=1) == 4096
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=3) == 7200
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=4) == 9600
+    assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=7) == 16384
     assert proxy_settings.effective_summary_max_tokens(proxy_spec, batch_size=20) == 16384
+
+    # With LLM_SUMMARY_MAX_TOKENS=20000 (above spec cap): capped at 16384
+    proxy_high = Settings(_env_file=None, LLM_PROFILE="proxy", LLM_SUMMARY_MAX_TOKENS=20000)
+    assert proxy_high.effective_summary_max_tokens(proxy_spec, batch_size=1) == 16384
 
 
 

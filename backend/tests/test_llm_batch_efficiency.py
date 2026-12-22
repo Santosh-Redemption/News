@@ -90,10 +90,11 @@ def test_settings_effective_summary_knobs_overrides_and_defaults(
         LLM_SUMMARY_BATCH_CHARS=0,
         LLM_SUMMARY_MAX_TOKENS=0,
     )
-    assert default_settings.effective_summary_concurrency(proxy_prof) == 4
-    assert default_settings.effective_summary_batch_limits(proxy_spec) == (6, 24_000)
-    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=1) == 2048
-    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=6) == 8400
+    assert default_settings.effective_summary_concurrency(proxy_prof) == 2
+    assert default_settings.effective_summary_batch_limits(proxy_spec) == (3, 12_000)
+    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=1) == 4096
+    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=3) == 7200
+    assert default_settings.effective_summary_max_tokens(proxy_spec, batch_size=6) == 14400
 
     assert default_settings.effective_summary_concurrency(free_prof) == 1
     assert default_settings.effective_summary_batch_limits(free_spec) == (1, 0)
@@ -116,8 +117,10 @@ def test_settings_effective_summary_knobs_overrides_and_defaults(
         LLM_PROFILE="proxy",
         LLM_SUMMARY_MAX_TOKENS=8192,
     )
-    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=1) == 2048
-    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=6) == 8400
+    # High env floor is honored up to spec cap; low env value cannot shrink dynamic floor
+    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=1) == 8192
+    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=3) == 8192
+    assert proxy_overridden.effective_summary_max_tokens(proxy_spec, batch_size=6) == 14400
 
 
 def test_slice_summary_batches_respects_item_and_char_caps() -> None:
@@ -231,7 +234,7 @@ async def test_synthesize_cluster_batch_llm_packs_multiple_clusters_and_isolates
 
     assert len(calls) == 1
     assert calls[0]["response_model"] is summarizer._LlmClusterSummaryBatch
-    assert calls[0]["max_tokens"] == 5600  # 1400 * 4
+    assert calls[0]["max_tokens"] == 9600  # 2400 * 4
     user_prompt = calls[0]["messages"][1]["content"]
     assert f"cluster_id=c_{c0.cluster_id.hex[:8]}" in user_prompt
     assert f"cluster_id=c_{c3.cluster_id.hex[:8]}" in user_prompt

@@ -159,7 +159,10 @@ class Settings(BaseSettings):
             return int(self.LLM_SUMMARY_MAX_TOKENS)
         n = max(1, int(batch_size))
         if self.LLM_PROFILE == "proxy":
-            return min(16_384, max(2048, n * 1400))
+            dynamic_cap = min(int(cap), max(4096, n * 2400))
+            if self.LLM_SUMMARY_MAX_TOKENS > 0:
+                return min(int(cap), max(dynamic_cap, int(self.LLM_SUMMARY_MAX_TOKENS)))
+            return dynamic_cap
         if self.LLM_SUMMARY_MAX_TOKENS > 0:
             return int(self.LLM_SUMMARY_MAX_TOKENS)
         return min(int(cap), max(2048, 1400 * n))
