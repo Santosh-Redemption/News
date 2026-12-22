@@ -2946,9 +2946,9 @@ async def _run_coalesced_llm_summaries(
             set[UUID],
             Exception | None,
         ]:
-            if batch_idx > 0 and batch_idx < concurrency and _SUMMARY_BATCH_STAGGER_S > 0:
-                await asyncio.sleep(batch_idx * _SUMMARY_BATCH_STAGGER_S)
             async with sem:
+                if batch_idx > 0 and batch_idx < concurrency and _SUMMARY_BATCH_STAGGER_S > 0:
+                    await asyncio.sleep(batch_idx * _SUMMARY_BATCH_STAGGER_S)
                 deferred_ids: set[UUID] = set()
                 token = begin_batch_deferred_tracking(deferred_ids)
                 try:
@@ -3461,7 +3461,7 @@ async def _run_coalesced_llm_summaries(
                         len(retry_candidates),
                         len(retry_batches),
                     )
-                    for retry_batch in retry_batches:
+                    for r_idx, retry_batch in enumerate(retry_batches):
                         deferred_ids: set[UUID] = set()
                         token = begin_batch_deferred_tracking(deferred_ids)
                         try:
@@ -3486,6 +3486,54 @@ async def _run_coalesced_llm_summaries(
                             deferred_ids,
                             allow_defer_retry=False,
                         )
+                        remaining_batches = retry_batches[r_idx + 1 :]
+                        if remaining_batches and (
+                            (not res_map and deferred_ids)
+                            or (
+                                exh_list
+                                and not any(
+                                    not is_model_daily_exhausted(m)
+                                    for m in active_profile.lanes.get("summarizer", [])
+                                )
+                            )
+                        ):
+                            remaining_cids = [
+                                item.cluster_id
+                                for rem_batch in remaining_batches
+                                for item in rem_batch
+                            ]
+                            logger.info(
+                                "Aborting remaining %d recovery batch(es) (%d cluster(s)) "
+                                "deferred due to model cooldown/provider outage; preserving "
+                                "attempt budget.",
+                                len(remaining_batches),
+                                len(remaining_cids),
+                            )
+                            if isinstance(session, AsyncSession):
+                                await _release_summary_outcomes_safe(
+                                    session,
+                                    remaining_cids,
+                                    outcome="budget_skip",
+                                    attempts_by_cid=attempts_by_cid,
+                                    now_utc=now_utc,
+                                )
+                            settled_cids.update(remaining_cids)
+                            completed_count += len(remaining_cids)
+                            emit(
+                                StageEvent(
+                                    stage="summarize",
+                                    status="progress",
+                                    current=completed_count,
+                                    total=total,
+                                    detail=(
+                                        f"ok={summarized} fail={failed}"
+                                        if failed
+                                        else f"ok={summarized}"
+                                    ),
+                                    elapsed_s=time.monotonic() - sum_t0,
+                                )
+                            )
+                            break
                 else:
                     retry_ids = [item.cluster_id for item in retry_candidates]
                     completed_count += len(retry_ids)

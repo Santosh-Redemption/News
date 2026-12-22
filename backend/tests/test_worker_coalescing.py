@@ -5020,7 +5020,7 @@ async def test_coalesced_concurrent_batches_stagger_initial_wave(
         lambda _self, _s: (1, 24_000),
     )
 
-    cids = [uuid4(), uuid4()]
+    cids = [uuid4(), uuid4(), uuid4()]
     now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
     sess, _clusters, _released, _claim, _arts, _revs, _release = _make_coalesced_test_harness(
         cids, now=now
@@ -5059,9 +5059,10 @@ async def test_coalesced_concurrent_batches_stagger_initial_wave(
         SimpleNamespace(),  # type: ignore[arg-type]
     )
 
-    assert summarized == 2
-    assert len(starts) == 2
+    assert summarized == 3
+    assert len(starts) == 3
     assert starts[1] - starts[0] >= 0.04
+    assert starts[2] > starts[1]
 
 
 @pytest.mark.asyncio
@@ -5151,18 +5152,20 @@ async def test_coalesced_in_pass_retry_recovers_provider_deferred_clusters_in_sm
         worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
     )
 
-    summarized = await worker._run_coalesced_llm_summaries(
-        sess,
-        {cid: {"trigger_article_ids": []} for cid in cids},
-        {},
-        SimpleNamespace(),  # type: ignore[arg-type]
-    )
+    try:
+        summarized = await worker._run_coalesced_llm_summaries(
+            sess,
+            {cid: {"trigger_article_ids": []} for cid in cids},
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+    finally:
+        llm_utils.reset_model_cooldowns()
 
     assert summarized == 3
     assert call_sizes == [3, 2, 1]
     assert max_wave2_concurrency == 1
     assert not any(out in {"budget_skip", "retry_or_fail"} for _, out in released)
-    llm_utils.reset_model_cooldowns()
 
 
 @pytest.mark.asyncio
@@ -5340,6 +5343,76 @@ async def test_coalesced_in_pass_retry_cancellation_releases_held_clusters(
     assert set(requeued) == set(cids)
 
 
+@pytest.mark.asyncio
+async def test_coalesced_in_pass_retry_aborts_remaining_batches_when_first_recovery_defers(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When first Wave-2 recovery batch defers with zero successes, abort remaining batches."""
+    import logging
 
+    from app.pipeline import llm_utils, summarizer
 
+    llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.0)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (2, 12_000),
+    )
 
+    cids = [uuid4() for _ in range(4)]
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    sess, _clusters, released, _claim, _arts, _revs, _release = _make_coalesced_test_harness(
+        cids, now=now
+    )
+    calls = 0
+
+    async def _batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        nonlocal calls
+        calls += 1
+        summarizer._record_batch_deferred_ids(item.cluster_id for item in batch)
+        return ({}, [], [])
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _batch_llm)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _release)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    try:
+        with caplog.at_level(logging.INFO, logger="app.worker"):
+            summarized = await worker._run_coalesced_llm_summaries(
+                sess,
+                {cid: {"trigger_article_ids": []} for cid in cids},
+                {},
+                SimpleNamespace(),  # type: ignore[arg-type]
+            )
+    finally:
+        llm_utils.reset_model_cooldowns()
+
+    assert summarized == 0
+    # 2 batches in Wave 1 + only 1 recovery call in Wave 2 (second batch aborted).
+    assert calls == 3
+    budget_skipped = [cid for rel_cids, out in released if out == "budget_skip" for cid in rel_cids]
+    assert len(budget_skipped) == 4
+    assert set(budget_skipped) == set(cids)
+    assert any(
+        "deferred" in rec.message.lower() and "cooldown" in rec.message.lower()
+        for rec in caplog.records
+    )
+    assert any(
+        "aborting remaining 1 recovery batch" in rec.message.lower()
+        for rec in caplog.records
+    )
