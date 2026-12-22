@@ -1848,6 +1848,7 @@ def test_rolling_transient_window_ignores_stale_wave_and_expires_old_entries(
     t[0] = 101.0
     for _ in range(3):
         llm_utils.record_model_error(model, err, allow_daily_parking=False, request_started_at=90.0)
+    assert len(llm_utils._model_transient_window[model]) == 2
     # Advance past 120s window: old failures expire; 1 new failure must NOT trigger cooldown
     t[0] = 250.0
     assert llm_utils.is_model_in_cooldown(model) is False
@@ -1885,4 +1886,72 @@ def test_should_bisect_pure_truncation_or_context_502_but_not_mixed_outage_502()
     assert should_bisect_batch_error(llm_utils.classify_llm_error(pure_fmt), pure_fmt) is True
     assert should_bisect_batch_error(llm_utils.classify_llm_error(pure_ctx), pure_ctx) is True
     assert should_bisect_batch_error(llm_utils.classify_llm_error(mixed), mixed) is False
+
+
+def test_should_bisect_unwraps_instructor_retry_and_handles_cycles() -> None:
+    from instructor.v2.core.errors import InstructorRetryException
+
+    from app.pipeline.llm_utils import should_bisect_batch_error
+
+    model = "openai/auto:bangla-high-tpm"
+
+    def _wrap(
+        cause: Exception,
+        *,
+        outer_message: str = "retry failed",
+        failed_attempts: list[Any] | None = None,
+    ) -> InstructorRetryException:
+        try:
+            try:
+                raise cause
+            except Exception as inner:
+                wrapped = InstructorRetryException(
+                    outer_message,
+                    n_attempts=len(failed_attempts) if failed_attempts else 1,
+                    total_usage=0,
+                    messages=[],
+                    create_kwargs={},
+                )
+                if failed_attempts is not None:
+                    wrapped.failed_attempts = failed_attempts  # type: ignore[attr-defined]
+                raise wrapped from inner
+        except InstructorRetryException as exc:
+            return exc
+
+    pure_inner = litellm.BadGatewayError(
+        message="All 2 routed attempt(s) failed (format_ignored x2; finish_reason=length)",
+        llm_provider="openai",
+        model=model,
+    )
+    # (a) Outer wrapper message omits inner text; unwrapping __cause__ must still return True.
+    wrapped_pure = _wrap(pure_inner, outer_message="retries exhausted")
+    assert (
+        should_bisect_batch_error(llm_utils.classify_llm_error(wrapped_pure), wrapped_pure) is True
+    )
+
+    # (b) Earlier attempt hit upstream_error/503, final attempt hit format_ignored -> False.
+    outage_attempt = SimpleNamespace(
+        exception=litellm.ServiceUnavailableError(
+            message="503 upstream_error from provider",
+            llm_provider="openai",
+            model=model,
+        )
+    )
+    fmt_attempt = SimpleNamespace(exception=pure_inner)
+    wrapped_mixed = _wrap(
+        pure_inner,
+        outer_message="format_ignored (finish_reason=length)",
+        failed_attempts=[outage_attempt, fmt_attempt],
+    )
+    assert (
+        should_bisect_batch_error(llm_utils.classify_llm_error(wrapped_mixed), wrapped_mixed)
+        is False
+    )
+
+    # (c) Cyclic exception wrappers must terminate without infinite recursion.
+    e1 = _wrap(pure_inner, outer_message="retries exhausted")
+    e2 = _wrap(pure_inner, outer_message="retries exhausted")
+    e1.__context__ = e2
+    e2.__context__ = e1
+    assert should_bisect_batch_error(llm_utils.classify_llm_error(e1), e1) is True
 

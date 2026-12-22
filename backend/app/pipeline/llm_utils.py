@@ -352,9 +352,28 @@ _PURE_GATEWAY_BISECT_NEG_TOKENS = (
 
 def _is_pure_size_or_format_gateway_error(exc: Exception) -> bool:
     """Return True for gateway errors caused purely by truncation/format or context size."""
-    low = _extract_error_text(exc).lower()
-    return any(pos in low for pos in _PURE_GATEWAY_BISECT_POS_TOKENS) and not any(
-        neg in low for neg in _PURE_GATEWAY_BISECT_NEG_TOKENS
+    texts: list[str] = []
+    seen: set[int] = set()
+    stack: list[Exception] = [exc]
+    while stack:
+        node = stack.pop()
+        node_id = id(node)
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        texts.append(_extract_error_text(node).lower())
+        if isinstance(node.__cause__, Exception):
+            stack.append(node.__cause__)
+        if isinstance(node.__context__, Exception):
+            stack.append(node.__context__)
+        failed_attempts = getattr(node, "failed_attempts", None) or ()
+        for attempt in failed_attempts:
+            att_exc = getattr(attempt, "exception", None)
+            if isinstance(att_exc, Exception):
+                stack.append(att_exc)
+    combined = " ".join(texts)
+    return any(pos in combined for pos in _PURE_GATEWAY_BISECT_POS_TOKENS) and not any(
+        neg in combined for neg in _PURE_GATEWAY_BISECT_NEG_TOKENS
     )
 
 
