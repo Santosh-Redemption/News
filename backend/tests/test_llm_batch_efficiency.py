@@ -384,6 +384,7 @@ async def test_run_coalesced_llm_summaries_batches_and_runs_concurrently_on_prox
     monkeypatch.setattr(worker.settings, "LLM_SUMMARY_CONCURRENCY", 3)
     monkeypatch.setattr(worker.settings, "LLM_SUMMARY_BATCH_ITEMS", 2)
     monkeypatch.setattr(worker.settings, "LLM_SUMMARY_BATCH_CHARS", 24_000)
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.0)
 
     cids = [uuid4() for _ in range(6)]
     single_cid = uuid4()
