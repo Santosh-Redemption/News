@@ -4841,5 +4841,505 @@ async def test_coalesced_provider_transient_error_defers_while_schema_error_burn
     assert str(cid_transient) not in missing_msgs[0]
 
 
+def _make_coalesced_test_harness(
+    cids: list[UUID],
+    *,
+    now: datetime,
+) -> tuple[Any, dict[UUID, Any], list[tuple[list[UUID], str]], Any, Any, Any, Any]:
+    """Build fake AsyncSession, clusters, released log, and stub repo funcs for coalesced tests."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    outlet_a = SimpleNamespace(id="pa", tier=1, name_en="PA", name_bn="পা", scope="national")
+    outlet_b = SimpleNamespace(id="ds", tier=1, name_en="DS", name_bn="ডিস", scope="national")
+    clusters = {
+        cid: SimpleNamespace(
+            id=cid,
+            content_type="news",
+            category="civic",
+            headline_en="Headline",
+            headline_bn="শিরোনাম",
+            summary_en="Prior summary.",
+            summary_bn="পূর্ববর্তী সারাংশ।",
+            coverage_breakdown={},
+            corroboration_index=None,
+            fact_attributions=[],
+            last_revised_max_update_count=0,
+            summary_status="pending_llm",
+            current_revision_no=1,
+            summary_attempts=1,
+            updated_at=now,
+            location_precision="National",
+            district_id=None,
+            mentioned_district_ids=[],
+            is_travel_alert=False,
+            subcategory=None,
+            event_time=now,
+            cluster_languages=["en"],
+        )
+        for cid in cids
+    }
+
+    class _FakeAsyncSess(AsyncSession):
+        def __init__(self, cmap: dict[UUID, Any]) -> None:
+            self._cmap = cmap
+
+        def in_transaction(self) -> bool:
+            return False
+
+        def expunge_all(self) -> None:
+            return None
+
+        def __contains__(self, _instance: object) -> bool:
+            return True
+
+        def add(self, _instance: Any) -> None:
+            return None
+
+        async def get(self, _model: Any, ident: Any, *_a: Any, **_kw: Any) -> Any:
+            return self._cmap.get(ident)
+
+        async def execute(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: list(self._cmap.values())),
+                first=lambda: ("in_progress", now),
+                scalar_one=lambda: 1,
+            )
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield self
+
+        async def rollback(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def flush(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_claim(*_a: Any, **_kw: Any) -> list[UUID]:
+        return []
+
+    async def _fake_bulk_arts(_s: Any, req_cids: list[UUID], **_kw: Any) -> dict[UUID, list[Any]]:
+        out: dict[UUID, list[Any]] = {}
+        for cid in req_cids:
+            out[cid] = [
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="pa",
+                        language="en",
+                        title=f"Headline A {cid}",
+                        body="Body A about Dhaka event",
+                        url=f"https://example.com/{cid}/a",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                        article_cls_confidence=0.8,
+                    ),
+                    outlet_a,
+                ),
+                (
+                    SimpleNamespace(
+                        id=uuid4(),
+                        outlet_id="ds",
+                        language="en",
+                        title=f"Headline B {cid}",
+                        body="Body B about Dhaka event",
+                        url=f"https://example.com/{cid}/b",
+                        published_time=now,
+                        content_updated_at=None,
+                        update_count=0,
+                        is_wire_duplicate=False,
+                        body_quality="full",
+                        article_cls_confidence=0.8,
+                    ),
+                    outlet_b,
+                ),
+            ]
+        return out
+
+    async def _fake_bulk_revs(_s: Any, req_cids: list[UUID]) -> dict[UUID, list[Any]]:
+        return {cid: [] for cid in req_cids}
+
+    released_outcomes: list[tuple[list[UUID], str]] = []
+
+    async def _record_release(
+        _s: Any,
+        rel_cids: list[UUID],
+        *,
+        outcome: str,
+        **_kw: Any,
+    ) -> None:
+        released_outcomes.append((list(rel_cids), outcome))
+
+    return (
+        _FakeAsyncSess(clusters),
+        clusters,
+        released_outcomes,
+        _fake_claim,
+        _fake_bulk_arts,
+        _fake_bulk_revs,
+        _record_release,
+    )
+
+
+def _make_ok_synth(cid: UUID) -> SummarySynthesisResult:
+    return SummarySynthesisResult(
+        headline_en=f"Headline {cid}",
+        headline_bn="শিরোনাম",
+        summary_en="Updated summary [PA, DS].",
+        summary_bn="হালনাগাদ সারাংশ [পা, ডিস]।",
+        what_changed_en="Updated.",
+        what_changed_bn="হালনাগাদ।",
+        fact_attributions=[],
+        used_llm=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_coalesced_concurrent_batches_stagger_initial_wave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial concurrent wave staggers batch launches by batch_idx * _SUMMARY_BATCH_STAGGER_S."""
+    import time as _time
+
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.05)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (1, 24_000),
+    )
+
+    cids = [uuid4(), uuid4()]
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    sess, _clusters, _released, _claim, _arts, _revs, _release = _make_coalesced_test_harness(
+        cids, now=now
+    )
+    starts: list[float] = []
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        starts.append(_time.monotonic())
+        await asyncio.sleep(0.08)
+        return ({item.cluster_id: _make_ok_synth(item.cluster_id) for item in batch}, [], [])
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _release)
+    monkeypatch.setattr(worker, "_mark_summary_outcome_db", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+    from app.pipeline import summarizer
+
+    async def _fake_outbox_payload(*_a: Any, **_kw: Any) -> tuple[str, dict[str, Any]]:
+        return ("cluster_updated", {})
+
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_outbox_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", lambda *_a, **_kw: asyncio.sleep(0))
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        sess,
+        {cid: {"trigger_article_ids": []} for cid in cids},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 2
+    assert len(starts) == 2
+    assert starts[1] - starts[0] >= 0.04
+
+
+@pytest.mark.asyncio
+async def test_coalesced_in_pass_retry_recovers_provider_deferred_clusters_in_smaller_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave-1 deferred 3-cluster batch retries sequentially in [2, 1] recovery batches."""
+    import litellm
+
+    from app.pipeline import llm_profiles, llm_utils, summarizer
+
+    llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.0)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (3, 12_000),
+    )
+
+    cids = [uuid4(), uuid4(), uuid4()]
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    sess, _clusters, released, _claim, _arts, _revs, _release = _make_coalesced_test_harness(
+        cids, now=now
+    )
+    call_sizes: list[int] = []
+    active_calls = 0
+    max_wave2_concurrency = 0
+
+    async def _one_candidate(*_a: Any, **_kw: Any) -> list[str]:
+        return ["openai/auto:bangla-high-tpm"]
+
+    async def _got_slot(*_a: Any, **_kw: Any) -> str:
+        return "slot-1"
+
+    async def _timeout_client(**_kw: Any) -> Any:
+        raise litellm.Timeout(
+            message="Request timed out",
+            llm_provider="openai",
+            model="openai/auto:bangla-high-tpm",
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create_with_completion=_timeout_client))
+    )
+
+    async def _fake_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        nonlocal active_calls, max_wave2_concurrency
+        call_sizes.append(len(batch))
+        if len(call_sizes) == 1:
+            return await summarizer.synthesize_cluster_batch_llm(
+                batch,
+                profile=llm_profiles.get_llm_profile("proxy", "auto:bangla-high-tpm"),
+                api_key="test-key",
+            )
+        active_calls += 1
+        max_wave2_concurrency = max(max_wave2_concurrency, active_calls)
+        try:
+            await asyncio.sleep(0.01)
+            return ({item.cluster_id: _make_ok_synth(item.cluster_id) for item in batch}, [], [])
+        finally:
+            active_calls -= 1
+
+    monkeypatch.setattr(summarizer, "select_or_wait_candidates_for_task", _one_candidate)
+    monkeypatch.setattr(summarizer, "acquire_model_slot", _got_slot)
+    monkeypatch.setattr(summarizer.instructor, "from_litellm", lambda _fn, **_kw: fake_client)
+    async def _fake_outbox_payload(*_a: Any, **_kw: Any) -> tuple[str, dict[str, Any]]:
+        return ("cluster_updated", {})
+
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_outbox_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _fake_batch_llm)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _release)
+    monkeypatch.setattr(worker, "_mark_summary_outcome_db", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    summarized = await worker._run_coalesced_llm_summaries(
+        sess,
+        {cid: {"trigger_article_ids": []} for cid in cids},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert summarized == 3
+    assert call_sizes == [3, 2, 1]
+    assert max_wave2_concurrency == 1
+    assert not any(out in {"budget_skip", "retry_or_fail"} for _, out in released)
+    llm_utils.reset_model_cooldowns()
+
+
+@pytest.mark.asyncio
+async def test_coalesced_in_pass_retry_respects_cluster_cap_and_skips_when_daily_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 2 caps deferred retries and skips recovery when all lane models are daily-exhausted."""
+    from datetime import timedelta
+
+    from app.pipeline import llm_utils, summarizer
+
+    llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.0)
+    monkeypatch.setattr(worker, "_SUMMARY_IN_PASS_RETRY_MAX_CLUSTERS", 2)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (2, 12_000),
+    )
+
+    async def _fake_outbox_payload(*_a: Any, **_kw: Any) -> tuple[str, dict[str, Any]]:
+        return ("cluster_updated", {})
+
+    monkeypatch.setattr(summarizer, "_build_outbox_payload", _fake_outbox_payload)
+    monkeypatch.setattr(summarizer, "insert_outbox_event", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(worker, "_mark_summary_outcome_db", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(worker, "apply_llm_low_confidence_verification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    # Subcase A: 4 clusters deferred in wave 1; cap=2 -> 2 enter wave 2, 2 overflow budget_skip.
+    cids_a = [uuid4() for _ in range(4)]
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    sess_a, _cl_a, rel_a, claim_a, arts_a, revs_a, release_a = _make_coalesced_test_harness(
+        cids_a, now=now
+    )
+    wave1_seen_a = 0
+    wave2_ids_a: list[UUID] = []
+
+    async def _batch_llm_a(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        nonlocal wave1_seen_a
+        if wave1_seen_a < 2:
+            wave1_seen_a += 1
+            summarizer._record_batch_deferred_ids(item.cluster_id for item in batch)
+            return ({}, [], [])
+        wave2_ids_a.extend(item.cluster_id for item in batch)
+        return ({item.cluster_id: _make_ok_synth(item.cluster_id) for item in batch}, [], [])
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", claim_a)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", arts_a)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", revs_a)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _batch_llm_a)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", release_a)
+
+    sum_a = await worker._run_coalesced_llm_summaries(
+        sess_a,
+        {cid: {"trigger_article_ids": []} for cid in cids_a},
+        {},
+        SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert sum_a == 2
+    assert len(wave2_ids_a) == 2
+    overflow_released = [cid for rel_cids, out in rel_a if out == "budget_skip" for cid in rel_cids]
+    assert len(overflow_released) == 2
+    assert set(wave2_ids_a).isdisjoint(overflow_released)
+    assert set(wave2_ids_a) | set(overflow_released) == set(cids_a)
+
+    # Subcase B: all lane models daily-exhausted -> wave 2 makes 0 LLM calls, all deferred released.
+    cids_b = [uuid4(), uuid4()]
+    sess_b, _cl_b, rel_b, claim_b, arts_b, revs_b, release_b = _make_coalesced_test_harness(
+        cids_b, now=now
+    )
+    calls_b = 0
+
+    async def _batch_llm_b(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        nonlocal calls_b
+        calls_b += 1
+        llm_utils.mark_model_daily_exhausted_local(
+            "openai/auto:bangla-high-tpm",
+            until_utc=datetime.now(UTC) + timedelta(hours=1),
+        )
+        summarizer._record_batch_deferred_ids(item.cluster_id for item in batch)
+        return ({}, [], [])
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", claim_b)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", arts_b)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", revs_b)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _batch_llm_b)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", release_b)
+
+    try:
+        sum_b = await worker._run_coalesced_llm_summaries(
+            sess_b,
+            {cid: {"trigger_article_ids": []} for cid in cids_b},
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+    finally:
+        llm_utils.reset_model_cooldowns()
+
+    assert sum_b == 0
+    assert calls_b == 1
+    released_b = [cid for rel_cids, out in rel_b if out == "budget_skip" for cid in rel_cids]
+    assert set(released_b) == set(cids_b)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_in_pass_retry_cancellation_releases_held_clusters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CancelledError inside wave 2 releases unsettled held clusters via requeue_cancelled."""
+    from app.pipeline import llm_utils, summarizer
+
+    llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.0)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (3, 12_000),
+    )
+
+    cids = [uuid4(), uuid4(), uuid4()]
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    sess, _clusters, released, _claim, _arts, _revs, _release = _make_coalesced_test_harness(
+        cids, now=now
+    )
+    calls = 0
+
+    async def _batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            summarizer._record_batch_deferred_ids(item.cluster_id for item in batch)
+            return ({}, [], [])
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _batch_llm)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _release)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker._run_coalesced_llm_summaries(
+            sess,
+            {cid: {"trigger_article_ids": []} for cid in cids},
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+
+    requeued = [cid for rel_cids, out in released if out == "requeue_cancelled" for cid in rel_cids]
+    assert set(requeued) == set(cids)
+
+
+
 
 

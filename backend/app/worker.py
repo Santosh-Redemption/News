@@ -111,6 +111,7 @@ from app.pipeline.ingest import poll_due_outlets
 from app.pipeline.llm_profiles import get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
     hydrate_model_quota_state,
+    is_model_daily_exhausted,
     persist_model_exhausted_safe,
     persist_model_usage_safe,
 )
@@ -154,6 +155,10 @@ _DEFAULT_LIST_CLUSTER_REVISIONS = list_cluster_revisions
 _DEFAULT_CLAIM_PENDING_SUMMARY_CLUSTERS = claim_pending_summary_clusters
 _DEFAULT_SYNTHESIZE_CLUSTER_SUMMARY = _summarizer.synthesize_cluster_summary
 _SUMMARY_MAX_ATTEMPTS = 3
+_SUMMARY_BATCH_STAGGER_S = 0.75
+_SUMMARY_IN_PASS_RETRY_MAX_CLUSTERS = 20
+_SUMMARY_IN_PASS_RETRY_MAX_ITEMS = 2
+_SUMMARY_IN_PASS_RETRY_MAX_CHARS = 8_000
 _SUMMARY_CLAIM_LIMIT = 64
 _SUMMARY_STALE_MINUTES = 10
 _VECTOR_INDEX_MIN_PENDING = 8
@@ -2932,6 +2937,7 @@ async def _run_coalesced_llm_summaries(
 
         async def _run_one_batch(
             batch: list[ClusterSummaryInput],
+            batch_idx: int = 0,
         ) -> tuple[
             list[ClusterSummaryInput],
             dict[UUID, SummarySynthesisResult],
@@ -2940,6 +2946,8 @@ async def _run_coalesced_llm_summaries(
             set[UUID],
             Exception | None,
         ]:
+            if batch_idx > 0 and batch_idx < concurrency and _SUMMARY_BATCH_STAGGER_S > 0:
+                await asyncio.sleep(batch_idx * _SUMMARY_BATCH_STAGGER_S)
             async with sem:
                 deferred_ids: set[UUID] = set()
                 token = begin_batch_deferred_tracking(deferred_ids)
@@ -2962,9 +2970,433 @@ async def _run_coalesced_llm_summaries(
             session.expunge_all()
             await session.rollback()
 
-        tasks = [asyncio.create_task(_run_one_batch(b)) for b in batches]
+        tasks = [asyncio.create_task(_run_one_batch(b, idx)) for idx, b in enumerate(batches)]
         completed_count = 0
         settled_cids: set[UUID] = set()
+        retry_candidates: list[ClusterSummaryInput] = []
+        retry_candidate_ids: set[UUID] = set()
+
+        async def _record_batch_failure(
+            batch_list: list[ClusterSummaryInput],
+            batch_exc: Exception,
+        ) -> None:
+            nonlocal failed, completed_count
+            batch_fail_ids = [item.cluster_id for item in batch_list]
+            failed += len(batch_fail_ids) if batch_fail_ids else 1
+            completed_count += len(batch_fail_ids)
+            if batch_fail_ids and isinstance(session, AsyncSession):
+                await _release_summary_outcomes_safe(
+                    session,
+                    batch_fail_ids,
+                    outcome="retry_or_fail",
+                    attempts_by_cid=attempts_by_cid,
+                    now_utc=now_utc,
+                )
+            settled_cids.update(item.cluster_id for item in batch_list)
+            logger.error("Concurrent summary batch task failed: %s", batch_exc)
+            emit(
+                StageEvent(
+                    stage="summarize",
+                    status="progress",
+                    current=completed_count,
+                    total=total,
+                    detail=f"ok={summarized} fail={failed}",
+                    elapsed_s=time.monotonic() - sum_t0,
+                )
+            )
+
+        async def _apply_batch_results(
+            batch_list: list[ClusterSummaryInput],
+            res_map: dict[UUID, SummarySynthesisResult],
+            usage_recs: list[Any],
+            exh_list: list[tuple[str, datetime]],
+            batch_deferred_ids: set[UUID],
+            *,
+            allow_defer_retry: bool,
+        ) -> None:
+            nonlocal summarized, failed, completed_count, can_bulk_db
+            batch_dirty = False
+            batch_summarized = 0
+            batch_upserted_clusters: list[NewsCluster] = []
+            batch_failed_ids: list[UUID] = []
+            batch_deferred_cids: list[UUID] = []
+            batch_succeeded_ids: list[UUID] = []
+            if usage_recs or exh_list:
+                try:
+                    await _persist_llm_ledger_isolated(
+                        session,
+                        profile_name=active_profile.name,
+                        api_key=api_key,
+                        usage_recs=usage_recs,
+                        exh_list=exh_list,
+                    )
+                except Exception as exc:
+                    if not getattr(session, "is_active", True):
+                        await session.rollback()
+                        clusters_by_id.clear()
+                        articles_by_cid.clear()
+                        originals_by_cid.clear()
+                        revs_by_cid.clear()
+                        coords_by_cid.clear()
+                        can_bulk_db = False
+                    logger.warning("Failed to persist batch LLM usage: %s", exc)
+
+            for item in batch_list:
+                meta = meta_by_id[item.cluster_id]
+                synth = res_map.get(item.cluster_id)
+                if synth is None:
+                    if item.cluster_id in batch_deferred_ids:
+                        batch_deferred_cids.append(item.cluster_id)
+                        continue
+                    completed_count += 1
+                    failed += 1
+                    batch_failed_ids.append(item.cluster_id)
+                    logger.warning(
+                        "Coalesced LLM summary missing for cluster %s; "
+                        "leaving existing summary unchanged.",
+                        item.cluster_id,
+                    )
+                else:
+                    completed_count += 1
+                    try:
+                        updated = False
+                        was_requeued = False
+                        async with session.begin_nested():
+                            cluster = (
+                                clusters_by_id.get(item.cluster_id)
+                                if can_bulk_db
+                                else await session.get(NewsCluster, item.cluster_id)
+                            )
+                            if (
+                                cluster is not None
+                                and isinstance(session, AsyncSession)
+                                and cluster not in session
+                            ):
+                                cluster = await session.merge(cluster, load=False)
+                                clusters_by_id[item.cluster_id] = cluster
+                            if (
+                                isinstance(session, AsyncSession)
+                                and can_bulk_db
+                                and item.cluster_id in revs_by_cid
+                            ):
+                                revs_by_cid[item.cluster_id] = [
+                                    await session.merge(rev_obj, load=False)
+                                    if rev_obj not in session
+                                    else rev_obj
+                                    for rev_obj in revs_by_cid[item.cluster_id]
+                                ]
+                            if (
+                                cluster is not None
+                                and getattr(cluster, "content_type", "news") == "news"
+                            ):
+                                if isinstance(session, AsyncSession):
+                                    locked_row = (
+                                        await session.execute(
+                                            select(
+                                                NewsCluster.summary_status,
+                                                NewsCluster.updated_at,
+                                            )
+                                            .where(NewsCluster.id == cluster.id)
+                                            .with_for_update()
+                                        )
+                                    ).first()
+                                    if locked_row is not None:
+                                        locked_status, locked_updated_at = locked_row
+                                        if cluster.id in claimed_set:
+                                            was_requeued = locked_status == "pending_llm"
+                                        else:
+                                            prev_upd = pre_updated_at_by_cid.get(cluster.id)
+                                            was_requeued = (
+                                                locked_status == "pending_llm"
+                                                and prev_upd is not None
+                                                and locked_updated_at is not None
+                                                and locked_updated_at > prev_upd
+                                            )
+                                        if was_requeued:
+                                            cluster.summary_status = "pending_llm"
+                                pre_event_time = (
+                                    meta.get("previous_event_time")
+                                    if cluster.event_time is None
+                                    else cluster.event_time
+                                )
+                                pre_precision = (
+                                    meta.get("previous_location_precision")
+                                    if cluster.location_precision is None
+                                    else cluster.location_precision
+                                )
+                                pre_district_id = (
+                                    meta.get("previous_district_id")
+                                    if cluster.district_id is None
+                                    and cluster.location_precision is None
+                                    else cluster.district_id
+                                )
+                                need_batch_meta = (
+                                    meta.get("max_cls_conf") is None
+                                    or not (meta.get("trigger_article_ids") or [])
+                                )
+                                batch_revs: Sequence[Any] = (
+                                    (
+                                        revs_by_cid.get(item.cluster_id, [])
+                                        if can_bulk_db
+                                        else await list_cluster_revisions(
+                                            session, item.cluster_id
+                                        )
+                                    )
+                                    if need_batch_meta
+                                    else ()
+                                )
+                                batch_originals: Sequence[Any] = (
+                                    originals_by_cid.get(item.cluster_id) or ()
+                                )
+                                if not batch_originals and need_batch_meta:
+                                    batch_all = (
+                                        articles_by_cid.get(item.cluster_id, [])
+                                        if can_bulk_db
+                                        else await list_cluster_articles(
+                                            session,
+                                            item.cluster_id,
+                                            include_wire_duplicates=False,
+                                        )
+                                    )
+                                    batch_originals = [
+                                        pair
+                                        for pair in batch_all
+                                        if isinstance(pair, tuple)
+                                        and len(pair) == 2
+                                        and not getattr(pair[0], "is_wire_duplicate", False)
+                                    ]
+                                cls_conf = _recover_resumed_cls_conf(meta, batch_originals)
+                                ambig_upazilas: list[str] | None = (
+                                    meta.get("ambiguous_upazilas") or None
+                                )
+                                rep_lang = (
+                                    meta.get("language")
+                                    or (
+                                        cluster.cluster_languages[0]
+                                        if cluster.cluster_languages
+                                        else None
+                                    )
+                                    or "bn"
+                                )
+                                trigger_ids = _recover_resumed_trigger_ids(
+                                    meta,
+                                    batch_originals,
+                                    batch_revs,
+                                    replacing_initial=(
+                                        item.cluster_id in replace_initial_ids
+                                    ),
+                                )
+
+                                def _verify_on_batched(
+                                    s_res: SummarySynthesisResult,
+                                    *,
+                                    _cluster: NewsCluster = cluster,
+                                    _gaz: GeoGazetteer = gazetteer,
+                                    _conf: float = cls_conf,
+                                    _ambig: list[str] | None = ambig_upazilas,
+                                    _lang: str = rep_lang,
+                                    _bq: str = str(meta.get("body_quality") or "full"),
+                                    _foreign: bool = bool(
+                                        meta.get("is_foreign_subject", False)
+                                    ),
+                                    _sources: Sequence[Any] | None = (
+                                        articles_by_cid.get(item.cluster_id)
+                                        if can_bulk_db
+                                        else originals_by_cid.get(item.cluster_id)
+                                    ),
+                                ) -> None:
+                                    apply_llm_low_confidence_verification(
+                                        _cluster,
+                                        s_res,
+                                        gazetteer=_gaz,
+                                        cls_confidence=_conf,
+                                        ambiguous_upazilas=_ambig,
+                                        language=_lang,
+                                        body_quality=_bq,
+                                        is_foreign_subject=_foreign,
+                                        source_articles=_sources,
+                                    )
+
+                                extra_summary_kwargs: dict[str, Any] = {}
+                                if (
+                                    can_bulk_db
+                                    and apply_cluster_summary_and_emit
+                                    is _DEFAULT_APPLY_CLUSTER_SUMMARY
+                                ):
+                                    extra_summary_kwargs["preloaded_articles"] = (
+                                        articles_by_cid.get(item.cluster_id)
+                                    )
+                                    extra_summary_kwargs["preloaded_revisions"] = (
+                                        revs_by_cid.get(item.cluster_id)
+                                    )
+                                    extra_summary_kwargs["precomputed_coords"] = (
+                                        coords_by_cid.get(item.cluster_id)
+                                    )
+                                if item.cluster_id in replace_initial_ids:
+                                    extra_summary_kwargs["replace_initial_revision"] = True
+                                if was_requeued:
+                                    extra_summary_kwargs["preserve_pending_llm"] = True
+
+                                updated = await apply_cluster_summary_and_emit(
+                                    session,
+                                    cluster,
+                                    trigger_article_ids=trigger_ids,
+                                    previous_event_time=pre_event_time,
+                                    previous_location_precision=pre_precision,
+                                    previous_district_id=pre_district_id,
+                                    force_revision=True,
+                                    allow_llm=True,
+                                    require_llm=True,
+                                    on_synthesis=_verify_on_batched,
+                                    precomputed_synthesis=synth,
+                                    **extra_summary_kwargs,
+                                )
+                                if (
+                                    updated
+                                    and not was_requeued
+                                    and isinstance(session, AsyncSession)
+                                ):
+                                    await _mark_summary_outcome_db(
+                                        session,
+                                        cluster.id,
+                                        outcome="llm_ready",
+                                        allow_from_pending=(cluster.id not in claimed_set),
+                                        now_utc=now_utc,
+                                    )
+                        batch_dirty = True
+                        if updated:
+                            batch_summarized += 1
+                            batch_succeeded_ids.append(item.cluster_id)
+                            if cluster is not None:
+                                batch_upserted_clusters.append(cluster)
+                        else:
+                            failed += 1
+                            batch_failed_ids.append(item.cluster_id)
+                    except Exception as exc:
+                        batch_failed_ids.append(item.cluster_id)
+                        if not getattr(session, "is_active", True):
+                            await session.rollback()
+                            batch_dirty = False
+                            batch_failed_ids.extend(batch_succeeded_ids)
+                            batch_succeeded_ids.clear()
+                            failed += batch_summarized + 1
+                            batch_summarized = 0
+                            batch_upserted_clusters.clear()
+                            clusters_by_id.clear()
+                            articles_by_cid.clear()
+                            originals_by_cid.clear()
+                            revs_by_cid.clear()
+                            coords_by_cid.clear()
+                            can_bulk_db = False
+                        else:
+                            failed += 1
+                        logger.exception(
+                            "Coalesced LLM commit failed for cluster %s: %s",
+                            item.cluster_id,
+                            exc,
+                        )
+
+                emit(
+                    StageEvent(
+                        stage="summarize",
+                        status="progress",
+                        current=completed_count,
+                        total=total,
+                        detail=(
+                            f"ok={summarized + batch_summarized} fail={failed}"
+                            if failed
+                            else f"ok={summarized + batch_summarized}"
+                        ),
+                        elapsed_s=time.monotonic() - sum_t0,
+                    )
+                )
+
+            if batch_dirty:
+                try:
+                    await session.commit()
+                    summarized += batch_summarized
+                    if cluster_index is not None:
+                        for upserted_cluster in batch_upserted_clusters:
+                            cluster_index.upsert(
+                                upserted_cluster, preserve_existing_vectors=True
+                            )
+                except Exception as exc:
+                    await session.rollback()
+                    failed += batch_summarized
+                    batch_failed_ids.extend(batch_succeeded_ids)
+                    clusters_by_id.clear()
+                    articles_by_cid.clear()
+                    originals_by_cid.clear()
+                    revs_by_cid.clear()
+                    coords_by_cid.clear()
+                    can_bulk_db = False
+                    logger.warning("Batch summary commit failed: %s", exc)
+
+            held_this_batch: set[UUID] = set()
+            if batch_deferred_cids:
+                unique_deferred = list(dict.fromkeys(batch_deferred_cids))
+                immediate_defer_cids: list[UUID] = []
+                if (
+                    allow_defer_retry
+                    and not exh_list
+                    and len(retry_candidates) < _SUMMARY_IN_PASS_RETRY_MAX_CLUSTERS
+                ):
+                    item_by_cid = {item.cluster_id: item for item in batch_list}
+                    for cid in unique_deferred:
+                        if cid in retry_candidate_ids:
+                            continue
+                        if len(retry_candidates) < _SUMMARY_IN_PASS_RETRY_MAX_CLUSTERS:
+                            retry_candidates.append(item_by_cid[cid])
+                            retry_candidate_ids.add(cid)
+                            held_this_batch.add(cid)
+                        else:
+                            immediate_defer_cids.append(cid)
+                else:
+                    immediate_defer_cids = unique_deferred
+
+                if immediate_defer_cids:
+                    completed_count += len(immediate_defer_cids)
+                    logger.info(
+                        "Coalesced LLM summary deferred for %d cluster(s) due to model "
+                        "cooldown/provider error; preserving attempt budget.",
+                        len(immediate_defer_cids),
+                    )
+                    if isinstance(session, AsyncSession):
+                        await _release_summary_outcomes_safe(
+                            session,
+                            immediate_defer_cids,
+                            outcome="budget_skip",
+                            attempts_by_cid=attempts_by_cid,
+                            now_utc=now_utc,
+                        )
+                    emit(
+                        StageEvent(
+                            stage="summarize",
+                            status="progress",
+                            current=completed_count,
+                            total=total,
+                            detail=(
+                                f"ok={summarized} fail={failed}"
+                                if failed
+                                else f"ok={summarized}"
+                            ),
+                            elapsed_s=time.monotonic() - sum_t0,
+                        )
+                    )
+
+            if batch_failed_ids and isinstance(session, AsyncSession):
+                await _release_summary_outcomes_safe(
+                    session,
+                    list(dict.fromkeys(batch_failed_ids)),
+                    outcome="retry_or_fail",
+                    attempts_by_cid=attempts_by_cid,
+                    now_utc=now_utc,
+                )
+            settled_cids.update(
+                item.cluster_id
+                for item in batch_list
+                if item.cluster_id not in held_this_batch
+            )
 
         try:
             for done_task in asyncio.as_completed(tasks):
@@ -2995,311 +3427,83 @@ async def _run_coalesced_llm_summaries(
                     continue
 
                 if batch_exc is not None:
-                    batch_fail_ids = [item.cluster_id for item in batch_list]
-                    failed += len(batch_fail_ids) if batch_fail_ids else 1
-                    completed_count += len(batch_fail_ids)
-                    if batch_fail_ids and isinstance(session, AsyncSession):
+                    await _record_batch_failure(batch_list, batch_exc)
+                    continue
+
+                await _apply_batch_results(
+                    batch_list,
+                    res_map,
+                    usage_recs,
+                    exh_list,
+                    batch_deferred_ids,
+                    allow_defer_retry=True,
+                )
+
+            if retry_candidates:
+                any_not_daily_exhausted = any(
+                    not is_model_daily_exhausted(m)
+                    for m in active_profile.lanes.get("summarizer", [])
+                )
+                if any_not_daily_exhausted:
+                    retry_max_items = min(_SUMMARY_IN_PASS_RETRY_MAX_ITEMS, batch_items)
+                    retry_max_chars = (
+                        min(_SUMMARY_IN_PASS_RETRY_MAX_CHARS, batch_chars)
+                        if batch_chars > 0
+                        else 0
+                    )
+                    retry_batches = slice_summary_batches(
+                        retry_candidates,
+                        max_items=retry_max_items,
+                        max_chars=retry_max_chars,
+                    )
+                    logger.info(
+                        "Retrying %d deferred cluster(s) in %d recovery batch(es) (concurrency=1)",
+                        len(retry_candidates),
+                        len(retry_batches),
+                    )
+                    for retry_batch in retry_batches:
+                        deferred_ids: set[UUID] = set()
+                        token = begin_batch_deferred_tracking(deferred_ids)
+                        try:
+                            res_map, usage_recs, exh_list = await synthesize_cluster_batch_llm(
+                                retry_batch,
+                                profile=active_profile,
+                                api_key=api_key,
+                                cooldown_wait_cap_s=active_profile.summary_cooldown_wait_cap_s,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            await _record_batch_failure(retry_batch, exc)
+                            continue
+                        finally:
+                            end_batch_deferred_tracking(token)
+                        await _apply_batch_results(
+                            retry_batch,
+                            res_map,
+                            usage_recs,
+                            exh_list,
+                            deferred_ids,
+                            allow_defer_retry=False,
+                        )
+                else:
+                    retry_ids = [item.cluster_id for item in retry_candidates]
+                    completed_count += len(retry_ids)
+                    logger.info(
+                        "Coalesced LLM summary deferred for %d cluster(s) due to daily model "
+                        "cooldown/exhaustion; skipping recovery wave and preserving attempt "
+                        "budget.",
+                        len(retry_ids),
+                    )
+                    if isinstance(session, AsyncSession):
                         await _release_summary_outcomes_safe(
                             session,
-                            batch_fail_ids,
-                            outcome="retry_or_fail",
+                            retry_ids,
+                            outcome="budget_skip",
                             attempts_by_cid=attempts_by_cid,
                             now_utc=now_utc,
                         )
-                    settled_cids.update(item.cluster_id for item in batch_list)
-                    logger.error("Concurrent summary batch task failed: %s", batch_exc)
-                    emit(
-                        StageEvent(
-                            stage="summarize",
-                            status="progress",
-                            current=completed_count,
-                            total=total,
-                            detail=f"ok={summarized} fail={failed}",
-                            elapsed_s=time.monotonic() - sum_t0,
-                        )
-                    )
-                    continue
-
-                batch_dirty = False
-                batch_summarized = 0
-                batch_upserted_clusters: list[NewsCluster] = []
-                batch_failed_ids: list[UUID] = []
-                batch_deferred_cids: list[UUID] = []
-                batch_succeeded_ids: list[UUID] = []
-                if usage_recs or exh_list:
-                    try:
-                        await _persist_llm_ledger_isolated(
-                            session,
-                            profile_name=active_profile.name,
-                            api_key=api_key,
-                            usage_recs=usage_recs,
-                            exh_list=exh_list,
-                        )
-                    except Exception as exc:
-                        if not getattr(session, "is_active", True):
-                            await session.rollback()
-                            clusters_by_id.clear()
-                            articles_by_cid.clear()
-                            originals_by_cid.clear()
-                            revs_by_cid.clear()
-                            coords_by_cid.clear()
-                            can_bulk_db = False
-                        logger.warning("Failed to persist batch LLM usage: %s", exc)
-
-                for item in batch_list:
-                    completed_count += 1
-                    meta = meta_by_id[item.cluster_id]
-                    synth = res_map.get(item.cluster_id)
-                    if synth is None:
-                        if item.cluster_id in batch_deferred_ids:
-                            batch_deferred_cids.append(item.cluster_id)
-                        else:
-                            failed += 1
-                            batch_failed_ids.append(item.cluster_id)
-                            logger.warning(
-                                "Coalesced LLM summary missing for cluster %s; "
-                                "leaving existing summary unchanged.",
-                                item.cluster_id,
-                            )
-                    if synth is not None:
-                        try:
-                            updated = False
-                            was_requeued = False
-                            async with session.begin_nested():
-                                cluster = (
-                                    clusters_by_id.get(item.cluster_id)
-                                    if can_bulk_db
-                                    else await session.get(NewsCluster, item.cluster_id)
-                                )
-                                if (
-                                    cluster is not None
-                                    and isinstance(session, AsyncSession)
-                                    and cluster not in session
-                                ):
-                                    cluster = await session.merge(cluster, load=False)
-                                    clusters_by_id[item.cluster_id] = cluster
-                                if (
-                                    isinstance(session, AsyncSession)
-                                    and can_bulk_db
-                                    and item.cluster_id in revs_by_cid
-                                ):
-                                    revs_by_cid[item.cluster_id] = [
-                                        await session.merge(rev_obj, load=False)
-                                        if rev_obj not in session
-                                        else rev_obj
-                                        for rev_obj in revs_by_cid[item.cluster_id]
-                                    ]
-                                if (
-                                    cluster is not None
-                                    and getattr(cluster, "content_type", "news") == "news"
-                                ):
-                                    if isinstance(session, AsyncSession):
-                                        locked_row = (
-                                            await session.execute(
-                                                select(
-                                                    NewsCluster.summary_status,
-                                                    NewsCluster.updated_at,
-                                                )
-                                                .where(NewsCluster.id == cluster.id)
-                                                .with_for_update()
-                                            )
-                                        ).first()
-                                        if locked_row is not None:
-                                            locked_status, locked_updated_at = locked_row
-                                            if cluster.id in claimed_set:
-                                                was_requeued = locked_status == "pending_llm"
-                                            else:
-                                                prev_upd = pre_updated_at_by_cid.get(cluster.id)
-                                                was_requeued = (
-                                                    locked_status == "pending_llm"
-                                                    and prev_upd is not None
-                                                    and locked_updated_at is not None
-                                                    and locked_updated_at > prev_upd
-                                                )
-                                            if was_requeued:
-                                                cluster.summary_status = "pending_llm"
-                                    pre_event_time = (
-                                        meta.get("previous_event_time")
-                                        if cluster.event_time is None
-                                        else cluster.event_time
-                                    )
-                                    pre_precision = (
-                                        meta.get("previous_location_precision")
-                                        if cluster.location_precision is None
-                                        else cluster.location_precision
-                                    )
-                                    pre_district_id = (
-                                        meta.get("previous_district_id")
-                                        if cluster.district_id is None
-                                        and cluster.location_precision is None
-                                        else cluster.district_id
-                                    )
-                                    need_batch_meta = (
-                                        meta.get("max_cls_conf") is None
-                                        or not (meta.get("trigger_article_ids") or [])
-                                    )
-                                    batch_revs: Sequence[Any] = (
-                                        (
-                                            revs_by_cid.get(item.cluster_id, [])
-                                            if can_bulk_db
-                                            else await list_cluster_revisions(
-                                                session, item.cluster_id
-                                            )
-                                        )
-                                        if need_batch_meta
-                                        else ()
-                                    )
-                                    batch_originals: Sequence[Any] = (
-                                        originals_by_cid.get(item.cluster_id) or ()
-                                    )
-                                    if not batch_originals and need_batch_meta:
-                                        batch_all = (
-                                            articles_by_cid.get(item.cluster_id, [])
-                                            if can_bulk_db
-                                            else await list_cluster_articles(
-                                                session,
-                                                item.cluster_id,
-                                                include_wire_duplicates=False,
-                                            )
-                                        )
-                                        batch_originals = [
-                                            pair
-                                            for pair in batch_all
-                                            if isinstance(pair, tuple)
-                                            and len(pair) == 2
-                                            and not getattr(pair[0], "is_wire_duplicate", False)
-                                        ]
-                                    cls_conf = _recover_resumed_cls_conf(meta, batch_originals)
-                                    ambig_upazilas: list[str] | None = (
-                                        meta.get("ambiguous_upazilas") or None
-                                    )
-                                    rep_lang = (
-                                        meta.get("language")
-                                        or (
-                                            cluster.cluster_languages[0]
-                                            if cluster.cluster_languages
-                                            else None
-                                        )
-                                        or "bn"
-                                    )
-                                    trigger_ids = _recover_resumed_trigger_ids(
-                                        meta,
-                                        batch_originals,
-                                        batch_revs,
-                                        replacing_initial=(
-                                            item.cluster_id in replace_initial_ids
-                                        ),
-                                    )
-
-                                    def _verify_on_batched(
-                                        s_res: SummarySynthesisResult,
-                                        *,
-                                        _cluster: NewsCluster = cluster,
-                                        _gaz: GeoGazetteer = gazetteer,
-                                        _conf: float = cls_conf,
-                                        _ambig: list[str] | None = ambig_upazilas,
-                                        _lang: str = rep_lang,
-                                        _bq: str = str(meta.get("body_quality") or "full"),
-                                        _foreign: bool = bool(
-                                        meta.get("is_foreign_subject", False)
-                                    ),
-                                        _sources: Sequence[Any] | None = (
-                                            articles_by_cid.get(item.cluster_id)
-                                            if can_bulk_db
-                                            else originals_by_cid.get(item.cluster_id)
-                                        ),
-                                    ) -> None:
-                                        apply_llm_low_confidence_verification(
-                                            _cluster,
-                                            s_res,
-                                            gazetteer=_gaz,
-                                            cls_confidence=_conf,
-                                            ambiguous_upazilas=_ambig,
-                                            language=_lang,
-                                            body_quality=_bq,
-                                            is_foreign_subject=_foreign,
-                                            source_articles=_sources,
-                                        )
-
-                                    extra_summary_kwargs: dict[str, Any] = {}
-                                    if (
-                                        can_bulk_db
-                                        and apply_cluster_summary_and_emit
-                                        is _DEFAULT_APPLY_CLUSTER_SUMMARY
-                                    ):
-                                        extra_summary_kwargs["preloaded_articles"] = (
-                                            articles_by_cid.get(item.cluster_id)
-                                        )
-                                        extra_summary_kwargs["preloaded_revisions"] = (
-                                            revs_by_cid.get(item.cluster_id)
-                                        )
-                                        extra_summary_kwargs["precomputed_coords"] = (
-                                            coords_by_cid.get(item.cluster_id)
-                                        )
-                                    if item.cluster_id in replace_initial_ids:
-                                        extra_summary_kwargs["replace_initial_revision"] = True
-                                    if was_requeued:
-                                        extra_summary_kwargs["preserve_pending_llm"] = True
-
-                                    updated = await apply_cluster_summary_and_emit(
-                                        session,
-                                        cluster,
-                                        trigger_article_ids=trigger_ids,
-                                        previous_event_time=pre_event_time,
-                                        previous_location_precision=pre_precision,
-                                        previous_district_id=pre_district_id,
-                                        force_revision=True,
-                                        allow_llm=True,
-                                        require_llm=True,
-                                        on_synthesis=_verify_on_batched,
-                                        precomputed_synthesis=synth,
-                                        **extra_summary_kwargs,
-                                    )
-                                    if (
-                                        updated
-                                        and not was_requeued
-                                        and isinstance(session, AsyncSession)
-                                    ):
-                                        await _mark_summary_outcome_db(
-                                            session,
-                                            cluster.id,
-                                            outcome="llm_ready",
-                                            allow_from_pending=(cluster.id not in claimed_set),
-                                            now_utc=now_utc,
-                                        )
-                            batch_dirty = True
-                            if updated:
-                                batch_summarized += 1
-                                batch_succeeded_ids.append(item.cluster_id)
-                                if cluster is not None:
-                                    batch_upserted_clusters.append(cluster)
-                            else:
-                                failed += 1
-                                batch_failed_ids.append(item.cluster_id)
-                        except Exception as exc:
-                            batch_failed_ids.append(item.cluster_id)
-                            if not getattr(session, "is_active", True):
-                                await session.rollback()
-                                batch_dirty = False
-                                batch_failed_ids.extend(batch_succeeded_ids)
-                                batch_succeeded_ids.clear()
-                                failed += batch_summarized + 1
-                                batch_summarized = 0
-                                batch_upserted_clusters.clear()
-                                clusters_by_id.clear()
-                                articles_by_cid.clear()
-                                originals_by_cid.clear()
-                                revs_by_cid.clear()
-                                coords_by_cid.clear()
-                                can_bulk_db = False
-                            else:
-                                failed += 1
-                            logger.exception(
-                                "Coalesced LLM commit failed for cluster %s: %s",
-                                item.cluster_id,
-                                exc,
-                            )
-
+                    settled_cids.update(retry_ids)
                     emit(
                         StageEvent(
                             stage="summarize",
@@ -3307,60 +3511,13 @@ async def _run_coalesced_llm_summaries(
                             current=completed_count,
                             total=total,
                             detail=(
-                                f"ok={summarized + batch_summarized} fail={failed}"
+                                f"ok={summarized} fail={failed}"
                                 if failed
-                                else f"ok={summarized + batch_summarized}"
+                                else f"ok={summarized}"
                             ),
                             elapsed_s=time.monotonic() - sum_t0,
                         )
                     )
-
-                if batch_dirty:
-                    try:
-                        await session.commit()
-                        summarized += batch_summarized
-                        if cluster_index is not None:
-                            for upserted_cluster in batch_upserted_clusters:
-                                cluster_index.upsert(
-                                    upserted_cluster, preserve_existing_vectors=True
-                                )
-                    except Exception as exc:
-                        await session.rollback()
-                        failed += batch_summarized
-                        batch_failed_ids.extend(batch_succeeded_ids)
-                        clusters_by_id.clear()
-                        articles_by_cid.clear()
-                        originals_by_cid.clear()
-                        revs_by_cid.clear()
-                        coords_by_cid.clear()
-                        can_bulk_db = False
-                        logger.warning("Batch summary commit failed: %s", exc)
-
-                if batch_deferred_cids:
-                    unique_deferred = list(dict.fromkeys(batch_deferred_cids))
-                    logger.info(
-                        "Coalesced LLM summary deferred for %d cluster(s) due to model "
-                        "cooldown/provider error; preserving attempt budget.",
-                        len(unique_deferred),
-                    )
-                    if isinstance(session, AsyncSession):
-                        await _release_summary_outcomes_safe(
-                            session,
-                            unique_deferred,
-                            outcome="budget_skip",
-                            attempts_by_cid=attempts_by_cid,
-                            now_utc=now_utc,
-                        )
-
-                if batch_failed_ids and isinstance(session, AsyncSession):
-                    await _release_summary_outcomes_safe(
-                        session,
-                        list(dict.fromkeys(batch_failed_ids)),
-                        outcome="retry_or_fail",
-                        attempts_by_cid=attempts_by_cid,
-                        now_utc=now_utc,
-                    )
-                settled_cids.update(item.cluster_id for item in batch_list)
         except asyncio.CancelledError:
             for t in tasks:
                 if not t.done():
