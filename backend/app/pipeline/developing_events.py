@@ -114,6 +114,14 @@ class _LlmEventSynthesis(BaseModel):
     situation_summary_bn: str
     claims: list[_LlmEventClaim] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _unwrap_single_item_list(cls, value: Any) -> Any:
+        """Unwrap a 1-element JSON array of an object (e.g. from Gemini Flash-Lite)."""
+        if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+            return value[0]
+        return value
+
 
 class _LlmBatchEventSynthesisItem(_LlmEventSynthesis):
     event_id: str

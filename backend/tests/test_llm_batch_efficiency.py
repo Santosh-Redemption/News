@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -783,6 +784,59 @@ def test_batch_schema_rejects_wrong_wrapper_and_empty_items() -> None:
         developing_events._LlmEventSynthesisBatch.model_validate({"items": []})
     with pytest.raises(ValidationError):
         developing_events._LlmEventSynthesisBatch.model_validate([])
+
+
+def test_single_summary_and_event_schemas_unwrap_single_item_list() -> None:
+    """Single-object schemas unwrap 1-element dict arrays without loosening error cases."""
+    from pydantic import ValidationError
+
+    cluster_payload = {
+        "headline_en": "Dhaka rain",
+        "headline_bn": "ঢাকায় বৃষ্টি",
+        "summary_en": "Heavy rain slowed traffic.",
+        "summary_bn": "ভারী বৃষ্টিতে যানজট।",
+        "what_changed_en": "Initial report.",
+        "what_changed_bn": "প্রাথমিক প্রতিবেদন।",
+    }
+    event_payload = {
+        "title_en": "Dhaka flooding",
+        "title_bn": "ঢাকায় জলাবদ্ধতা",
+        "situation_summary_en": "Flooding continues across wards.",
+        "situation_summary_bn": "বিভিন্ন ওয়ার্ডে জলাবদ্ধতা অব্যাহত।",
+    }
+
+    c_val = summarizer._LlmClusterSummary.model_validate([cluster_payload])
+    assert c_val.headline_en == "Dhaka rain"
+    c_json = summarizer._LlmClusterSummary.model_validate_json(json.dumps([cluster_payload]))
+    assert c_json.headline_bn == "ঢাকায় বৃষ্টি"
+
+    e_val = developing_events._LlmEventSynthesis.model_validate([event_payload])
+    assert e_val.title_en == "Dhaka flooding"
+    e_json = developing_events._LlmEventSynthesis.model_validate_json(json.dumps([event_payload]))
+    assert e_json.title_bn == "ঢাকায় জলাবদ্ধতা"
+
+    for bad_input in ([], [cluster_payload, cluster_payload], ["not-a-dict"]):
+        with pytest.raises(ValidationError):
+            summarizer._LlmClusterSummary.model_validate(bad_input)
+    for bad_input in ([], [event_payload, event_payload], ["not-a-dict"]):
+        with pytest.raises(ValidationError):
+            developing_events._LlmEventSynthesis.model_validate(bad_input)
+
+    c_batch = summarizer._LlmClusterSummaryBatch.model_validate(
+        [
+            {**cluster_payload, "cluster_id": "c_1"},
+            {**cluster_payload, "cluster_id": "c_2"},
+        ]
+    )
+    assert [item.cluster_id for item in c_batch.items] == ["c_1", "c_2"]
+
+    e_batch = developing_events._LlmEventSynthesisBatch.model_validate(
+        [
+            {**event_payload, "event_id": "e_1"},
+            {**event_payload, "event_id": "e_2"},
+        ]
+    )
+    assert [item.event_id for item in e_batch.items] == ["e_1", "e_2"]
 
 
 def test_cluster_batch_prompt_uses_hex_keys() -> None:

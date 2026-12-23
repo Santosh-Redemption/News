@@ -126,6 +126,14 @@ class _LlmClusterSummary(BaseModel):
     event_time_phrase: str | None = None
     location_phrase: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _unwrap_single_item_list(cls, value: Any) -> Any:
+        """Unwrap a 1-element JSON array of an object (e.g. from Gemini Flash-Lite)."""
+        if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+            return value[0]
+        return value
+
 
 class _LlmBatchClusterSummaryItem(_LlmClusterSummary):
     cluster_id: str
