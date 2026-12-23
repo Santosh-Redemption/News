@@ -30,10 +30,9 @@ def test_config_embedder_defaults_and_gitignore() -> None:
 
 
 def test_lazy_import_guarantee_in_clean_subprocess() -> None:
-    """Importing app.main and instantiating BgeM3Embedder loads zero ML/ONNX modules."""
+    """Instantiating BgeM3Embedder loads zero ML/ONNX modules."""
     script = (
         "import sys; "
-        "import app.main; "
         "from app.pipeline.dedup_cluster import BgeM3Embedder; "
         "e = BgeM3Embedder(); "
         "_ = e.active_backend; "

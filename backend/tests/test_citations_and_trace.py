@@ -9,7 +9,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from httpx import AsyncClient
 from sqlalchemy import delete, select
 
 from app.db.models import ClusterRevision, NewsArticle, NewsCluster, Outlet, RealtimeOutbox
@@ -122,28 +121,6 @@ def test_affected_dates_2200_bst_lookback_rule() -> None:
     assert compute_affected_dates(dt_late) == ["2026-11-26", "2026-11-27"]
     assert compute_affected_dates(dt_early) == ["2026-11-26"]
     assert compute_affected_dates(dt_early, dt_late) == ["2026-11-26", "2026-11-27"]
-
-
-@pytest.mark.asyncio
-async def test_trace_endpoint_verbatim_quote_bangla_digits(
-    client: AsyncClient,
-) -> None:
-    """GET /api/v1/news/clusters/:id/trace returns verbatim_quote with untouched Bangla digits."""
-    resp = await client.get(
-        "/api/v1/news/clusters/c1a7e8f0-4b2d-4c9a-9f1e-000000000001/trace"
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert len(data["revisions"]) >= 2
-    assert [r["revision_no"] for r in data["revisions"]] == sorted(
-        r["revision_no"] for r in data["revisions"]
-    )
-    quotes = [
-        ev["verbatim_quote"]
-        for attr in data["fact_attributions_detailed"]
-        for ev in attr["evidence"]
-    ]
-    assert any("সকাল সাড়ে ৮টার দিকে" in q and "১৪ কিলোমিটার" in q for q in quotes)
 
 
 @pytest.mark.asyncio
@@ -415,128 +392,6 @@ async def test_cluster_removed_emitted_when_localized_cluster_changes_bst_date(
             await session.commit()
     finally:
         await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_map_content_scope_excludes_opinion_from_pins_and_national_banner(
-    client: AsyncClient,
-) -> None:
-    """Contract v2.1 §2: opinion clusters excluded from /pins and National banner by default."""
-    loc_op_id = uuid4()
-    nat_op_id = uuid4()
-    evt = datetime(2026, 11, 26, 12, 0, tzinfo=BST)
-
-    async with AsyncSessionLocal() as session:
-        session.add_all(
-            [
-                NewsCluster(
-                    id=loc_op_id,
-                    district_id="BD3026",
-                    upazila_id=None,
-                    location_precision="District-wide",
-                    resolved_landmark=None,
-                    geom="SRID=4326;POINT(90.4125 23.8103)",
-                    category="civic",
-                    content_type="opinion",
-                    is_travel_alert=False,
-                    event_time=evt,
-                    event_time_confidence="fallback",
-                    published_time=evt,
-                    headline_en="Opinion on Dhaka urban planning",
-                    headline_bn="মতামত: ঢাকার নগর পরিকল্পনা",
-                    summary_en="Opinion summary [Prothom Alo].",
-                    summary_bn="মতামত সারসংক্ষেপ [প্রথম আলো]।",
-                    corroboration_index=Decimal("30.20"),
-                    coverage_breakdown={
-                        "international_count": 0,
-                        "national_count": 1,
-                        "local_count": 0,
-                        "unique_original_count": 1,
-                        "syndicated_duplicate_count": 0,
-                    },
-                    fact_attributions=[],
-                    is_seeded_mock=False,
-                    current_revision_no=1,
-                ),
-                NewsCluster(
-                    id=nat_op_id,
-                    district_id=None,
-                    upazila_id=None,
-                    location_precision="National",
-                    resolved_landmark=None,
-                    geom=None,
-                    category="economy",
-                    content_type="opinion",
-                    is_travel_alert=False,
-                    event_time=evt,
-                    event_time_confidence="fallback",
-                    published_time=evt,
-                    headline_en="Editorial on national budget",
-                    headline_bn="সম্পাদকীয়: জাতীয় বাজেট",
-                    summary_en="Editorial summary [Prothom Alo].",
-                    summary_bn="সম্পাদকীয় সারসংক্ষেপ [প্রথম আলো]।",
-                    corroboration_index=Decimal("30.20"),
-                    coverage_breakdown={
-                        "international_count": 0,
-                        "national_count": 1,
-                        "local_count": 0,
-                        "unique_original_count": 1,
-                        "syndicated_duplicate_count": 0,
-                    },
-                    fact_attributions=[],
-                    is_seeded_mock=False,
-                    current_revision_no=1,
-                ),
-            ]
-        )
-        await session.commit()
-
-    try:
-        # 1. /api/v1/pins excludes opinion clusters
-        pins_resp = await client.get(
-            "/api/v1/pins",
-            params={"overlay": "news", "mode": "day_slice", "date": "2026-11-26"},
-        )
-        assert pins_resp.status_code == 200
-        pin_ids = {f["id"] for f in pins_resp.json()["features"]}
-        assert str(loc_op_id) not in pin_ids
-
-        # 1b. /api/v1/pins/news/{id} excludes non-news (opinion/editorial) clusters
-        pin_detail_op = await client.get(f"/api/v1/pins/news/{loc_op_id}")
-        assert pin_detail_op.status_code == 404
-        assert pin_detail_op.json()["error"]["code"] == "CLUSTER_NOT_FOUND"
-
-        # 2. /api/v1/news/clusters?precision=National defaults to content_type=news
-        nat_resp = await client.get(
-            "/api/v1/news/clusters",
-            params={"precision": "National", "date": "2026-11-26"},
-        )
-        assert nat_resp.status_code == 200
-        nat_ids = {item["id"] for item in nat_resp.json()["items"]}
-        assert str(nat_op_id) not in nat_ids
-
-        # 3. Explicit content_type=opinion returns opinion clusters for the Portal
-        op_resp = await client.get(
-            "/api/v1/news/clusters",
-            params={"precision": "National", "date": "2026-11-26", "content_type": "opinion"},
-        )
-        assert op_resp.status_code == 200
-        op_ids = {item["id"] for item in op_resp.json()["items"]}
-        assert str(nat_op_id) in op_ids
-
-        # 4. Invalid content_type returns 400 INVALID_PARAMETER
-        bad_resp = await client.get(
-            "/api/v1/news/clusters",
-            params={"content_type": "rumor"},
-        )
-        assert bad_resp.status_code == 400
-        assert bad_resp.json()["error"]["code"] == "INVALID_PARAMETER"
-    finally:
-        async with AsyncSessionLocal() as session:
-            await session.execute(
-                delete(NewsCluster).where(NewsCluster.id.in_([loc_op_id, nat_op_id]))
-            )
-            await session.commit()
 
 
 def test_normalize_citation_brackets_maps_english_and_nukta_outlets_in_bangla() -> None:

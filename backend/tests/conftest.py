@@ -1,16 +1,13 @@
-"""Pytest fixtures: LifespanManager async client, idempotent DB seeding, and fake NLP."""
+"""Pytest fixtures: idempotent DB seeding and fake NLP."""
 
 import hashlib
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
 import numpy as np
 import pytest
-from asgi_lifespan import LifespanManager
 
 from app.db.session import engine
-from app.main import app
 from app.scripts.seed_all import seed_all
 
 
@@ -113,14 +110,3 @@ async def seeded_db() -> AsyncIterator[None]:
         yield
     finally:
         await engine.dispose()
-
-
-@pytest.fixture
-async def client(seeded_db: None) -> AsyncIterator[httpx.AsyncClient]:
-    """Yield httpx AsyncClient wrapped in asgi-lifespan LifespanManager."""
-    async with LifespanManager(app) as manager:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=manager.app),
-            base_url="http://testserver",
-        ) as async_client:
-            yield async_client

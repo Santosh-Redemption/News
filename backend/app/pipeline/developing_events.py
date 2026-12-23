@@ -23,7 +23,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from app.api.events import partition_cited_sources
 from app.config import settings
 from app.db.models import (
     DevelopingEvent,
@@ -1445,6 +1444,53 @@ async def _build_event_outbox_summary(
         "sources": _cap_outbox_sources(event, sources),
         "portal_url": f"{portal_base}/events/{event.id}",
     }
+
+
+def _source_field(src: Any, field: str) -> str:
+    val = src.get(field) if isinstance(src, Mapping) else getattr(src, field, None)
+    return str(val or "")
+
+
+def partition_cited_sources[SourceT](
+    event: DevelopingEvent,
+    sources: Sequence[SourceT],
+    *,
+    deduplicate: bool = False,
+) -> tuple[list[SourceT], list[SourceT]]:
+    """Partition sources into (cited, uncited) using summary brackets and fact attributions."""
+    summary_text = (
+        f"{event.situation_summary_en or ''} {event.situation_summary_bn or ''}"
+    ).lower()
+    claim_outlet_ids: set[str] = {
+        str(oid).lower()
+        for item in (event.fact_attributions or [])
+        for oid in (item.get("outlet_ids") or [])
+    }
+    cited: list[SourceT] = []
+    uncited: list[SourceT] = []
+    seen_outlets: set[str] = set()
+
+    for src in sources:
+        oid_raw = _source_field(src, "outlet_id")
+        if deduplicate:
+            if oid_raw in seen_outlets:
+                continue
+            seen_outlets.add(oid_raw)
+        oid = oid_raw.lower()
+        name_en = _source_field(src, "outlet_name_en").lower()
+        name_bn = _source_field(src, "outlet_name_bn").lower()
+        is_cited = (
+            (bool(oid) and oid in claim_outlet_ids)
+            or (bool(oid) and f"[{oid}]" in summary_text)
+            or (bool(name_en) and f"[{name_en}]" in summary_text)
+            or (bool(name_bn) and f"[{name_bn}]" in summary_text)
+        )
+        if is_cited:
+            cited.append(src)
+        else:
+            uncited.append(src)
+
+    return cited, uncited
 
 
 def _cap_outbox_sources(

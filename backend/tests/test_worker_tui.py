@@ -392,14 +392,14 @@ async def test_worker_tui_once_auto_exits_and_returns_summary() -> None:
     assert "0 warnings, 0 errors" in rendered
 
 
-def test_app_main_isolation_from_textual_and_ml() -> None:
+def test_db_and_config_isolation_from_textual_and_ml() -> None:
     backend_dir = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys, app.main; "
+                "import sys, app.config, app.db.session; "
                 "bad = [m for m in ('torch', 'transformers', 'textual', 'app.worker_tui') "
                 "if m in sys.modules]; "
                 "assert not bad, bad; print('OK')"

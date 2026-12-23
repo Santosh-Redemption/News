@@ -812,7 +812,6 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
     """retire_incident_alerts_for_refs and event/cluster archival immediately expire alerts."""
     from sqlalchemy import delete
 
-    from app.api.admin_events import PatchDevelopingEventRequest, patch_developing_event_admin
     from app.db.models import NewsArticle, Outlet
     from app.pipeline.alerts.news_extractor import retire_incident_alerts_for_refs
     from app.pipeline.classifier import ClassificationResult
@@ -825,12 +824,10 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
 
     now_utc = datetime.now(UTC)
     ev_archive_id = uuid4()
-    ev_force_id = uuid4()
     ev_extract_id = uuid4()
     ev_absorb_surv_id = uuid4()
     ev_absorb_dead_id = uuid4()
     c_archive_id = uuid4()
-    c_force_id = uuid4()
     c_extract_id = uuid4()
     c_older_id = uuid4()
     c_newer_id = uuid4()
@@ -838,7 +835,6 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
     c_filtered_id = uuid4()
     cluster_ids = [
         c_archive_id,
-        c_force_id,
         c_extract_id,
         c_older_id,
         c_newer_id,
@@ -847,7 +843,6 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
     ]
     ev_ids = [
         ev_archive_id,
-        ev_force_id,
         ev_extract_id,
         ev_absorb_surv_id,
         ev_absorb_dead_id,
@@ -858,11 +853,9 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
         f"cluster:{c_extract_id}",
         f"cluster:{c_filtered_id}",
         f"event:{ev_archive_id}",
-        f"event:{ev_force_id}",
         f"event:{ev_extract_id}",
         f"event:{ev_absorb_dead_id}",
     ]
-    committed_alert_ids: list[str] = []
 
     try:
         async with AsyncSessionLocal() as session:
@@ -1410,120 +1403,13 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
                 assert c_filt_alert.is_active is False
 
                 await session.rollback()
-
-        # 4. admin_events patch_developing_event_admin force-retire commits alert retirement
-        async with AsyncSessionLocal() as session:
-            async with session.begin():
-                ev_force = DevelopingEvent(
-                    id=ev_force_id,
-                    status="developing",
-                    sensitivity_tier="crisis",
-                    primary_category="crime",
-                    alert_category="law_enforcement",
-                    title_en="Force Retire Raid",
-                    title_bn="জোরপূর্বক অবসর",
-                    situation_summary_en="Summary",
-                    situation_summary_bn="সারাংশ",
-                    fact_attributions=[],
-                    primary_district_id="BD2003",
-                    affected_district_ids=["BD2003"],
-                    cluster_count=1,
-                    distinct_bst_days=1,
-                    unique_original_sources_count=2,
-                    coverage_breakdown=c_ext.coverage_breakdown,
-                    max_corroboration_index=Decimal("76.00"),
-                    spotlight_score=Decimal("800.00"),
-                    started_at=now_utc - timedelta(hours=2),
-                    last_development_at=now_utc - timedelta(hours=1),
-                    entity_anchors=["bandarban"],
-                )
-                session.add(ev_force)
-                await session.flush()
-                c_force = NewsCluster(
-                    id=c_force_id,
-                    developing_event_id=ev_force_id,
-                    district_id="BD2003",
-                    location_precision="District-wide",
-                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
-                    category="crime",
-                    content_type="news",
-                    is_travel_alert=False,
-                    event_time=now_utc - timedelta(hours=1),
-                    event_time_confidence="high",
-                    published_time=now_utc - timedelta(hours=1),
-                    headline_en="Bandarban joint combing operation force",
-                    headline_bn="বান্দরবানে যৌথ চিরুনি অভিযান",
-                    summary_en="Joint operation.",
-                    summary_bn="যৌথ অভিযান।",
-                    corroboration_index=Decimal("76.00"),
-                    coverage_breakdown=c_ext.coverage_breakdown,
-                    fact_attributions=[],
-                    is_seeded_mock=False,
-                )
-                session.add(c_force)
-                ev_force_alert = Alert(
-                    source_id="news-incident-alerts",
-                    external_id=f"event:{ev_force_id}",
-                    alert_category="law_enforcement",
-                    severity="severe",
-                    urgency="immediate",
-                    certainty="observed",
-                    is_high_priority=True,
-                    headline_en="Force Retire Raid",
-                    headline_bn="জোরপূর্বক অবসর",
-                    summary_en="Summary",
-                    summary_bn="সারাংশ",
-                    source_url=f"https://example.test/events/{ev_force_id}",
-                    affected_district_ids=["BD2003"],
-                    primary_district_id="BD2003",
-                    location_precision="District-wide",
-                    issued_at=now_utc - timedelta(hours=1),
-                    expires_at=now_utc + timedelta(hours=47),
-                    is_active=True,
-                    raw_payload={},
-                )
-                session.add(ev_force_alert)
-                await session.flush()
-                committed_alert_ids.append(str(ev_force_alert.id))
-
-            fake_request = type(
-                "Req",
-                (),
-                {"app": type("App", (), {"state": type("State", (), {})()})()},
-            )()
-            resp = await patch_developing_event_admin(
-                event_id=str(ev_force_id),
-                payload=PatchDevelopingEventRequest(is_force_retired=True),
-                request=fake_request,
-                _=None,
-                session=session,
-            )
-            assert resp.status_code == 200
-            refreshed = (
-                await session.execute(
-                    select(Alert).where(
-                        Alert.source_id == "news-incident-alerts",
-                        Alert.external_id == f"event:{ev_force_id}",
-                    )
-                )
-            ).scalar_one()
-            assert refreshed.is_active is False
-            expired_row = (
-                await session.execute(
-                    select(RealtimeOutbox).where(
-                        RealtimeOutbox.event_type == "alert_expired",
-                        RealtimeOutbox.payload["id"].astext == str(refreshed.id),
-                    )
-                )
-            ).scalar_one_or_none()
-            assert expired_row is not None
     finally:
         async with AsyncSessionLocal() as cleanup_sess:
             async with cleanup_sess.begin():
                 await cleanup_sess.execute(
                     delete(RealtimeOutbox).where(
                         RealtimeOutbox.payload["id"].astext.in_(
-                            [str(x) for x in [*cluster_ids, *ev_ids, *committed_alert_ids]]
+                            [str(x) for x in [*cluster_ids, *ev_ids]]
                         )
                     )
                 )

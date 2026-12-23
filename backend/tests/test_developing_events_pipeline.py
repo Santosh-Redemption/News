@@ -27,7 +27,6 @@ from app.pipeline.developing_events import (
     sync_developing_events,
     synthesize_event_dossier_fallback,
 )
-from app.schemas.map_contract import DevelopingEventSummary
 
 
 def _unit_vec(
@@ -381,7 +380,7 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                 assert ev.status == "developing"
                 assert ev.unique_original_sources_count == 4
 
-                # Check outbox payload for this event parses cleanly as DevelopingEventSummary
+                # Check outbox payload for this event carries required contract keys
                 ob = (
                     await session.execute(
                         select(RealtimeOutbox)
@@ -393,8 +392,23 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                         .limit(1)
                     )
                 ).scalar_one()
-                parsed_summary = DevelopingEventSummary.model_validate(ob.payload)
-                assert parsed_summary.id == str(ev_id)
+                assert ob.payload["id"] == str(ev_id)
+                required_keys = {
+                    "status",
+                    "sensitivity_tier",
+                    "title_en",
+                    "title_bn",
+                    "situation_summary_en",
+                    "situation_summary_bn",
+                    "cluster_count",
+                    "distinct_bst_days",
+                    "unique_original_sources_count",
+                    "started_at",
+                    "last_development_at",
+                    "sources",
+                    "recent_steps",
+                }
+                assert required_keys.issubset(ob.payload.keys())
 
         # Day 2 (overlapping district, parent=None) + Day 3 (National briefing, parent=None)
         async with AsyncSessionLocal() as session:
