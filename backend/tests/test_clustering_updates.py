@@ -855,15 +855,16 @@ async def test_same_url_inplace_edit_detection_and_materiality(seeded_db: None) 
 
 
 # ---------------------------------------------------------------------------
-# 6. Cluster merge redirect lookup (repositories + trace/pin HTTP endpoints)
+# 6. Cluster merge redirect lookup (repositories)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_merged_cluster_trace_and_pin_endpoints_resolve_to_survivor(
-    client: httpx.AsyncClient,
+async def test_merged_cluster_redirect_resolves_to_survivor(
+    seeded_db: None,
 ) -> None:
-    """GET /api/v1/news/clusters/{absorbed}/trace and /pins/news/{absorbed} resolve to survivor."""
+    """record_cluster_merge + resolve_merged_cluster_id resolve absorbed ID to survivor."""
+    _ = seeded_db
     t_surv = datetime(2026, 12, 5, 10, 0, tzinfo=BST)
     absorbed_id = uuid4()
     survivor = _make_cluster(
@@ -897,16 +898,6 @@ async def test_merged_cluster_trace_and_pin_endpoints_resolve_to_survivor(
 
             resolved = await resolve_merged_cluster_id(session, absorbed_id)
             assert resolved == survivor.id
-
-        trace_resp = await client.get(f"/api/v1/news/clusters/{absorbed_id}/trace")
-        assert trace_resp.status_code == 200
-        trace_data = trace_resp.json()
-        assert trace_data["cluster"]["id"] == str(survivor.id)
-
-        pin_resp = await client.get(f"/api/v1/pins/news/{absorbed_id}")
-        assert pin_resp.status_code == 200
-        pin_data = pin_resp.json()
-        assert pin_data["id"] == str(survivor.id)
     finally:
         await _cleanup_db(article_ids=[art.id], cluster_ids=[survivor.id, absorbed_id])
         await engine.dispose()
@@ -1412,10 +1403,11 @@ async def test_worker_inplace_edit_reembeds_and_appends_cluster_revision(
 
 @pytest.mark.asyncio
 async def test_consolidate_recent_clusters_merges_splits_emits_order_and_redirects(
-    client: httpx.AsyncClient,
+    seeded_db: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """consolidate_recent_clusters merges splits, emits removed before upserted, and redirects."""
+    _ = seeded_db
     monkeypatch.setattr("app.pipeline.summarizer.settings.LLM_API_KEY", "")
 
     t_older = datetime(2026, 12, 6, 9, 0, tzinfo=BST)
@@ -1535,14 +1527,9 @@ async def test_consolidate_recent_clusters_merges_splits_emits_order_and_redirec
             assert removed_rows and upserted_rows
             assert removed_rows[0].seq < upserted_rows[-1].seq
 
-        # 3. HTTP endpoints transparently resolve absorbed newer.id -> survivor older.id!
-        trace_resp = await client.get(f"/api/v1/news/clusters/{newer.id}/trace")
-        assert trace_resp.status_code == 200
-        assert trace_resp.json()["cluster"]["id"] == str(older.id)
-
-        pin_resp = await client.get(f"/api/v1/pins/news/{newer.id}")
-        assert pin_resp.status_code == 200
-        assert pin_resp.json()["id"] == str(older.id)
+            # 3. Merge redirect table transparently resolves absorbed newer.id -> survivor older.id
+            resolved = await resolve_merged_cluster_id(session, newer.id)
+            assert resolved == older.id
     finally:
         await _cleanup_db(
             article_ids=[art_older.id, art_newer.id],

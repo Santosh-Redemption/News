@@ -24,7 +24,6 @@ from app.db.session import AsyncSessionLocal
 
 def test_developing_event_settings_defaults() -> None:
     s = Settings(_env_file=None)
-    assert s.ADMIN_API_KEY == ""
     assert s.EVENT_MONITORING_AFTER_HOURS == 48
     assert s.EVENT_ARCHIVE_AFTER_DAYS == 14
 

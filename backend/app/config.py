@@ -45,7 +45,6 @@ class Settings(BaseSettings):
     DAILY_LLM_BUDGET_USD: float = 2.0
     MAP_BASE_URL: str = "http://localhost:3000"
     NEWS_PORTAL_BASE_URL: str = "https://news.aparajeyo.com"
-    CORS_ORIGINS: str = "http://localhost:3000,http://localhost:3001"
     CONTRACT_DIR: Path = _DEFAULT_CONTRACT_DIR
     EMBEDDER_BACKEND: str = "auto"
     EMBEDDER_ONNX_DIR: Path = _DEFAULT_EMBEDDER_ONNX_DIR
@@ -57,7 +56,6 @@ class Settings(BaseSettings):
     PRUNE_ARTICLE_RETENTION_HOURS: int = 72
     PRUNE_OUTBOX_RETENTION_HOURS: int = 48
     PRUNE_CLUSTER_VECTOR_RETENTION_DAYS: int = 30
-    ADMIN_API_KEY: str = ""
     EVENT_MONITORING_AFTER_HOURS: int = 48
     EVENT_ARCHIVE_AFTER_DAYS: int = 14
 
@@ -96,11 +94,6 @@ class Settings(BaseSettings):
         if url.startswith("postgresql://"):
             return f"postgresql+asyncpg://{url.removeprefix('postgresql://')}"
         return url
-
-    @property
-    def cors_origins_list(self) -> list[str]:
-        """Parse comma-separated CORS origins."""
-        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
     @property
     def effective_llm_api_base(self) -> str | None:
