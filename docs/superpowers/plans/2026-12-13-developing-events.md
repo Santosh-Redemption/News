@@ -19,7 +19,7 @@
 - **Route namespace isolation:** Public Developing Event endpoints MUST live under `/api/v1/news/events` (never `/api/v1/events/{id}`, avoiding collision with `GET /api/v1/events/stream`); operator overrides MUST live under `/api/v1/admin/news/events`.
 - **Backward compatibility:** Preserve all Contract v2.4 endpoints, schemas, `Asia/Dhaka` (`+06:00` BST) formatting, and `HDX COD-AB` v03 P-codes (`ADM1`/`ADM2`/`ADM3`).
 - **`News/DESIGN.md` compliance:** Portal components MUST follow Heading-First (zero eyebrow kickers above titles), flat archival broadsheet (`#fcfbf8` on `#f5f2eb`, `#d6cfc0` hairline rules, zero box-shadows), sharp `0px` radius on `border-t-2` plates (`#b93224` crisis / `#165b9e` trending), `max-w-[68ch]` prose with `1.75` line-height, clickable `[Outlet]` citations, bilingual `bn`/`en` parity, and zero fake photos.
-- **Repo hygiene:** Never edit or commit `.env`, `.env.railway`, `.superpowers/`, or `outlets_csv/`.
+- **Repo hygiene:** Never edit or commit `.env`, `.env.azure`, `.superpowers/`, or `outlets_csv/`.
 
 ## Review Focus
 
@@ -41,7 +41,7 @@
 - Create: `DEVELOPING_EVENTS_MAP_HANDOFF.md` — Self-contained Map developer handoff doc covering endpoints, types/mocks, `useDevelopingEventsSync` (`channels=events:developing`), `DevelopingEventBanner` (`map`+`news` lenses) & `CriticalAlertBanner` dedup rule, Event Story Mode MapLibre layer/trajectory/district highlight, `DevelopingEventStepper`, inline-inspection `DevelopingEventDrawer`, `useMapStore` & `mapUrlState.ts` (`?event=<uuid>&eday=YYYY-MM-DD` & legacy `/?overlay=news&event=<uuid>`), exit rules, and pre-merge checklist
 
 ### `News/backend/`
-- Modify: `app/config.py`, `../.env.example`, `../.env.railway.example` — `ADMIN_API_KEY`, `EVENT_MONITORING_AFTER_HOURS`, `EVENT_ARCHIVE_AFTER_DAYS`
+- Modify: `app/config.py`, `../.env.example` — `ADMIN_API_KEY`, `EVENT_MONITORING_AFTER_HOURS`, `EVENT_ARCHIVE_AFTER_DAYS`
 - Modify: `app/db/models.py` — `DevelopingEvent` ORM model + `NewsCluster.developing_event_id`, `NewsCluster.event_membership_locked`
 - Create: `alembic/versions/0010_developing_events.py` — Schema migration + CheckConstraints + indexes
 - Modify: `app/db/repositories.py` — `DevelopingEvent` read/write/aggregate helper queries (zero-ML)
@@ -159,7 +159,7 @@ Expected: FAIL with `ImportError` (`DevelopingEventListResponse` not defined).
 
 - [x] **Step 5: Write `master_plan/contracts/news_map/DEVELOPING_EVENTS_MAP_HANDOFF.md`**
   - Follow the format of `contracts/rag_chatbot/FRONTEND_HANDOFF.md`. Document:
-    1. Production (`https://news-api-production-217c6d84.up.railway.app`) & local (`http://localhost:8000`) endpoints (`GET /api/v1/news/events`, `GET /api/v1/news/events/:id`, `GET /api/v1/events/stream?channels=news:breaking,events:developing`).
+    1. Production (`https://api.aparajeyobangla.live`) & local (`http://localhost:8000`) endpoints (`GET /api/v1/news/events`, `GET /api/v1/news/events/:id`, `GET /api/v1/events/stream?channels=news:breaking,events:developing`).
     2. Contract v2.5 types (`types.ts`) and mock fixture paths (`mocks/developing_events_list.json`, `mocks/developing_event_detail.json`) for offline/mock fallback (`src/data/mockData.ts`).
     3. Always-on `useDevelopingEventsSync.ts` hook (active on Map mount, independent of `useNewsPinsSync` which only runs on `lens === 'news'`).
     4. `DevelopingEventBanner.tsx` placement in `MapHudV2.tsx` (visible on `lens === 'map' || lens === 'news'`, hidden on `food` and when `activeDevelopingEventId !== null`), plus the `CriticalAlertBanner.tsx` deduplication rule (`leadAlert.external_id === "event:" + spotlight.id` or `source_url` ends with `/events/${spotlight.id}`; on `food`, clicking `CriticalAlertBanner` calls `enterDevelopingEvent`).
@@ -191,7 +191,6 @@ git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(schemas): add Con
 **Files:**
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/backend/app/config.py`
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/.env.example`
-- Modify: `/home/bad/Documents/Labs/Hackathon/News/.env.railway.example`
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/backend/app/db/models.py`
 - Create: `/home/bad/Documents/Labs/Hackathon/News/backend/alembic/versions/0010_developing_events.py`
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/backend/app/db/repositories.py`
@@ -298,7 +297,7 @@ async def test_developing_event_model_constraints_and_set_null_fk(seeded_db: Non
 Run: `cd /home/bad/Documents/Labs/Hackathon/News/backend && uv run pytest tests/test_developing_events_db.py -v`
 Expected: FAIL (`ImportError: cannot import name 'DevelopingEvent'`).
 
-- [x] **Step 3: Add settings to `app/config.py` and document in `.env.example` / `.env.railway.example`**
+- [x] **Step 3: Add settings to `app/config.py` and document in `.env.example`**
   - Add `ADMIN_API_KEY: str = ""`, `EVENT_MONITORING_AFTER_HOURS: int = 48`, `EVENT_ARCHIVE_AFTER_DAYS: int = 14` to `Settings`.
 
 - [x] **Step 4: Add `DevelopingEvent` and `NewsCluster` columns in `app/db/models.py` and create `alembic/versions/0010_developing_events.py`**
@@ -316,7 +315,7 @@ Expected: Migration upgrades to `0010` cleanly and all tests PASS.
 - [x] **Step 7: Commit Task 2**
 
 ```bash
-git -C /home/bad/Documents/Labs/Hackathon/News add backend/app/config.py .env.example .env.railway.example backend/app/db/models.py backend/alembic/versions/0010_developing_events.py backend/app/db/repositories.py backend/tests/test_developing_events_db.py
+git -C /home/bad/Documents/Labs/Hackathon/News add backend/app/config.py .env.example backend/app/db/models.py backend/alembic/versions/0010_developing_events.py backend/app/db/repositories.py backend/tests/test_developing_events_db.py
 git -C /home/bad/Documents/Labs/Hackathon/News commit -m "feat(db): add developing_events schema, migration 0010, and repositories"
 ```
 

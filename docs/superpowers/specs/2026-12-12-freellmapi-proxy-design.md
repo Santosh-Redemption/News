@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Status:** Approved
-**Scope:** `News/docker-compose.yml`, `.env.example`, `.env.railway.example`, `README.md`, `News/backend` (`app/config.py`, `app/pipeline/llm_profiles.py`, `app/pipeline/llm_utils.py`, `app/pipeline/summarizer.py`, `app/pipeline/pair_verifier.py`, `app/pipeline/alerts/normalizer.py`, `app/pipeline/alerts/poller.py`, `app/worker.py`)
+**Scope:** `News/docker-compose.yml`, `.env.example`, `README.md`, `News/backend` (`app/config.py`, `app/pipeline/llm_profiles.py`, `app/pipeline/llm_utils.py`, `app/pipeline/summarizer.py`, `app/pipeline/pair_verifier.py`, `app/pipeline/alerts/normalizer.py`, `app/pipeline/alerts/poller.py`, `app/worker.py`)
 
 ---
 
@@ -23,7 +23,7 @@ By running **FreeLLMAPI** (`ghcr.io/tashfeenahmed/freellmapi:latest`) locally al
 4. **Heterogeneous provider structured-output resilience:** Use `instructor.Mode.JSON` by default on `proxy` (preserving single-arg `instructor.from_litellm` behavior on `free` and `paid`) and strip markdown code fences in `alert_single` JSON parsing.
 
 ### Non-Goals
-- Deploying FreeLLMAPI on Railway (only the local worker calls LLMs).
+- Deploying FreeLLMAPI on the remote API VM (only the local worker calls LLMs).
 - Adding database migrations or changing `llm_model_daily_usage` schema.
 - Altering existing `free` and `paid` profile behavior or lanes.
 
@@ -61,4 +61,4 @@ To utilize the full TPM/RPM capacity of multi-provider FreeLLMAPI pools instead 
   - `_run_coalesced_llm_summaries` pre-loads `SummarySourceSnapshot` / `ClusterSummaryInput` objects sequentially, slices up to `6` clusters / `24,000` chars per LLM call via `synthesize_cluster_batch_llm` (using compact `"0".."5"` keys, omitting unused `article_id` UUIDs, enforcing strict per-cluster citation/quote validation, bisecting failing batches down to singletons, and retrying omitted items once), runs up to `concurrency=4` batches in parallel under `asyncio.Semaphore`, and commits sequentially via `asyncio.as_completed` (safe against SQLAlchemy `AsyncSession` concurrency and `expire_on_commit`).
   - `sync_developing_events` similarly pre-synthesizes dirty event dossiers (`EventDossierInput`, up to `4` events / `24,000` chars via `synthesize_event_dossier_batch_llm` with per-event outlet isolation and bisect fallback) concurrently before `recompute_event_aggregates`.
 - **Cooldown Recovery & Output Floor (`llm_utils.py`, `alerts/normalizer.py`):** `select_or_wait_candidates_for_task` waits out short proxy cooldowns (`<= 65s`) instead of dropping remaining clusters/events/alerts in a tick, and `maybe_translate_alert_batch` passes `max_tokens=4096` on `proxy` (auto-omitted for Gemma 4).
-- **Dedicated `bangla-high-tpm` FreeLLMAPI Profile:** Created locked profile `bangla-high-tpm` (`id=4`, `routing_strategy=priority`, `auto_include_new_models=0`) containing 23 high-TPM multilingual models and excluding low-TPM models (`[groq] openai/gpt-oss-120b` at 8K TPM and `[google] gemma-4-31b-it` / `gemma-4-26b-a4b-it` at 16K TPM), wired to `LLM_SUMMARIZER_MODEL` and `LLM_ALERT_MODEL` in `.env` and `.env.railway`.
+- **Dedicated `bangla-high-tpm` FreeLLMAPI Profile:** Created locked profile `bangla-high-tpm` (`id=4`, `routing_strategy=priority`, `auto_include_new_models=0`) containing 23 high-TPM multilingual models and excluding low-TPM models (`[groq] openai/gpt-oss-120b` at 8K TPM and `[google] gemma-4-31b-it` / `gemma-4-26b-a4b-it` at 16K TPM), wired to `LLM_SUMMARIZER_MODEL` and `LLM_ALERT_MODEL` in `.env` and `.env.azure`.

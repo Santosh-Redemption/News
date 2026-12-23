@@ -9,7 +9,7 @@
 
 ## 1. Intent & Why
 
-Move the live `News` database (`paradedb/paradedb:0.21.5-pg17`, `308 MB`, Alembic `0012`: `7,269` articles, `4,385` clusters, `65` developing events, `651` alerts, `140` outlets) and the lean FastAPI + SSE server (`ghcr.io/santosh-redemption/news-api:latest`, matches `origin/main` `cad85d5`) from Railway to Azure for Students on free-tier VMs. Topology otherwise unchanged: portal and map stay on Vercel; `app.worker` and `freellmapi` stay local and write to the DB over TLS on TCP `5432`.
+Move the live `News` database (`paradedb/paradedb:0.21.5-pg17`, `308 MB`, Alembic `0012`: `7,269` articles, `4,385` clusters, `65` developing events, `651` alerts, `140` outlets) and the lean FastAPI + SSE server (`ghcr.io/santosh-redemption/news-api:latest`, matches `origin/main` `cad85d5`) from the previous hosted deployment to Azure for Students on free-tier VMs. Topology otherwise unchanged: portal and map stay on Vercel; `app.worker` and `freellmapi` stay local and write to the DB over TLS on TCP `5432`.
 
 ---
 
@@ -21,7 +21,7 @@ Move the live `News` database (`paradedb/paradedb:0.21.5-pg17`, `308 MB`, Alembi
    - **`vm-api`: `Standard_B2ats_v2` (x64)** runs `news-api` (`--workers 1`, GHCR image is amd64 only) and `caddy:2-alpine` (auto Let's Encrypt on `api.aparajeyobangla.live`, SSE unbuffered). 1 GiB swapfile.
 2. **Networking:** one VNet/subnet. `vm-api` reaches `vm-db` on its private IP (`~1 ms`). NSG on `vm-api`: `22`, `80`, `443`. NSG on `vm-db`: `22` (restricted to admin IP) and `5432` (TLS + scram; restricted to the admin/worker IP if it is stable, else open with strong secret). Static public IP on `vm-api`. `vm-db` gets a public IP for the local worker.
 3. **Config:** API `DATABASE_URL` points to `vm-db` private IP with `?ssl=require`. `CORS_ORIGINS` includes `https://aparajeyobangla.live`, `https://news.aparajeyobangla.live`, `https://aparajeyo-news-portal.vercel.app`, `http://localhost:3000`, `http://localhost:3001`. Also `MAP_BASE_URL`, `NEWS_PORTAL_BASE_URL=https://news.aparajeyobangla.live`, `ADMIN_API_KEY`.
-4. **Lossless cutover:** `pg_dump -Fc --no-owner --no-acl` from Railway (`centerbeam.proxy.rlwy.net:18680`), run inside a `paradedb` container (no host `pg_dump`), `pg_restore` into `vm-db`. Verify extensions (`postgis`, `vector`, `pg_trgm`, `pg_search`), Alembic `0012`, and per-table row counts.
+4. **Lossless cutover:** `pg_dump -Fc --no-owner --no-acl` from the legacy hosted DB, run inside a `paradedb` container (no host `pg_dump`), `pg_restore` into `vm-db`. Verify extensions (`postgis`, `vector`, `pg_trgm`, `pg_search`), Alembic `0012`, and per-table row counts.
 5. **Storage:** 64 GiB P6 per VM (about 55 GiB usable on `vm-db`). Retention pruning (`PRUNE_*`) keeps the DB small. Extra space is added later if needed (e.g. 128 GiB Standard SSD E10 ≈ \$9.60/mo, or resize to P10).
 
 ### Non-Goals
@@ -32,7 +32,7 @@ Move the live `News` database (`paradedb/paradedb:0.21.5-pg17`, `308 MB`, Alembi
 ### Anti-Goals
 - Plaintext or weak-password Postgres on `5432`.
 - Using `*.cloudapp.azure.com` for ACME (shared Let's Encrypt limits).
-- Stopping Railway before Azure passes `/health`, `/api/v1/news/search`, `/api/v1/events/stream` and a local `app.worker --once` smoke test.
+- Stopping the legacy hosted deployment before Azure passes `/health`, `/api/v1/news/search`, `/api/v1/events/stream` and a local `app.worker --once` smoke test.
 
 ---
 
@@ -67,9 +67,9 @@ Local worker (app.worker) ─────────TLS :5432──────
 2. **Provision:** register providers, create `rg-aparajeyo-news`, VNet, NSGs, public IPs, both VMs (Ubuntu 24.04, SSH key, 64 GiB `Premium_LRS`).
 3. **Bootstrap:** swapfile, Docker + Compose, generate secrets, `vm-db` TLS cert and `pg_hba.conf`.
 4. **ARM64 gate:** start `db` on `vm-db`, create the four extensions. Stop and fall back on failure.
-5. **Migrate data:** dump Railway, restore to `vm-db`, verify Alembic `0012` and row counts.
+5. **Migrate data:** dump the source DB, restore to `vm-db`, verify Alembic `0012` and row counts.
 6. **Launch API:** start `api` + `caddy` on `vm-api`; user adds the Name.com `A` record; verify HTTPS, search, SSE.
-7. **Cutover:** create local `.env.azure` (`?ssl=require`), run `app.worker --once` against Azure, then give the user the Vercel env updates (`NEXT_PUBLIC_NEWS_API_URL`, `NEXT_PUBLIC_NEWS_API_BASE_URL`). Railway stays up until the user confirms.
+7. **Cutover:** create local `.env.azure` (`?ssl=require`), run `app.worker --once` against Azure, then give the user the Vercel env updates (`NEXT_PUBLIC_NEWS_API_URL`, `NEXT_PUBLIC_NEWS_API_BASE_URL`). The legacy hosted deployment stays up until the user confirms.
 
 ---
 

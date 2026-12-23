@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Move the Railway ParadeDB and `news-api` to two free-tier Azure VMs in `eastasia` with HTTPS at `api.aparajeyobangla.live`.
+**Goal:** Deploy ParadeDB and `news-api` to two free-tier Azure VMs in `eastasia` with HTTPS at `api.aparajeyobangla.live`.
 
 **Architecture:** `vm-db` (ARM64 `Standard_B2pts_v2`) runs ParadeDB. `vm-api` (x64 `Standard_B2ats_v2`) runs `news-api` behind Caddy. They share one VNet; the local worker writes to `vm-db` over TLS on `5432`.
 
@@ -17,13 +17,13 @@
 - DB image `paradedb/paradedb:0.21.5-pg17`. Postgres: `shared_buffers=256MB`, `effective_cache_size=512MB`, `work_mem=4MB`, `maintenance_work_mem=64MB`, `max_connections=50`, `ssl=on`, `hostssl ... scram-sha-256`.
 - API: `--workers 1`. Public host `api.aparajeyobangla.live`; never `*.cloudapp.azure.com`.
 - Secrets live only in gitignored `.env.azure` and on the VMs. Never print or commit them.
-- Railway is not stopped or modified until the user confirms (Task 6).
+- The previous hosted deployment is not stopped or modified until the user confirms (Task 6).
 - If a VM SKU or free quota is refused, or the ARM64 gate fails: fall back to one x64 VM running both stacks, and tell the user.
 - Every Azure-creating step asks no further questions; it uses names above.
 
 ## Review Focus
 
-1. Railway dump is restored while the worker keeps writing: rows may differ. Expect counts equal at cutover only after the local worker is stopped; Task 5 stops it first.
+1. Source DB dump is restored while the worker keeps writing: rows may differ. Expect counts equal at cutover only after the local worker is stopped; Task 5 stops it first.
 2. `pg_restore` extension ownership errors with `--no-owner`: expect extensions pre-created, restore completes with zero errors.
 3. SSE stream through Caddy buffers: expect `: connected` and a heartbeat within 30 s.
 4. DB TLS cert not trusted by the client: expect `?ssl=require` works without a CA file.
@@ -44,7 +44,7 @@
 - [ ] **Step 2: `pg_hba_ssl.conf`**: `local all all trust`, `hostssl all all 0.0.0.0/0 scram-sha-256`, `host all all 0.0.0.0/0 reject`.
 - [ ] **Step 3: API compose** with `api` (GHCR image, `restart: unless-stopped`, env: `DATABASE_URL`, `ADMIN_API_KEY`, `CORS_ORIGINS=https://aparajeyobangla.live,https://aparajeyo-news-portal.vercel.app,http://localhost:3000,http://localhost:3001`, `MAP_BASE_URL=https://aparajeyobangla.live`, `NEWS_PORTAL_BASE_URL=https://aparajeyo-news-portal.vercel.app`, `PORT=8000`, healthcheck `/health`) and `caddy` (ports `80`, `443`, `443/udp`, volumes `caddy_data`, `./Caddyfile`).
 - [ ] **Step 4: Caddyfile**: `{$API_HOST} { reverse_proxy api:8000 { flush_interval -1 } }`.
-- [ ] **Step 5: `.env.azure.example`** listing `DATABASE_URL` (`postgresql+asyncpg://postgres:<pw>@<vm-db-ip>:5432/postgres?ssl=require`), `ADMIN_API_KEY`, `API_HOST`, and the LLM vars copied (names only) from `.env.railway.example`. Add `.env.azure` to `.gitignore`.
+- [ ] **Step 5: `.env.azure.example`** listing `DATABASE_URL` (`postgresql+asyncpg://postgres:<pw>@<vm-db-ip>:5432/postgres?ssl=require`), `ADMIN_API_KEY`, `API_HOST`, and the LLM vars copied (names only) from `.env.example`. Add `.env.azure` to `.gitignore`.
 - [ ] **Step 6: Verify** `docker compose -f deploy/azure/db/docker-compose.yml config -q` and the same for `api` exit 0; `git check-ignore .env.azure` prints the path.
 - [ ] **Step 7: Commit** `git add deploy .env.azure.example .gitignore && git commit -m "feat(deploy): add Azure two-VM compose files"`
 
@@ -72,12 +72,12 @@
 
 ### Task 4: Migrate data
 
-**Interfaces:** Consumes `.env.railway` `DATABASE_URL`. Produces Azure DB at Alembic `0012` with matching counts.
+**Interfaces:** Consumes source `DATABASE_URL`. Produces Azure DB at Alembic `0012` with matching counts.
 
-- [ ] **Step 1: Stop the local worker** (and any process writing to Railway). Confirm none: `pgrep -af app.worker` empty.
-- [ ] **Step 2: Dump** with `docker run --rm -v $PWD:/out paradedb/paradedb:0.21.5-pg17 pg_dump -Fc --no-owner --no-acl -d "<railway dsn, postgresql://>" -f /out/news.dump`. Expect a file of tens of MB. Keep it out of git (`*.dump` in `.gitignore`).
+- [ ] **Step 1: Stop the local worker** (and any process writing to the source DB). Confirm none: `pgrep -af app.worker` empty.
+- [ ] **Step 2: Dump** with `docker run --rm -v $PWD:/out paradedb/paradedb:0.21.5-pg17 pg_dump -Fc --no-owner --no-acl -d "<source dsn, postgresql://>" -f /out/news.dump`. Expect a file of tens of MB. Keep it out of git (`*.dump` in `.gitignore`).
 - [ ] **Step 3: Restore** `pg_restore --no-owner --no-acl --clean --if-exists -d "<azure dsn>?sslmode=require" /out/news.dump`. Expect exit 0 (ignore only "does not exist" notices from `--clean`).
-- [ ] **Step 4: Verify** `alembic_version` is `0012`; counts equal Railway: `news_articles` 7269 (or current Railway value), `news_clusters`, `developing_events`, `alerts`, `outlets`. Run the same count query on both and diff the output.
+- [ ] **Step 4: Verify** `alembic_version` is `0012`; counts equal source DB: `news_articles` 7269 (or current source value), `news_clusters`, `developing_events`, `alerts`, `outlets`. Run the same count query on both and diff the output.
 - [ ] **Step 5: Verify BM25 index**: `SELECT count(*) FROM news_clusters WHERE <bm25 query from backend/app/api/search_engine.py>` returns without error.
 
 ### Task 5: Launch API and HTTPS
@@ -94,9 +94,9 @@
 
 **Interfaces:** Produces local `.env.azure`, README section, Vercel env instructions.
 
-- [ ] **Step 1: Create `.env.azure`** from `.env.railway` with `DATABASE_URL` pointing at `<DB_PUBLIC_IP>` plus `?ssl=require`.
+- [ ] **Step 1: Create `.env.azure`** from `.env.azure.example` with `DATABASE_URL` pointing at `<DB_PUBLIC_IP>` plus `?ssl=require`.
 - [ ] **Step 2: Smoke test** `cd backend && set -a && source ../.env.azure && set +a && uv run python -m app.worker --once --no-tui`. Expect a completed tick with no DB errors, then a new row visible via the API.
 - [ ] **Step 3: Update `README.md`** production table: DB and API hosts become Azure; add `.env.azure` usage. Commit `docs: document Azure deployment`.
 - [ ] **Step 4: Tell the user** the exact Vercel changes: `NEXT_PUBLIC_NEWS_API_URL` (News portal) and `NEXT_PUBLIC_NEWS_API_BASE_URL` / `NEWS_API_BASE_URL` (map) set to `https://api.aparajeyobangla.live`, then redeploy both.
-- [ ] **Step 5: After the user confirms** the portal and map work on Azure, tell them Railway may be stopped. Do not stop it ourselves.
+- [ ] **Step 5: After the user confirms** the portal and map work on Azure, tell them the legacy hosted deployment may be stopped. Do not stop it ourselves.
 - [ ] **Step 6: Verify reboot resilience**: `sudo reboot` each VM; after 2 min `/health` is 200 and `free -h` shows swap.

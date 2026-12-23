@@ -76,7 +76,7 @@ From Google AI Studio Free-tier limits and our live smoke test against the user'
 
 ### 5.1 Configuration & CLI (`config.py`, `worker.py`, `.env*.example`)
 - Add `LLM_PROFILE: Literal["free", "paid"] = "paid"` to `Settings` in `app/config.py`.
-  - *(Builder call)* Defaulting to `"paid"` in `Settings` preserves 100% backward compatibility with existing unit tests and existing paid deployments; `.env.example` and `.env.railway.example` will explicitly document `LLM_PROFILE=free` (or `paid`).
+  - *(Builder call)* Defaulting to `"paid"` in `Settings` preserves 100% backward compatibility with existing unit tests and existing paid deployments; `.env.example` will explicitly document `LLM_PROFILE=free` (or `paid`).
 - Add optional CLI flag `--llm-profile {free,paid}` to `python -m app.worker` that overrides `settings.LLM_PROFILE` at startup before any tick runs.
 - Keep `LLM_API_KEY`, `CLOUD_LLM_MODEL`, and `DAILY_LLM_BUDGET_USD` unchanged in shape:
   - On **`paid`**: `CLOUD_LLM_MODEL` is the primary model (with existing Gemini fallback when Gemini is configured), `DAILY_LLM_BUDGET_USD` is enforced as a hard stop, and error-aware cooldowns still apply.

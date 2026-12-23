@@ -34,7 +34,7 @@
 **Files:**
 - Create: `News/backend/app/pipeline/llm_profiles.py`
 - Modify: `News/backend/app/config.py:25-50`
-- Modify: `News/.env.example`, `News/.env.railway.example`
+- Modify: `News/.env.example`
 - Test: `News/backend/tests/test_llm_profiles.py`
 
 **Interfaces:**
@@ -149,7 +149,7 @@ Expected: FAIL with `ImportError` (`llm_profiles` does not exist yet).
 
 - In `app/config.py`: add `LLM_PROFILE: Literal["free", "paid"] = "paid"` with a `@field_validator("LLM_PROFILE", mode="before")` that strips and lowercases string values.
 - In `app/pipeline/llm_profiles.py`: define `TaskName`, `ModelSpec`, `LlmProfile`, the 9 verified Free-tier `ModelSpec` entries (exact RPM/TPM/RPD/timeouts/flags from Spec §3 and §5.2), `get_llm_profile`, `get_model_spec` (falling back to sensible defaults for unknown/paid models, omitting temperature on `gemini-3.`/`gemini-3-`/`gemini-4.`/`gemini-4-`), and `compute_key_fingerprint` (first 12 hex chars of `hashlib.sha256(key.strip().encode()).hexdigest()`, or `"none"` when empty).
-- In `News/.env.example` and `News/.env.railway.example`: add `LLM_PROFILE=free` with a one-line comment explaining `free` vs `paid`.
+- In `News/.env.example`: add `LLM_PROFILE=free` with a one-line comment explaining `free` vs `paid`.
 
 - [ ] **Step 4: Run tests to verify pass**
 
@@ -159,7 +159,7 @@ Expected: All PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add News/backend/app/config.py News/backend/app/pipeline/llm_profiles.py News/backend/tests/test_llm_profiles.py News/.env.example News/.env.railway.example
+git add News/backend/app/config.py News/backend/app/pipeline/llm_profiles.py News/backend/tests/test_llm_profiles.py News/.env.example
 git commit -m "feat(llm): add LLM_PROFILE setting and free/paid profile registry"
 ```
 

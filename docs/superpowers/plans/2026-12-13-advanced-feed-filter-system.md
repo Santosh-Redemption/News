@@ -19,7 +19,7 @@
 - **Zero-ML isolation in API/DB:** `app.main`, `app/api/*`, `app/schemas/*`, and `app/db/*` MUST never import `torch`, `transformers`, `sentence_transformers`, or `gliner`.
 - **No new npm or Python dependencies:** Build comboboxes, popovers, and date presets with native React 19 + Tailwind CSS 4 + `lucide-react` (zero new packages in `package.json` or `pyproject.toml`).
 - **`News/DESIGN.md` compliance:** Flat archival broadsheet (`#fcfbf8` surface on `#f5f2eb` canvas, `#d6cfc0` hairline rules, forest-ink `#0e2b23` active states, `scope-intl`/`scope-national`/`scope-local` tints only for coverage-scope indicators, vermilion `#b93224` strictly for Travel Alerts, zero box shadows on static plates, `tabular-nums` for counts, full `bn`/`en` parity).
-- **Repo hygiene:** Never edit or commit `.env`, `.env.railway`, `.superpowers/`, or `outlets_csv/`.
+- **Repo hygiene:** Never edit or commit `.env`, `.env.azure`, `.superpowers/`, or `outlets_csv/`.
 
 ## Review Focus
 

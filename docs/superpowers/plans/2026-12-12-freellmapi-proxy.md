@@ -1,6 +1,6 @@
 # FreeLLMAPI Local Proxy (`LLM_PROFILE=proxy`) Implementation Plan
 
-> **For agentic workers:** Follow `superpowers:executing-plans` + `superpowers:test-driven-development` + `superpowers:verification-before-completion`. Execute task-by-task in `/home/bad/Documents/Labs/Hackathon/News` (do NOT touch or commit untracked `outlets_csv/`, `.env`, or `.env.railway`).
+> **For agentic workers:** Follow `superpowers:executing-plans` + `superpowers:test-driven-development` + `superpowers:verification-before-completion`. Execute task-by-task in `/home/bad/Documents/Labs/Hackathon/News` (do NOT touch or commit untracked `outlets_csv/` or `.env`).
 
 **Goal:** Integrate self-hosted FreeLLMAPI (`ghcr.io/tashfeenahmed/freellmapi:latest`) into `News`'s Docker Compose setup on `127.0.0.1:3010` and add a first-class `LLM_PROFILE=proxy` mode with unified `LLM_API_BASE` plumbing, optional per-task model overrides, proxy-safe cooldowns (no Pacific-midnight parking), and heterogeneous-provider structured-output resilience.
 
@@ -16,7 +16,7 @@
 - Zero regressions to existing `free` and `paid` profiles, their lanes, or their tests (`test_llm_profiles.py`, `test_llm_resilience.py`, `test_llm_alerts_profile.py`, `test_llm_quota_db.py`, `test_worker_coalescing.py`, `test_worker_tui.py`).
 - Plain `docker compose config` / `docker compose up -d` (without `--profile freellmapi`) MUST succeed even when `FREELLMAPI_ENCRYPTION_KEY` is unset.
 - Host port defaults to `3010` on `127.0.0.1` (`127.0.0.1:${FREELLMAPI_PORT:-3010}:3001`), never `3001` (used by `portal`).
-- Do NOT edit or commit `.env`, `.env.railway`, or `outlets_csv/`.
+- Do NOT edit or commit `.env` or `outlets_csv/`.
 
 ## Review Focus (5 implied failure modes — each pinned by a test)
 1. **Bare model names without `openai/` prefix on `proxy`:** `auto:bangla` / `auto:fast` / `groq/llama-3.3-70b` must normalize to `openai/...`, while already-prefixed `openai/auto:bangla` must not double-prefix (`openai/openai/...`). (Pinned in Task 2)
@@ -146,11 +146,10 @@
 **Files:**
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/docker-compose.yml`
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/.env.example`
-- Modify: `/home/bad/Documents/Labs/Hackathon/News/.env.railway.example`
 - Modify: `/home/bad/Documents/Labs/Hackathon/News/README.md`
 
 - [ ] **Step 1:** Update `docker-compose.yml` with `freellmapi` service (`profiles: ["freellmapi"]`, port `3010`, volume `freellmapi-data`).
-- [ ] **Step 2:** Update `.env.example` and `.env.railway.example`.
+- [ ] **Step 2:** Update `.env.example`.
 - [ ] **Step 3:** Update `README.md`.
 - [ ] **Step 4:** Verify Docker Compose config (both DB-only and with `freellmapi` profile).
 - [ ] **Step 5:** Commit.

@@ -11,14 +11,14 @@ from app.config import Settings, _resolve_default_contract_dir
     ("raw_url", "expected_async", "expected_pg"),
     [
         (
-            "postgres://postgres:secret@host.proxy.rlwy.net:12345/postgres",
-            "postgresql+asyncpg://postgres:secret@host.proxy.rlwy.net:12345/postgres",
-            "postgresql://postgres:secret@host.proxy.rlwy.net:12345/postgres",
+            "postgres://postgres:secret@db.example.net:5432/postgres",
+            "postgresql+asyncpg://postgres:secret@db.example.net:5432/postgres",
+            "postgresql://postgres:secret@db.example.net:5432/postgres",
         ),
         (
-            "postgresql://postgres:secret@paradedb.railway.internal:5432/postgres",
-            "postgresql+asyncpg://postgres:secret@paradedb.railway.internal:5432/postgres",
-            "postgresql://postgres:secret@paradedb.railway.internal:5432/postgres",
+            "postgresql://postgres:secret@paradedb.internal:5432/postgres",
+            "postgresql+asyncpg://postgres:secret@paradedb.internal:5432/postgres",
+            "postgresql://postgres:secret@paradedb.internal:5432/postgres",
         ),
         (
             "postgresql+asyncpg://postgres:secret@localhost:5433/postgres",
