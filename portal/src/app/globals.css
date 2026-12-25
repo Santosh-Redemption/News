@@ -180,3 +180,14 @@
     transition-behavior: allow-discrete;
   }
 }
+
+/* Native modal dialog scroll containment (per Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(14, 43, 35, 0.45);
+}

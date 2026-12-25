@@ -4152,8 +4152,22 @@ async def _reconcile_merged_cluster_events(
     if older_ev is None or newer_ev is None:
         return
 
-    older_priority = (bool(older_ev.is_pinned_spotlight), float(older_ev.spotlight_score), True)
-    newer_priority = (bool(newer_ev.is_pinned_spotlight), float(newer_ev.spotlight_score), False)
+    older_priority = (
+        not bool(older_ev.is_force_retired),
+        older_ev.status in ("developing", "monitoring"),
+        bool(older_ev.is_approved),
+        bool(older_ev.is_pinned_spotlight),
+        float(older_ev.spotlight_score),
+        True,
+    )
+    newer_priority = (
+        not bool(newer_ev.is_force_retired),
+        newer_ev.status in ("developing", "monitoring"),
+        bool(newer_ev.is_approved),
+        bool(newer_ev.is_pinned_spotlight),
+        float(newer_ev.spotlight_score),
+        False,
+    )
     if older_priority >= newer_priority:
         surviving_ev, absorbed_ev = older_ev, newer_ev
     else:
@@ -4205,6 +4219,8 @@ async def _reconcile_merged_cluster_events(
     now_utc = datetime.now(UTC)
     was_active = absorbed_ev.status in ("developing", "monitoring")
     absorbed_ev.status = "archived"
+    absorbed_ev.is_pinned_spotlight = False
+    absorbed_ev.pinned_at = None
     absorbed_ev.cluster_count = 0
     absorbed_ev.spotlight_score = Decimal("0.00")
     absorbed_ev.updated_at = now_utc

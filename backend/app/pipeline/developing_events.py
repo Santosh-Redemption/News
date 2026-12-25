@@ -1525,6 +1525,8 @@ async def _emit_event_outbox(
     retired: bool,
     districts_by_id: dict[str, District] | None = None,
 ) -> None:
+    if not bool(event.is_approved):
+        return
     affected_dates = _event_affected_dates(event, clusters)
     if retired:
         await insert_outbox_event(
@@ -1675,6 +1677,10 @@ async def recompute_event_aggregates(
                 [f"event:{event.id}"],
                 now_utc=now,
             )
+        if event.is_pinned_spotlight:
+            event.is_pinned_spotlight = False
+            event.pinned_at = None
+            changed = True
         if float(event.spotlight_score or 0.0) != 0.0:
             event.spotlight_score = Decimal("0.00")
             changed = True
@@ -1836,6 +1842,9 @@ async def recompute_event_aggregates(
     else:
         new_status = "developing"
     _set_if_changed(event, "status", new_status)
+    if new_status in ("resolved", "archived"):
+        _set_if_changed(event, "is_pinned_spotlight", False)
+        _set_if_changed(event, "pinned_at", None)
     if new_status in ("resolved", "archived") and (
         old_status not in ("resolved", "archived") or bool(event.is_force_retired)
     ):
@@ -2729,6 +2738,7 @@ async def sync_developing_events(
                 started_at=ordered_comp[0].event_time,
                 last_development_at=ordered_comp[-1].event_time,
                 entity_anchors=[],
+                is_approved=False,
             )
             promoted_event_ids.add(ev.id)
             promoted_source_stats_by_ev[ev.id] = source_stats
@@ -3067,6 +3077,20 @@ async def sync_developing_events(
     for ev in existing_events:
         if ev.id in promoted_event_ids:
             continue
+        fresh_ev = (
+            await session.execute(
+                select(DevelopingEvent)
+                .where(DevelopingEvent.id == ev.id)
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if fresh_ev is None:
+            continue
+        ev = fresh_ev
+        if ev.is_force_retired or ev.status in ("resolved", "archived"):
+            continue
+
         prev_status = ev.status
         prev_tier = ev.sensitivity_tier
         prev_rev = int(ev.current_revision_no or 1)

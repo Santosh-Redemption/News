@@ -440,6 +440,7 @@ async def test_consolidate_clusters_from_two_events_migrates_and_retires(
                     started_at=now - timedelta(hours=3),
                     last_development_at=now - timedelta(hours=2),
                     entity_anchors=["bandarban"],
+                    is_approved=True,
                 )
                 ev_low = DevelopingEvent(
                     id=ev_low_id,
@@ -468,6 +469,7 @@ async def test_consolidate_clusters_from_two_events_migrates_and_retires(
                     started_at=now - timedelta(hours=2),
                     last_development_at=now - timedelta(minutes=30),
                     entity_anchors=["bandarban"],
+                    is_approved=True,
                 )
                 session.add_all([ev_high, ev_low])
                 await session.flush()
@@ -616,5 +618,178 @@ async def test_consolidate_clusters_from_two_events_migrates_and_retires(
                         RealtimeOutbox.payload["id"].astext.in_(
                             [str(x) for x in [*cluster_ids, *ev_ids]]
                         )
+                    )
+                )
+
+
+async def test_consolidate_clusters_approved_event_survives_over_higher_score_unapproved_draft(
+    seeded_db: None,
+) -> None:
+    """Approved live event must beat higher-scoring unapproved draft during consolidation."""
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_draft_id = uuid.uuid4()
+    ev_approved_id = uuid.uuid4()
+    draft_cl_id = uuid.uuid4()
+    approved_cl_id = uuid.uuid4()
+    ev_ids = [ev_draft_id, ev_approved_id]
+    cl_ids = [draft_cl_id, approved_cl_id]
+    vec = _unit_vec(21)
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                outlets = (
+                    await session.execute(select(Outlet).where(Outlet.is_active.is_(True)).limit(2))
+                ).scalars().all()
+                assert len(outlets) >= 2
+
+                ev_draft = DevelopingEvent(
+                    id=ev_draft_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Unapproved High Score Draft",
+                    title_bn="অননুমোদিত খসড়া",
+                    situation_summary_en="Draft summary.",
+                    situation_summary_bn="খসড়া সারাংশ।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("90.00"),
+                    spotlight_score=Decimal("1200.00"),
+                    started_at=now - timedelta(hours=3),
+                    last_development_at=now - timedelta(hours=2),
+                    entity_anchors=["bandarban"],
+                    is_approved=False,
+                    is_pinned_spotlight=True,
+                )
+                ev_approved = DevelopingEvent(
+                    id=ev_approved_id,
+                    status="developing",
+                    sensitivity_tier="trending",
+                    primary_category="crime",
+                    title_en="Approved Lower Score Live Event",
+                    title_bn="অনুমোদিত জীবন্ত ঘটনা",
+                    situation_summary_en="Live summary.",
+                    situation_summary_bn="জীবন্ত সারাংশ।",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("70.00"),
+                    spotlight_score=Decimal("500.00"),
+                    started_at=now - timedelta(hours=2),
+                    last_development_at=now - timedelta(hours=1),
+                    entity_anchors=["bandarban"],
+                    is_approved=True,
+                    is_pinned_spotlight=False,
+                )
+                session.add_all([ev_draft, ev_approved])
+                await session.flush()
+
+                def _mk_cl(cid: uuid.UUID, eid: uuid.UUID, ts: datetime) -> NewsCluster:
+                    return NewsCluster(
+                        id=cid,
+                        developing_event_id=eid,
+                        district_id="BD2003",
+                        location_precision="District-wide",
+                        geom="SRID=4326;POINT(92.2194 22.1953)",
+                        category="crime",
+                        content_type="news",
+                        is_travel_alert=False,
+                        event_time=ts,
+                        event_time_confidence="high",
+                        published_time=ts,
+                        headline_en="Army raid in Bandarban hills",
+                        headline_bn="বান্দরবানে সেনাবাহিনীর অভিযান",
+                        summary_en="Army launched raid in Bandarban [Prothom Alo].",
+                        summary_bn="বান্দরবানে সেনাবাহিনী অভিযান চালিয়েছে [প্রথম আলো]।",
+                        corroboration_index=Decimal("75.00"),
+                        coverage_breakdown={},
+                        fact_attributions=[],
+                        centroid_embedding=vec,
+                        title_centroid_embedding=vec,
+                        cluster_languages=["en"],
+                        mentioned_district_ids=["BD2003"],
+                        is_seeded_mock=False,
+                        current_revision_no=1,
+                    )
+
+                c_draft = _mk_cl(draft_cl_id, ev_draft_id, now - timedelta(hours=2))
+                c_approved = _mk_cl(approved_cl_id, ev_approved_id, now - timedelta(hours=1))
+                session.add_all([c_draft, c_approved])
+                await session.flush()
+                session.add_all(
+                    [
+                        NewsClusterVector(
+                            cluster_id=cl.id,
+                            centroid_embedding=cl.centroid_embedding,
+                            title_centroid_embedding=cl.title_centroid_embedding,
+                        )
+                        for cl in (c_draft, c_approved)
+                    ]
+                )
+                for cid, outlet, idx in [
+                    (draft_cl_id, outlets[0], 1),
+                    (approved_cl_id, outlets[1], 2),
+                ]:
+                    session.add(
+                        NewsArticle(
+                            id=uuid.uuid4(),
+                            outlet_id=outlet.id,
+                            url=f"https://example.org/ev-prio-{cid}-{idx}",
+                            title="Army raid in Bandarban hills",
+                            title_norm="army raid in bandarban hills",
+                            title_clean_norm="army raid in bandarban hills",
+                            body="Army launched raid in Bandarban hills.",
+                            body_norm="army launched raid in bandarban hills",
+                            language="en",
+                            published_time=now - timedelta(hours=3 - idx),
+                            minhash_sig=b"\x01" * 16,
+                            dense_embedding=vec,
+                            title_embedding=vec,
+                            cluster_id=cid,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        )
+                    )
+
+            async with session.begin():
+                merged = await consolidate_recent_clusters(
+                    session,
+                    verifier=RuleBasedPairVerifier(),
+                    reference_time=now,
+                    lookback_hours=6,
+                )
+                assert merged == 1
+
+            async with session.begin():
+                surviving = await session.get(DevelopingEvent, ev_approved_id)
+                absorbed = await session.get(DevelopingEvent, ev_draft_id)
+                cl = await session.get(NewsCluster, draft_cl_id)
+                assert surviving is not None
+                assert surviving.status == "developing"
+                assert surviving.is_approved is True
+                assert absorbed is not None
+                assert absorbed.status == "archived"
+                assert absorbed.is_pinned_spotlight is False
+                assert cl is not None and cl.developing_event_id == ev_approved_id
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(delete(NewsArticle).where(NewsArticle.cluster_id.in_(cl_ids)))
+                await session.execute(delete(NewsCluster).where(NewsCluster.id.in_(cl_ids)))
+                await session.execute(delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids)))
+                await session.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_([str(x) for x in ev_ids])
                     )
                 )

@@ -936,6 +936,7 @@ async def list_active_developing_events(
     active_conditions = [
         DevelopingEvent.status.in_(("developing", "monitoring")),
         DevelopingEvent.is_force_retired.is_(False),
+        DevelopingEvent.is_approved.is_(True),
     ]
     if tier is not None:
         active_conditions.append(DevelopingEvent.sensitivity_tier == tier)
@@ -959,6 +960,8 @@ async def list_active_developing_events(
     cutoff = datetime.now(UTC) - timedelta(days=14)
     recent_conditions = [
         DevelopingEvent.status.in_(("resolved", "archived")),
+        DevelopingEvent.is_force_retired.is_(False),
+        DevelopingEvent.is_approved.is_(True),
         DevelopingEvent.last_development_at >= cutoff,
     ]
     if tier is not None:
@@ -980,6 +983,8 @@ async def list_active_developing_events(
 async def get_developing_event_with_clusters(
     session: AsyncSession,
     event_id: UUID,
+    *,
+    include_unapproved: bool = False,
 ) -> (
     tuple[
         DevelopingEvent,
@@ -998,9 +1003,15 @@ async def get_developing_event_with_clusters(
     | None
 ):
     """Fetch a DevelopingEvent and its chronologically ordered member cluster tuples."""
-    ev_res = await session.execute(
-        select(DevelopingEvent).where(DevelopingEvent.id == event_id)
-    )
+    conditions = [DevelopingEvent.id == event_id]
+    if not include_unapproved:
+        conditions.extend(
+            [
+                DevelopingEvent.is_approved.is_(True),
+                DevelopingEvent.is_force_retired.is_(False),
+            ]
+        )
+    ev_res = await session.execute(select(DevelopingEvent).where(*conditions))
     event = ev_res.scalar_one_or_none()
     if event is None:
         return None

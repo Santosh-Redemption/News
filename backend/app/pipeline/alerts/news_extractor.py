@@ -517,6 +517,7 @@ async def extract_news_incident_alerts(
                             DevelopingEvent.id.in_(list(ext_to_uuid.values())),
                             DevelopingEvent.status.in_(("developing", "monitoring")),
                             DevelopingEvent.is_force_retired.is_(False),
+                            DevelopingEvent.is_approved.is_(True),
                         )
                     )
                 )
@@ -576,7 +577,19 @@ async def extract_news_incident_alerts(
                 stats["expired_alerts"] += retired_cnt
                 stats["changed_alerts"] += retired_cnt
                 continue
-            if event.id in seen_event_ids:
+            if not bool(event.is_approved):
+                retired_cnt = await retire_incident_alerts_for_refs(
+                    session,
+                    [f"event:{event.id}"],
+                    now_utc=now_utc,
+                    source_id=source_id,
+                )
+                stats["expired_alerts"] += retired_cnt
+                stats["changed_alerts"] += retired_cnt
+                if cluster.parent_cluster_id is not None:
+                    continue
+                event = None
+            elif event.id in seen_event_ids:
                 continue
 
         corr_val = float(cluster.corroboration_index)

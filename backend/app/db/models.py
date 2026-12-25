@@ -366,6 +366,15 @@ class DevelopingEvent(Base):
             desc("last_development_at"),
         ),
         Index("ix_developing_events_last_dev", desc("last_development_at")),
+        Index(
+            "ix_developing_events_public_spotlight",
+            "is_approved",
+            "is_force_retired",
+            "status",
+            desc("is_pinned_spotlight"),
+            desc("spotlight_score"),
+            desc("last_development_at"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -446,6 +455,12 @@ class DevelopingEvent(Base):
     )
     is_force_retired: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
+    )
+    is_approved: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     is_manual_title: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"

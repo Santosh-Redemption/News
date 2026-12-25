@@ -378,9 +378,26 @@ async def test_single_breaking_crisis_and_centroid_fallback_attachment(seeded_db
                 ).scalar_one()
                 assert ev.sensitivity_tier == "crisis"
                 assert ev.status == "developing"
+                assert ev.is_approved is False
                 assert ev.unique_original_sources_count == 4
 
-                # Check outbox payload for this event carries required contract keys
+                # Newly drafted unapproved event must NOT emit public SSE outbox rows.
+                unapproved_outbox = (
+                    await session.execute(
+                        select(RealtimeOutbox).where(
+                            RealtimeOutbox.event_type == "developing_event_upserted",
+                            RealtimeOutbox.payload["id"].astext == str(ev_id),
+                        )
+                    )
+                ).scalars().all()
+                assert unapproved_outbox == []
+
+                # Once approved, emitting outbox carries required contract keys.
+                from app.pipeline.developing_events import _emit_event_outbox
+
+                ev.is_approved = True
+                await session.flush()
+                await _emit_event_outbox(session, ev, [c1_ref], [], retired=False)
                 ob = (
                     await session.execute(
                         select(RealtimeOutbox)
@@ -2723,4 +2740,177 @@ async def test_sync_developing_events_commits_before_batch_llm_and_defers_empty_
                         )
                     )
                 await cleanup.execute(delete(Outlet).where(Outlet.id.in_(outlet_ids)))
+        await engine.dispose()
+
+
+async def test_sync_developing_events_refreshes_concurrent_admin_patch_after_llm(
+    seeded_db: None,
+) -> None:
+    """Admin manual title edit + unapprove during commit_before_llm window must not be overwritten."""
+    from unittest.mock import patch
+
+    from app.db.models import NewsArticle, Outlet
+    from app.db.session import engine
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_id = uuid.uuid4()
+    c1_id = uuid.uuid4()
+    c2_id = uuid.uuid4()
+    a1_id = uuid.uuid4()
+    a2_id = uuid.uuid4()
+    outlet_id = f"race-outlet-{uuid.uuid4().hex[:8]}"
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    Outlet(
+                        id=outlet_id,
+                        name_en="Race Outlet",
+                        name_bn="রেস আউটলেট",
+                        domain=f"{outlet_id}.example.org",
+                        feed_type="rss",
+                        scope="national",
+                        language="en",
+                        feed_url=f"https://example.org/{outlet_id}/rss",
+                        is_active=True,
+                    )
+                )
+                session.add(
+                    DevelopingEvent(
+                        id=ev_id,
+                        status="developing",
+                        sensitivity_tier="crisis",
+                        primary_category="crime",
+                        title_en="",
+                        title_bn="",
+                        situation_summary_en="",
+                        situation_summary_bn="",
+                        fact_attributions=[],
+                        affected_district_ids=[],
+                        cluster_count=2,
+                        distinct_bst_days=1,
+                        unique_original_sources_count=1,
+                        coverage_breakdown={},
+                        max_corroboration_index=Decimal("80.00"),
+                        spotlight_score=Decimal("1000.00"),
+                        started_at=now - timedelta(hours=3),
+                        last_development_at=now - timedelta(hours=1),
+                        entity_anchors=["dhaka"],
+                        is_approved=True,
+                        is_manual_title=False,
+                    )
+                )
+                await session.flush()
+
+                for cid, aid, ts in [
+                    (c1_id, a1_id, now - timedelta(hours=3)),
+                    (c2_id, a2_id, now - timedelta(hours=1)),
+                ]:
+                    session.add(
+                        NewsCluster(
+                            id=cid,
+                            developing_event_id=ev_id,
+                            location_precision="National",
+                            category="crime",
+                            content_type="news",
+                            is_travel_alert=False,
+                            event_time=ts,
+                            event_time_confidence="high",
+                            published_time=ts,
+                            headline_en="Major security update in Dhaka",
+                            headline_bn="ঢাকায় বড় নিরাপত্তা আপডেট",
+                            summary_en="Security update summary.",
+                            summary_bn="নিরাপত্তা আপডেট সারাংশ।",
+                            corroboration_index=Decimal("80.00"),
+                            coverage_breakdown={},
+                            fact_attributions=[],
+                            is_seeded_mock=False,
+                        )
+                    )
+                    await session.flush()
+                    session.add(
+                        NewsArticle(
+                            id=aid,
+                            outlet_id=outlet_id,
+                            url=f"https://example.org/{aid}",
+                            title="Major security update in Dhaka",
+                            title_norm="major security update in dhaka",
+                            title_clean_norm="major security update in dhaka",
+                            body="Security update body.",
+                            body_norm="security update body",
+                            language="en",
+                            published_time=ts,
+                            minhash_sig=b"\x01" * 16,
+                            cluster_id=cid,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        )
+                    )
+
+        async def _fake_batch_llm(batch, **_kwargs):
+            # Simulate concurrent admin PATCH unapproving & locking manual title mid-LLM
+            async with AsyncSessionLocal() as admin_sess:
+                async with admin_sess.begin():
+                    admin_ev = await admin_sess.get(DevelopingEvent, ev_id)
+                    assert admin_ev is not None
+                    admin_ev.is_approved = False
+                    admin_ev.is_manual_title = True
+                    admin_ev.title_en = "Operator Locked Title"
+                    admin_ev.title_bn = "অপারেটর লকড শিরোনাম"
+            return (
+                {
+                    ev_id: (
+                        "LLM Stale Overwrite Title",
+                        "এলএলএম শিরোনাম",
+                        "Fresh summary [Race Outlet].",
+                        "নতুন সারাংশ [Race Outlet]।",
+                        [],
+                    )
+                },
+                [],
+                [],
+            )
+
+        async with AsyncSessionLocal() as worker_sess:
+            with patch(
+                "app.pipeline.developing_events.synthesize_event_dossier_batch_llm",
+                new=_fake_batch_llm,
+            ):
+                await sync_developing_events(
+                    worker_sess,
+                    now_utc=now,
+                    allow_llm=True,
+                    commit_before_llm=True,
+                )
+                await worker_sess.commit()
+
+        async with AsyncSessionLocal() as verify_sess:
+            fresh = await verify_sess.get(DevelopingEvent, ev_id)
+            assert fresh is not None
+            assert fresh.is_approved is False
+            assert fresh.is_manual_title is True
+            assert fresh.title_en == "Operator Locked Title"
+            outbox_rows = (
+                await verify_sess.execute(
+                    select(RealtimeOutbox).where(
+                        RealtimeOutbox.event_type == "developing_event_upserted",
+                        RealtimeOutbox.payload["id"].astext == str(ev_id),
+                    )
+                )
+            ).scalars().all()
+            assert outbox_rows == []
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            async with cleanup.begin():
+                await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_([a1_id, a2_id])))
+                await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id])))
+                await cleanup.execute(delete(DevelopingEvent).where(DevelopingEvent.id == ev_id))
+                await cleanup.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext == str(ev_id)
+                    )
+                )
+                await cleanup.execute(delete(Outlet).where(Outlet.id == outlet_id))
         await engine.dispose()

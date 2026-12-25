@@ -255,6 +255,8 @@ async def test_developing_event_repositories_list_and_detail(seeded_db: None) ->
         pinned: bool = False,
         pinned_at: datetime | None = None,
         district_id: str | None = None,
+        is_approved: bool = True,
+        is_force_retired: bool = False,
     ) -> DevelopingEvent:
         return DevelopingEvent(
             id=ev_id,
@@ -286,6 +288,8 @@ async def test_developing_event_repositories_list_and_detail(seeded_db: None) ->
             entity_anchors=["bandarban"],
             is_pinned_spotlight=pinned,
             pinned_at=pinned_at,
+            is_approved=is_approved,
+            is_force_retired=is_force_retired,
         )
 
     try:
@@ -418,4 +422,92 @@ async def test_developing_event_repositories_list_and_detail(seeded_db: None) ->
                 await session.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id])))
                 await session.execute(
                     delete(DevelopingEvent).where(DevelopingEvent.id.in_(created_event_ids))
+                )
+
+
+async def test_developing_event_approval_gate_and_force_retired_recent_filter(
+    seeded_db: None,
+) -> None:
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_pending_id = uuid.uuid4()
+    ev_force_retired_id = uuid.uuid4()
+    ev_unapproved_resolved_id = uuid.uuid4()
+    ev_approved_resolved_id = uuid.uuid4()
+    all_ids = [
+        ev_pending_id,
+        ev_force_retired_id,
+        ev_unapproved_resolved_id,
+        ev_approved_resolved_id,
+    ]
+
+    def _ev(
+        ev_id: uuid.UUID,
+        *,
+        status: str,
+        is_approved: bool,
+        is_force_retired: bool = False,
+    ) -> DevelopingEvent:
+        return DevelopingEvent(
+            id=ev_id,
+            status=status,
+            sensitivity_tier="crisis",
+            primary_category="crime",
+            title_en=f"Gate {ev_id.hex[:6]}",
+            title_bn="গেট পরীক্ষা",
+            situation_summary_en="Summary",
+            situation_summary_bn="সারাংশ",
+            fact_attributions=[],
+            affected_district_ids=[],
+            cluster_count=1,
+            distinct_bst_days=1,
+            unique_original_sources_count=2,
+            coverage_breakdown={},
+            max_corroboration_index=Decimal("75.00"),
+            spotlight_score=Decimal("900.00"),
+            started_at=now - timedelta(days=2),
+            last_development_at=now - timedelta(hours=1),
+            entity_anchors=[],
+            is_approved=is_approved,
+            is_force_retired=is_force_retired,
+        )
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add_all(
+                    [
+                        _ev(ev_pending_id, status="developing", is_approved=False),
+                        _ev(
+                            ev_force_retired_id,
+                            status="archived",
+                            is_approved=True,
+                            is_force_retired=True,
+                        ),
+                        _ev(ev_unapproved_resolved_id, status="resolved", is_approved=False),
+                        _ev(ev_approved_resolved_id, status="resolved", is_approved=True),
+                    ]
+                )
+
+        async with AsyncSessionLocal() as session:
+            active, recent = await list_active_developing_events(
+                session, include_recent=True, limit=50
+            )
+            active_ids = {e.id for e in active if e.id in all_ids}
+            recent_ids = {e.id for e in recent if e.id in all_ids}
+            assert active_ids == set()
+            assert recent_ids == {ev_approved_resolved_id}
+
+            hidden_detail = await get_developing_event_with_clusters(session, ev_pending_id)
+            assert hidden_detail is None
+
+            admin_detail = await get_developing_event_with_clusters(
+                session, ev_pending_id, include_unapproved=True
+            )
+            assert admin_detail is not None
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(all_ids))
                 )

@@ -261,6 +261,7 @@ async def test_followup_crisis_cluster_in_developing_event_updates_single_event_
                     started_at=day1_time,
                     last_development_at=day2_time,
                     entity_anchors=["bandarban", "knf"],
+                    is_approved=True,
                 )
                 session.add(ev)
                 await session.flush()
@@ -1429,3 +1430,179 @@ async def test_retire_incident_alerts_for_refs_and_lifecycle_retirement() -> Non
                     delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids))
                 )
         await engine.dispose()
+
+
+async def test_unapproved_developing_event_suppresses_and_retires_event_alert(
+    seeded_db: None,
+) -> None:
+    from sqlalchemy import delete
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_id = uuid4()
+    c_id = uuid4()
+    ext_event = f"event:{ev_id}"
+    ext_cluster = f"cluster:{c_id}"
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                ev = DevelopingEvent(
+                    id=ev_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    alert_category="law_enforcement",
+                    title_en="Pending Security Crisis",
+                    title_bn="অপেক্ষমাণ নিরাপত্তা সংকট",
+                    situation_summary_en="Summary EN",
+                    situation_summary_bn="সারাংশ বাংলা",
+                    fact_attributions=[],
+                    primary_district_id="BD2003",
+                    affected_district_ids=["BD2003"],
+                    cluster_count=1,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=3,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("85.00"),
+                    spotlight_score=Decimal("1050.00"),
+                    started_at=now - timedelta(hours=2),
+                    last_development_at=now - timedelta(hours=1),
+                    entity_anchors=["bandarban"],
+                    is_approved=False,
+                )
+                session.add(ev)
+                await session.flush()
+
+                cluster = NewsCluster(
+                    id=c_id,
+                    developing_event_id=ev_id,
+                    district_id="BD2003",
+                    location_precision="District-wide",
+                    geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                    category="crime",
+                    content_type="news",
+                    is_travel_alert=True,
+                    event_time=now - timedelta(hours=1),
+                    event_time_confidence="high",
+                    published_time=now - timedelta(hours=1),
+                    headline_en="Army and BGB launch joint operation in Bandarban",
+                    headline_bn="বান্দরবানে সেনাবাহিনী ও বিজিবির যৌথ অভিযান",
+                    summary_en="Joint operation launched in Bandarban.",
+                    summary_bn="বান্দরবানে যৌথ অভিযান শুরু হয়েছে।",
+                    corroboration_index=Decimal("85.00"),
+                    coverage_breakdown={
+                        "international_count": 0,
+                        "national_count": 3,
+                        "local_count": 0,
+                        "unique_original_count": 3,
+                        "syndicated_duplicate_count": 0,
+                    },
+                    fact_attributions=[],
+                    mentioned_district_ids=["BD2003"],
+                    is_seeded_mock=False,
+                )
+                session.add(cluster)
+
+                # Pre-seed an active event:<id> alert as if it had been published earlier.
+                session.add(
+                    Alert(
+                        source_id="news-incident-alerts",
+                        external_id=ext_event,
+                        alert_category="law_enforcement",
+                        severity="severe",
+                        urgency="immediate",
+                        certainty="observed",
+                        is_high_priority=True,
+                        headline_en="Stale Event Alert",
+                        headline_bn="পুরনো সতর্কতা",
+                        summary_en="Old summary",
+                        summary_bn="পুরনো সারাংশ",
+                        location_precision="District-wide",
+                        primary_district_id="BD2003",
+                        affected_district_ids=["BD2003"],
+                        issued_at=now - timedelta(hours=1),
+                        expires_at=now + timedelta(hours=24),
+                        is_active=True,
+                    )
+                )
+                await session.flush()
+
+                await extract_news_incident_alerts(session)
+
+                stale_ev_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == ext_event,
+                        )
+                    )
+                ).scalar_one()
+                assert stale_ev_alert.is_active is False
+
+                # Child follow-up cluster inside an unapproved event must NOT create standalone alert.
+                child_id = uuid4()
+                session.add(
+                    NewsCluster(
+                        id=child_id,
+                        parent_cluster_id=c_id,
+                        developing_event_id=ev_id,
+                        district_id="BD2003",
+                        location_precision="District-wide",
+                        geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+                        category="crime",
+                        content_type="news",
+                        is_travel_alert=True,
+                        event_time=now - timedelta(minutes=30),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(minutes=30),
+                        headline_en="Army and BGB continue joint operation in Bandarban",
+                        headline_bn="বান্দরবানে সেনাবাহিনী ও বিজিবির যৌথ অভিযান চলছে",
+                        summary_en="Joint operation continues in Bandarban.",
+                        summary_bn="বান্দরবানে যৌথ অভিযান অব্যাহত।",
+                        corroboration_index=Decimal("88.00"),
+                        coverage_breakdown={
+                            "international_count": 0,
+                            "national_count": 3,
+                            "local_count": 0,
+                            "unique_original_count": 3,
+                            "syndicated_duplicate_count": 0,
+                        },
+                        fact_attributions=[],
+                        mentioned_district_ids=["BD2003"],
+                        is_seeded_mock=False,
+                    )
+                )
+                await session.flush()
+
+                await extract_news_incident_alerts(session)
+
+                child_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == f"cluster:{child_id}",
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert child_alert is None
+                await session.execute(delete(NewsCluster).where(NewsCluster.id == child_id))
+    finally:
+        async with AsyncSessionLocal() as cleanup_sess:
+            async with cleanup_sess.begin():
+                await cleanup_sess.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_([str(c_id), str(ev_id)])
+                    )
+                )
+                await cleanup_sess.execute(
+                    delete(Alert).where(
+                        Alert.source_id == "news-incident-alerts",
+                        Alert.external_id.in_([ext_event, ext_cluster]),
+                    )
+                )
+                await cleanup_sess.execute(delete(NewsCluster).where(NewsCluster.id == c_id))
+                await cleanup_sess.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id == ev_id)
+                )
+
