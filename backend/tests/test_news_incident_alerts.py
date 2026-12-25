@@ -1606,3 +1606,236 @@ async def test_unapproved_developing_event_suppresses_and_retires_event_alert(
                     delete(DevelopingEvent).where(DevelopingEvent.id == ev_id)
                 )
 
+
+async def test_incident_alert_extractor_respects_open_and_autopilot_policy(
+    seeded_db: None,
+) -> None:
+    """Incident alert extractor honors open, autopilot (thresholds/tier/cap), and manual modes."""
+    from sqlalchemy import delete, text
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_id = uuid4()
+    c_id = uuid4()
+    ev_low_id = uuid4()
+    c_low_id = uuid4()
+    ev_cap_id = uuid4()
+    c_cap_id = uuid4()
+    ext_event = f"event:{ev_id}"
+    ext_cluster = f"cluster:{c_id}"
+    ext_low = f"event:{ev_low_id}"
+    ext_cap = f"event:{ev_cap_id}"
+    all_ev_ids = [ev_id, ev_low_id, ev_cap_id]
+    all_c_ids = [c_id, c_low_id, c_cap_id]
+    all_ext_ids = [ext_event, ext_cluster, ext_low, f"cluster:{c_low_id}", ext_cap, f"cluster:{c_cap_id}"]
+
+    def _mk_event(eid, *, tier: str, corr: str, sources: int, score: str, title: str):
+        return DevelopingEvent(
+            id=eid,
+            status="developing",
+            sensitivity_tier=tier,
+            primary_category="crime",
+            alert_category="law_enforcement",
+            title_en=title,
+            title_bn="নীতি সংকট",
+            situation_summary_en="Summary EN",
+            situation_summary_bn="সারাংশ বাংলা",
+            fact_attributions=[],
+            primary_district_id="BD2003",
+            affected_district_ids=["BD2003"],
+            cluster_count=1,
+            distinct_bst_days=1,
+            unique_original_sources_count=sources,
+            coverage_breakdown={},
+            max_corroboration_index=Decimal(corr),
+            spotlight_score=Decimal(score),
+            started_at=now - timedelta(hours=2),
+            last_development_at=now - timedelta(hours=1),
+            entity_anchors=["bandarban"],
+            is_approved=False,
+        )
+
+    def _mk_cluster(cid, eid, *, corr: str, sources: int):
+        return NewsCluster(
+            id=cid,
+            developing_event_id=eid,
+            district_id="BD2003",
+            location_precision="District-wide",
+            geom=func.ST_SetSRID(func.ST_MakePoint(92.2194, 22.1953), 4326),
+            category="crime",
+            content_type="news",
+            is_travel_alert=True,
+            event_time=now - timedelta(hours=1),
+            event_time_confidence="high",
+            published_time=now - timedelta(hours=1),
+            headline_en="Army and BGB launch joint operation in Bandarban",
+            headline_bn="বান্দরবানে সেনাবাহিনী ও বিজিবির যৌথ অভিযান",
+            summary_en="Joint operation launched in Bandarban.",
+            summary_bn="বান্দরবানে যৌথ অভিযান শুরু হয়েছে।",
+            corroboration_index=Decimal(corr),
+            coverage_breakdown={
+                "international_count": 0,
+                "national_count": sources,
+                "local_count": 0,
+                "unique_original_count": sources,
+                "syndicated_duplicate_count": 0,
+            },
+            fact_attributions=[],
+            mentioned_district_ids=["BD2003"],
+            is_seeded_mock=False,
+        )
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    text("UPDATE developing_event_policy SET mode='open' WHERE id=1")
+                )
+                session.add_all(
+                    [
+                        _mk_event(
+                            ev_id,
+                            tier="crisis",
+                            corr="88.00",
+                            sources=5,
+                            score="99999.00",
+                            title="Open Policy Crisis",
+                        ),
+                        _mk_event(
+                            ev_low_id,
+                            tier="crisis",
+                            corr="60.00",
+                            sources=5,
+                            score="99998.00",
+                            title="Low Corr Crisis",
+                        ),
+                        _mk_event(
+                            ev_cap_id,
+                            tier="crisis",
+                            corr="85.00",
+                            sources=5,
+                            score="99997.00",
+                            title="Capped Crisis",
+                        ),
+                    ]
+                )
+                await session.flush()
+                session.add_all(
+                    [
+                        _mk_cluster(c_id, ev_id, corr="88.00", sources=5),
+                        _mk_cluster(c_low_id, ev_low_id, corr="60.00", sources=5),
+                        _mk_cluster(c_cap_id, ev_cap_id, corr="85.00", sources=5),
+                    ]
+                )
+                await session.flush()
+                await extract_news_incident_alerts(session)
+                ev_alert = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == ext_event,
+                        )
+                    )
+                ).scalar_one()
+                assert ev_alert.is_active is True
+
+                # Autopilot (crisis only, min_corr=75, min_sources=4, max_auto_live=1):
+                # only highest-scoring qualifying event stays active; low-corr & capped retire.
+                await session.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET mode='autopilot', allow_crisis=TRUE, allow_trending=FALSE, "
+                        "min_corroboration=75.00, min_sources=4, max_auto_live=1 "
+                        "WHERE id=1"
+                    )
+                )
+                await extract_news_incident_alerts(session)
+                ev_alert_hi = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == ext_event,
+                        )
+                    )
+                ).scalar_one()
+                ev_alert_low = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == ext_low,
+                        )
+                    )
+                ).scalar_one_or_none()
+                ev_alert_cap = (
+                    await session.execute(
+                        select(Alert).where(
+                            Alert.source_id == "news-incident-alerts",
+                            Alert.external_id == ext_cap,
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert ev_alert_hi.is_active is True
+                assert ev_alert_low is None or ev_alert_low.is_active is False
+                assert ev_alert_cap is None or ev_alert_cap.is_active is False
+
+                # Switch autopilot tier to trending only -> crisis alert retires.
+                await session.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET allow_crisis=FALSE, allow_trending=TRUE "
+                        "WHERE id=1"
+                    )
+                )
+                await extract_news_incident_alerts(session)
+                await session.refresh(ev_alert_hi)
+                assert ev_alert_hi.is_active is False
+
+                # Back to allow_crisis=TRUE restores top-1, then manual retires it.
+                await session.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET allow_crisis=TRUE, allow_trending=FALSE "
+                        "WHERE id=1"
+                    )
+                )
+                await extract_news_incident_alerts(session)
+                await session.refresh(ev_alert_hi)
+                assert ev_alert_hi.is_active is True
+
+                await session.execute(
+                    text("UPDATE developing_event_policy SET mode='manual' WHERE id=1")
+                )
+                await extract_news_incident_alerts(session)
+                await session.refresh(ev_alert_hi)
+                assert ev_alert_hi.is_active is False
+    finally:
+        async with AsyncSessionLocal() as cleanup_sess:
+            async with cleanup_sess.begin():
+                await cleanup_sess.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET mode='manual', allow_crisis=TRUE, allow_trending=FALSE, "
+                        "min_corroboration=75.00, min_sources=4, max_auto_live=5 "
+                        "WHERE id=1"
+                    )
+                )
+                await cleanup_sess.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(i) for i in (*all_c_ids, *all_ev_ids)]
+                        )
+                    )
+                )
+                await cleanup_sess.execute(
+                    delete(Alert).where(
+                        Alert.source_id == "news-incident-alerts",
+                        Alert.external_id.in_(all_ext_ids),
+                    )
+                )
+                await cleanup_sess.execute(
+                    delete(NewsCluster).where(NewsCluster.id.in_(all_c_ids))
+                )
+                await cleanup_sess.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(all_ev_ids))
+                )
+

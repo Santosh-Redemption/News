@@ -33,6 +33,8 @@ from app.db.models import (
     Outlet,
 )
 from app.db.repositories import (
+    get_auto_live_event_ids,
+    get_developing_event_policy,
     get_today_llm_spend_usd,
     insert_outbox_event,
     list_clusters_articles_bulk,
@@ -1524,8 +1526,10 @@ async def _emit_event_outbox(
     *,
     retired: bool,
     districts_by_id: dict[str, District] | None = None,
+    is_public: bool | None = None,
 ) -> None:
-    if not bool(event.is_approved):
+    effective_public = bool(event.is_approved) if is_public is None else is_public
+    if not effective_public:
         return
     affected_dates = _event_affected_dates(event, clusters)
     if retired:
@@ -2409,6 +2413,11 @@ async def sync_developing_events(
     promoted_source_stats_by_ev: dict[
         UUID, tuple[dict[str, int], dict[UUID, list[str]], list[dict[str, Any]]]
     ] = {}
+    emitted_upserted_ids: set[UUID] = set()
+    emitted_retired_ids: set[UUID] = set()
+    policy_before = await get_developing_event_policy(session)
+    auto_before = await get_auto_live_event_ids(session, policy_before)
+    auto_step_c_before: set[UUID] = set(auto_before)
 
     active_profile = get_llm_profile(
         settings.LLM_PROFILE,
@@ -2760,7 +2769,23 @@ async def sync_developing_events(
                     centroid_by_cluster_id=centroid_by_cluster_id,
                 )
                 _, _, sources = source_stats
-                await _emit_event_outbox(session, ev, ordered_comp, sources, retired=False)
+                promo_policy = await get_developing_event_policy(session)
+                promo_auto_ids = await get_auto_live_event_ids(session, promo_policy)
+                ev_is_public = (
+                    bool(ev.is_approved)
+                    or promo_policy.mode == "open"
+                    or (promo_policy.mode == "autopilot" and ev.id in promo_auto_ids)
+                )
+                await _emit_event_outbox(
+                    session,
+                    ev,
+                    ordered_comp,
+                    sources,
+                    retired=False,
+                    is_public=ev_is_public,
+                )
+                if ev_is_public:
+                    emitted_upserted_ids.add(ev.id)
                 stats["promoted_events"] += 1
     else:
         emit(
@@ -2998,6 +3023,10 @@ async def sync_developing_events(
 
                 if commit_before_llm and hasattr(session, "commit"):
                     await session.commit()
+                    policy_after_commit = await get_developing_event_policy(session)
+                    auto_step_c_before = await get_auto_live_event_ids(
+                        session, policy_after_commit
+                    )
 
                 batch_outputs = await asyncio.gather(
                     *(_run_ev_batch(b) for b in ev_batches),
@@ -3052,6 +3081,13 @@ async def sync_developing_events(
                 centroid_by_cluster_id=centroid_by_cluster_id,
             )
             _, _, sources = source_stats
+            promo_policy = await get_developing_event_policy(session)
+            promo_auto_ids = await get_auto_live_event_ids(session, promo_policy)
+            ev_is_public = (
+                bool(ev.is_approved)
+                or promo_policy.mode == "open"
+                or (promo_policy.mode == "autopilot" and ev.id in promo_auto_ids)
+            )
             await _emit_event_outbox(
                 session,
                 ev,
@@ -3059,7 +3095,10 @@ async def sync_developing_events(
                 sources,
                 retired=False,
                 districts_by_id=shared_districts_by_id,
+                is_public=ev_is_public,
             )
+            if ev_is_public:
+                emitted_upserted_ids.add(ev.id)
             stats["promoted_events"] += 1
 
     emit(
@@ -3074,6 +3113,9 @@ async def sync_developing_events(
     )
 
     # Step C: Refresh all existing non-archived events
+    step_c_policy = await get_developing_event_policy(session)
+    step_c_auto_before = await get_auto_live_event_ids(session, step_c_policy)
+    auto_step_c_before |= step_c_auto_before
     for ev in existing_events:
         if ev.id in promoted_event_ids:
             continue
@@ -3091,6 +3133,11 @@ async def sync_developing_events(
         if ev.is_force_retired or ev.status in ("resolved", "archived"):
             continue
 
+        was_public_before = (
+            bool(ev.is_approved)
+            or step_c_policy.mode == "open"
+            or (step_c_policy.mode == "autopilot" and ev.id in step_c_auto_before)
+        )
         prev_status = ev.status
         prev_tier = ev.sensitivity_tier
         prev_rev = int(ev.current_revision_no or 1)
@@ -3129,6 +3176,15 @@ async def sync_developing_events(
 
         await session.flush()
         _, _, sources = ev_source_stats or ({}, {}, [])
+        if retired_now:
+            emit_public = was_public_before
+        else:
+            step_c_auto_now = await get_auto_live_event_ids(session, step_c_policy)
+            emit_public = (
+                bool(ev.is_approved)
+                or step_c_policy.mode == "open"
+                or (step_c_policy.mode == "autopilot" and ev.id in step_c_auto_now)
+            )
         await _emit_event_outbox(
             session,
             ev,
@@ -3136,11 +3192,129 @@ async def sync_developing_events(
             sources,
             retired=retired_now,
             districts_by_id=shared_districts_by_id,
+            is_public=emit_public,
         )
+        if emit_public:
+            if retired_now:
+                emitted_retired_ids.add(ev.id)
+            else:
+                emitted_upserted_ids.add(ev.id)
         if retired_now:
             stats["retired_events"] += 1
         else:
             stats["updated_events"] += 1
+
+    await session.flush()
+
+    policy_after = await get_developing_event_policy(session)
+    auto_after = await get_auto_live_event_ids(session, policy_after)
+    auto_seen_before = auto_before | auto_step_c_before
+
+    evicted_ids = [
+        ev_id
+        for ev_id in (auto_seen_before - auto_after)
+        if ev_id not in emitted_retired_ids
+    ]
+    for ev_id in evicted_ids:
+        ev_row = await session.get(DevelopingEvent, ev_id, populate_existing=True)
+        if ev_row is None:
+            continue
+        still_public = (
+            not ev_row.is_force_retired
+            and ev_row.status in ("developing", "monitoring")
+            and (
+                bool(ev_row.is_approved)
+                or policy_after.mode == "open"
+                or (policy_after.mode == "autopilot" and ev_row.id in auto_after)
+            )
+        )
+        if still_public:
+            continue
+        ev_clusters = clusters_by_event_id.get(ev_id)
+        if ev_clusters is None:
+            ev_clusters = list(
+                (
+                    await session.execute(
+                        select(NewsCluster)
+                        .options(*_DEFERRED_CLUSTER_COLS)
+                        .where(NewsCluster.developing_event_id == ev_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        await retire_incident_alerts_for_refs(
+            session,
+            [f"event:{ev_id}"],
+            now_utc=now,
+        )
+        await _emit_event_outbox(
+            session,
+            ev_row,
+            ev_clusters,
+            [],
+            retired=True,
+            districts_by_id=shared_districts_by_id,
+            is_public=True,
+        )
+        emitted_retired_ids.add(ev_id)
+
+    backfilled_ids = [
+        ev_id
+        for ev_id in (auto_after - auto_seen_before)
+        if ev_id not in emitted_upserted_ids
+    ]
+    for ev_id in backfilled_ids:
+        ev_row = await session.get(DevelopingEvent, ev_id, populate_existing=True)
+        if (
+            ev_row is None
+            or ev_row.is_force_retired
+            or ev_row.status not in ("developing", "monitoring")
+        ):
+            continue
+        ev_clusters = clusters_by_event_id.get(ev_id)
+        if ev_clusters is None:
+            ev_clusters = sorted(
+                (
+                    await session.execute(
+                        select(NewsCluster)
+                        .options(*_DEFERRED_CLUSTER_COLS)
+                        .where(NewsCluster.developing_event_id == ev_id)
+                    )
+                )
+                .scalars()
+                .all(),
+                key=_cluster_sort_key,
+            )
+        if ev_id in existing_source_stats_by_ev:
+            _, _, ev_sources = existing_source_stats_by_ev[ev_id]
+        elif ev_id in promoted_source_stats_by_ev:
+            _, _, ev_sources = promoted_source_stats_by_ev[ev_id]
+        else:
+            ev_cids = [c.id for c in ev_clusters]
+            art_map = (
+                await list_clusters_articles_bulk(
+                    session,
+                    ev_cids,
+                    include_wire_duplicates=True,
+                    include_embeddings=False,
+                    include_body=False,
+                )
+                if ev_cids
+                else {}
+            )
+            ev_rows = [pair for c in ev_clusters for pair in art_map.get(c.id, ())]
+            _, _, ev_sources = _aggregate_cluster_source_stats(ev_clusters, ev_rows)
+        await _emit_event_outbox(
+            session,
+            ev_row,
+            ev_clusters,
+            ev_sources,
+            retired=False,
+            districts_by_id=shared_districts_by_id,
+            is_public=True,
+        )
+        emitted_upserted_ids.add(ev_id)
 
     await session.flush()
 

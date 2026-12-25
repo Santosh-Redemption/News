@@ -48,7 +48,9 @@ from app.db.models import (
 )
 from app.db.repositories import (
     claim_pending_summary_clusters,
+    get_auto_live_event_ids,
     get_cluster_vector,
+    get_developing_event_policy,
     get_today_llm_spend_usd,
     insert_outbox_event,
     list_cluster_articles,
@@ -4218,6 +4220,17 @@ async def _reconcile_merged_cluster_events(
 
     now_utc = datetime.now(UTC)
     was_active = absorbed_ev.status in ("developing", "monitoring")
+    policy = await get_developing_event_policy(session)
+    auto_live_ids = await get_auto_live_event_ids(session, policy)
+    was_public = (
+        not bool(absorbed_ev.is_force_retired)
+        and was_active
+        and (
+            bool(absorbed_ev.is_approved)
+            or policy.mode == "open"
+            or (policy.mode == "autopilot" and absorbed_ev.id in auto_live_ids)
+        )
+    )
     absorbed_ev.status = "archived"
     absorbed_ev.is_pinned_spotlight = False
     absorbed_ev.pinned_at = None
@@ -4230,7 +4243,14 @@ async def _reconcile_merged_cluster_events(
         now_utc=now_utc,
     )
     if was_active:
-        await _emit_event_outbox(session, absorbed_ev, absorbed_clusters, [], retired=True)
+        await _emit_event_outbox(
+            session,
+            absorbed_ev,
+            absorbed_clusters,
+            [],
+            retired=True,
+            is_public=was_public,
+        )
 
 
 async def consolidate_recent_clusters(

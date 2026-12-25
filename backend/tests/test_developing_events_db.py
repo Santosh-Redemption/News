@@ -511,3 +511,184 @@ async def test_developing_event_approval_gate_and_force_retired_recent_filter(
                 await session.execute(
                     delete(DevelopingEvent).where(DevelopingEvent.id.in_(all_ids))
                 )
+
+
+async def test_developing_event_policy_manual_autopilot_open(seeded_db: None) -> None:
+    """Policy modes filter active/recent events accurately without mutating is_approved."""
+    from app.db.models import DevelopingEventPolicy
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_approved = uuid.uuid4()
+    ev_crisis_hi = uuid.uuid4()
+    ev_crisis_lo = uuid.uuid4()
+    ev_trend_hi = uuid.uuid4()
+    ev_retired = uuid.uuid4()
+    ev_ids = [ev_approved, ev_crisis_hi, ev_crisis_lo, ev_trend_hi, ev_retired]
+
+    def _mk(
+        eid: uuid.UUID,
+        *,
+        tier: str,
+        corr: str,
+        sources: int,
+        score: str,
+        is_approved: bool = False,
+        is_force_retired: bool = False,
+        status: str = "developing",
+    ) -> DevelopingEvent:
+        return DevelopingEvent(
+            id=eid,
+            status=status,
+            sensitivity_tier=tier,
+            primary_category="crime",
+            title_en=f"Policy {eid.hex[:6]}",
+            title_bn="নীতি পরীক্ষা",
+            situation_summary_en="Summary",
+            situation_summary_bn="সারাংশ",
+            fact_attributions=[],
+            affected_district_ids=[],
+            cluster_count=1,
+            distinct_bst_days=1,
+            unique_original_sources_count=sources,
+            coverage_breakdown={},
+            max_corroboration_index=Decimal(corr),
+            spotlight_score=Decimal(score),
+            started_at=now - timedelta(hours=3),
+            last_development_at=now - timedelta(hours=1),
+            entity_anchors=[],
+            is_approved=is_approved,
+            is_force_retired=is_force_retired,
+        )
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                session.add_all(
+                    [
+                        _mk(
+                            ev_approved,
+                            tier="trending",
+                            corr="50.00",
+                            sources=2,
+                            score="100.00",
+                            is_approved=True,
+                        ),
+                        _mk(
+                            ev_crisis_hi,
+                            tier="crisis",
+                            corr="85.00",
+                            sources=6,
+                            score="99999.00",
+                        ),
+                        _mk(
+                            ev_crisis_lo,
+                            tier="crisis",
+                            corr="60.00",
+                            sources=6,
+                            score="99998.00",
+                        ),
+                        _mk(
+                            ev_trend_hi,
+                            tier="trending",
+                            corr="90.00",
+                            sources=6,
+                            score="99997.00",
+                        ),
+                        _mk(
+                            ev_retired,
+                            tier="crisis",
+                            corr="95.00",
+                            sources=8,
+                            score="99999.50",
+                            is_force_retired=True,
+                            status="archived",
+                        ),
+                    ]
+                )
+
+                pol = await session.get(DevelopingEventPolicy, 1)
+                assert pol is not None
+                pol.mode = "autopilot"
+                pol.allow_crisis = True
+                pol.allow_trending = False
+                pol.min_corroboration = Decimal("75.00")
+                pol.min_sources = 4
+                pol.max_auto_live = 1
+
+        async with AsyncSessionLocal() as session:
+            active, _ = await list_active_developing_events(session, limit=50)
+            seen = {e.id for e in active if e.id in ev_ids}
+            assert seen == {ev_approved, ev_crisis_hi}
+            assert (await get_developing_event_with_clusters(session, ev_crisis_hi)) is not None
+            assert (await get_developing_event_with_clusters(session, ev_crisis_lo)) is None
+            assert (await get_developing_event_with_clusters(session, ev_trend_hi)) is None
+            assert (await get_developing_event_with_clusters(session, ev_retired)) is None
+
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                pol = await session.get(DevelopingEventPolicy, 1)
+                assert pol is not None
+                pol.mode = "open"
+
+        async with AsyncSessionLocal() as session:
+            active, _ = await list_active_developing_events(session, limit=50)
+            seen = {e.id for e in active if e.id in ev_ids}
+            assert seen == {ev_approved, ev_crisis_hi, ev_crisis_lo, ev_trend_hi}
+
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                pol = await session.get(DevelopingEventPolicy, 1)
+                assert pol is not None
+                pol.mode = "manual"
+
+        async with AsyncSessionLocal() as session:
+            active, _ = await list_active_developing_events(session, limit=50)
+            seen = {e.id for e in active if e.id in ev_ids}
+            assert seen == {ev_approved}
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET mode='manual', allow_crisis=TRUE, allow_trending=FALSE, "
+                        "min_corroboration=75.00, min_sources=4, max_auto_live=5 "
+                        "WHERE id=1"
+                    )
+                )
+                await session.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids))
+                )
+
+
+async def test_developing_event_policy_check_constraints(seeded_db: None) -> None:
+    """developing_event_policy enforces singleton id=1, valid mode, and threshold bounds."""
+    _ = seeded_db
+    invalid_statements = [
+        "INSERT INTO developing_event_policy (id, mode) VALUES (2, 'manual')",
+        "UPDATE developing_event_policy SET mode='bogus' WHERE id=1",
+        "UPDATE developing_event_policy SET min_corroboration=101.00 WHERE id=1",
+        "UPDATE developing_event_policy SET min_corroboration=-0.01 WHERE id=1",
+        "UPDATE developing_event_policy SET min_sources=0 WHERE id=1",
+        "UPDATE developing_event_policy SET min_sources=51 WHERE id=1",
+        "UPDATE developing_event_policy SET max_auto_live=0 WHERE id=1",
+        "UPDATE developing_event_policy SET max_auto_live=51 WHERE id=1",
+    ]
+    try:
+        for sql in invalid_statements:
+            async with AsyncSessionLocal() as session:
+                with pytest.raises(IntegrityError):
+                    async with session.begin():
+                        await session.execute(text(sql))
+    finally:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET mode='manual', allow_crisis=TRUE, allow_trending=FALSE, "
+                        "min_corroboration=75.00, min_sources=4, max_auto_live=5 "
+                        "WHERE id=1"
+                    )
+                )

@@ -19,7 +19,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { fetchAdminEvents, patchAdminEvent } from "@/lib/adminApi";
+import {
+  fetchAdminEvents,
+  patchAdminEvent,
+  patchAdminPolicy,
+  previewAdminPolicy,
+} from "@/lib/adminApi";
 import { cleanDisplayText } from "@/lib/editorialText";
 import {
   CATEGORY_LABELS,
@@ -37,6 +42,9 @@ import type {
   AdminDevelopingEventItem,
   AdminEventPatchPayload,
   AdminReviewState,
+  DevelopingEventPolicy,
+  DevelopingEventPolicyPreview,
+  PublishingMode,
 } from "@/types/admin";
 import type {
   DevelopingEventStatus,
@@ -48,8 +56,25 @@ const SESSION_KEY_STORAGE = "aparajeyo_admin_api_key";
 const EMPTY_COUNTS: AdminDevelopingEventCounts = {
   pending: 0,
   live: 0,
+  auto_live: 0,
   retired: 0,
   all: 0,
+};
+
+const DEFAULT_POLICY: DevelopingEventPolicy = {
+  mode: "manual",
+  allow_crisis: true,
+  allow_trending: false,
+  min_corroboration: 75,
+  min_sources: 4,
+  max_auto_live: 5,
+  updated_at: "",
+};
+
+const MODE_LABELS: Record<PublishingMode, string> = {
+  manual: "Manual Gate",
+  autopilot: "Autopilot",
+  open: "Open All",
 };
 
 const REVIEW_TABS: { id: AdminReviewState; label: string }[] = [
@@ -65,6 +90,12 @@ const ALL_STATUSES: DevelopingEventStatus[] = [
   "resolved",
   "archived",
 ];
+
+function parseNumberField(raw: string): number | null {
+  if (raw.trim() === "") return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 function formatDistrictSummary(ev: AdminDevelopingEventItem): string {
   const primary = ev.primary_district_name_en;
@@ -104,6 +135,21 @@ export function AdminEventsWorkbench() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [referenceNowMs, setReferenceNowMs] = useState<number>(() => Date.now());
 
+  // Publishing policy state
+  const [savedPolicy, setSavedPolicy] = useState<DevelopingEventPolicy>(DEFAULT_POLICY);
+  const [draftMode, setDraftMode] = useState<PublishingMode>("manual");
+  const [draftAllowCrisis, setDraftAllowCrisis] = useState(true);
+  const [draftAllowTrending, setDraftAllowTrending] = useState(false);
+  const [draftMinCorr, setDraftMinCorr] = useState("75");
+  const [draftMinSources, setDraftMinSources] = useState("4");
+  const [draftMaxAutoLive, setDraftMaxAutoLive] = useState("5");
+  const [policyPreview, setPolicyPreview] =
+    useState<DevelopingEventPolicyPreview | null>(null);
+  const [policyPreviewLoading, setPolicyPreviewLoading] = useState(false);
+  const [policySaving, setPolicySaving] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+
   // Edit modal state (native <dialog>)
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const editHeadingId = useId();
@@ -123,11 +169,17 @@ export function AdminEventsWorkbench() {
   const abortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef(0);
   const skipNextAutoFetchRef = useRef(false);
+  const apiKeyRef = useRef<string | null>(apiKey);
+  const policyDirtyRef = useRef(false);
   const filtersRef = useRef({
     reviewState,
     tier: tierFilter,
     q: appliedQuery,
   });
+
+  useEffect(() => {
+    apiKeyRef.current = apiKey;
+  }, [apiKey]);
 
   useEffect(() => {
     filtersRef.current = {
@@ -155,6 +207,16 @@ export function AdminEventsWorkbench() {
     setStatusMessage(msg);
   }, []);
 
+  const syncPolicyDraft = useCallback((p: DevelopingEventPolicy) => {
+    setSavedPolicy(p);
+    setDraftMode(p.mode);
+    setDraftAllowCrisis(p.allow_crisis);
+    setDraftAllowTrending(p.allow_trending);
+    setDraftMinCorr(String(p.min_corroboration));
+    setDraftMinSources(String(p.min_sources));
+    setDraftMaxAutoLive(String(p.max_auto_live));
+  }, []);
+
   const clearSession = useCallback(
     (reason?: string) => {
       abortInFlight();
@@ -166,14 +228,39 @@ export function AdminEventsWorkbench() {
       setApiKey(null);
       setItems([]);
       setCounts(EMPTY_COUNTS);
+      syncPolicyDraft(DEFAULT_POLICY);
+      setPolicyPreview(null);
+      setPolicyError(null);
       setLoading(false);
       setLoadError(null);
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
       if (reason) {
         setAuthError(reason);
       }
     },
-    [abortInFlight],
+    [abortInFlight, syncPolicyDraft],
   );
+
+  const parsedMinCorr = parseNumberField(draftMinCorr);
+  const parsedMinSources = parseNumberField(draftMinSources);
+  const parsedMaxAutoLive = parseNumberField(draftMaxAutoLive);
+  const policyDirty =
+    draftMode !== savedPolicy.mode ||
+    draftAllowCrisis !== savedPolicy.allow_crisis ||
+    draftAllowTrending !== savedPolicy.allow_trending ||
+    parsedMinCorr === null ||
+    parsedMinCorr !== savedPolicy.min_corroboration ||
+    parsedMinSources === null ||
+    parsedMinSources !== savedPolicy.min_sources ||
+    parsedMaxAutoLive === null ||
+    parsedMaxAutoLive !== savedPolicy.max_auto_live;
+
+  useEffect(() => {
+    policyDirtyRef.current = policyDirty;
+  }, [policyDirty]);
 
   const loadEvents = useCallback(
     async (
@@ -218,9 +305,148 @@ export function AdminEventsWorkbench() {
 
       setCounts(result.data.counts);
       setItems(result.data.items);
+      if (result.data.policy && !policyDirtyRef.current) {
+        syncPolicyDraft(result.data.policy);
+      }
     },
-    [abortInFlight, clearSession],
+    [abortInFlight, clearSession, syncPolicyDraft],
   );
+
+  useEffect(() => {
+    if (!apiKey || !policyDirty) {
+      setPolicyPreview(null);
+      setPolicyPreviewLoading(false);
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
+      return;
+    }
+
+    const minCorr = parseNumberField(draftMinCorr);
+    const minSrc = parseNumberField(draftMinSources);
+    const maxAuto = parseNumberField(draftMaxAutoLive);
+    if (
+      minCorr === null ||
+      minCorr < 0 ||
+      minCorr > 100 ||
+      minSrc === null ||
+      !Number.isInteger(minSrc) ||
+      minSrc < 1 ||
+      minSrc > 50 ||
+      maxAuto === null ||
+      !Number.isInteger(maxAuto) ||
+      maxAuto < 1 ||
+      maxAuto > 50
+    ) {
+      setPolicyPreview(null);
+      setPolicyPreviewLoading(false);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      previewAbortRef.current = controller;
+      setPolicyPreviewLoading(true);
+      setPolicyError(null);
+      void previewAdminPolicy(
+        apiKey,
+        {
+          mode: draftMode,
+          allow_crisis: draftAllowCrisis,
+          allow_trending: draftAllowTrending,
+          min_corroboration: minCorr,
+          min_sources: minSrc,
+          max_auto_live: maxAuto,
+        },
+        controller.signal,
+      ).then((res) => {
+        if (controller.signal.aborted) return;
+        setPolicyPreviewLoading(false);
+        if (!res.ok) {
+          if (res.aborted) return;
+          if (res.unauthorized) {
+            clearSession("Session rejected by news-api. Please sign in again.");
+            return;
+          }
+          setPolicyError(res.message);
+          return;
+        }
+        setPolicyPreview(res.data.preview);
+      });
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
+    };
+  }, [
+    apiKey,
+    policyDirty,
+    draftMode,
+    draftAllowCrisis,
+    draftAllowTrending,
+    draftMinCorr,
+    draftMinSources,
+    draftMaxAutoLive,
+    clearSession,
+  ]);
+
+  const handleApplyPolicy = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const activeKey = apiKey;
+    if (!activeKey) return;
+    const minCorr = parseNumberField(draftMinCorr);
+    const minSrc = parseNumberField(draftMinSources);
+    const maxAuto = parseNumberField(draftMaxAutoLive);
+    if (minCorr === null || minCorr < 0 || minCorr > 100) {
+      setPolicyError("Min corroboration must be between 0 and 100.");
+      return;
+    }
+    if (minSrc === null || !Number.isInteger(minSrc) || minSrc < 1 || minSrc > 50) {
+      setPolicyError("Min sources must be a whole number between 1 and 50.");
+      return;
+    }
+    if (maxAuto === null || !Number.isInteger(maxAuto) || maxAuto < 1 || maxAuto > 50) {
+      setPolicyError("Max auto-live must be a whole number between 1 and 50.");
+      return;
+    }
+
+    setPolicySaving(true);
+    setPolicyError(null);
+    const res = await patchAdminPolicy(activeKey, {
+      mode: draftMode,
+      allow_crisis: draftAllowCrisis,
+      allow_trending: draftAllowTrending,
+      min_corroboration: minCorr,
+      min_sources: minSrc,
+      max_auto_live: maxAuto,
+    });
+    if (apiKeyRef.current !== activeKey) return;
+    setPolicySaving(false);
+
+    if (!res.ok) {
+      if (res.unauthorized) {
+        clearSession("Session rejected by news-api. Please sign in again.");
+        return;
+      }
+      setPolicyError(res.message);
+      return;
+    }
+
+    syncPolicyDraft(res.data.policy);
+    setPolicyPreview(null);
+    announce(
+      `Publishing policy set to ${MODE_LABELS[res.data.policy.mode]} (${res.data.preview.total_live} live: ${res.data.preview.approved_live} approved + ${res.data.preview.auto_live} auto-published).`,
+    );
+    await loadEvents(activeKey, filtersRef.current);
+  };
 
   useEffect(() => {
     let saved: string | null = null;
@@ -297,6 +523,9 @@ export function AdminEventsWorkbench() {
     setAppliedQuery("");
     setCounts(check.data.counts);
     setItems(check.data.items);
+    if (check.data.policy) {
+      syncPolicyDraft(check.data.policy);
+    }
     setReferenceNowMs(Date.now());
     setApiKey(candidate);
     announce("Signed in to developing situations admin console.");
@@ -310,7 +539,7 @@ export function AdminEventsWorkbench() {
   const handleMutate = async (
     event: AdminDevelopingEventItem,
     payload: AdminEventPatchPayload,
-    successLabel: string,
+    successLabel: string | ((updated: AdminDevelopingEventItem) => string),
   ): Promise<boolean> => {
     if (!apiKey) return false;
     setBusyEventId(event.id);
@@ -328,7 +557,9 @@ export function AdminEventsWorkbench() {
       return false;
     }
 
-    announce(successLabel);
+    announce(
+      typeof successLabel === "function" ? successLabel(res.data) : successLabel,
+    );
     await loadEvents(apiKey, filtersRef.current);
     return true;
   };
@@ -625,6 +856,228 @@ export function AdminEventsWorkbench() {
           )}
         </div>
 
+        {/* Publishing Policy Bar */}
+        <section
+          aria-label="Publishing policy"
+          className="rounded-none border border-[var(--border-rule)] border-t-2 border-t-[var(--brand-forest)] bg-[var(--bg-surface)] p-4 space-y-3"
+        >
+          <form onSubmit={handleApplyPolicy} className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <fieldset className="space-y-1.5">
+                <legend className="text-xs font-bold uppercase tracking-[0.04em] text-[var(--ink-secondary)]">
+                  Publishing Mode
+                </legend>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      {
+                        value: "manual",
+                        label: "Manual Gate",
+                        hint: "Approved only",
+                      },
+                      {
+                        value: "autopilot",
+                        label: "Autopilot",
+                        hint: "Rules + top-N cap",
+                      },
+                      {
+                        value: "open",
+                        label: "Open All",
+                        hint: "All non-retired pass",
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = draftMode === opt.value;
+                    return (
+                      <label
+                        key={opt.value}
+                        className={`inline-flex items-center gap-2 rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs font-bold cursor-pointer transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--brand-forest)] ${
+                          selected
+                            ? "border-[var(--brand-forest)] bg-[var(--brand-forest)] text-[var(--rail-ink-primary)]"
+                            : "border-[var(--border-rule)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] hover:border-[var(--brand-forest)]"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="publishing_mode"
+                          value={opt.value}
+                          checked={selected}
+                          onChange={() => setDraftMode(opt.value)}
+                          className="sr-only"
+                        />
+                        <span>{opt.label}</span>
+                        <span
+                          className={`font-mono text-[10px] font-normal ${
+                            selected
+                              ? "text-[var(--rail-ink-secondary)]"
+                              : "text-[var(--ink-secondary)]"
+                          }`}
+                        >
+                          {opt.hint}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="rounded-[var(--radius-xs)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)]">
+                  Active: {MODE_LABELS[savedPolicy.mode]}
+                  {counts.auto_live > 0 ? ` · ${counts.auto_live} auto-live` : ""}
+                </span>
+
+                {draftMode === "autopilot" && !draftAllowCrisis && !draftAllowTrending && (
+              <p
+                role="alert"
+                className="rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] px-3 py-1.5 text-xs font-medium text-[var(--alert-hazard-ink)]"
+              >
+                No tiers selected — Autopilot will auto-publish 0 events.
+              </p>
+            )}
+
+            {policyDirty && (
+                  <button
+                    type="button"
+                    disabled={policySaving}
+                    onClick={() => {
+                      syncPolicyDraft(savedPolicy);
+                      setPolicyPreview(null);
+                      setPolicyError(null);
+                    }}
+                    className="rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-surface)] px-3 py-1.5 font-bold text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={policySaving || !policyDirty}
+                  className="rounded-[var(--radius-sm)] bg-[var(--brand-forest)] px-3.5 py-1.5 font-bold text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)] disabled:opacity-45 cursor-pointer"
+                >
+                  {policySaving ? "Applying..." : "Apply Policy"}
+                </button>
+              </div>
+            </div>
+
+            {draftMode === "autopilot" && (
+              <div className="flex flex-wrap items-end gap-4 border-t border-[var(--border-subtle)] pt-3">
+                <fieldset className="space-y-1">
+                  <legend className="text-[11px] font-bold uppercase tracking-[0.04em] text-[var(--ink-secondary)]">
+                    Auto-pass Tiers
+                  </legend>
+                  <div className="flex items-center gap-3 min-h-9">
+                    <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draftAllowCrisis}
+                        onChange={(e) => setDraftAllowCrisis(e.target.checked)}
+                        className="accent-[var(--brand-forest)]"
+                      />
+                      <span>Crisis</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draftAllowTrending}
+                        onChange={(e) => setDraftAllowTrending(e.target.checked)}
+                        className="accent-[var(--brand-forest)]"
+                      />
+                      <span>Trending</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="policy-min-corr"
+                    className="block text-[11px] font-bold uppercase tracking-[0.04em] text-[var(--ink-secondary)]"
+                  >
+                    Min Corroboration
+                  </label>
+                  <input
+                    id="policy-min-corr"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="any"
+                    value={draftMinCorr}
+                    onChange={(e) => setDraftMinCorr(e.target.value)}
+                    className="h-9 w-24 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2 font-mono text-sm tabular-nums text-[var(--ink-primary)]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="policy-min-sources"
+                    className="block text-[11px] font-bold uppercase tracking-[0.04em] text-[var(--ink-secondary)]"
+                  >
+                    Min Sources
+                  </label>
+                  <input
+                    id="policy-min-sources"
+                    type="number"
+                    min={1}
+                    max={50}
+                    step={1}
+                    value={draftMinSources}
+                    onChange={(e) => setDraftMinSources(e.target.value)}
+                    className="h-9 w-20 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2 font-mono text-sm tabular-nums text-[var(--ink-primary)]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="policy-max-auto"
+                    className="block text-[11px] font-bold uppercase tracking-[0.04em] text-[var(--ink-secondary)]"
+                  >
+                    Max Auto-Live
+                  </label>
+                  <input
+                    id="policy-max-auto"
+                    type="number"
+                    min={1}
+                    max={50}
+                    step={1}
+                    value={draftMaxAutoLive}
+                    onChange={(e) => setDraftMaxAutoLive(e.target.value)}
+                    className="h-9 w-20 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-2 font-mono text-sm tabular-nums text-[var(--ink-primary)]"
+                  />
+                </div>
+              </div>
+            )}
+
+            {draftMode === "autopilot" && !draftAllowCrisis && !draftAllowTrending && (
+              <p
+                role="alert"
+                className="rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] px-3 py-1.5 text-xs font-medium text-[var(--alert-hazard-ink)]"
+              >
+                No tiers selected — Autopilot will auto-publish 0 events.
+              </p>
+            )}
+
+            {policyDirty && (
+              <p className="font-mono text-[11px] text-[var(--ink-secondary)]">
+                {policyPreviewLoading
+                  ? "Previewing impact..."
+                  : policyPreview
+                    ? `Preview: ${policyPreview.total_live} live (${policyPreview.approved_live} approved + ${policyPreview.auto_live} auto-published) · ${policyPreview.pending} pending`
+                    : "Adjust rules to preview impact."}
+              </p>
+            )}
+
+            {policyError && (
+              <p
+                role="alert"
+                className="rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] px-3 py-1.5 text-xs font-medium text-[var(--alert-hazard-ink)]"
+              >
+                {policyError}
+              </p>
+            )}
+          </form>
+        </section>
+
         {/* Review-state tabs */}
         <nav
           aria-label="Review state filter"
@@ -766,18 +1219,16 @@ export function AdminEventsWorkbench() {
             {items.map((ev) => {
               const isCrisis = ev.sensitivity_tier === "crisis";
               const isBusy = busyEventId === ev.id;
-              const isPendingTabItem =
-                !ev.is_approved &&
-                !ev.is_force_retired &&
-                (ev.status === "developing" || ev.status === "monitoring");
-              const isLiveItem =
-                ev.is_approved &&
-                !ev.is_force_retired &&
-                (ev.status === "developing" || ev.status === "monitoring");
               const isRetiredItem =
                 ev.is_force_retired ||
                 ev.status === "resolved" ||
                 ev.status === "archived";
+              const isAutoLiveItem =
+                ev.is_effective_live && !ev.is_approved && !isRetiredItem;
+              const isApprovedLiveItem =
+                ev.is_approved && !isRetiredItem;
+              const isPendingTabItem =
+                !ev.is_effective_live && !ev.is_approved && !isRetiredItem;
 
               return (
                 <article
@@ -820,16 +1271,22 @@ export function AdminEventsWorkbench() {
                         className={`rounded-[var(--radius-xs)] border px-2 py-0.5 font-bold ${
                           ev.is_approved && !ev.is_force_retired
                             ? "border-[var(--status-verified)]/40 bg-[var(--status-verified-tint)] text-[var(--status-verified-ink)]"
-                            : "border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)]"
+                            : isAutoLiveItem
+                              ? "border-[var(--scope-national)]/40 bg-[var(--scope-national-tint)] text-[var(--scope-national-ink)]"
+                              : "border-[var(--border-rule)] bg-[var(--bg-surface-subtle)] text-[var(--ink-secondary)]"
                         }`}
                       >
                         {ev.is_force_retired
                           ? "Force Retired"
                           : ev.is_approved
                             ? "Approved"
-                            : isRetiredItem
-                              ? "Unapproved"
-                              : "Pending Review"}
+                            : isAutoLiveItem
+                              ? ev.live_reason === "open"
+                                ? "Auto-Live (Open)"
+                                : "Auto-Live (Autopilot)"
+                              : isRetiredItem
+                                ? "Unapproved"
+                                : "Pending Review"}
                       </span>
 
                       {ev.is_pinned_spotlight && (
@@ -974,7 +1431,59 @@ export function AdminEventsWorkbench() {
                         </>
                       )}
 
-                      {isLiveItem && (
+                      {isAutoLiveItem && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleMutate(
+                                ev,
+                                { is_approved: true },
+                                `Locked "${cleanDisplayText(ev.title_en)}" as manually approved.`,
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--brand-forest)] px-3 py-2 text-xs font-bold text-[var(--rail-ink-primary)] hover:bg-[var(--brand-forest-accent)] disabled:opacity-60 cursor-pointer"
+                          >
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Lock Approved</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleMutate(
+                                ev,
+                                { is_approved: true, is_pinned_spotlight: true },
+                                `Approved and pinned "${cleanDisplayText(ev.title_en)}" as #1 spotlight.`,
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--brand-forest)] bg-[var(--brand-forest-tint)] px-3 py-2 text-xs font-bold text-[var(--brand-forest)] hover:bg-[var(--brand-forest)] hover:text-[var(--rail-ink-primary)] disabled:opacity-60 cursor-pointer"
+                          >
+                            <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Approve &amp; Pin #1</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleMutate(
+                                ev,
+                                { is_force_retired: true, is_approved: false },
+                                `Rejected and hid "${cleanDisplayText(ev.title_en)}".`,
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--alert-hazard)]/40 bg-[var(--alert-hazard-tint)] px-3 py-2 text-xs font-bold text-[var(--alert-hazard-ink)] hover:border-[var(--alert-hazard)] disabled:opacity-60 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Reject / Hide</span>
+                          </button>
+                        </>
+                      )}
+
+                      {isApprovedLiveItem && (
                         <>
                           <button
                             type="button"
@@ -1010,13 +1519,20 @@ export function AdminEventsWorkbench() {
                               void handleMutate(
                                 ev,
                                 { is_approved: false },
-                                `Unpublished "${cleanDisplayText(ev.title_en)}" back to pending.`,
+                                (updated) =>
+                                  updated.is_effective_live
+                                    ? `Approval lock removed — still live under ${MODE_LABELS[savedPolicy.mode]}.`
+                                    : `Unpublished "${cleanDisplayText(ev.title_en)}" back to pending.`,
                               )
                             }
                             className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-3 py-2 text-xs font-bold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] disabled:opacity-60 cursor-pointer"
                           >
                             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Unpublish</span>
+                            <span>
+                              {savedPolicy.mode !== "manual"
+                                ? "Remove Approval"
+                                : "Unpublish"}
+                            </span>
                           </button>
 
                           <button
@@ -1070,7 +1586,10 @@ export function AdminEventsWorkbench() {
                                   status: "developing",
                                   is_approved: false,
                                 },
-                                `Moved "${cleanDisplayText(ev.title_en)}" back to pending review.`,
+                                (updated) =>
+                                  updated.is_effective_live
+                                    ? `Approval lock removed — still live under ${MODE_LABELS[savedPolicy.mode]}.`
+                                    : `Moved "${cleanDisplayText(ev.title_en)}" back to pending review.`,
                               )
                             }
                             className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-rule)] bg-[var(--bg-canvas)] px-3 py-2 text-xs font-bold text-[var(--ink-primary)] hover:border-[var(--brand-forest)] disabled:opacity-60 cursor-pointer"
@@ -1079,7 +1598,8 @@ export function AdminEventsWorkbench() {
                             <span>Move to Pending</span>
                           </button>
 
-                          {!ev.is_force_retired && ev.is_approved && (
+                          {!ev.is_force_retired &&
+                            (ev.is_approved || savedPolicy.mode === "open") && (
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1110,7 +1630,7 @@ export function AdminEventsWorkbench() {
                       </button>
                     </div>
 
-                    {isLiveItem && (
+                    {ev.is_effective_live && (
                       <div className="flex flex-wrap items-center gap-3 text-xs">
                         <a
                           href={`/en/events/${ev.id}`}

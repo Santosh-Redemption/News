@@ -2,6 +2,8 @@ import type {
   AdminDevelopingEventItem,
   AdminDevelopingEventListResponse,
   AdminEventPatchPayload,
+  AdminPolicyPatchPayload,
+  AdminPolicyResponse,
   AdminReviewState,
 } from "@/types/admin";
 import type { DevelopingEventTier } from "@/types/contract";
@@ -168,6 +170,136 @@ export async function patchAdminEvent(
     }
 
     const data = (await response.json()) as AdminDevelopingEventItem;
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      code: "NETWORK_ERROR",
+      unauthorized: false,
+      disabled: false,
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unable to reach News Intelligence API.",
+    };
+  }
+}
+
+export async function fetchAdminPolicy(
+  apiKey: string,
+  signal?: AbortSignal,
+): Promise<AdminApiResult<AdminPolicyResponse>> {
+  const combined = combineAbortSignals(signal, 10000);
+  try {
+    const response = await fetch(
+      `${getNewsApiBaseUrl()}/api/v1/admin/news/events/policy`,
+      {
+        method: "GET",
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: combined.signal,
+      },
+    );
+    if (!response.ok) {
+      return parseErrorResponse(response);
+    }
+    const data = (await response.json()) as AdminPolicyResponse;
+    return { ok: true, data };
+  } catch (err) {
+    const isAborted =
+      Boolean(signal?.aborted) ||
+      (err instanceof Error && err.name === "AbortError");
+    return {
+      ok: false,
+      status: 0,
+      code: isAborted ? "ABORTED" : "NETWORK_ERROR",
+      unauthorized: false,
+      disabled: false,
+      aborted: isAborted,
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unable to reach News Intelligence API.",
+    };
+  } finally {
+    combined.cleanup();
+  }
+}
+
+export async function previewAdminPolicy(
+  apiKey: string,
+  payload: AdminPolicyPatchPayload,
+  signal?: AbortSignal,
+): Promise<AdminApiResult<AdminPolicyResponse>> {
+  const combined = combineAbortSignals(signal, 10000);
+  try {
+    const response = await fetch(
+      `${getNewsApiBaseUrl()}/api/v1/admin/news/events/policy/preview`,
+      {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: combined.signal,
+      },
+    );
+    if (!response.ok) {
+      return parseErrorResponse(response);
+    }
+    const data = (await response.json()) as AdminPolicyResponse;
+    return { ok: true, data };
+  } catch (err) {
+    const isAborted =
+      Boolean(signal?.aborted) ||
+      (err instanceof Error && err.name === "AbortError");
+    return {
+      ok: false,
+      status: 0,
+      code: isAborted ? "ABORTED" : "NETWORK_ERROR",
+      unauthorized: false,
+      disabled: false,
+      aborted: isAborted,
+      message:
+        err instanceof Error
+          ? err.message
+          : "Unable to reach News Intelligence API.",
+    };
+  } finally {
+    combined.cleanup();
+  }
+}
+
+export async function patchAdminPolicy(
+  apiKey: string,
+  payload: AdminPolicyPatchPayload,
+): Promise<AdminApiResult<AdminPolicyResponse>> {
+  try {
+    const response = await fetch(
+      `${getNewsApiBaseUrl()}/api/v1/admin/news/events/policy`,
+      {
+        method: "PATCH",
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!response.ok) {
+      return parseErrorResponse(response);
+    }
+    const data = (await response.json()) as AdminPolicyResponse;
     return { ok: true, data };
   } catch (err) {
     return {

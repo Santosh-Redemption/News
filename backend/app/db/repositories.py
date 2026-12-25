@@ -19,6 +19,7 @@ from app.db.models import (
     ClusterMerge,
     ClusterRevision,
     DevelopingEvent,
+    DevelopingEventPolicy,
     District,
     Division,
     FeedFrontier,
@@ -925,6 +926,89 @@ async def record_cluster_merge(
     return row
 
 
+async def get_developing_event_policy(
+    session: AsyncSession,
+) -> DevelopingEventPolicy:
+    """Return singleton developing_event_policy row, defaulting to manual if absent."""
+    row = await session.get(DevelopingEventPolicy, 1, populate_existing=True)
+    if row is not None:
+        return row
+    from decimal import Decimal
+
+    return DevelopingEventPolicy(
+        id=1,
+        mode="manual",
+        allow_crisis=True,
+        allow_trending=False,
+        min_corroboration=Decimal("75.00"),
+        min_sources=4,
+        max_auto_live=5,
+        updated_at=datetime.now(UTC),
+    )
+
+
+async def get_auto_live_event_ids(
+    session: AsyncSession,
+    policy: DevelopingEventPolicy,
+) -> set[UUID]:
+    """Return IDs of top-N unapproved active events auto-published under autopilot."""
+    if policy.mode != "autopilot":
+        return set()
+    allowed_tiers: list[str] = []
+    if policy.allow_crisis:
+        allowed_tiers.append("crisis")
+    if policy.allow_trending:
+        allowed_tiers.append("trending")
+    if not allowed_tiers:
+        return set()
+    stmt = (
+        select(DevelopingEvent.id)
+        .where(
+            DevelopingEvent.is_approved.is_(False),
+            DevelopingEvent.is_force_retired.is_(False),
+            DevelopingEvent.status.in_(("developing", "monitoring")),
+            DevelopingEvent.sensitivity_tier.in_(allowed_tiers),
+            DevelopingEvent.max_corroboration_index >= policy.min_corroboration,
+            DevelopingEvent.unique_original_sources_count >= policy.min_sources,
+        )
+        .order_by(
+            DevelopingEvent.spotlight_score.desc(),
+            DevelopingEvent.last_development_at.desc(),
+            DevelopingEvent.id.asc(),
+        )
+        .limit(policy.max_auto_live)
+    )
+    return set((await session.execute(stmt)).scalars().all())
+
+
+async def get_effective_public_active_event_ids(
+    session: AsyncSession,
+    policy: DevelopingEventPolicy | None = None,
+) -> set[UUID]:
+    """Return all active non-force-retired event IDs publicly visible under policy."""
+    if policy is None:
+        policy = await get_developing_event_policy(session)
+    conditions = [
+        DevelopingEvent.is_force_retired.is_(False),
+        DevelopingEvent.status.in_(("developing", "monitoring")),
+    ]
+    if policy.mode == "manual":
+        conditions.append(DevelopingEvent.is_approved.is_(True))
+    elif policy.mode == "autopilot":
+        auto_ids = await get_auto_live_event_ids(session, policy)
+        if auto_ids:
+            conditions.append(
+                or_(
+                    DevelopingEvent.is_approved.is_(True),
+                    DevelopingEvent.id.in_(auto_ids),
+                )
+            )
+        else:
+            conditions.append(DevelopingEvent.is_approved.is_(True))
+    stmt = select(DevelopingEvent.id).where(*conditions)
+    return set((await session.execute(stmt)).scalars().all())
+
+
 async def list_active_developing_events(
     session: AsyncSession,
     *,
@@ -933,11 +1017,24 @@ async def list_active_developing_events(
     tier: Literal["crisis", "trending"] | None = None,
 ) -> tuple[list[DevelopingEvent], list[DevelopingEvent]]:
     """Return active (developing/monitoring) events and optional recent retired events."""
+    policy = await get_developing_event_policy(session)
     active_conditions = [
         DevelopingEvent.status.in_(("developing", "monitoring")),
         DevelopingEvent.is_force_retired.is_(False),
-        DevelopingEvent.is_approved.is_(True),
     ]
+    if policy.mode == "manual":
+        active_conditions.append(DevelopingEvent.is_approved.is_(True))
+    elif policy.mode == "autopilot":
+        auto_ids = await get_auto_live_event_ids(session, policy)
+        if auto_ids:
+            active_conditions.append(
+                or_(
+                    DevelopingEvent.is_approved.is_(True),
+                    DevelopingEvent.id.in_(auto_ids),
+                )
+            )
+        else:
+            active_conditions.append(DevelopingEvent.is_approved.is_(True))
     if tier is not None:
         active_conditions.append(DevelopingEvent.sensitivity_tier == tier)
     active_stmt = (
@@ -961,9 +1058,10 @@ async def list_active_developing_events(
     recent_conditions = [
         DevelopingEvent.status.in_(("resolved", "archived")),
         DevelopingEvent.is_force_retired.is_(False),
-        DevelopingEvent.is_approved.is_(True),
         DevelopingEvent.last_development_at >= cutoff,
     ]
+    if policy.mode != "open":
+        recent_conditions.append(DevelopingEvent.is_approved.is_(True))
     if tier is not None:
         recent_conditions.append(DevelopingEvent.sensitivity_tier == tier)
     recent_stmt = (
@@ -1005,12 +1103,24 @@ async def get_developing_event_with_clusters(
     """Fetch a DevelopingEvent and its chronologically ordered member cluster tuples."""
     conditions = [DevelopingEvent.id == event_id]
     if not include_unapproved:
-        conditions.extend(
-            [
-                DevelopingEvent.is_approved.is_(True),
-                DevelopingEvent.is_force_retired.is_(False),
-            ]
-        )
+        policy = await get_developing_event_policy(session)
+        conditions.append(DevelopingEvent.is_force_retired.is_(False))
+        if policy.mode == "manual":
+            conditions.append(DevelopingEvent.is_approved.is_(True))
+        elif policy.mode == "autopilot":
+            auto_ids = await get_auto_live_event_ids(session, policy)
+            if auto_ids:
+                conditions.append(
+                    or_(
+                        DevelopingEvent.is_approved.is_(True),
+                        and_(
+                            DevelopingEvent.status.in_(("developing", "monitoring")),
+                            DevelopingEvent.id.in_(auto_ids),
+                        ),
+                    )
+                )
+            else:
+                conditions.append(DevelopingEvent.is_approved.is_(True))
     ev_res = await session.execute(select(DevelopingEvent).where(*conditions))
     event = ev_res.scalar_one_or_none()
     if event is None:

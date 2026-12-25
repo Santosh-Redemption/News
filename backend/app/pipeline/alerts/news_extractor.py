@@ -14,7 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import Alert, AlertSource, DevelopingEvent, NewsCluster
-from app.db.repositories import insert_outbox_event, upsert_alert
+from app.db.repositories import (
+    get_developing_event_policy,
+    get_effective_public_active_event_ids,
+    insert_outbox_event,
+    upsert_alert,
+)
 from app.pipeline.normalize import normalize_bangla
 
 _BST = UTC  # Used via explicit timezone helpers below
@@ -491,6 +496,8 @@ async def extract_news_incident_alerts(
 
     now_utc = datetime.now(UTC)
     cutoff_utc = now_utc - timedelta(hours=lookback_hours)
+    policy = await get_developing_event_policy(session)
+    effective_active_ids = await get_effective_public_active_event_ids(session, policy)
 
     active_event_ext_ids = (
         await session.execute(
@@ -510,22 +517,8 @@ async def extract_news_incident_alerts(
             except ValueError:
                 continue
         if ext_to_uuid:
-            active_ev_ids = set(
-                (
-                    await session.execute(
-                        select(DevelopingEvent.id).where(
-                            DevelopingEvent.id.in_(list(ext_to_uuid.values())),
-                            DevelopingEvent.status.in_(("developing", "monitoring")),
-                            DevelopingEvent.is_force_retired.is_(False),
-                            DevelopingEvent.is_approved.is_(True),
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
             stale_event_refs = [
-                ext_id for ext_id, uid in ext_to_uuid.items() if uid not in active_ev_ids
+                ext_id for ext_id, uid in ext_to_uuid.items() if uid not in effective_active_ids
             ]
             if stale_event_refs:
                 retired_cnt = await retire_incident_alerts_for_refs(
@@ -577,7 +570,7 @@ async def extract_news_incident_alerts(
                 stats["expired_alerts"] += retired_cnt
                 stats["changed_alerts"] += retired_cnt
                 continue
-            if not bool(event.is_approved):
+            if event.id not in effective_active_ids:
                 retired_cnt = await retire_incident_alerts_for_refs(
                     session,
                     [f"event:{event.id}"],

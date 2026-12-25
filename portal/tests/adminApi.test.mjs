@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchAdminEvents, patchAdminEvent } from "../src/lib/adminApi.ts";
+import {
+  fetchAdminEvents,
+  fetchAdminPolicy,
+  patchAdminEvent,
+  patchAdminPolicy,
+  previewAdminPolicy,
+} from "../src/lib/adminApi.ts";
 
 test("fetchAdminEvents sends Bearer auth, query params, and no-store", async () => {
   const originalFetch = globalThis.fetch;
@@ -127,6 +133,52 @@ test("patchAdminEvent sends PATCH JSON body with Bearer auth", async () => {
       is_approved: true,
       title_en: null,
     });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchAdminPolicy, previewAdminPolicy, and patchAdminPolicy hit policy endpoints", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init.method, body: init.body, auth: init.headers.Authorization });
+    return new Response(
+      JSON.stringify({
+        policy: {
+          mode: "autopilot",
+          allow_crisis: true,
+          allow_trending: false,
+          min_corroboration: 75,
+          min_sources: 4,
+          max_auto_live: 5,
+          updated_at: "2026-12-25T08:00:00+06:00",
+        },
+        preview: { approved_live: 1, auto_live: 3, total_live: 4, pending: 10 },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  try {
+    const r1 = await fetchAdminPolicy("k-pol");
+    assert.equal(r1.ok, true);
+    assert.equal(r1.data.preview.total_live, 4);
+
+    const r2 = await previewAdminPolicy("k-pol", { mode: "autopilot", max_auto_live: 3 });
+    assert.equal(r2.ok, true);
+
+    const r3 = await patchAdminPolicy("k-pol", { mode: "open" });
+    assert.equal(r3.ok, true);
+
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].method, "GET");
+    assert.match(calls[0].url, /\/api\/v1\/admin\/news\/events\/policy$/);
+    assert.equal(calls[1].method, "POST");
+    assert.match(calls[1].url, /\/api\/v1\/admin\/news\/events\/policy\/preview$/);
+    assert.equal(calls[2].method, "PATCH");
+    assert.match(calls[2].url, /\/api\/v1\/admin\/news\/events\/policy$/);
+    assert.equal(calls[2].auth, "Bearer k-pol");
   } finally {
     globalThis.fetch = originalFetch;
   }

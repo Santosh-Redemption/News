@@ -345,6 +345,59 @@ class Alert(Base):
     )
 
 
+class DevelopingEventPolicy(Base):
+    """Singleton publishing policy controlling manual/autopilot/open event visibility."""
+
+    __tablename__ = "developing_event_policy"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_developing_event_policy_singleton"),
+        CheckConstraint(
+            "mode IN ('manual','autopilot','open')",
+            name="ck_developing_event_policy_mode",
+        ),
+        CheckConstraint(
+            "min_corroboration >= 0 AND min_corroboration <= 100",
+            name="ck_developing_event_policy_min_corroboration",
+        ),
+        CheckConstraint(
+            "min_sources >= 1 AND min_sources <= 50",
+            name="ck_developing_event_policy_min_sources",
+        ),
+        CheckConstraint(
+            "max_auto_live >= 1 AND max_auto_live <= 50",
+            name="ck_developing_event_policy_max_auto_live",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        SmallInteger, primary_key=True, default=1, server_default="1"
+    )
+    mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="manual", server_default="manual"
+    )
+    allow_crisis: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    allow_trending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    min_corroboration: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2),
+        nullable=False,
+        default=Decimal("75.00"),
+        server_default="75.00",
+    )
+    min_sources: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4, server_default="4"
+    )
+    max_auto_live: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default="5"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class DevelopingEvent(Base):
     """Multi-day high-profile or sensitive developing storyline grouping related clusters."""
 
