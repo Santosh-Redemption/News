@@ -49,6 +49,7 @@ from app.pipeline.dedup_cluster import cosine_similarity, update_centroid
 from app.pipeline.llm_profiles import LlmProfile, get_llm_profile, get_model_spec
 from app.pipeline.llm_utils import (
     ClassifiedLlmError,
+    _maybe_savepoint,
     acquire_model_slot,
     build_instructor_client,
     build_llm_request_kwargs,
@@ -3023,44 +3024,70 @@ async def sync_developing_events(
 
                 if commit_before_llm and hasattr(session, "commit"):
                     await session.commit()
-                    policy_after_commit = await get_developing_event_policy(session)
-                    auto_step_c_before = await get_auto_live_event_ids(
-                        session, policy_after_commit
-                    )
 
                 batch_outputs = await asyncio.gather(
                     *(_run_ev_batch(b) for b in ev_batches),
                     return_exceptions=True,
                 )
+                all_usage_recs: list[LlmUsageRecord] = []
+                all_exh_list: list[tuple[str, datetime]] = []
                 for out in batch_outputs:
                     if isinstance(out, Exception):
                         logger.warning("Concurrent event dossier batch failed: %s", out)
                         continue
                     res_map, usage_recs, exh_list = out
                     precomputed_dossiers.update(res_map)
-                    for u in usage_recs:
-                        await persist_model_usage_safe(
-                            session,
-                            profile_name=active_profile.name,
-                            api_key=api_key,
-                            model=u.model,
-                            prompt_tokens=u.prompt_tokens,
-                            completion_tokens=u.completion_tokens,
+                    all_usage_recs.extend(usage_recs)
+                    all_exh_list.extend(exh_list)
+
+                if all_usage_recs or all_exh_list:
+                    try:
+                        async with _maybe_savepoint(session):
+                            for u in all_usage_recs:
+                                await persist_model_usage_safe(
+                                    session,
+                                    profile_name=active_profile.name,
+                                    api_key=api_key,
+                                    model=u.model,
+                                    prompt_tokens=u.prompt_tokens,
+                                    completion_tokens=u.completion_tokens,
+                                )
+                                await record_llm_usage(
+                                    session,
+                                    prompt_tokens=u.prompt_tokens,
+                                    completion_tokens=u.completion_tokens,
+                                    cost_usd=u.cost_usd,
+                                )
+                            for exh_model, until_utc in all_exh_list:
+                                await persist_model_exhausted_safe(
+                                    session,
+                                    profile_name=active_profile.name,
+                                    api_key=api_key,
+                                    model=exh_model,
+                                    exhausted_until=until_utc,
+                                )
+                        if commit_before_llm and hasattr(session, "commit"):
+                            await session.commit()
+                    except Exception as ledger_exc:
+                        if (
+                            not getattr(session, "is_active", True)
+                            or (
+                                commit_before_llm
+                                and callable(getattr(session, "in_transaction", None))
+                                and session.in_transaction()
+                            )
+                        ) and hasattr(session, "rollback"):
+                            await session.rollback()
+                        logger.warning(
+                            "Failed to persist developing-event batch LLM usage: %s",
+                            ledger_exc,
                         )
-                        await record_llm_usage(
-                            session,
-                            prompt_tokens=u.prompt_tokens,
-                            completion_tokens=u.completion_tokens,
-                            cost_usd=u.cost_usd,
-                        )
-                    for exh_model, until_utc in exh_list:
-                        await persist_model_exhausted_safe(
-                            session,
-                            profile_name=active_profile.name,
-                            api_key=api_key,
-                            model=exh_model,
-                            exhausted_until=until_utc,
-                        )
+
+                if commit_before_llm and hasattr(session, "commit"):
+                    policy_after_commit = await get_developing_event_policy(session)
+                    auto_step_c_before = await get_auto_live_event_ids(
+                        session, policy_after_commit
+                    )
 
         for ev, ordered_comp in promoted_pairs:
             session.add(ev)

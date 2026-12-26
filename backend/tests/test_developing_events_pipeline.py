@@ -2675,6 +2675,7 @@ async def test_sync_developing_events_commits_before_batch_llm_and_defers_empty_
             ]:
                 commit_events.append("llm")
                 assert "commit" in commit_events
+                assert not session.in_transaction()
                 target_ids = [item.event_id for item in batch]
                 ev_ids_to_clean.extend(target_ids)
                 async with AsyncSessionLocal() as probe:
@@ -2913,4 +2914,560 @@ async def test_sync_developing_events_refreshes_concurrent_admin_patch_after_llm
                     )
                 )
                 await cleanup.execute(delete(Outlet).where(Outlet.id == outlet_id))
+        await engine.dispose()
+
+
+async def test_sync_developing_events_preserves_autopilot_eviction_on_policy_switch_during_llm(
+    seeded_db: None,
+    monkeypatch: Any,
+) -> None:
+    """Switching policy manual->autopilot during LLM synthesis must retire evicted auto-live events."""
+    from unittest.mock import patch
+
+    from geoalchemy2.elements import WKTElement
+
+    from sqlalchemy import text
+    from app.db.models import DevelopingEventPolicy, NewsArticle, Outlet
+    from app.db.session import engine
+    from app.pipeline import developing_events
+    from app.pipeline.summarizer import LlmUsageRecord
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    uid = uuid.uuid4().hex[:8]
+    old_outlets = [f"evict-old-{uid}-{i}" for i in range(4)]
+    new_outlets = [f"evict-new-{uid}-{i}" for i in range(6)]
+    ev_old_id = uuid.uuid4()
+    old_c1_id, old_c2_id = uuid.uuid4(), uuid.uuid4()
+    new_c1_id, new_c2_id = uuid.uuid4(), uuid.uuid4()
+    old_art_ids = [uuid.uuid4() for _ in range(4)]
+    new_art_ids = [uuid.uuid4() for _ in range(6)]
+    vec_old = _unit_vec(2)
+    vec_new = _unit_vec(3)
+    promoted_ids: list[uuid.UUID] = []
+
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_CONCURRENCY", 2)
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+
+    async with AsyncSessionLocal() as setup_session:
+        async with setup_session.begin():
+            await setup_session.execute(
+                text(
+                    "UPDATE developing_event_policy "
+                    "SET mode='manual', allow_crisis=TRUE, allow_trending=FALSE, "
+                    "min_corroboration=75.00, min_sources=4, max_auto_live=1 "
+                    "WHERE id=1"
+                )
+            )
+            for oid in old_outlets + new_outlets:
+                setup_session.add(
+                    Outlet(
+                        id=oid,
+                        name_en=oid,
+                        name_bn=oid,
+                        domain=f"{oid}.example",
+                        feed_url=f"https://{oid}.example/rss",
+                        feed_type="rss",
+                        language="en",
+                        scope="national",
+                    )
+                )
+            await setup_session.flush()
+
+            setup_session.add(
+                DevelopingEvent(
+                    id=ev_old_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Old Dhaka Explosion",
+                    title_bn="পুরনো ঢাকা বিস্ফোরণ",
+                    situation_summary_en="Old summary.",
+                    situation_summary_bn="পুরনো সারাংশ।",
+                    fact_attributions=[],
+                    affected_district_ids=["BD3026"],
+                    cluster_count=2,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=4,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("80.00"),
+                    spotlight_score=Decimal("500.00"),
+                    started_at=now - timedelta(hours=30),
+                    last_development_at=now - timedelta(hours=20),
+                    entity_anchors=["old-blast"],
+                    is_approved=False,
+                    is_manual_title=True,
+                    is_manual_summary=True,
+                )
+            )
+            await setup_session.flush()
+
+            for cid, ts, headline in [
+                (old_c1_id, now - timedelta(hours=30), "Old factory blast hits Dhaka"),
+                (old_c2_id, now - timedelta(hours=20), "Old factory blast probe update"),
+            ]:
+                setup_session.add(
+                    NewsCluster(
+                        id=cid,
+                        developing_event_id=ev_old_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=ts,
+                        event_time_confidence="high",
+                        published_time=ts,
+                        last_article_time=ts,
+                        headline_en=headline,
+                        headline_bn="ঢাকা বিস্ফোরণ",
+                        summary_en="Blast summary.",
+                        summary_bn="বিস্ফোরণ সারাংশ।",
+                        corroboration_index=Decimal("80.00"),
+                        coverage_breakdown={
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 2,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    )
+                )
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsClusterVector(cluster_id=old_c1_id, centroid_embedding=vec_old),
+                    NewsClusterVector(cluster_id=old_c2_id, centroid_embedding=vec_old),
+                ]
+            )
+            for idx, (aid, oid) in enumerate(zip(old_art_ids, old_outlets, strict=True)):
+                cid = old_c1_id if idx < 2 else old_c2_id
+                ts = now - timedelta(hours=30 if idx < 2 else 20)
+                setup_session.add(
+                    NewsArticle(
+                        id=aid,
+                        outlet_id=oid,
+                        url=f"https://{oid}.example/{idx}",
+                        title="Old factory blast",
+                        title_norm="old factory blast",
+                        body="Old factory blast body.",
+                        body_norm="old factory blast body",
+                        language="en",
+                        published_time=ts,
+                        minhash_sig=bytes([idx + 1]),
+                        cluster_id=cid,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    )
+                )
+
+            setup_session.add_all(
+                [
+                    NewsCluster(
+                        id=new_c1_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=2),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=2),
+                        last_article_time=now - timedelta(hours=2),
+                        headline_en="Major gas plant blast kills 5 in Narayanganj",
+                        headline_bn="নারায়ণগঞ্জে গ্যাস প্ল্যান্ট বিস্ফোরণে নিহত ৫",
+                        summary_en="Blast summary [evict-new-0].",
+                        summary_bn="বিস্ফোরণ সারাংশ।",
+                        corroboration_index=Decimal("95.00"),
+                        coverage_breakdown={
+                            "unique_original_count": 3,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 3,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                    NewsCluster(
+                        id=new_c2_id,
+                        parent_cluster_id=new_c1_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(minutes=30),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(minutes=30),
+                        last_article_time=now - timedelta(minutes=30),
+                        headline_en="Rescue team deployed after Narayanganj gas plant blast",
+                        headline_bn="নারায়ণগঞ্জ গ্যাস প্ল্যান্ট বিস্ফোরণে উদ্ধার দল",
+                        summary_en="Rescue summary [evict-new-3].",
+                        summary_bn="উদ্ধার সারাংশ।",
+                        corroboration_index=Decimal("95.00"),
+                        coverage_breakdown={
+                            "unique_original_count": 3,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 3,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                ]
+            )
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsClusterVector(cluster_id=new_c1_id, centroid_embedding=vec_new),
+                    NewsClusterVector(cluster_id=new_c2_id, centroid_embedding=vec_new),
+                ]
+            )
+            for idx, (aid, oid) in enumerate(zip(new_art_ids, new_outlets, strict=True)):
+                cid = new_c1_id if idx < 3 else new_c2_id
+                ts = now - timedelta(hours=2 if idx < 3 else 0, minutes=0 if idx < 3 else 30)
+                setup_session.add(
+                    NewsArticle(
+                        id=aid,
+                        outlet_id=oid,
+                        url=f"https://{oid}.example/{idx}",
+                        title="Narayanganj gas plant blast",
+                        title_norm="narayanganj gas plant blast",
+                        body="Narayanganj gas plant blast body.",
+                        body_norm="narayanganj gas plant blast body",
+                        language="en",
+                        published_time=ts,
+                        minhash_sig=bytes([idx + 11]),
+                        cluster_id=cid,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    )
+                )
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async def _fake_batch_llm(
+                batch: list[Any], **_kw: Any
+            ) -> tuple[
+                dict[uuid.UUID, tuple[str, str, str, str, list[dict[str, Any]]]],
+                list[LlmUsageRecord],
+                list[Any],
+            ]:
+                assert not session.in_transaction()
+                async with AsyncSessionLocal() as admin_sess:
+                    async with admin_sess.begin():
+                        pol = await admin_sess.get(DevelopingEventPolicy, 1)
+                        assert pol is not None
+                        pol.mode = "autopilot"
+                        pol.allow_crisis = True
+                        pol.allow_trending = False
+                        pol.min_corroboration = Decimal("75.00")
+                        pol.min_sources = 4
+                        pol.max_auto_live = 1
+                target_ids = [item.event_id for item in batch]
+                promoted_ids.extend(target_ids)
+                res_map = {
+                    ev_id: (
+                        "Narayanganj Gas Plant Blast",
+                        "নারায়ণগঞ্জ গ্যাস প্ল্যান্ট বিস্ফোরণ",
+                        f"Blast update [{new_outlets[0]}] [{new_outlets[3]}].",
+                        f"বিস্ফোরণ আপডেট [{new_outlets[0]}] [{new_outlets[3]}]।",
+                        [],
+                    )
+                    for ev_id in target_ids
+                }
+                usage = [
+                    LlmUsageRecord(
+                        model="openai/auto:bangla-high-tpm",
+                        prompt_tokens=100,
+                        completion_tokens=50,
+                        cost_usd=0.001,
+                        items=1,
+                    )
+                ]
+                return res_map, usage, []
+
+            with patch(
+                "app.pipeline.developing_events.synthesize_event_dossier_batch_llm",
+                new=_fake_batch_llm,
+            ):
+                stats = await sync_developing_events(
+                    session,
+                    now_utc=now,
+                    allow_llm=True,
+                    commit_before_llm=True,
+                )
+                await session.commit()
+
+        assert stats["promoted_events"] == 1
+
+        async with AsyncSessionLocal() as verify_sess:
+            retired_rows = (
+                await verify_sess.execute(
+                    select(RealtimeOutbox).where(
+                        RealtimeOutbox.event_type == "developing_event_retired",
+                        RealtimeOutbox.payload["id"].astext == str(ev_old_id),
+                    )
+                )
+            ).scalars().all()
+            assert len(retired_rows) >= 1
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            async with cleanup.begin():
+                await cleanup.execute(
+                    text(
+                        "UPDATE developing_event_policy "
+                        "SET mode='manual', allow_crisis=TRUE, allow_trending=FALSE, "
+                        "min_corroboration=75.00, min_sources=4, max_auto_live=5 "
+                        "WHERE id=1"
+                    )
+                )
+                await cleanup.execute(
+                    delete(NewsArticle).where(NewsArticle.id.in_(old_art_ids + new_art_ids))
+                )
+                await cleanup.execute(
+                    delete(NewsCluster).where(
+                        NewsCluster.id.in_([old_c1_id, old_c2_id, new_c1_id, new_c2_id])
+                    )
+                )
+                all_ev_ids = [ev_old_id, *promoted_ids]
+                await cleanup.execute(
+                    delete(DevelopingEvent).where(DevelopingEvent.id.in_(all_ev_ids))
+                )
+                await cleanup.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_([str(x) for x in all_ev_ids])
+                    )
+                )
+                await cleanup.execute(
+                    delete(Outlet).where(Outlet.id.in_(old_outlets + new_outlets))
+                )
+        await engine.dispose()
+
+
+async def test_sync_developing_events_isolates_post_llm_ledger_failure(
+    seeded_db: None,
+    monkeypatch: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ledger persistence failure after batch LLM must warn without aborting event promotion."""
+    import logging
+    from unittest.mock import patch
+
+    from geoalchemy2.elements import WKTElement
+
+    from app.db.models import NewsArticle, Outlet
+    from app.db.session import engine
+    from app.pipeline import developing_events
+    from app.pipeline.summarizer import LlmUsageRecord
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    uid = uuid.uuid4().hex[:8]
+    outlet_ids = [f"de-ledger-{uid}-1", f"de-ledger-{uid}-2"]
+    c1_id, c2_id = uuid.uuid4(), uuid.uuid4()
+    a1_id, a2_id = uuid.uuid4(), uuid.uuid4()
+    vec = _unit_vec(4)
+    ev_ids_to_clean: list[uuid.UUID] = []
+
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_CONCURRENCY", 2)
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+
+    async with AsyncSessionLocal() as setup_session:
+        async with setup_session.begin():
+            for oid in outlet_ids:
+                setup_session.add(
+                    Outlet(
+                        id=oid,
+                        name_en=oid,
+                        name_bn=oid,
+                        domain=f"{oid}.example",
+                        feed_url=f"https://{oid}.example/rss",
+                        feed_type="rss",
+                        language="en",
+                        scope="national",
+                    )
+                )
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsCluster(
+                        id=c1_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=3),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=3),
+                        last_article_time=now - timedelta(hours=3),
+                        headline_en="Port warehouse fire kills 2 in Chattogram",
+                        headline_bn="চট্টগ্রামে বন্দর গুদামে আগুনে নিহত ২",
+                        summary_en=f"Fire report [{outlet_ids[0]}].",
+                        summary_bn="আগুনের খবর।",
+                        corroboration_index=60.0,
+                        coverage_breakdown={
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 2,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                    NewsCluster(
+                        id=c2_id,
+                        parent_cluster_id=c1_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=1),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=1),
+                        last_article_time=now - timedelta(hours=1),
+                        headline_en="Probe launched after Chattogram warehouse fire",
+                        headline_bn="চট্টগ্রাম গুদাম আগুনের পর তদন্ত শুরু",
+                        summary_en=f"Probe report [{outlet_ids[1]}].",
+                        summary_bn="তদন্ত প্রতিবেদন।",
+                        corroboration_index=60.0,
+                        coverage_breakdown={
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 2,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                ]
+            )
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsClusterVector(cluster_id=c1_id, centroid_embedding=vec),
+                    NewsClusterVector(cluster_id=c2_id, centroid_embedding=vec),
+                    NewsArticle(
+                        id=a1_id,
+                        outlet_id=outlet_ids[0],
+                        url=f"https://{outlet_ids[0]}.example/1",
+                        title="Port warehouse fire kills 2 in Chattogram",
+                        title_norm="port warehouse fire kills 2 in chattogram",
+                        body="Fire body.",
+                        body_norm="fire body",
+                        language="en",
+                        published_time=now - timedelta(hours=3),
+                        minhash_sig=b"\x01",
+                        cluster_id=c1_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                    NewsArticle(
+                        id=a2_id,
+                        outlet_id=outlet_ids[1],
+                        url=f"https://{outlet_ids[1]}.example/2",
+                        title="Probe launched after Chattogram warehouse fire",
+                        title_norm="probe launched after chattogram warehouse fire",
+                        body="Probe body.",
+                        body_norm="probe body",
+                        language="en",
+                        published_time=now - timedelta(hours=1),
+                        minhash_sig=b"\x02",
+                        cluster_id=c2_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                ]
+            )
+
+    try:
+        async def _fake_batch_llm(batch: list[Any], **_kw: Any):
+            target_ids = [item.event_id for item in batch]
+            ev_ids_to_clean.extend(target_ids)
+            return (
+                {
+                    ev_id: (
+                        "Chattogram Warehouse Fire Probe",
+                        "চট্টগ্রাম গুদাম অগ্নিকাণ্ড তদন্ত",
+                        f"Probe update [{outlet_ids[0]}] [{outlet_ids[1]}].",
+                        f"তদন্ত আপডেট [{outlet_ids[0]}] [{outlet_ids[1]}]।",
+                        [],
+                    )
+                    for ev_id in target_ids
+                },
+                [
+                    LlmUsageRecord(
+                        model="openai/auto:bangla-high-tpm",
+                        prompt_tokens=100,
+                        completion_tokens=50,
+                        cost_usd=0.001,
+                        items=1,
+                    )
+                ],
+                [],
+            )
+
+        async def _failing_ledger(*_args: Any, **_kw: Any) -> None:
+            raise RuntimeError("simulated ledger failure")
+
+        async with AsyncSessionLocal() as session:
+            with (
+                caplog.at_level(logging.WARNING, logger="app.pipeline.developing_events"),
+                patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_batch_llm",
+                    new=_fake_batch_llm,
+                ),
+                patch(
+                    "app.pipeline.developing_events.record_llm_usage",
+                    new=_failing_ledger,
+                ),
+            ):
+                stats = await sync_developing_events(
+                    session,
+                    now_utc=now,
+                    allow_llm=True,
+                    commit_before_llm=True,
+                )
+                await session.commit()
+
+        assert stats["promoted_events"] == 1
+        assert any(
+            rec.levelname == "WARNING" and "simulated ledger failure" in rec.message
+            for rec in caplog.records
+        )
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            async with cleanup.begin():
+                await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_([a1_id, a2_id])))
+                await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id])))
+                if ev_ids_to_clean:
+                    await cleanup.execute(
+                        delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids_to_clean))
+                    )
+                    await cleanup.execute(
+                        delete(RealtimeOutbox).where(
+                            RealtimeOutbox.payload["id"].astext.in_(
+                                [str(x) for x in ev_ids_to_clean]
+                            )
+                        )
+                    )
+                await cleanup.execute(delete(Outlet).where(Outlet.id.in_(outlet_ids)))
         await engine.dispose()
