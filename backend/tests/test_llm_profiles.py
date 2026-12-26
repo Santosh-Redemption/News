@@ -622,6 +622,82 @@ async def test_db_quota_bridge_gracefully_handles_missing_session_or_table_error
     assert savepoint_entered == 3
 
 
+async def test_db_quota_bridge_warns_when_error_invalidates_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    until = datetime.now(UTC) + timedelta(hours=6)
+
+    class _DeadConnSession:
+        def __init__(self) -> None:
+            self.is_active = True
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            self.is_active = False
+            raise RuntimeError("connection was closed")
+            yield  # pragma: no cover
+
+    class _HealthyErrSession:
+        def __init__(self) -> None:
+            self.is_active = True
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            yield
+
+        async def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("relation missing")
+
+    dead = _DeadConnSession()
+    with caplog.at_level(logging.DEBUG, logger="app.pipeline.llm_utils"):
+        await llm_utils.hydrate_model_quota_state(dead, profile_name="free", api_key="k-dead")
+        await llm_utils.persist_model_usage_safe(
+            dead,
+            profile_name="free",
+            api_key="k-dead",
+            model="gemini/gemini-3.5-flash-lite",
+            prompt_tokens=10,
+            completion_tokens=5,
+        )
+        await llm_utils.persist_model_exhausted_safe(
+            dead,
+            profile_name="free",
+            api_key="k-dead",
+            model="gemini/gemini-3.5-flash-lite",
+            exhausted_until=until,
+        )
+
+    dead_warnings = [
+        r for r in caplog.records if r.levelname == "WARNING" and "connection was closed" in r.message
+    ]
+    assert len(dead_warnings) == 3
+
+    caplog.clear()
+    healthy = _HealthyErrSession()
+    with caplog.at_level(logging.DEBUG, logger="app.pipeline.llm_utils"):
+        await llm_utils.hydrate_model_quota_state(healthy, profile_name="free", api_key="k-ok")
+        await llm_utils.persist_model_usage_safe(
+            healthy,
+            profile_name="free",
+            api_key="k-ok",
+            model="gemini/gemini-3.5-flash-lite",
+            prompt_tokens=10,
+            completion_tokens=5,
+        )
+        await llm_utils.persist_model_exhausted_safe(
+            healthy,
+            profile_name="free",
+            api_key="k-ok",
+            model="gemini/gemini-3.5-flash-lite",
+            exhausted_until=until,
+        )
+
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+    assert len([r for r in caplog.records if r.levelname == "DEBUG"]) == 3
+
+
 # ---------------------------------------------------------------------------
 # Task 4 Summarizer & Pair Verifier Tests
 # ---------------------------------------------------------------------------

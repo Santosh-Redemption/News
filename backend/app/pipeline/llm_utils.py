@@ -1352,6 +1352,19 @@ async def _maybe_savepoint(session: Any) -> AsyncIterator[None]:
         yield
 
 
+def _log_quota_db_error(session: Any, action: str, exc: Exception) -> None:
+    """Escalate session-invalidating DB errors to WARNING; keep savepoint misses at DEBUG."""
+    if not getattr(session, "is_active", True):
+        logger.warning(
+            "Skipping %s after session-invalidating DB error (%s): %s",
+            action,
+            type(exc).__name__,
+            exc,
+        )
+    else:
+        logger.debug("Skipping %s (%s): %s", action, type(exc).__name__, exc)
+
+
 async def hydrate_model_quota_state(
     session: Any | None,
     *,
@@ -1403,7 +1416,7 @@ async def hydrate_model_quota_state(
                 key_fingerprint=key_fp,
             )
     except Exception as exc:
-        logger.debug("Skipping quota DB hydration (%s): %s", type(exc).__name__, exc)
+        _log_quota_db_error(session, "quota DB hydration", exc)
         return
 
     now_utc = datetime.now(UTC)
@@ -1447,7 +1460,7 @@ async def persist_model_usage_safe(
                 completion_tokens=max(0, int(completion_tokens)),
             )
     except Exception as exc:
-        logger.debug("Skipping quota usage persistence (%s): %s", type(exc).__name__, exc)
+        _log_quota_db_error(session, "quota usage persistence", exc)
 
 
 async def persist_model_exhausted_safe(
@@ -1480,7 +1493,7 @@ async def persist_model_exhausted_safe(
                 exhausted_until=until_utc,
             )
     except Exception as exc:
-        logger.debug("Skipping quota exhaustion persistence (%s): %s", type(exc).__name__, exc)
+        _log_quota_db_error(session, "quota exhaustion persistence", exc)
 
 
 def should_omit_temperature(model: str) -> bool:
