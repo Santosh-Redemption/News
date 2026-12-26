@@ -670,7 +670,9 @@ async def test_db_quota_bridge_warns_when_error_invalidates_session(
         )
 
     dead_warnings = [
-        r for r in caplog.records if r.levelname == "WARNING" and "connection was closed" in r.message
+        r
+        for r in caplog.records
+        if r.levelname == "WARNING" and "connection was closed" in r.message
     ]
     assert len(dead_warnings) == 3
 

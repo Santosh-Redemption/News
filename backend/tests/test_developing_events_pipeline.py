@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import numpy as np
+import pytest
 from sqlalchemy import delete, select
 
 from app.db.models import (
@@ -2921,12 +2922,12 @@ async def test_sync_developing_events_preserves_autopilot_eviction_on_policy_swi
     seeded_db: None,
     monkeypatch: Any,
 ) -> None:
-    """Switching policy manual->autopilot during LLM synthesis must retire evicted auto-live events."""
+    """Switching policy manual->autopilot during LLM retires evicted auto-live events."""
     from unittest.mock import patch
 
     from geoalchemy2.elements import WKTElement
-
     from sqlalchemy import text
+
     from app.db.models import DevelopingEventPolicy, NewsArticle, Outlet
     from app.db.session import engine
     from app.pipeline import developing_events
@@ -3958,8 +3959,11 @@ async def test_sync_developing_events_step_c_skips_inline_llm_when_manual_flag_u
                     )
 
         inline_calls: list[uuid.UUID] = []
+        batch_calls = 0
 
         async def _fake_batch_llm(batch: list[Any], **_kw: Any):
+            nonlocal batch_calls
+            batch_calls += 1
             async with AsyncSessionLocal() as admin_sess:
                 async with admin_sess.begin():
                     locked_ev = await admin_sess.get(DevelopingEvent, ev_locked_id)
@@ -4014,6 +4018,7 @@ async def test_sync_developing_events_step_c_skips_inline_llm_when_manual_flag_u
                 )
                 await worker_sess.commit()
 
+        assert batch_calls == 1
         assert inline_calls == []
     finally:
         async with AsyncSessionLocal() as cleanup:

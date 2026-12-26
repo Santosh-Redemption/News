@@ -3072,6 +3072,13 @@ async def sync_developing_events(
                         if commit_before_llm and hasattr(session, "commit"):
                             await session.commit()
                     except Exception as ledger_exc:
+                        if not commit_before_llm and not getattr(session, "is_active", True):
+                            logger.warning(
+                                "Developing-event batch LLM ledger write invalidated caller "
+                                "transaction: %s",
+                                ledger_exc,
+                            )
+                            raise
                         did_rollback = False
                         if (
                             not getattr(session, "is_active", True)
@@ -3148,7 +3155,7 @@ async def sync_developing_events(
                                     .scalars()
                                     .all()
                                 }
-                                promoted_pairs = [
+                                reloaded_pairs = [
                                     (
                                         ev,
                                         sorted(
@@ -3161,6 +3168,9 @@ async def sync_developing_events(
                                         ),
                                     )
                                     for ev, _old_comp in promoted_pairs
+                                ]
+                                promoted_pairs = [
+                                    (ev, comp) for ev, comp in reloaded_pairs if comp
                                 ]
 
                 if commit_before_llm and hasattr(session, "commit"):
