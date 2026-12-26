@@ -3033,7 +3033,11 @@ async def _run_coalesced_llm_summaries(
                         exh_list=exh_list,
                     )
                 except Exception as exc:
-                    if not getattr(session, "is_active", True):
+                    session_invalid = not getattr(session, "is_active", True)
+                    tx_open = callable(getattr(session, "in_transaction", None)) and bool(
+                        session.in_transaction()
+                    )
+                    if session_invalid or tx_open:
                         await session.rollback()
                         clusters_by_id.clear()
                         articles_by_cid.clear()
@@ -3768,7 +3772,11 @@ async def _run_coalesced_llm_summaries(
                                     exh_list=seq_exh_list,
                                 )
                             except Exception as ledger_exc:
-                                if not getattr(session, "is_active", True):
+                                session_invalid = not getattr(session, "is_active", True)
+                                tx_open = callable(
+                                    getattr(session, "in_transaction", None)
+                                ) and bool(session.in_transaction())
+                                if session_invalid or tx_open:
                                     await session.rollback()
                                     clusters_by_id.clear()
                                     articles_by_cid.clear()

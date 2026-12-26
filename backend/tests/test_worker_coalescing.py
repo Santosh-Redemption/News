@@ -5416,3 +5416,107 @@ async def test_coalesced_in_pass_retry_aborts_remaining_batches_when_first_recov
         "aborting remaining 1 recovery batch" in rec.message.lower()
         for rec in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_apply_batch_results_rolls_back_open_tx_when_ledger_fails_and_no_cluster_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-invalidating ledger savepoint error with zero cluster writes must roll back open tx."""
+    from app.pipeline import llm_utils, summarizer
+
+    llm_utils.reset_model_cooldowns()
+    monkeypatch.setattr(settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(worker, "_SUMMARY_BATCH_STAGGER_S", 0.0)
+    monkeypatch.setattr(
+        type(settings), "effective_summary_concurrency", lambda _self, _p: 2
+    )
+    monkeypatch.setattr(
+        type(settings),
+        "effective_summary_batch_limits",
+        lambda _self, _s: (3, 12_000),
+    )
+
+    cids = [uuid4()]
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    _orig_sess, clusters, _released, _claim, _arts, _revs, _release = (
+        _make_coalesced_test_harness(cids, now=now)
+    )
+
+    class _OpenTxLedgerSess(type(_orig_sess)):  # type: ignore[misc,valid-type]
+        def __init__(self, cmap: dict[UUID, Any]) -> None:
+            super().__init__(cmap)
+            self._in_txn = False
+            self.rollbacks = 0
+
+        @property
+        def is_active(self) -> bool:
+            return True
+
+        def in_transaction(self) -> bool:
+            return self._in_txn
+
+        async def commit(self) -> None:
+            self._in_txn = False
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self._in_txn = False
+
+    sess = _OpenTxLedgerSess(clusters)
+    tx_state_after_ledger_err: list[tuple[int, bool]] = []
+
+    async def _failing_ledger(s: Any, **_kw: Any) -> None:
+        s._in_txn = True
+        raise RuntimeError("transient ledger sql error")
+
+    async def _deferred_batch_llm(
+        batch: Any, **_kw: Any
+    ) -> tuple[dict[UUID, Any], list[Any], list[Any]]:
+        summarizer._record_batch_deferred_ids(item.cluster_id for item in batch)
+        return (
+            {},
+            [
+                SimpleNamespace(
+                    model="openai/auto:bangla-high-tpm",
+                    prompt_tokens=10,
+                    completion_tokens=5,
+                    cost_usd=0.0,
+                )
+            ],
+            [],
+        )
+
+    orig_release = _release
+
+    async def _spy_release(s: Any, rel_cids: list[UUID], *, outcome: str, **kw: Any) -> None:
+        tx_state_after_ledger_err.append((s.rollbacks, s.in_transaction()))
+        await orig_release(s, rel_cids, outcome=outcome, **kw)
+
+    monkeypatch.setattr(worker, "_persist_llm_ledger_isolated", _failing_ledger)
+    monkeypatch.setattr(worker, "claim_pending_summary_clusters", _claim)
+    monkeypatch.setattr(worker, "list_clusters_articles_bulk", _arts)
+    monkeypatch.setattr(worker, "list_clusters_revisions_bulk", _revs)
+    monkeypatch.setattr(worker, "synthesize_cluster_batch_llm", _deferred_batch_llm)
+    monkeypatch.setattr(worker, "_release_summary_outcomes_safe", _spy_release)
+    monkeypatch.setattr(
+        worker, "get_today_llm_spend_usd", lambda _s: asyncio.sleep(0, result=0.0)
+    )
+
+    try:
+        await worker._run_coalesced_llm_summaries(
+            sess,
+            {cid: {"trigger_article_ids": []} for cid in cids},
+            {},
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+    finally:
+        llm_utils.reset_model_cooldowns()
+
+    assert sess.rollbacks >= 1
+    assert not sess.in_transaction()
+    assert tx_state_after_ledger_err
+    assert tx_state_after_ledger_err[0][0] >= 1
+    assert tx_state_after_ledger_err[0][1] is False
