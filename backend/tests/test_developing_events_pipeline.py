@@ -3471,3 +3471,419 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
                     )
                 await cleanup.execute(delete(Outlet).where(Outlet.id.in_(outlet_ids)))
         await engine.dispose()
+
+
+async def test_sync_developing_events_commit_before_llm_uses_batch_at_concurrency_one(
+    seeded_db: None,
+    monkeypatch: Any,
+) -> None:
+    """commit_before_llm=True must still use the batch path when concurrency=1 and batch_items=1."""
+    from unittest.mock import patch
+
+    from geoalchemy2.elements import WKTElement
+
+    from app.db.models import NewsArticle, Outlet
+    from app.db.session import engine
+    from app.pipeline import developing_events
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    uid = uuid.uuid4().hex[:8]
+    outlet_ids = [f"de-c1-{uid}-1", f"de-c1-{uid}-2"]
+    c1_id, c2_id = uuid.uuid4(), uuid.uuid4()
+    a1_id, a2_id = uuid.uuid4(), uuid.uuid4()
+    vec = _unit_vec(5)
+    ev_ids_to_clean: list[uuid.UUID] = []
+
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_CONCURRENCY", 1)
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_ITEMS", 1)
+
+    async with AsyncSessionLocal() as setup_session:
+        async with setup_session.begin():
+            for oid in outlet_ids:
+                setup_session.add(
+                    Outlet(
+                        id=oid,
+                        name_en=oid,
+                        name_bn=oid,
+                        domain=f"{oid}.example",
+                        feed_url=f"https://{oid}.example/rss",
+                        feed_type="rss",
+                        language="en",
+                        scope="national",
+                    )
+                )
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsCluster(
+                        id=c1_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=3),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=3),
+                        last_article_time=now - timedelta(hours=3),
+                        headline_en="Bridge collapse blocks highway in Bogura",
+                        headline_bn="বগুড়ায় সেতু ধসে মহাসড়ক বন্ধ",
+                        summary_en=f"Bridge report [{outlet_ids[0]}].",
+                        summary_bn="সেতু প্রতিবেদন।",
+                        corroboration_index=60.0,
+                        coverage_breakdown={
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 2,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                    NewsCluster(
+                        id=c2_id,
+                        parent_cluster_id=c1_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=1),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=1),
+                        last_article_time=now - timedelta(hours=1),
+                        headline_en="Repair crew dispatched after Bogura bridge collapse",
+                        headline_bn="বগুড়া সেতু ধসের পর মেরামত দল",
+                        summary_en=f"Repair report [{outlet_ids[1]}].",
+                        summary_bn="মেরামত প্রতিবেদন।",
+                        corroboration_index=60.0,
+                        coverage_breakdown={
+                            "unique_original_count": 2,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 2,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                ]
+            )
+            await setup_session.flush()
+            setup_session.add_all(
+                [
+                    NewsClusterVector(cluster_id=c1_id, centroid_embedding=vec),
+                    NewsClusterVector(cluster_id=c2_id, centroid_embedding=vec),
+                    NewsArticle(
+                        id=a1_id,
+                        outlet_id=outlet_ids[0],
+                        url=f"https://{outlet_ids[0]}.example/1",
+                        title="Bridge collapse blocks highway in Bogura",
+                        title_norm="bridge collapse blocks highway in bogura",
+                        body="Bridge collapse body.",
+                        body_norm="bridge collapse body",
+                        language="en",
+                        published_time=now - timedelta(hours=3),
+                        minhash_sig=b"\x01",
+                        cluster_id=c1_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                    NewsArticle(
+                        id=a2_id,
+                        outlet_id=outlet_ids[1],
+                        url=f"https://{outlet_ids[1]}.example/2",
+                        title="Repair crew dispatched after Bogura bridge collapse",
+                        title_norm="repair crew dispatched after bogura bridge collapse",
+                        body="Repair crew body.",
+                        body_norm="repair crew body",
+                        language="en",
+                        published_time=now - timedelta(hours=1),
+                        minhash_sig=b"\x02",
+                        cluster_id=c2_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                ]
+            )
+
+    batch_calls = 0
+    inline_calls = 0
+
+    try:
+        async def _fake_batch_llm(batch: list[Any], **_kw: Any):
+            nonlocal batch_calls
+            batch_calls += 1
+            assert not session.in_transaction()
+            target_ids = [item.event_id for item in batch]
+            ev_ids_to_clean.extend(target_ids)
+            return (
+                {
+                    ev_id: (
+                        "Bogura Bridge Collapse",
+                        "বগুড়া সেতু ধস",
+                        f"Bridge update [{outlet_ids[0]}] [{outlet_ids[1]}].",
+                        f"সেতু আপডেট [{outlet_ids[0]}] [{outlet_ids[1]}]।",
+                        [],
+                    )
+                    for ev_id in target_ids
+                },
+                [],
+                [],
+            )
+
+        async def _spy_inline_llm(*_args: Any, **_kw: Any):
+            nonlocal inline_calls
+            inline_calls += 1
+            return (
+                "Fallback Inline",
+                "ফলব্যাক",
+                "Inline summary.",
+                "ইনলাইন সারাংশ।",
+                [],
+            )
+
+        async with AsyncSessionLocal() as session:
+            with (
+                patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_batch_llm",
+                    new=_fake_batch_llm,
+                ),
+                patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_llm",
+                    new=_spy_inline_llm,
+                ),
+                patch(
+                    "app.pipeline.developing_events._DEFAULT_SYNTHESIZE_EVENT_DOSSIER_LLM",
+                    new=_spy_inline_llm,
+                ),
+            ):
+                stats = await sync_developing_events(
+                    session,
+                    now_utc=now,
+                    allow_llm=True,
+                    commit_before_llm=True,
+                )
+                await session.commit()
+
+        assert batch_calls == 1
+        assert inline_calls == 0
+        assert stats["promoted_events"] == 1
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            async with cleanup.begin():
+                await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_([a1_id, a2_id])))
+                await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id])))
+                if ev_ids_to_clean:
+                    await cleanup.execute(
+                        delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids_to_clean))
+                    )
+                    await cleanup.execute(
+                        delete(RealtimeOutbox).where(
+                            RealtimeOutbox.payload["id"].astext.in_(
+                                [str(x) for x in ev_ids_to_clean]
+                            )
+                        )
+                    )
+                await cleanup.execute(delete(Outlet).where(Outlet.id.in_(outlet_ids)))
+        await engine.dispose()
+
+
+async def test_sync_developing_events_step_c_skips_inline_llm_when_manual_flag_unlocked_mid_llm(
+    seeded_db: None,
+    monkeypatch: Any,
+) -> None:
+    """Admin unlocking manual flags mid-LLM must not run inline LLM while holding FOR UPDATE."""
+    from unittest.mock import patch
+
+    from app.db.models import NewsArticle, Outlet
+    from app.db.session import engine
+    from app.pipeline import developing_events
+
+    _ = seeded_db
+    now = datetime.now(UTC)
+    ev_batch_id = uuid.uuid4()
+    ev_locked_id = uuid.uuid4()
+    c_ids = [uuid.uuid4() for _ in range(4)]
+    a_ids = [uuid.uuid4() for _ in range(4)]
+    outlet_id = f"unlock-outlet-{uuid.uuid4().hex[:8]}"
+
+    monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
+    monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
+    monkeypatch.setattr(developing_events.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_CONCURRENCY", 2)
+    monkeypatch.setattr(developing_events.settings, "LLM_SUMMARY_BATCH_ITEMS", 4)
+
+    try:
+        async with AsyncSessionLocal() as setup_sess:
+            async with setup_sess.begin():
+                setup_sess.add(
+                    Outlet(
+                        id=outlet_id,
+                        name_en="Unlock Outlet",
+                        name_bn="আনলক আউটলেট",
+                        domain=f"{outlet_id}.example.org",
+                        feed_type="rss",
+                        scope="national",
+                        language="en",
+                        feed_url=f"https://example.org/{outlet_id}/rss",
+                        is_active=True,
+                    )
+                )
+                for ev_id, manual in [(ev_batch_id, False), (ev_locked_id, True)]:
+                    setup_sess.add(
+                        DevelopingEvent(
+                            id=ev_id,
+                            status="developing",
+                            sensitivity_tier="crisis",
+                            primary_category="crime",
+                            title_en="",
+                            title_bn="",
+                            situation_summary_en="",
+                            situation_summary_bn="",
+                            fact_attributions=[],
+                            affected_district_ids=[],
+                            cluster_count=2,
+                            distinct_bst_days=1,
+                            unique_original_sources_count=1,
+                            coverage_breakdown={},
+                            max_corroboration_index=Decimal("80.00"),
+                            spotlight_score=Decimal("1000.00"),
+                            started_at=now - timedelta(hours=3),
+                            last_development_at=now - timedelta(hours=1),
+                            entity_anchors=["dhaka"],
+                            is_approved=False,
+                            is_manual_title=manual,
+                            is_manual_summary=manual,
+                        )
+                    )
+                await setup_sess.flush()
+
+                for idx, (cid, aid) in enumerate(zip(c_ids, a_ids, strict=True)):
+                    ev_id = ev_batch_id if idx < 2 else ev_locked_id
+                    ts = now - timedelta(hours=3 if idx % 2 == 0 else 1)
+                    setup_sess.add(
+                        NewsCluster(
+                            id=cid,
+                            developing_event_id=ev_id,
+                            location_precision="National",
+                            category="crime",
+                            content_type="news",
+                            is_travel_alert=False,
+                            event_time=ts,
+                            event_time_confidence="high",
+                            published_time=ts,
+                            headline_en=f"Security update {idx} in Dhaka",
+                            headline_bn=f"ঢাকায় নিরাপত্তা আপডেট {idx}",
+                            summary_en="Security update summary.",
+                            summary_bn="নিরাপত্তা আপডেট সারাংশ।",
+                            corroboration_index=Decimal("80.00"),
+                            coverage_breakdown={},
+                            fact_attributions=[],
+                            is_seeded_mock=False,
+                        )
+                    )
+                    await setup_sess.flush()
+                    setup_sess.add(
+                        NewsArticle(
+                            id=aid,
+                            outlet_id=outlet_id,
+                            url=f"https://example.org/{aid}",
+                            title=f"Security update {idx} in Dhaka",
+                            title_norm=f"security update {idx} in dhaka",
+                            title_clean_norm=f"security update {idx} in dhaka",
+                            body="Security update body.",
+                            body_norm="security update body",
+                            language="en",
+                            published_time=ts,
+                            minhash_sig=b"\x01" * 16,
+                            cluster_id=cid,
+                            is_wire_duplicate=False,
+                            pipeline_status="completed",
+                        )
+                    )
+
+        inline_calls: list[uuid.UUID] = []
+
+        async def _fake_batch_llm(batch: list[Any], **_kw: Any):
+            async with AsyncSessionLocal() as admin_sess:
+                async with admin_sess.begin():
+                    locked_ev = await admin_sess.get(DevelopingEvent, ev_locked_id)
+                    assert locked_ev is not None
+                    locked_ev.is_manual_title = False
+                    locked_ev.is_manual_summary = False
+            return (
+                {
+                    item.event_id: (
+                        "Batch Event Title",
+                        "ব্যাচ শিরোনাম",
+                        "Fresh summary [Unlock Outlet].",
+                        "নতুন সারাংশ [Unlock Outlet]।",
+                        [],
+                    )
+                    for item in batch
+                },
+                [],
+                [],
+            )
+
+        async def _spy_inline_llm(_session: Any, event: DevelopingEvent, *_args: Any, **_kw: Any):
+            inline_calls.append(event.id)
+            return (
+                "Inline Event Title",
+                "ইনলাইন শিরোনাম",
+                "Inline summary [Unlock Outlet].",
+                "ইনলাইন সারাংশ [Unlock Outlet]।",
+                [],
+            )
+
+        async with AsyncSessionLocal() as worker_sess:
+            with (
+                patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_batch_llm",
+                    new=_fake_batch_llm,
+                ),
+                patch(
+                    "app.pipeline.developing_events.synthesize_event_dossier_llm",
+                    new=_spy_inline_llm,
+                ),
+                patch(
+                    "app.pipeline.developing_events._DEFAULT_SYNTHESIZE_EVENT_DOSSIER_LLM",
+                    new=_spy_inline_llm,
+                ),
+            ):
+                await sync_developing_events(
+                    worker_sess,
+                    now_utc=now,
+                    allow_llm=True,
+                    commit_before_llm=True,
+                )
+                await worker_sess.commit()
+
+        assert inline_calls == []
+    finally:
+        async with AsyncSessionLocal() as cleanup:
+            async with cleanup.begin():
+                await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_(a_ids)))
+                await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_(c_ids)))
+                await cleanup.execute(
+                    delete(DevelopingEvent).where(
+                        DevelopingEvent.id.in_([ev_batch_id, ev_locked_id])
+                    )
+                )
+                await cleanup.execute(
+                    delete(RealtimeOutbox).where(
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(ev_batch_id), str(ev_locked_id)]
+                        )
+                    )
+                )
+                await cleanup.execute(delete(Outlet).where(Outlet.id == outlet_id))
+        await engine.dispose()

@@ -2435,7 +2435,7 @@ async def sync_developing_events(
         allow_llm
         and synthesize_event_dossier_llm is _DEFAULT_SYNTHESIZE_EVENT_DOSSIER_LLM
         and bool(api_key)
-        and (concurrency > 1 or event_batch_items > 1)
+        and (commit_before_llm or concurrency > 1 or event_batch_items > 1)
     )
 
     if not lifecycle_only:
@@ -3178,7 +3178,9 @@ async def sync_developing_events(
             ev,
             now_utc=now,
             allow_llm=allow_llm,
-            batch_llm_attempted=batch_llm_skipped or ev.id in attempted_event_ids,
+            batch_llm_attempted=(
+                use_batch_concurrent or batch_llm_skipped or ev.id in attempted_event_ids
+            ),
             precomputed_synthesis=precomputed_dossiers.get(ev.id),
             preloaded_clusters=member_clusters,
             preloaded_source_stats=ev_source_stats,
