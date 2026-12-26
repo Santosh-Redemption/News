@@ -2910,6 +2910,9 @@ async def sync_developing_events(
     precomputed_dossiers: dict[UUID, tuple[str, str, str, str, list[dict[str, Any]]]] = {}
     attempted_event_ids: set[UUID] = set()
     batch_llm_skipped = False
+    promoted_comp_ids: dict[UUID, list[UUID]] = {
+        ev.id: [c.id for c in ordered_comp] for ev, ordered_comp in promoted_pairs
+    }
 
     if use_batch_concurrent:
         budget_ok = True
@@ -3069,6 +3072,7 @@ async def sync_developing_events(
                         if commit_before_llm and hasattr(session, "commit"):
                             await session.commit()
                     except Exception as ledger_exc:
+                        did_rollback = False
                         if (
                             not getattr(session, "is_active", True)
                             or (
@@ -3078,10 +3082,86 @@ async def sync_developing_events(
                             )
                         ) and hasattr(session, "rollback"):
                             await session.rollback()
+                            did_rollback = True
                         logger.warning(
                             "Failed to persist developing-event batch LLM usage: %s",
                             ledger_exc,
                         )
+                        if did_rollback:
+                            if all_outbox_dist_ids:
+                                dist_rows = (
+                                    (
+                                        await session.execute(
+                                            select(District).where(
+                                                District.id.in_(all_outbox_dist_ids)
+                                            )
+                                        )
+                                    )
+                                    .scalars()
+                                    .all()
+                                )
+                                shared_districts_by_id = {d.id: d for d in dist_rows}
+                            if non_promoted_ev_ids:
+                                refreshed_existing = (
+                                    (
+                                        await session.execute(
+                                            select(NewsCluster)
+                                            .options(*_DEFERRED_CLUSTER_COLS)
+                                            .where(
+                                                NewsCluster.developing_event_id.in_(
+                                                    non_promoted_ev_ids
+                                                )
+                                            )
+                                        )
+                                    )
+                                    .scalars()
+                                    .all()
+                                )
+                                clusters_by_event_id = {
+                                    ev_id: [] for ev_id in non_promoted_ev_ids
+                                }
+                                for cl in refreshed_existing:
+                                    if (
+                                        cl.developing_event_id is not None
+                                        and cl.developing_event_id in clusters_by_event_id
+                                    ):
+                                        clusters_by_event_id[cl.developing_event_id].append(cl)
+                                for ev_id, ev_clusters in clusters_by_event_id.items():
+                                    clusters_by_event_id[ev_id] = sorted(
+                                        ev_clusters, key=_cluster_sort_key
+                                    )
+                            all_promoted_cids = [
+                                cid
+                                for cid_list in promoted_comp_ids.values()
+                                for cid in cid_list
+                            ]
+                            if all_promoted_cids:
+                                reloaded_promoted = {
+                                    cl.id: cl
+                                    for cl in (
+                                        await session.execute(
+                                            select(NewsCluster)
+                                            .options(*_DEFERRED_CLUSTER_COLS)
+                                            .where(NewsCluster.id.in_(all_promoted_cids))
+                                        )
+                                    )
+                                    .scalars()
+                                    .all()
+                                }
+                                promoted_pairs = [
+                                    (
+                                        ev,
+                                        sorted(
+                                            [
+                                                reloaded_promoted[cid]
+                                                for cid in promoted_comp_ids.get(ev.id, ())
+                                                if cid in reloaded_promoted
+                                            ],
+                                            key=_cluster_sort_key,
+                                        ),
+                                    )
+                                    for ev, _old_comp in promoted_pairs
+                                ]
 
                 if commit_before_llm and hasattr(session, "commit"):
                     policy_after_commit = await get_developing_event_policy(session)
@@ -3143,13 +3223,11 @@ async def sync_developing_events(
     step_c_policy = await get_developing_event_policy(session)
     step_c_auto_before = await get_auto_live_event_ids(session, step_c_policy)
     auto_step_c_before |= step_c_auto_before
-    for ev in existing_events:
-        if ev.id in promoted_event_ids:
-            continue
+    for ev_id in non_promoted_ev_ids:
         fresh_ev = (
             await session.execute(
                 select(DevelopingEvent)
-                .where(DevelopingEvent.id == ev.id)
+                .where(DevelopingEvent.id == ev_id)
                 .execution_options(populate_existing=True)
                 .with_for_update()
             )

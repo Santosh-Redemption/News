@@ -3259,11 +3259,12 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
     monkeypatch: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Ledger persistence failure after batch LLM must warn without aborting event promotion."""
+    """Ledger failure rollback must reload expired ORM state without crashing Step B/C/outbox."""
     import logging
     from unittest.mock import patch
 
     from geoalchemy2.elements import WKTElement
+    from sqlalchemy import text
 
     from app.db.models import NewsArticle, Outlet
     from app.db.session import engine
@@ -3274,10 +3275,14 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
     now = datetime.now(UTC)
     uid = uuid.uuid4().hex[:8]
     outlet_ids = [f"de-ledger-{uid}-1", f"de-ledger-{uid}-2"]
+    ev_existing_id = uuid.uuid4()
+    ex_c1_id, ex_c2_id = uuid.uuid4(), uuid.uuid4()
+    ex_a1_id, ex_a2_id = uuid.uuid4(), uuid.uuid4()
     c1_id, c2_id = uuid.uuid4(), uuid.uuid4()
     a1_id, a2_id = uuid.uuid4(), uuid.uuid4()
     vec = _unit_vec(4)
-    ev_ids_to_clean: list[uuid.UUID] = []
+    vec_ex = _unit_vec(6)
+    ev_ids_to_clean: list[uuid.UUID] = [ev_existing_id]
 
     monkeypatch.setattr(developing_events.settings, "LLM_PROFILE", "proxy")
     monkeypatch.setattr(developing_events.settings, "CLOUD_LLM_MODEL", "auto:bangla-high-tpm")
@@ -3287,6 +3292,9 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
 
     async with AsyncSessionLocal() as setup_session:
         async with setup_session.begin():
+            await setup_session.execute(
+                text("UPDATE developing_event_policy SET mode='open' WHERE id=1")
+            )
             for oid in outlet_ids:
                 setup_session.add(
                     Outlet(
@@ -3301,8 +3309,90 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
                     )
                 )
             await setup_session.flush()
+            setup_session.add(
+                DevelopingEvent(
+                    id=ev_existing_id,
+                    status="developing",
+                    sensitivity_tier="crisis",
+                    primary_category="crime",
+                    title_en="Existing Active Event",
+                    title_bn="চলমান ঘটনা",
+                    situation_summary_en="Existing summary.",
+                    situation_summary_bn="চলমান সারাংশ।",
+                    fact_attributions=[],
+                    affected_district_ids=["BD3026"],
+                    primary_district_id="BD3026",
+                    cluster_count=2,
+                    distinct_bst_days=1,
+                    unique_original_sources_count=2,
+                    coverage_breakdown={},
+                    max_corroboration_index=Decimal("80.00"),
+                    spotlight_score=Decimal("1000.00"),
+                    started_at=now - timedelta(hours=5),
+                    last_development_at=now - timedelta(hours=4),
+                    entity_anchors=["existing-event"],
+                    is_approved=True,
+                    is_manual_title=True,
+                    is_manual_summary=True,
+                )
+            )
+            await setup_session.flush()
             setup_session.add_all(
                 [
+                    NewsCluster(
+                        id=ex_c1_id,
+                        developing_event_id=ev_existing_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=5),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=5),
+                        last_article_time=now - timedelta(hours=5),
+                        headline_en="Existing event step 1",
+                        headline_bn="চলমান ঘটনা ১",
+                        summary_en=f"Existing 1 [{outlet_ids[0]}].",
+                        summary_bn="সারাংশ ১।",
+                        corroboration_index=80.0,
+                        coverage_breakdown={
+                            "unique_original_count": 1,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 1,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
+                    NewsCluster(
+                        id=ex_c2_id,
+                        developing_event_id=ev_existing_id,
+                        district_id="BD3026",
+                        location_precision="District-wide",
+                        geom=WKTElement("POINT(90.41 23.81)", srid=4326),
+                        category="crime",
+                        event_time=now - timedelta(hours=4),
+                        event_time_confidence="high",
+                        published_time=now - timedelta(hours=4),
+                        last_article_time=now - timedelta(hours=4),
+                        headline_en="Existing event step 2",
+                        headline_bn="চলমান ঘটনা ২",
+                        summary_en=f"Existing 2 [{outlet_ids[1]}].",
+                        summary_bn="সারাংশ ২।",
+                        corroboration_index=80.0,
+                        coverage_breakdown={
+                            "unique_original_count": 1,
+                            "syndicated_duplicate_count": 0,
+                            "international_count": 0,
+                            "national_count": 1,
+                            "local_count": 0,
+                        },
+                        fact_attributions=[],
+                        is_seeded_mock=False,
+                        content_type="news",
+                    ),
                     NewsCluster(
                         id=c1_id,
                         district_id="BD3026",
@@ -3361,8 +3451,42 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
             await setup_session.flush()
             setup_session.add_all(
                 [
+                    NewsClusterVector(cluster_id=ex_c1_id, centroid_embedding=vec_ex),
+                    NewsClusterVector(cluster_id=ex_c2_id, centroid_embedding=vec_ex),
                     NewsClusterVector(cluster_id=c1_id, centroid_embedding=vec),
                     NewsClusterVector(cluster_id=c2_id, centroid_embedding=vec),
+                    NewsArticle(
+                        id=ex_a1_id,
+                        outlet_id=outlet_ids[0],
+                        url=f"https://{outlet_ids[0]}.example/ex1",
+                        title="Existing event step 1",
+                        title_norm="existing event step 1",
+                        body="Existing body 1.",
+                        body_norm="existing body 1",
+                        language="en",
+                        published_time=now - timedelta(hours=5),
+                        minhash_sig=b"\x03",
+                        cluster_id=ex_c1_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
+                    NewsArticle(
+                        id=ex_a2_id,
+                        outlet_id=outlet_ids[1],
+                        url=f"https://{outlet_ids[1]}.example/ex2",
+                        title="Existing event step 2",
+                        title_norm="existing event step 2",
+                        body="Existing body 2.",
+                        body_norm="existing body 2",
+                        language="en",
+                        published_time=now - timedelta(hours=4),
+                        minhash_sig=b"\x04",
+                        cluster_id=ex_c2_id,
+                        is_wire_duplicate=False,
+                        pipeline_status="completed",
+                        content_type="news",
+                    ),
                     NewsArticle(
                         id=a1_id,
                         outlet_id=outlet_ids[0],
@@ -3453,11 +3577,34 @@ async def test_sync_developing_events_isolates_post_llm_ledger_failure(
             rec.levelname == "WARNING" and "simulated ledger failure" in rec.message
             for rec in caplog.records
         )
+        async with AsyncSessionLocal() as verify_sess:
+            upserted = (
+                await verify_sess.execute(
+                    select(RealtimeOutbox).where(
+                        RealtimeOutbox.event_type == "developing_event_upserted",
+                        RealtimeOutbox.payload["id"].astext.in_(
+                            [str(x) for x in ev_ids_to_clean if x != ev_existing_id]
+                        ),
+                    )
+                )
+            ).scalars().all()
+            assert len(upserted) == 1
     finally:
         async with AsyncSessionLocal() as cleanup:
             async with cleanup.begin():
-                await cleanup.execute(delete(NewsArticle).where(NewsArticle.id.in_([a1_id, a2_id])))
-                await cleanup.execute(delete(NewsCluster).where(NewsCluster.id.in_([c1_id, c2_id])))
+                await cleanup.execute(
+                    text("UPDATE developing_event_policy SET mode='manual' WHERE id=1")
+                )
+                await cleanup.execute(
+                    delete(NewsArticle).where(
+                        NewsArticle.id.in_([ex_a1_id, ex_a2_id, a1_id, a2_id])
+                    )
+                )
+                await cleanup.execute(
+                    delete(NewsCluster).where(
+                        NewsCluster.id.in_([ex_c1_id, ex_c2_id, c1_id, c2_id])
+                    )
+                )
                 if ev_ids_to_clean:
                     await cleanup.execute(
                         delete(DevelopingEvent).where(DevelopingEvent.id.in_(ev_ids_to_clean))
